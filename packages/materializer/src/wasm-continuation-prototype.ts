@@ -7,7 +7,11 @@ import {
   assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
   equalBytes, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
-import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
+import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
+import {
+  completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, emptyDynamicLinkState,
+  type DynamicLinkState, type LinkedModule,
+} from './wasm-dynamic-linking.js'
 
 export const WASM_CONTINUATION_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v1' as const
 export const WASM_CONTINUATION_CHECKPOINT = 'chronolog-wasm-continuation-prototype/v1' as const
@@ -61,6 +65,19 @@ export interface WasmContinuationQuantumOptions {
   readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   /** Optional cooperative yield predicate checked at poll sites (e.g. `chronolog_proc.await_input`). */
   readonly shouldYield?: () => boolean
+  /** The loader of a dynamic main, which imports `env.dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
+  readonly linking?: ContinuationLinking
+}
+export interface ContinuationLinking {
+  /** A whole file of the process's view, or null. The host records the read. */
+  readonly readFile: (path: string) => Uint8Array | null
+  readonly cwd: () => string
+  readonly libraryPath: () => readonly string[]
+  /**
+   * The resident program compiled from a side module (`side: true`), by the SHA-256 of the module's
+   * bytes: null when the process has none, which fails that `dlopen`.
+   */
+  readonly program: (sourceHash: string) => WasmContinuationProgram | null
 }
 
 export class WasmContinuationExitSignal extends Error {
@@ -186,24 +203,73 @@ interface Checkpoint {
   readonly memory: Uint8Array
   readonly stack: Uint8Array
   readonly globals: Uint8Array
+  /** A dynamic process's loaded set, canonical CBOR (see `encodeLinkRow`). */
+  readonly link?: Uint8Array
+}
+/** The loaded set travels with every checkpoint of a dynamic process; this bounds it. */
+const MAX_LINK_BYTES = 1 << 22
+
+/** The loaded set, each module's program commitment and each module's mutable globals, as CBOR. */
+function encodeLinkRow(state: DynamicLinkState, commitments: readonly string[], globals: readonly Uint8Array[]): Uint8Array {
+  return encodeCanonicalCbor([
+    state.modules.map((m, i) => [
+      m.path, m.hash, commitments[i]!, m.global, BigInt(m.refs), BigInt(m.memoryBase), BigInt(m.tableBase),
+      m.needed.map(BigInt), m.bindings.map(([key, value]) => [key, BigInt(value)]), globals[i]!,
+    ]),
+    state.slots.map(([index, provider, name]) => [BigInt(index), BigInt(provider), name]),
+    BigInt(state.tableSize), BigInt(state.errorBuffer), state.error,
+  ])
+}
+function decodeLinkRow(bytes: Uint8Array): { state: DynamicLinkState; commitments: string[]; globals: Uint8Array[] } {
+  const row = assertCanonicalCbor(bytes, { ...DEFAULT_DECODE_LIMITS, maxBytes: MAX_LINK_BYTES, maxBlobBytes: MAX_LINK_BYTES })
+  const int = (value: CborValue | undefined, min = 0n): number => {
+    if (typeof value !== 'bigint' || value < min || value >= 2n ** 32n) return fail('CHECKPOINT_LINK')
+    return Number(value)
+  }
+  const text = (value: CborValue | undefined): string => typeof value === 'string' ? value : fail('CHECKPOINT_LINK')
+  const list = (value: CborValue | undefined): readonly CborValue[] => Array.isArray(value) ? value as readonly CborValue[] : fail('CHECKPOINT_LINK')
+  const top = list(row)
+  if (top.length !== 5) fail('CHECKPOINT_LINK')
+  const commitments: string[] = []
+  const globals: Uint8Array[] = []
+  const modules: LinkedModule[] = list(top[0]).map((value, i) => {
+    const m = list(value)
+    if (m.length !== 10 || typeof m[3] !== 'boolean' || !(m[9] instanceof Uint8Array)) fail('CHECKPOINT_LINK')
+    commitments.push(text(m[2]))
+    globals.push(m[9] as Uint8Array)
+    const needed = list(m[7]).map(n => int(n))
+    if (needed.some(n => n >= i)) fail('CHECKPOINT_LINK')
+    return {
+      path: text(m[0]), hash: text(m[1]), global: m[3] as boolean, refs: int(m[4]),
+      memoryBase: int(m[5]), tableBase: int(m[6]), needed,
+      bindings: list(m[8]).map(b => { const [key, v] = list(b); return [text(key), Number(typeof v === 'bigint' ? v : fail('CHECKPOINT_LINK'))] as const }),
+    }
+  })
+  const slots = list(top[1]).map(value => {
+    const [index, provider, name] = list(value)
+    return [int(index), int(provider, -1n), text(name)] as const
+  })
+  const error = top[4] === null ? null : text(top[4])
+  return { state: { modules, slots, tableSize: int(top[2]), errorBuffer: int(top[3]), error }, commitments, globals }
 }
 function readCheckpoint(
   encoded: Uint8Array, program: WasmContinuationProgram, commitment: string,
-  entry: string, args: Uint8Array, fuelPolicy: WasmContinuationQuantumOptions['fuelPolicy'], maxFuel: number,
+  entry: string, args: Uint8Array, fuelPolicy: WasmContinuationQuantumOptions['fuelPolicy'], maxFuel: number, dynamic: boolean,
 ): Checkpoint {
   const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes +
-    program.globals.reduce((n, global) => n + scalarBytes(global.type), 0) + args.length + 65_536
+    program.globals.reduce((n, global) => n + scalarBytes(global.type), 0) + args.length + 65_536 + (dynamic ? MAX_LINK_BYTES : 0)
   if (encoded.length > maxBytes) return fail('CHECKPOINT_LIMIT')
   const row = assertCanonicalCbor(encoded, {
     ...DEFAULT_DECODE_LIMITS, maxBytes, maxBlobBytes: maxBytes, maxBignumBytes: program.maxCounterBytes,
   })
   const counterLimit = 1n << BigInt(program.maxCounterBytes * 8)
-  if (!Array.isArray(row) || row.length !== 12 || row[0] !== WASM_CONTINUATION_CHECKPOINT ||
+  if (!Array.isArray(row) || row.length !== (dynamic ? 13 : 12) || row[0] !== WASM_CONTINUATION_CHECKPOINT ||
       row[1] !== commitment || row[2] !== entry || !(row[3] instanceof Uint8Array) || !equalBytes(row[3], args) ||
       row[4] !== fuelPolicy || row[5] !== BigInt(maxFuel) || typeof row[6] !== 'bigint' || row[6] <= 0n || row[6] > BigInt(Number.MAX_SAFE_INTEGER) ||
       typeof row[7] !== 'bigint' || row[7] < 1n || row[7] >= counterLimit ||
       typeof row[8] !== 'bigint' || row[8] < 0n || row[8] >= counterLimit ||
-      !(row[9] instanceof Uint8Array) || !(row[10] instanceof Uint8Array) || !(row[11] instanceof Uint8Array)) {
+      !(row[9] instanceof Uint8Array) || !(row[10] instanceof Uint8Array) || !(row[11] instanceof Uint8Array) ||
+      (dynamic && !(row[12] instanceof Uint8Array))) {
     return fail('CHECKPOINT_BINDING')
   }
   const memory = row[9], stack = row[10], globals = row[11]
@@ -212,10 +278,22 @@ function readCheckpoint(
   const stackView = new DataView(stack.buffer, stack.byteOffset, stack.byteLength)
   const used = stackView.getUint32(0, true), end = stackView.getUint32(4, true)
   if (used < 8 || used > stack.length || (used & 3) !== 0 || end !== stack.length) return fail('CHECKPOINT_STACK')
-  return { index: row[7], cumulativeFuelUsed: row[8], memory, stack, globals }
+  return { index: row[7], cumulativeFuelUsed: row[8], memory, stack, globals, ...(dynamic ? { link: row[12] as Uint8Array } : {}) }
 }
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
+/** Side modules compile while the main runs, inside its `dlopen`. */
+const compiledSides = new Map<string, WebAssembly.Module>()
+function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
+  let module = compiledSides.get(program.moduleHash)
+  if (module === undefined) {
+    if (program.format !== WASM_CONTINUATION_TRANSFORM || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
+    module = new WebAssembly.Module(program.bytes as Uint8Array<ArrayBuffer>)
+    compiledSides.set(program.moduleHash, module)
+    if (compiledSides.size > 64) compiledSides.delete(compiledSides.keys().next().value!)
+  }
+  return module
+}
 
 /**
  * Execute one bounded quantum in a fresh instance. Resuming supplied bytes is a conditional
@@ -242,8 +320,6 @@ export async function runWasmContinuationQuantum(
   if (entry === undefined) return fail('ENTRY_INVALID')
   const argsImage = encodeArgs(entry.params, args)
   const commitment = programCommitment(program)
-  const previous = checkpoint === undefined ? undefined
-    : readCheckpoint(new Uint8Array(checkpoint), program, commitment, entryName, argsImage, fuelPolicy, maxFuel)
   let modulePromise = compiled.get(program.moduleHash)
   if (modulePromise === undefined) {
     modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
@@ -251,12 +327,18 @@ export async function runWasmContinuationQuantum(
     if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
   }
   const module = await modulePromise
+  const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.name === 'dlopen') ? options.linking : undefined
+  const previous = checkpoint === undefined ? undefined
+    : readCheckpoint(new Uint8Array(checkpoint), program, commitment, entryName, argsImage, fuelPolicy, maxFuel, linking !== undefined)
   let threshold = 0n
   let suspended = false
+  /** Guest code the host runs inside a host call (a constructor in `dlopen`) cannot stop. */
+  let nested = 0
   const poll = (): void => {
     const state = functionExport(instance, 'asyncify_get_state')()
     if (state === 2) { functionExport(instance, 'asyncify_stop_rewind')(); return }
     if (state !== 0) return fail('ASYNCIFY_STATE')
+    if (nested > 0) return
     const remaining = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value as bigint
     if (remaining > threshold && options.shouldYield?.() !== true) return
     const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
@@ -269,10 +351,13 @@ export async function runWasmContinuationQuantum(
     functionExport(instance, 'asyncify_start_unwind')(0)
   }
   // The compiler rejects Wasm start functions, so the import cannot run during construction.
-  const instance = new WebAssembly.Instance(module, {
+  const dl = deferredDynamicLinkImports()
+  const imports: WebAssembly.Imports = {
     ...(options.extraImports ?? {}),
     [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll },
-  })
+    ...(linking === undefined ? {} : { env: dl.env }),
+  }
+  const instance = new WebAssembly.Instance(module, linking === undefined ? imports : completeWasiImports(module, imports))
   const memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
   options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT))
   const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
@@ -291,6 +376,53 @@ export async function runWasmContinuationQuantum(
     globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
   }
   const fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
+  // A dynamic process: its side modules' programs, by content hash.
+  const sidePrograms = new Map<string, WasmContinuationProgram>()
+  const sideProgram = (hash: string): WasmContinuationProgram => {
+    const known = sidePrograms.get(hash)
+    if (known !== undefined) return known
+    const side = linking!.program(hash)
+    if (side === null) throw new DynamicLinkError('no resident build of this library')
+    // The program must be built from exactly the bytes the process loads.
+    if (side.sourceHash !== hash) throw new DynamicLinkError('resident build of other bytes')
+    if (side.stackMemoryBytes !== program.stackMemoryBytes || side.maxMemoryBytes !== program.maxMemoryBytes) {
+      throw new DynamicLinkError('library built for other limits')
+    }
+    sidePrograms.set(hash, side)
+    return side
+  }
+  let linker: DynamicLinker | undefined
+  if (linking !== undefined) {
+    const restored = previous?.link === undefined ? undefined : decodeLinkRow(previous.link)
+    linker = new DynamicLinker({
+      readFile: linking.readFile, cwd: linking.cwd, libraryPath: linking.libraryPath,
+      charge: bytes => {
+        fuelGlobal.value = (fuelGlobal.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+        if ((fuelGlobal.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel exhausted')
+      },
+      compile: side => compileSide(sideProgram(side.hash)),
+      compiled: hash => {
+        try { return compileSide(sideProgram(hash)) } catch (error) {
+          if (error instanceof DynamicLinkError) return fail('CHECKPOINT_LIBRARY')
+          throw error
+        }
+      },
+      extraImports: { [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll } },
+      callGuest: call => {
+        nested++
+        try { return call() } finally { nested-- }
+      },
+    }, instance, restored?.state ?? emptyDynamicLinkState())
+    dl.bind(linker)
+    if (restored !== undefined) {
+      linker.restore()
+      restored.state.modules.forEach((record, i) => {
+        const side = sideProgram(record.hash)
+        if (programCommitment(side) !== restored.commitments[i]) fail('CHECKPOINT_LINK')
+        restoreGlobals(linker!.instances[i]!, side.globals, restored.globals[i]!)
+      })
+    }
+  }
   const restoredFuel = fuelGlobal.value as bigint
   if (restoredFuel < 0n || restoredFuel > BigInt(maxFuel)) return fail('CHECKPOINT_FUEL')
   if (previous !== undefined && fuelPolicy === 'lifetime' &&
@@ -332,6 +464,11 @@ export async function runWasmContinuationQuantum(
   const row: readonly CborValue[] = [
     WASM_CONTINUATION_CHECKPOINT, commitment, entryName, argsImage, fuelPolicy, BigInt(maxFuel), BigInt(quantumFuel),
     index, cumulativeFuelUsed, memoryImage, new Uint8Array(stack.buffer).slice(), globalsImage,
+    ...(linker === undefined ? [] : [encodeLinkRow(
+      linker.state,
+      linker.state.modules.map(m => programCommitment(sideProgram(m.hash))),
+      linker.instances.map((side, i) => readGlobals(side, sideProgram(linker.state.modules[i]!.hash).globals)),
+    )]),
   ]
   const encoded = encodeCanonicalCbor(row)
   return { status: 'suspended', checkpoint: encoded, checkpointHash: digest(encoded), ...observations }

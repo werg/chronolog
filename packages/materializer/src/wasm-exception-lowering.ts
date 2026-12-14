@@ -8,7 +8,8 @@
  * `catch_all` would hand the guest an error that is not its own. This pass removes both forms, so
  * the program that is metered, suspended and checkpointed is ordinary Wasm:
  *
- * - The exception in flight is one mutable i64 global, `(tag + 1) << 32 | payload`, 0 when none.
+ * - The exception in flight is one mutable i64 global, `tag << 32 | payload`, 0 when none (a tag's
+ *   number is its index plus one, or, shared between modules, `sharedTagCode` of its name).
  *   An `exnref` becomes an i64 of the same encoding, a null one 0. Only tags of the module with no
  *   payload or one i32 payload (C++'s `__cpp_exception`, setjmp's `__c_longjmp`) are admitted.
  * - `throw` sets the global and branches to the innermost handler of its function, or returns.
@@ -21,9 +22,30 @@
  * The result has no tag section. Where a process stops, the exception in flight is that global
  * and the handles are i64 locals, so a checkpoint keeps them like any other state.
  */
+import { sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   encodeS64, encodeU32, skipImmediates, WasmModuleRejectedError, WasmReader, type InstrumentationPolicy,
 } from './wasm-instrumentation.js'
+
+/** The in-flight exception global a dynamic main exports and its side modules import. */
+export const WASM_EXCEPTION_GLOBAL = '__chronolog_exn'
+/** Entry points of a dynamic main that trap when an exception escapes them. */
+const DYNAMIC_ENTRIES = new Set(['_start', '_initialize'])
+
+/**
+ * How a module takes part in dynamic linking (docs/WASI_DYNAMIC_LINKING.md). A `main` imports
+ * `env.dlopen`; its exported tags and in-flight exception are shared with the `side` modules it loads.
+ */
+export type ExceptionLinking = 'static' | 'main' | 'side'
+
+/**
+ * A shared tag's number, the same in every module of a process: derived from its name, with the
+ * top bit set so it never equals a module-local tag's number (its index plus one).
+ */
+export function sharedTagCode(name: string): number {
+  const h = sha256Sync(utf8(`chronolog-wasm-tag:${name}`))
+  return (0x8000_0000 | ((h[0]! << 24) | (h[1]! << 16) | (h[2]! << 8) | h[3]!)) >>> 0
+}
 
 const PLAIN: InstrumentationPolicy = { native: false }
 const EXNREF = 0x69
@@ -35,6 +57,7 @@ const F64 = 0x7c
 const reject = (reason: string): never => { throw new WasmModuleRejectedError(reason) }
 
 interface FuncType { readonly params: number[]; readonly results: number[] }
+interface Tag { readonly arity: number; readonly code: number }
 interface Section { readonly id: number; readonly bytes: Uint8Array }
 
 function sectionsOf(bytes: Uint8Array): Section[] {
@@ -104,16 +127,40 @@ function section(id: number, parts: readonly Part[]): Part[] {
   return [[id, ...encodeU32(size)], ...parts]
 }
 
-/** Lower every exception-handling instruction; a module without tags is returned unchanged. */
-export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
+/**
+ * Lower every exception-handling instruction. A static module without tags is returned unchanged;
+ * a module of a dynamically linked process is always lowered, since an exception from another
+ * module can pass through it.
+ */
+export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking = 'static'): Uint8Array {
   const sections = sectionsOf(bytes)
-  if (!sections.some(s => s.id === 13 || (s.id === 2 && importsTag(s.bytes)))) return bytes
+  if (linking === 'static' && !sections.some(s => s.id === 13 || (s.id === 2 && importsTag(s.bytes)))) return bytes
   const types: FuncType[] = []
   const funcTypes: number[] = [] // type index of every function, imports first
+  const envFunctions = new Set<number>() // function imports from other modules (side modules only)
   let importedFuncs = 0
   let importedGlobals = 0
   let definedGlobals = 0
-  const tags: number[] = [] // payload arity (0 or 1 i32) of each tag
+  const tags: Tag[] = []
+  const tagExports = new Map<number, string>()
+  for (const s of sections) {
+    if (s.id !== 7) continue
+    const r = new WasmReader(s.bytes)
+    for (let n = r.u32(), i = 0; i < n; i++) {
+      const name = r.name()
+      const kind = r.byte()
+      const index = r.u32()
+      if (kind === 4 && !tagExports.has(index)) tagExports.set(index, name)
+    }
+  }
+  const tagOfType = (typeIndex: number): number => {
+    const type = types[typeIndex] ?? reject('type_index')
+    // A handle holds the tag and one i32, so only such payloads can be caught by reference.
+    if (type.results.length !== 0 || type.params.length > 1 || (type.params.length === 1 && type.params[0] !== I32)) {
+      reject('exception_tag_type')
+    }
+    return type.params.length
+  }
   for (const s of sections) {
     const r = new WasmReader(s.bytes)
     if (s.id === 1) {
@@ -125,13 +172,25 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
       }
     } else if (s.id === 2) {
       for (let n = r.u32(), i = 0; i < n; i++) {
-        r.name(); r.name()
+        const module = r.name()
+        const name = r.name()
         const kind = r.byte()
-        if (kind === 0) { funcTypes.push(r.u32()); importedFuncs++ }
+        if (kind === 0) {
+          if (linking === 'side' && module === 'env') envFunctions.add(importedFuncs)
+          funcTypes.push(r.u32()); importedFuncs++
+        }
         else if (kind === 1) { r.byte(); const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
         else if (kind === 2) { const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
-        else if (kind === 3) { r.byte(); r.byte(); importedGlobals++ }
-        else if (kind === 4) reject('exception_tag_import')
+        else if (kind === 3) {
+          r.byte(); r.byte(); importedGlobals++
+          if (linking !== 'static' && module === 'env' && name === WASM_EXCEPTION_GLOBAL) reject('exception_global_import')
+        }
+        else if (kind === 4) {
+          // A side module shares the main's tags, which it imports by name.
+          if (linking !== 'side' || module !== 'env') reject('exception_tag_import')
+          if (r.byte() !== 0) reject('exception_tag_attribute')
+          tags.push({ arity: tagOfType(r.u32()), code: sharedTagCode(name) })
+        }
         else reject('import_kind')
       }
     } else if (s.id === 3) {
@@ -139,18 +198,22 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
     } else if (s.id === 6) {
       definedGlobals = r.u32()
     } else if (s.id === 13) {
+      // A tag defined by a side module would not be the main's: it could not be caught there.
+      if (linking === 'side') reject('exception_tag_defined')
       for (let n = r.u32(), i = 0; i < n; i++) {
         if (r.byte() !== 0) reject('exception_tag_attribute')
-        const type = types[r.u32()] ?? reject('type_index')
-        // A handle holds the tag and one i32, so only such payloads can be caught by reference.
-        if (type.results.length !== 0 || type.params.length > 1 || (type.params.length === 1 && type.params[0] !== I32)) {
-          reject('exception_tag_type')
-        }
-        tags.push(type.params.length)
+        const index = tags.length
+        const arity = tagOfType(r.u32())
+        const exported = linking === 'main' ? tagExports.get(index) : undefined
+        tags.push({ arity, code: exported === undefined ? index + 1 : sharedTagCode(exported) })
       }
     }
   }
-  const exnGlobal = importedGlobals + definedGlobals
+  if (linking === 'main' && new Set(tags.map(t => t.code)).size !== tags.length) reject('exception_tag_collision')
+  // A side module imports the in-flight exception after its other global imports, which moves
+  // each global it defines up by one.
+  const exnGlobal = linking === 'side' ? importedGlobals : importedGlobals + definedGlobals
+  const globalShift = linking === 'side' ? { from: importedGlobals, by: 1 } : { from: Infinity, by: 0 }
   const codes = sections.find(s => s.id === 10)
   const bodies: Uint8Array[] = []
   if (codes !== undefined) {
@@ -165,7 +228,7 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
   if (bodies.length !== funcTypes.length - importedFuncs) reject('function_count')
 
   // Which functions may let an exception escape: those that throw or call indirectly, and
-  // their callers. Calls to imports never raise a guest exception.
+  // their callers. Host imports never raise a guest exception; another module's functions may.
   const scans = bodies.map(scanBody)
   const callers = new Map<number, number[]>()
   const mayThrow = new Set<number>()
@@ -177,7 +240,7 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
       if (list === undefined) callers.set(callee, [f])
       else list.push(f)
     }
-    if (scan.throws || scan.indirect) { mayThrow.add(f); pending.push(f) }
+    if (scan.throws || scan.indirect || scan.callees.some(c => envFunctions.has(c))) { mayThrow.add(f); pending.push(f) }
   })
   for (let f = pending.pop(); f !== undefined; f = pending.pop()) {
     for (const caller of callers.get(f) ?? []) {
@@ -187,13 +250,15 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
 
   const loweredBodies = bodies.map((body, i) => lowerBody(body, {
     type: types[funcTypes[importedFuncs + i]!] ?? reject('type_index'), types, tags, exnGlobal,
-    tries: scans[i]!.tries, mayThrow: callee => mayThrow.has(callee),
+    tries: scans[i]!.tries, mayThrow: callee => mayThrow.has(callee) || envFunctions.has(callee), globalShift,
   }))
 
-  // Wrap exported functions and the start function: an exception that escapes them traps.
+  // Wrap exported functions and the start function: an exception that escapes them traps. In a
+  // dynamically linked process only the entry does: other exports are calls between modules.
   const wrappers = new Map<number, number>()
-  const wrapperOf = (f: number): number => {
+  const wrapperOf = (f: number, name?: string): number => {
     if (f < importedFuncs || !mayThrow.has(f)) return f
+    if (linking === 'side' || (linking === 'main' && (name === undefined || !DYNAMIC_ENTRIES.has(name)))) return f
     let w = wrappers.get(f)
     if (w === undefined) {
       w = funcTypes.length + wrappers.size
@@ -203,9 +268,44 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
   }
   const out: Part[] = [[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]]
   const rewritten = new Map<number, number[]>()
+  // (import "env" "__chronolog_exn" (global (mut i64))), after the last global import
+  const exnImport = [3, ...utf8('env'), ...encodeU32(WASM_EXCEPTION_GLOBAL.length), ...utf8(WASM_EXCEPTION_GLOBAL), 3, I64, 0x01]
+  let lastGlobalImport = -1
+  for (const s of sections) {
+    if (s.id !== 2) continue
+    const r = new WasmReader(s.bytes)
+    for (let n = r.u32(), i = 0; i < n; i++) {
+      r.name(); r.name()
+      const kind = r.byte()
+      if (kind === 0) r.u32()
+      else if (kind === 1) { r.byte(); const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
+      else if (kind === 2) { const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
+      else if (kind === 3) { r.byte(); r.byte(); lastGlobalImport = i }
+      else { r.byte(); r.u32() }
+    }
+  }
   for (const s of sections) {
     const r = new WasmReader(s.bytes)
-    if (s.id === 1) {
+    if (s.id === 2) {
+      const body: number[] = []
+      let count = 0
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        const start = r.pos
+        r.name(); r.name()
+        const kind = r.byte()
+        if (kind === 0) r.u32()
+        else if (kind === 1) { r.byte(); const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
+        else if (kind === 2) { const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
+        else if (kind === 3) { r.byte(); r.byte() }
+        else { r.byte(); r.u32(); continue }
+        count++
+        body.push(...s.bytes.subarray(start, r.pos))
+        if (linking === 'side' && kind === 3 && i === lastGlobalImport) body.push(...exnImport)
+      }
+      if (linking === 'side' && importedGlobals === 0) body.push(...exnImport)
+      if (linking === 'side') count++
+      rewritten.set(2, [...encodeU32(count), ...body])
+    } else if (s.id === 1) {
       const body: number[] = [...encodeU32(types.length)]
       for (const t of types) {
         body.push(0x60)
@@ -213,7 +313,7 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
         vec(body, t.results.map(valtype))
       }
       rewritten.set(1, body)
-    } else if (s.id === 6) {
+    } else if (s.id === 6 && linking !== 'side') {
       const n = r.u32()
       const body = [...encodeU32(n + 1), ...Array.from(s.bytes.subarray(r.pos)), I64, 0x01, 0x42, 0x00, 0x0b]
       rewritten.set(6, body)
@@ -228,14 +328,24 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
         const index = r.u32()
         if (kind === 4) continue
         count++
-        entries.push(...s.bytes.subarray(start, nameEnd), kind, ...encodeU32(kind === 0 ? wrapperOf(index) : index))
+        const target = kind === 0 ? wrapperOf(index, new WasmReader(s.bytes.subarray(start, nameEnd)).name())
+          : kind === 3 && index >= globalShift.from ? index + globalShift.by : index
+        entries.push(...s.bytes.subarray(start, nameEnd), kind, ...encodeU32(target))
+      }
+      if (linking === 'main') {
+        count++
+        entries.push(...encodeU32(WASM_EXCEPTION_GLOBAL.length), ...utf8(WASM_EXCEPTION_GLOBAL), 3, ...encodeU32(exnGlobal))
       }
       rewritten.set(7, [...encodeU32(count), ...entries])
     } else if (s.id === 8) {
       rewritten.set(8, encodeU32(wrapperOf(r.u32())))
     }
   }
-  if (!rewritten.has(6)) rewritten.set(6, [0x01, I64, 0x01, 0x42, 0x00, 0x0b])
+  if (!rewritten.has(6) && linking !== 'side') rewritten.set(6, [0x01, I64, 0x01, 0x42, 0x00, 0x0b])
+  if (linking === 'side' && !rewritten.has(2)) rewritten.set(2, [1, ...exnImport])
+  if (linking === 'main' && !sections.some(s => s.id === 7)) {
+    rewritten.set(7, [1, ...encodeU32(WASM_EXCEPTION_GLOBAL.length), ...utf8(WASM_EXCEPTION_GLOBAL), 3, ...encodeU32(exnGlobal)])
+  }
   const wrapperList = [...wrappers.entries()].sort((a, b) => a[1] - b[1])
   const functionSection = (): number[] => {
     const defined = funcTypes.slice(importedFuncs)
@@ -269,14 +379,14 @@ export function lowerWasmExceptions(bytes: Uint8Array): Uint8Array {
   for (const s of sections) {
     if (s.id === 13) continue
     if (s.id === 0) { out.push(...section(0, [s.bytes])); continue }
-    // Emit any missing earlier standard section (the new global section) before this one.
+    // Emit any new earlier standard section (imports, globals, exports) before this one.
     for (const id of order) {
       if (id === s.id) break
-      if (id === 6 && !emitted.has(6)) emit(6)
+      if (rewritten.has(id)) emit(id)
     }
     emit(s.id)
   }
-  emit(6)
+  for (const id of order) if (rewritten.has(id)) emit(id)
   const lowered = new Uint8Array(out.reduce((n, p) => n + p.length, 0))
   let at = 0
   for (const p of out) { lowered.set(p, at); at += p.length }
@@ -349,10 +459,11 @@ interface Frame {
 function lowerBody(body: Uint8Array, ctx: {
   readonly type: FuncType
   readonly types: readonly FuncType[]
-  readonly tags: readonly number[]
+  readonly tags: readonly Tag[]
   readonly exnGlobal: number
   readonly tries: number
   readonly mayThrow: (callee: number) => boolean
+  readonly globalShift: { readonly from: number; readonly by: number }
 }): Part[] {
   const r = new WasmReader(body)
   const { groups } = readLocals(r)
@@ -388,11 +499,11 @@ function lowerBody(body: Uint8Array, ctx: {
     end()
   }
   const tagOf = (handle: number, tag: number): void => {
-    out.push(0x20, ...encodeU32(handle), 0x42, 0x20, 0x88, 0x42, ...encodeS64(BigInt(tag + 1)), 0x51)
+    out.push(0x20, ...encodeU32(handle), 0x42, 0x20, 0x88, 0x42, ...encodeS64(BigInt(ctx.tags[tag]!.code)), 0x51)
   }
   const clear = (): void => { out.push(0x42, 0x00, 0x24, ...g) }
   const payload = (handle: number, tag: number): void => {
-    if (ctx.tags[tag] === 1) out.push(0x20, ...encodeU32(handle), 0xa7)
+    if (ctx.tags[tag]!.arity === 1) out.push(0x20, ...encodeU32(handle), 0xa7)
   }
   // A block type: its bytes, with an exnref result as i64, and its type index if it has one.
   const blockType = (): { readonly bytes: number[]; readonly index?: number } => {
@@ -534,9 +645,9 @@ function lowerBody(body: Uint8Array, ctx: {
       }
       case 0x08: {
         const t = tag()
-        if (ctx.tags[t] === 1) out.push(0xad)
+        if (ctx.tags[t]!.arity === 1) out.push(0xad)
         else out.push(0x42, 0x00)
-        out.push(0x42, ...encodeS64(BigInt(t + 1) << 32n), 0x84, 0x24, ...g)
+        out.push(0x42, ...encodeS64(BigInt.asIntN(64, BigInt(ctx.tags[t]!.code) << 32n)), 0x84, 0x24, ...g)
         unwindTo(top().unwind)
         break
       }
@@ -582,6 +693,11 @@ function lowerBody(body: Uint8Array, ctx: {
         const n = r.u32()
         const ts = Array.from({ length: n }, () => valtype(readValtype(r)))
         out.push(0x1c, ...encodeU32(n), ...ts)
+        break
+      }
+      case 0x23: case 0x24: {
+        const index = r.u32()
+        out.push(op, ...encodeU32(index >= ctx.globalShift.from ? index + ctx.globalShift.by : index))
         break
       }
       case 0x20: {

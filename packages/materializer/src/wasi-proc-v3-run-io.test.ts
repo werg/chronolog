@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import type { JsonValue } from '@chronolog/protocol'
 import {
@@ -251,4 +251,41 @@ describe('cold package and drive trees', () => {
     expect(await part(bounded)).toEqual(partWarm)
     expect(boundedFaults.mock.calls.length).toBeLessThanOrEqual(60)
   }, 120_000)
+})
+
+describe('cold side modules', () => {
+  const fixture = (name: string): Uint8Array =>
+    new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
+
+  it('loads a resident process\'s side-module programs from a cold store with the warm run\'s output and reads', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
+    const resident = async (name: string, side: boolean) =>
+      putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(fixture(name), { ...limits, allowWasi: true, side }), 'public')
+    const libraries: Record<string, string> = {}
+    for (const name of ['liba.so', 'libb.so', 'libthrow.so']) libraries[bytesToHex(sha256Sync(fixture(name)))] = await resident(name, true)
+    const names = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']
+    const lib = (await putTreeDag(cas, Object.fromEntries(names.map(n => [n, fixture(n)])), 'public')).ref
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib }, libraries,
+      program: await resident('main.wasm', false), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+    } as WasiProcV3Descriptor
+    await cas.looseSettled
+    const run = (executionCas: ContentAddressedStore) => executeWasiProcV3({
+      cas: executionCas, descriptor, partition: 'public', context: {},
+      inputs: { quantum: { entry: '_start', tty: { raw: true }, env: { LD_LIBRARY_PATH: '/pkg/lib' }, stdin: 'abXtsq' } },
+    })
+    const warm = await run(cas)
+    expect(warm.output).toMatchObject({ status: 'exited', exitCode: 0 })
+    const cold = new ContentAddressedStore({ store, maxCacheBytes: 64 * 1024 })
+    const faults = vi.spyOn(cold, 'ensureLoaded')
+    expect(await run(cold)).toEqual(warm)
+    // At most one restart for the library package and one for each side module's program.
+    expect(faults.mock.calls.length).toBeLessThanOrEqual(4)
+    // The store keeps the programs it read: the next step reads none of them again.
+    faults.mockClear()
+    expect(await run(cold)).toEqual(warm)
+    expect(faults.mock.calls.length).toBeLessThanOrEqual(1)
+  })
 })

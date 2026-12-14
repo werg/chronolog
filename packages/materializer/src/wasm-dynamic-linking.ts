@@ -1,0 +1,802 @@
+/**
+ * Dynamic linking for WASI processes (docs/WASI_DYNAMIC_LINKING.md). A dynamic main imports
+ * `env.dlopen`, `env.dlsym`, `env.dlclose` and `env.dlerror`; the host loads side modules in LLVM's
+ * `dylink.0` ABI from the process's files and links them against the main's exports.
+ *
+ * Both hosts use the linker below. It keeps the loaded set as plain data (`DynamicLinkState`), so a
+ * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
+ */
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
+import { WasmReader } from './wasm-instrumentation.js'
+import { isHostStackOverflow } from './wasm-sandbox.js'
+
+/** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
+export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
+  dlopen: [2, 1], dlsym: [2, 1], dlclose: [1, 1], dlerror: [0, 1],
+}
+/** wasi-libc's `dlfcn.h`. */
+export const RTLD_LAZY = 1
+export const RTLD_NOW = 2
+export const RTLD_NOLOAD = 4
+export const RTLD_LOCAL = 8
+export const RTLD_GLOBAL = 256
+export const RTLD_NODELETE = 4096
+const RTLD_KNOWN = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE
+/** `dlopen(NULL)`: the main program. Side modules get handles from 2 up. */
+const MAIN_HANDLE = 1
+
+/** Names only the host and its instrumentation may bind: a side module may not import them. */
+const RESERVED_IMPORT = /^(__chronolog_|__asyncify_|asyncify_)/u
+/** Process-wide names a compiled side module imports from the main: counters, exception, Asyncify. */
+const SHARED_IMPORT = /^(__chronolog_|__asyncify_)/u
+const MAX_NEEDED = 64
+const MAX_NAME_BYTES = 4096
+const MAX_ALIGN_LOG2 = 16
+/** Every table slot the host adds, across all modules of a process. */
+export const MAX_DYNAMIC_TABLE_SLOTS = 1 << 20
+const ERROR_BUFFER_BYTES = 256
+
+/** A refusal `dlopen` reports through `dlerror`: a deterministic result of the file view. */
+export class DynamicLinkError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'DynamicLinkError'
+  }
+}
+
+export interface Dylink {
+  readonly memSize: number
+  readonly memAlign: number
+  readonly tableSize: number
+  readonly tableAlign: number
+  readonly needed: readonly string[]
+}
+/** An import the linker binds: a function, an `env` global or a GOT entry. Memory, table and bases are fixed. */
+export interface SideImport {
+  readonly module: 'env' | 'GOT.mem' | 'GOT.func'
+  readonly name: string
+  readonly kind: 'function' | 'global' | 'tag'
+}
+export interface SideExport {
+  readonly name: string
+  readonly kind: 'function' | 'global' | 'other'
+}
+export interface SideModule {
+  readonly hash: string
+  readonly dylink: Dylink
+  /** Data at offsets from the module's memory base; the rest of `memSize` is zero. */
+  readonly data: readonly { readonly offset: number; readonly bytes: Uint8Array }[]
+  readonly imports: readonly SideImport[]
+  readonly exports: readonly SideExport[]
+  /** The module without its start function, data segments and custom sections: ready to lower and meter. */
+  readonly prepared: Uint8Array
+}
+
+/** Whether a main program imports the host's `dlopen`: such a program is linked dynamically. */
+export function isDynamicMain(bytes: Uint8Array): boolean {
+  for (const s of sections(bytes, false)) {
+    if (s.id !== 2) continue
+    const r = new WasmReader(s.body)
+    for (let n = r.u32(), i = 0; i < n; i++) {
+      const module = r.name(), name = r.name(), kind = r.byte()
+      if (kind === 0 && module === 'env' && name === 'dlopen') return true
+      skipImportDesc(r, kind)
+    }
+  }
+  return false
+}
+
+interface Section { readonly id: number; readonly body: Uint8Array; readonly start: number; readonly end: number }
+
+function sections(bytes: Uint8Array, strict: boolean): Section[] {
+  if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d ||
+      bytes[4] !== 1 || bytes[5] !== 0 || bytes[6] !== 0 || bytes[7] !== 0) {
+    if (strict) throw new DynamicLinkError('not a WebAssembly module')
+    return []
+  }
+  const out: Section[] = []
+  const r = new WasmReader(bytes)
+  r.pos = 8
+  try {
+    while (!r.done) {
+      const start = r.pos
+      const id = r.byte()
+      const size = r.u32()
+      const bodyStart = r.pos
+      r.skip(size)
+      out.push({ id, body: bytes.subarray(bodyStart, r.pos), start, end: r.pos })
+    }
+  } catch {
+    if (strict) throw new DynamicLinkError('malformed module')
+    return []
+  }
+  return out
+}
+
+function skipImportDesc(r: WasmReader, kind: number): void {
+  if (kind === 0) r.u32()
+  else if (kind === 1) { r.byte(); const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
+  else if (kind === 2) { const flags = r.byte(); r.u32(); if (flags & 1) r.u32() }
+  else if (kind === 3) { r.byte(); r.byte() }
+  else if (kind === 4) { r.byte(); r.u32() }
+  else throw new DynamicLinkError(`unknown import kind ${kind}`)
+}
+
+function parseDylink(body: Uint8Array): Dylink {
+  const r = new WasmReader(body)
+  if (r.name() !== 'dylink.0') throw new DynamicLinkError('missing dylink.0 section')
+  let memSize = 0, memAlign = 0, tableSize = 0, tableAlign = 0
+  const needed: string[] = []
+  while (!r.done) {
+    const type = r.byte()
+    const size = r.u32()
+    const end = r.pos + size
+    if (type === 1) {
+      memSize = r.u32(); memAlign = r.u32(); tableSize = r.u32(); tableAlign = r.u32()
+    } else if (type === 2) {
+      const n = r.u32()
+      if (n > MAX_NEEDED) throw new DynamicLinkError('too many needed libraries')
+      for (let i = 0; i < n; i++) needed.push(r.name())
+    }
+    r.pos = end
+  }
+  if (r.pos !== body.length) throw new DynamicLinkError('malformed dylink.0 section')
+  if (memAlign > MAX_ALIGN_LOG2 || tableAlign > MAX_ALIGN_LOG2) throw new DynamicLinkError('alignment over the limit')
+  if (tableSize > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError('table over the limit')
+  return { memSize, memAlign, tableSize, tableAlign, needed }
+}
+
+/** Read the offset of an active data segment: `global.get $__memory_base`, optionally plus a constant. */
+function dataOffset(r: WasmReader, memoryBase: number): number {
+  if (r.byte() !== 0x23 || r.u32() !== memoryBase) throw new DynamicLinkError('data segment not at the memory base')
+  let offset = 0
+  let op = r.byte()
+  if (op === 0x41) {
+    offset = r.s33()
+    if (r.byte() !== 0x6a) throw new DynamicLinkError('data segment not at the memory base')
+    op = r.byte()
+  }
+  if (op !== 0x0b || offset < 0) throw new DynamicLinkError('data segment not at the memory base')
+  return offset
+}
+
+function constExpr(r: WasmReader, globalImports: number): void {
+  for (;;) {
+    const op = r.byte()
+    if (op === 0x0b) return
+    if (op === 0x41 || op === 0x42) r.skipSleb(10)
+    else if (op === 0x43) r.skip(4)
+    else if (op === 0x44) r.skip(8)
+    else if (op === 0x23) { if (r.u32() >= globalImports) throw new DynamicLinkError('initializer reads a defined global') }
+    else if (op === 0xd2) r.u32()
+    else if (op === 0xd0) r.byte()
+    else if (op !== 0x6a && op !== 0x6b && op !== 0x6c && op !== 0x7c && op !== 0x7d && op !== 0x7e) {
+      throw new DynamicLinkError('unsupported initializer')
+    }
+  }
+}
+
+/**
+ * Check a side module and split it into what the host does at load time (the `dylink.0` sizes, the
+ * data to copy) and the code it instantiates. Throws `DynamicLinkError` with the reason.
+ */
+export function parseSideModule(bytes: Uint8Array): SideModule {
+  const all = sections(bytes, true)
+  const first = all[0]
+  if (first === undefined || first.id !== 0) throw new DynamicLinkError('missing dylink.0 section')
+  const dylink = parseDylink(first.body)
+  const imports: SideImport[] = []
+  const exports: SideExport[] = []
+  const data: { offset: number; bytes: Uint8Array }[] = []
+  let globalImports = 0
+  let memoryBase = -1
+  for (const s of all) {
+    const r = new WasmReader(s.body)
+    if (s.id === 2) {
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        const module = r.name(), name = r.name(), kind = r.byte()
+        if (RESERVED_IMPORT.test(name)) throw new DynamicLinkError(`reserved import ${module}.${name}`)
+        if (kind === 0) {
+          r.u32()
+          if (module !== 'env') throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+          imports.push({ module, name, kind: 'function' })
+        } else if (kind === 1) {
+          if (module !== 'env' || name !== '__indirect_function_table' || r.byte() !== 0x70) {
+            throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+          }
+          const flags = r.byte(); r.u32(); if (flags & 1) r.u32()
+          if (flags > 1) throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+        } else if (kind === 2) {
+          const flags = r.byte(); r.u32(); if (flags & 1) r.u32()
+          if (module !== 'env' || name !== 'memory' || flags > 1) throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+        } else if (kind === 3) {
+          const type = r.byte(), mutable = r.byte()
+          const index = globalImports++
+          if (module === 'env' && (name === '__memory_base' || name === '__table_base')) {
+            if (type !== 0x7f || mutable !== 0) throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+            if (name === '__memory_base') memoryBase = index
+          } else if (module === 'GOT.mem' || module === 'GOT.func') {
+            if (type !== 0x7f || mutable !== 1) throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+            imports.push({ module, name, kind: 'global' })
+          } else if (module === 'env') {
+            imports.push({ module, name, kind: 'global' })
+          } else {
+            throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+          }
+        } else if (kind === 4) {
+          r.byte(); r.u32()
+          // A tag is the main's by name (see sharedTagCode); the lowering binds it.
+          if (module !== 'env') throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+        } else {
+          throw new DynamicLinkError(`forbidden import ${module}.${name}`)
+        }
+      }
+    } else if (s.id === 4) {
+      throw new DynamicLinkError('side module defines a table')
+    } else if (s.id === 5) {
+      throw new DynamicLinkError('side module defines a memory')
+    } else if (s.id === 13) {
+      throw new DynamicLinkError('side module defines an exception tag')
+    } else if (s.id === 7) {
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        const name = r.name(), kind = r.byte()
+        r.u32()
+        exports.push({ name, kind: kind === 0 ? 'function' : kind === 3 ? 'global' : 'other' })
+      }
+    } else if (s.id === 6) {
+      // Initializers may read only imported globals: the host numbers the module's own globals anew.
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        r.byte(); r.byte()
+        constExpr(r, globalImports)
+      }
+    } else if (s.id === 9) {
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        if (r.u32() !== 0) throw new DynamicLinkError('unsupported element segment')
+        constExpr(r, globalImports)
+        for (let k = r.u32(), j = 0; j < k; j++) r.u32()
+      }
+    } else if (s.id === 11) {
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        const flags = r.u32()
+        if (flags === 1) throw new DynamicLinkError('passive data segment')
+        if (flags === 2 && r.u32() !== 0) throw new DynamicLinkError('data segment for another memory')
+        if (flags > 2) throw new DynamicLinkError('malformed data segment')
+        const offset = dataOffset(r, memoryBase)
+        const size = r.u32()
+        const start = r.pos
+        r.skip(size)
+        if (offset + size > dylink.memSize) throw new DynamicLinkError('data segment beyond mem_size')
+        data.push({ offset, bytes: s.body.subarray(start, r.pos) })
+      }
+    }
+  }
+  // Keep the sections the host instantiates; the host copies data and runs no start function.
+  const kept = all.filter(s => s.id !== 0 && s.id !== 8 && s.id !== 11 && s.id !== 12)
+  const prepared = new Uint8Array(8 + kept.reduce((n, s) => n + s.end - s.start, 0))
+  prepared.set(bytes.subarray(0, 8))
+  let at = 8
+  for (const s of kept) { prepared.set(bytes.subarray(s.start, s.end), at); at += s.end - s.start }
+  if (!WebAssembly.validate(prepared)) throw new DynamicLinkError('invalid module')
+  return { hash: bytesToHex(sha256Sync(bytes)), dylink, data, imports, exports, prepared }
+}
+
+/** One loaded side module, as the checkpoint records it. */
+export interface LinkedModule {
+  readonly path: string
+  readonly hash: string
+  /** Whether its exports serve later loads (`RTLD_GLOBAL`). */
+  global: boolean
+  refs: number
+  readonly memoryBase: number
+  readonly tableBase: number
+  /** Indices of the modules in its `needed_dynlibs`, in order. */
+  readonly needed: readonly number[]
+  /**
+   * How each import was bound, in import order, keyed `module.name`: the providing module (-1 for
+   * the main) for a function or `env` global, the address for `GOT.mem`, the table slot for `GOT.func`.
+   */
+  bindings: (readonly [string, number])[]
+}
+/** The loaded set of a process: plain data, restored by `DynamicLinker.restore`. */
+export interface DynamicLinkState {
+  readonly modules: LinkedModule[]
+  /** Table slots the host appended: index, providing module (-1 for the main), export name. */
+  readonly slots: (readonly [number, number, string])[]
+  tableSize: number
+  /** Address of the 256-byte `dlerror` buffer, 0 until first used. */
+  errorBuffer: number
+  /** The message `dlerror` returns next, if any. */
+  error: string | null
+}
+
+export function emptyDynamicLinkState(): DynamicLinkState {
+  return { modules: [], slots: [], tableSize: 0, errorBuffer: 0, error: null }
+}
+
+/** What a host gives the linker. */
+export interface DynamicLinkHost {
+  /** The bytes of an absolute path in the process's file view, or null. The host records the read. */
+  readonly readFile: (path: string) => Uint8Array | null
+  readonly cwd: () => string
+  /** The directories of `LD_LIBRARY_PATH`, in order. */
+  readonly libraryPath: () => readonly string[]
+  /** Charge a host call that handles `bytes` bytes. */
+  readonly charge: (bytes: number) => void
+  /** The runnable form of a side module: lowered, metered and, for a resident process, resumable. */
+  readonly compile: (side: SideModule) => WebAssembly.Module
+  /** The runnable form of a loaded module, by content hash, when a process resumes. */
+  readonly compiled: (hash: string) => WebAssembly.Module
+  /** Imports the host adds to every side module (a resident process's poll). */
+  readonly extraImports?: WebAssembly.Imports
+  /** Run guest code from inside a host call: allocation, relocations, constructors. */
+  readonly callGuest: <T>(call: () => T) => T
+}
+
+type GuestFunction = (...args: number[]) => number
+
+/**
+ * A dynamic main's `env` imports, bound to its linker once the main is instantiated: the linker
+ * needs the main's exports, and the main needs these imports to exist.
+ */
+export function deferredDynamicLinkImports(): { readonly env: Record<string, GuestFunction>; readonly bind: (linker: DynamicLinker) => void } {
+  let bound: Record<string, GuestFunction> | undefined
+  const call = (name: string) => (...args: number[]): number => {
+    if (bound === undefined) throw new Error('WASM_DYNAMIC_LINK_UNBOUND')
+    return bound[name]!(...args)
+  }
+  return {
+    env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, call(name)])),
+    bind: linker => { bound = linker.imports() },
+  }
+}
+const isFunction = (value: unknown): value is GuestFunction => typeof value === 'function'
+
+/** Resolves and loads side modules for one process. */
+export class DynamicLinker {
+  readonly state: DynamicLinkState
+  readonly #host: DynamicLinkHost
+  readonly #main: Readonly<Record<string, unknown>>
+  readonly #table: WebAssembly.Table
+  readonly #memory: WebAssembly.Memory
+  readonly #instances: WebAssembly.Instance[] = []
+  /** Slots of functions already in the table: the host's, and the main's own, found on demand. */
+  readonly #slotOf = new Map<string, number>()
+  #mainSlots: Map<unknown, number> | null = null
+  /** The main's own table, before the host added anything. */
+  readonly #mainTableEnd: number
+
+  constructor(host: DynamicLinkHost, main: { readonly exports: Readonly<Record<string, unknown>> }, state: DynamicLinkState = emptyDynamicLinkState()) {
+    this.#host = host
+    this.#main = main.exports
+    const table = this.#main.__indirect_function_table
+    const memory = this.#main.memory
+    if (!(table instanceof WebAssembly.Table)) throw new DynamicLinkError('the main does not export __indirect_function_table')
+    if (!(memory instanceof WebAssembly.Memory)) throw new DynamicLinkError('the main does not export memory')
+    this.#table = table
+    this.#memory = memory
+    this.state = state
+    this.#mainTableEnd = table.length
+    if (this.state.tableSize === 0) this.state.tableSize = table.length
+  }
+
+  /** Guest code run from a host call. An exception that escapes it is a trap, as at the entry. */
+  #call(call: () => number): number {
+    const result = this.#host.callGuest(call)
+    const exception = this.#main.__chronolog_exn
+    if (exception instanceof WebAssembly.Global && exception.value !== 0n) {
+      throw new WebAssembly.RuntimeError('uncaught exception in code the host called')
+    }
+    return result
+  }
+
+  /** The side modules' instances, in load order. */
+  get instances(): readonly WebAssembly.Instance[] { return this.#instances }
+
+  /** The imports a dynamic main needs from `env`. */
+  imports(): Record<string, GuestFunction> {
+    return {
+      dlopen: (path, flags) => this.#dlopen(path, flags),
+      dlsym: (handle, name) => this.#dlsym(handle, name),
+      dlclose: handle => this.#dlclose(handle),
+      dlerror: () => this.#dlerror(),
+    }
+  }
+
+  /**
+   * Re-instantiate the recorded modules after the main, without copying data, relocating or running
+   * constructors: the restored memory holds their effects. Rebuilds the table to its recorded size.
+   */
+  restore(): void {
+    const { modules, slots, tableSize } = this.state
+    if (tableSize < this.#table.length) throw new DynamicLinkError('table smaller than the main\'s')
+    if (tableSize > this.#table.length) this.#table.grow(tableSize - this.#table.length)
+    for (const record of modules) {
+      const module = this.#host.compiled(record.hash)
+      this.#instances.push(this.#instantiate(module, record, new Map(record.bindings)))
+    }
+    for (const [index, provider, name] of slots) {
+      this.#table.set(index, this.#function(provider, name))
+      this.#slotOf.set(`${provider}:${name}`, index)
+    }
+  }
+
+  #fail(message: string): 0 {
+    this.state.error = message
+    return 0
+  }
+
+  #cString(ptr: number): string | null {
+    const bytes = new Uint8Array(this.#memory.buffer)
+    const start = ptr >>> 0
+    const end = bytes.indexOf(0, start)
+    if (end < 0 || end - start > MAX_NAME_BYTES) return null
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(start, end))
+  }
+
+  #find(path: string, from: string | null): { readonly path: string; readonly bytes: Uint8Array } | null {
+    const candidates = path.includes('/')
+      ? [path.startsWith('/') ? path : `${this.#host.cwd()}/${path}`]
+      : [...(from === null ? [] : [from]), ...this.#host.libraryPath()].filter(dir => dir.startsWith('/')).map(dir => `${dir}/${path}`)
+    for (const candidate of candidates) {
+      const normal = normalPath(candidate)
+      if (normal === null) continue
+      const loaded = this.state.modules.findIndex(m => m.path === normal)
+      if (loaded >= 0) return { path: normal, bytes: new Uint8Array(0) }
+      const bytes = this.#host.readFile(normal)
+      if (bytes !== null) return { path: normal, bytes }
+    }
+    return null
+  }
+
+  #dlopen(pathPtr: number, flags: number): number {
+    if (pathPtr === 0) { this.#host.charge(0); return MAIN_HANDLE }
+    const path = this.#cString(pathPtr)
+    this.#host.charge(path?.length ?? 0)
+    if (path === null) return this.#fail('file name too long')
+    if ((flags & ~RTLD_KNOWN) !== 0 || ((flags & RTLD_GLOBAL) !== 0 && (flags & RTLD_LOCAL) !== 0)) {
+      return this.#fail(`${path}: invalid mode ${flags}`)
+    }
+    const global = (flags & RTLD_GLOBAL) !== 0
+    try {
+      const found = this.#find(path, null)
+      if (found !== null) {
+        const index = this.state.modules.findIndex(m => m.path === found.path)
+        if (index >= 0) {
+          const record = this.state.modules[index]!
+          record.refs++
+          if (global) record.global = true
+          return index + 2
+        }
+      }
+      if ((flags & RTLD_NOLOAD) !== 0) return 0
+      if (found === null) return this.#fail(`${path}: cannot open shared object file`)
+      return this.#load(found, global) + 2
+    } catch (error) {
+      if (error instanceof DynamicLinkError) return this.#fail(error.message)
+      throw error
+    }
+  }
+
+  /** Load a module and the libraries it needs, depth first. Nothing changes until all of them resolve. */
+  #load(root: { readonly path: string; readonly bytes: Uint8Array }, global: boolean): number {
+    interface Planned { readonly path: string; readonly side: SideModule; readonly needed: number[]; module?: WebAssembly.Module }
+    const plan: Planned[] = []
+    const visiting = new Set<string>()
+    const indexOf = (path: string): number => {
+      const loaded = this.state.modules.findIndex(m => m.path === path)
+      if (loaded >= 0) return loaded
+      const planned = plan.findIndex(p => p.path === path)
+      return planned >= 0 ? this.state.modules.length + planned : -1
+    }
+    const visit = (file: { readonly path: string; readonly bytes: Uint8Array }): number => {
+      const known = indexOf(file.path)
+      if (known >= 0) return known
+      if (visiting.has(file.path)) throw new DynamicLinkError(`${file.path}: circular dependency`)
+      visiting.add(file.path)
+      this.#host.charge(file.bytes.length)
+      let side: SideModule
+      try {
+        side = parseSideModule(file.bytes)
+      } catch (error) {
+        if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${file.path}: ${error.message}`)
+        throw error
+      }
+      const dir = file.path.slice(0, file.path.lastIndexOf('/')) || '/'
+      const needed = side.dylink.needed.map(name => {
+        const dep = this.#find(name, dir)
+        if (dep === null) throw new DynamicLinkError(`${name}: cannot open shared object file (needed by ${file.path})`)
+        return visit(dep)
+      })
+      plan.push({ path: file.path, side, needed })
+      visiting.delete(file.path)
+      return this.state.modules.length + plan.length - 1
+    }
+    const rootIndex = visit(root)
+    const first = this.state.modules.length
+
+    // Resolve every import of every planned module before anything changes.
+    const exportsOf = (index: number): readonly SideExport[] => index < first
+      ? exportList(this.#instances[index]!) : plan[index - first]!.side.exports
+    const providers = (index: number): number[] => {
+      const scope = [-1]
+      this.state.modules.forEach((m, i) => { if (m.global) scope.push(i) })
+      if (global) for (let i = first; i < first + plan.length; i++) scope.push(i)
+      // Then the module itself and its needed libraries, breadth first.
+      const queue = [index]
+      for (let at = 0; at < queue.length; at++) {
+        const i = queue[at]!
+        if (!scope.includes(i)) scope.push(i)
+        const needed = i < first ? this.state.modules[i]!.needed : plan[i - first]!.needed
+        for (const n of needed) if (!queue.includes(n)) queue.push(n)
+      }
+      return scope
+    }
+    const resolved = plan.map((p, k) => {
+      const index = first + k
+      const scope = providers(index)
+      return p.side.imports.map(imp => {
+        const want = imp.module === 'GOT.func' || imp.kind === 'function' ? 'function' : 'global'
+        const provider = scope.find(i => i === -1
+          ? this.#mainExport(imp.name, want)
+          : exportsOf(i).some(e => e.name === imp.name && e.kind === want))
+        // A function import must come from a module already instantiated when this one is.
+        if (provider === undefined || (imp.module === 'env' && provider >= index)) {
+          throw new DynamicLinkError(`${p.path}: symbol not found: ${imp.name}`)
+        }
+        return provider
+      })
+    })
+
+    for (const p of plan) {
+      try {
+        p.module = this.#host.compile(p.side)
+      } catch (error) {
+        if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${p.path}: ${error.message}`)
+        // The device's failure, not the module's: a program the store has not loaded yet
+        // interrupts the step, which runs again once it is loaded. Never a refused dlopen.
+        if (error instanceof MissingDependencyError || error instanceof HostFaultError || isHostStackOverflow(error)) throw error
+        // The instrumentation's refusal, such as a forbidden instruction.
+        const reason = error instanceof Error ? error.message : String(error)
+        throw new DynamicLinkError(`${p.path}: refused (${reason})`)
+      }
+    }
+
+    // Memory from the main's allocator, table slots at the end of the table.
+    const aligned = this.#main.aligned_alloc
+    if (!isFunction(aligned)) throw new DynamicLinkError('the main does not export aligned_alloc')
+    const bases = plan.map(p => {
+      const { memSize, memAlign, tableSize, tableAlign } = p.side.dylink
+      const memoryBase = memSize === 0 ? 0 : this.#call(() => aligned(2 ** memAlign, memSize)) >>> 0
+      if (memSize !== 0 && memoryBase === 0) throw new DynamicLinkError(`${p.path}: out of memory`)
+      const pad = (-this.state.tableSize >>> 0) % 2 ** tableAlign
+      const tableBase = this.state.tableSize + pad
+      if (tableBase + tableSize - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError(`${p.path}: table over the limit`)
+      this.#grow(tableBase + tableSize)
+      const memory = new Uint8Array(this.#memory.buffer)
+      memory.fill(0, memoryBase, memoryBase + memSize)
+      for (const segment of p.side.data) memory.set(segment.bytes, memoryBase + segment.offset)
+      return { memoryBase, tableBase }
+    })
+
+    // Instantiate in dependency order, then fill the GOT, then relocate and construct.
+    const gots: { readonly index: number; readonly k: number; readonly global: WebAssembly.Global }[] = []
+    plan.forEach((p, k) => {
+      const index = first + k
+      const bindings = new Map<string, number>()
+      p.side.imports.forEach((imp, j) => bindings.set(`${imp.module}.${imp.name}`, resolved[k]![j]!))
+      // The root counts one reference; a library loaded as a dependency counts none until opened.
+      const record: LinkedModule = {
+        path: p.path, hash: p.side.hash, global, refs: index === rootIndex ? 1 : 0,
+        memoryBase: bases[k]!.memoryBase, tableBase: bases[k]!.tableBase, needed: p.needed, bindings: [],
+      }
+      const got = new Map<string, WebAssembly.Global>()
+      this.#instances.push(this.#instantiate(p.module!, record, bindings, got))
+      this.state.modules.push(record)
+      for (const [key, g] of got) gots.push({ index, k: p.side.imports.findIndex(i => `${i.module}.${i.name}` === key), global: g })
+    })
+    for (const { index, k, global: g } of gots) {
+      const imp = plan[index - first]!.side.imports[k]!
+      const provider = resolved[index - first]![k]!
+      g.value = imp.module === 'GOT.mem' ? this.#address(provider, imp.name) : this.#slot(provider, imp.name)
+    }
+    plan.forEach((p, k) => {
+      const index = first + k
+      this.state.modules[index]!.bindings = p.side.imports.map((imp, j) => {
+        const key = `${imp.module}.${imp.name}`
+        const g = gots.find(x => x.index === index && x.k === j)
+        return [key, g === undefined ? resolved[k]![j]! : g.global.value as number] as const
+      })
+    })
+    for (let k = 0; k < plan.length; k++) {
+      const exports = this.#instances[first + k]!.exports as Record<string, unknown>
+      for (const name of ['__wasm_apply_data_relocs', '__wasm_call_ctors']) {
+        const fn = exports[name]
+        if (isFunction(fn)) this.#call(() => fn())
+      }
+    }
+    return rootIndex
+  }
+
+  #instantiate(module: WebAssembly.Module, record: LinkedModule, bindings: ReadonlyMap<string, number>,
+    got?: Map<string, WebAssembly.Global>): WebAssembly.Instance {
+    const env: Record<string, unknown> = {
+      memory: this.#memory,
+      __indirect_function_table: this.#table,
+      __memory_base: new WebAssembly.Global({ value: 'i32', mutable: false }, record.memoryBase),
+      __table_base: new WebAssembly.Global({ value: 'i32', mutable: false }, record.tableBase),
+    }
+    const gotMem: Record<string, WebAssembly.Global> = {}
+    const gotFunc: Record<string, WebAssembly.Global> = {}
+    for (const imp of WebAssembly.Module.imports(module)) {
+      const key = `${imp.module}.${imp.name}`
+      if (imp.module === 'env') {
+        if (imp.name in env) continue
+        if (SHARED_IMPORT.test(imp.name)) { env[imp.name] = this.#main[imp.name]; continue }
+        const provider = bindings.get(key)
+        // dlopen resolved every import before it changed anything; a restore replays those bindings.
+        if (provider === undefined) throw new Error('WASM_DYNAMIC_LINK_BINDING')
+        env[imp.name] = provider === -1 ? this.#main[imp.name] : this.#instances[provider]!.exports[imp.name]
+      } else if (imp.module === 'GOT.mem' || imp.module === 'GOT.func') {
+        const value = got === undefined ? bindings.get(key) ?? 0 : 0
+        const g = new WebAssembly.Global({ value: 'i32', mutable: true }, value)
+        got?.set(key, g)
+        ;(imp.module === 'GOT.mem' ? gotMem : gotFunc)[imp.name] = g
+      }
+    }
+    const imports: WebAssembly.Imports = { ...(this.#host.extraImports ?? {}), env: env as WebAssembly.ModuleImports }
+    if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
+    if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
+    try {
+      return new WebAssembly.Instance(module, imports)
+    } catch (error) {
+      if (error instanceof WebAssembly.LinkError) throw new DynamicLinkError(`${record.path}: an import has the wrong type`)
+      throw error
+    }
+  }
+
+  #mainExport(name: string, kind: 'function' | 'global'): boolean {
+    if (RESERVED_IMPORT.test(name)) return false
+    const value = this.#main[name]
+    return kind === 'function' ? isFunction(value) : value instanceof WebAssembly.Global
+  }
+
+  #function(provider: number, name: string): GuestFunction {
+    const value = provider === -1 ? this.#main[name] : this.#instances[provider]?.exports[name]
+    if (!isFunction(value) || (provider === -1 && RESERVED_IMPORT.test(name))) throw new DynamicLinkError(`symbol not found: ${name}`)
+    return value
+  }
+
+  #address(provider: number, name: string): number {
+    const value = provider === -1 ? this.#main[name] : this.#instances[provider]?.exports[name]
+    if (!(value instanceof WebAssembly.Global) || typeof value.value !== 'number') throw new DynamicLinkError(`symbol not found: ${name}`)
+    return ((provider === -1 ? 0 : this.state.modules[provider]!.memoryBase) + value.value) >>> 0
+  }
+
+  #grow(size: number): void {
+    if (size > this.#table.length) this.#table.grow(size - this.#table.length)
+    this.state.tableSize = Math.max(this.state.tableSize, size)
+  }
+
+  /** The table slot of a function: its existing one, or a new one at the end of the table. */
+  #slot(provider: number, name: string): number {
+    const key = `${provider}:${name}`
+    const known = this.#slotOf.get(key)
+    if (known !== undefined) return known
+    const fn = this.#function(provider, name)
+    if (provider === -1) {
+      if (this.#mainSlots === null) {
+        // The main's own function pointers: the same function must have the same address everywhere.
+        this.#mainSlots = new Map()
+        for (let i = 0; i < this.#mainTableEnd; i++) {
+          const entry = this.#table.get(i) as unknown
+          if (entry !== null && !this.#mainSlots.has(entry)) this.#mainSlots.set(entry, i)
+        }
+      }
+      const own = this.#mainSlots.get(fn)
+      if (own !== undefined) { this.#slotOf.set(key, own); return own }
+    }
+    const index = this.state.tableSize
+    if (index + 1 - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError('table over the limit')
+    this.#grow(index + 1)
+    this.#table.set(index, fn)
+    this.state.slots.push([index, provider, name])
+    this.#slotOf.set(key, index)
+    return index
+  }
+
+  #dlsym(handle: number, namePtr: number): number {
+    const name = this.#cString(namePtr)
+    this.#host.charge(name?.length ?? 0)
+    if (name === null) return this.#fail('symbol name too long')
+    if (RESERVED_IMPORT.test(name)) return this.#fail(`symbol not found: ${name}`)
+    let scope: number[]
+    if (handle === 0 || handle === MAIN_HANDLE) {
+      scope = [-1]
+      this.state.modules.forEach((m, i) => { if (m.global) scope.push(i) })
+    } else {
+      const index = handle - 2
+      if (index < 0 || index >= this.state.modules.length) return this.#fail(`invalid handle ${handle >>> 0}`)
+      scope = [index]
+      for (let at = 0; at < scope.length; at++) {
+        for (const n of this.state.modules[scope[at]!]!.needed) if (!scope.includes(n)) scope.push(n)
+      }
+    }
+    try {
+      for (const provider of scope) {
+        if (provider === -1 ? this.#mainExport(name, 'function') : isFunction(this.#instances[provider]!.exports[name])) {
+          return this.#slot(provider, name)
+        }
+        if (provider === -1 ? this.#mainExport(name, 'global') : this.#instances[provider]!.exports[name] instanceof WebAssembly.Global) {
+          return this.#address(provider, name)
+        }
+      }
+    } catch (error) {
+      if (error instanceof DynamicLinkError) return this.#fail(error.message)
+      throw error
+    }
+    return this.#fail(`symbol not found: ${name}`)
+  }
+
+  #dlclose(handle: number): number {
+    this.#host.charge(0)
+    if (handle === MAIN_HANDLE) return 0
+    const record = this.state.modules[handle - 2]
+    if (record === undefined || record.refs === 0) {
+      this.state.error = `invalid handle ${handle >>> 0}`
+      return 1
+    }
+    // As in musl, nothing is unloaded: addresses and table slots stay valid.
+    record.refs--
+    return 0
+  }
+
+  #dlerror(): number {
+    this.#host.charge(0)
+    const message = this.state.error
+    if (message === null) return 0
+    this.state.error = null
+    if (this.state.errorBuffer === 0) {
+      const aligned = this.#main.aligned_alloc
+      if (!isFunction(aligned)) return 0
+      this.state.errorBuffer = this.#call(() => aligned(1, ERROR_BUFFER_BYTES)) >>> 0
+      if (this.state.errorBuffer === 0) return 0
+    }
+    const encoded = new TextEncoder().encode(message).subarray(0, ERROR_BUFFER_BYTES - 1)
+    const memory = new Uint8Array(this.#memory.buffer)
+    memory.set(encoded, this.state.errorBuffer)
+    memory[this.state.errorBuffer + encoded.length] = 0
+    return this.state.errorBuffer
+  }
+}
+
+function exportList(instance: WebAssembly.Instance): SideExport[] {
+  return Object.entries(instance.exports).map(([name, value]) => ({
+    name, kind: typeof value === 'function' ? 'function' : value instanceof WebAssembly.Global ? 'global' : 'other',
+  }))
+}
+
+function normalPath(path: string): string | null {
+  const parts: string[] = []
+  for (const part of path.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') { if (parts.pop() === undefined) return null; continue }
+    parts.push(part)
+  }
+  return `/${parts.join('/')}`
+}
+
+const WASI_MODULE = 'wasi_snapshot_preview1'
+const ERRNO_NOSYS = 52
+
+/**
+ * The WASI imports of `module`, with every function the host does not implement answering ENOSYS.
+ * A dynamic main links all of libc, so it imports WASI functions no program calls (`fd_renumber`).
+ */
+export function completeWasiImports(module: WebAssembly.Module, imports: WebAssembly.Imports): WebAssembly.Imports {
+  const wasi = imports[WASI_MODULE]
+  if (wasi === undefined) return imports
+  const missing = WebAssembly.Module.imports(module).filter(i => i.module === WASI_MODULE && i.kind === 'function' && !(i.name in wasi))
+  if (missing.length === 0) return imports
+  return { ...imports, [WASI_MODULE]: { ...wasi, ...Object.fromEntries(missing.map(i => [i.name, () => ERRNO_NOSYS])) } }
+}

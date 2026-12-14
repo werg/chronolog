@@ -8,7 +8,7 @@ import {
 } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MemoryBytesStore } from '@chronolog/records'
+import { MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine.
@@ -28,7 +28,14 @@ function fence(row: ProcessRow) {
   return { consumedStepId: stepId, expectedCheckpointRoot: checkpointRoot, incarnation }
 }
 
-async function fixture(context: TestContext, wat: string | Uint8Array, limits: Record<string, JsonValue> = {}) {
+interface FixtureProgram {
+  readonly maxMemoryBytes?: number
+  /** More descriptor fields, such as a dynamic main's packages and libraries. */
+  readonly descriptor?: (cas: LogApplicationSession['cas'], limits: { readonly maxMemoryBytes: number; readonly stackMemoryBytes: number }) =>
+    Promise<Record<string, JsonValue>>
+}
+
+async function fixture(context: TestContext, wat: string | Uint8Array, limits: Record<string, JsonValue> = {}, options: FixtureProgram = {}) {
   clearPureWasiProcV3Memo()
   let bytes = wat
   if (typeof bytes === 'string') {
@@ -37,9 +44,8 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     bytes = m.emitBinary()
     m.dispose()
   }
-  const program = await compileWasmContinuationPrototype(bytes, {
-    maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true,
-  })
+  const memory = { maxMemoryBytes: options.maxMemoryBytes ?? 256 * 1024, stackMemoryBytes: 64 * 1024 }
+  const program = await compileWasmContinuationPrototype(bytes, { ...memory, allowWasi: true })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
@@ -55,7 +61,8 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const std = await seedStandardModules(app.cas)
   const descriptor = await putWasiProcV3Descriptor(app.cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-    program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: 256 * 1024, maxFuel: 100_000,
+    program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: 100_000,
+    ...(options.descriptor === undefined ? {} : await options.descriptor(app.cas, memory)),
   })
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
@@ -459,6 +466,56 @@ describe('proc-tree C++ exceptions', () => {
     expect(await input('y', 'b')).toMatchObject({ outcome: 'accepted' })
     const fork = await get('b')
     expect(fork).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'start\ncleanup:x\ncaught:y\nint ok\n' })
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      for (const [pid, row] of [['a', done], ['b', fork]] as const) {
+        expect(await cold.query('procs', { query: 'get', arguments: { pid } })).toEqual(row)
+      }
+    }
+  })
+})
+
+describe('proc-tree dynamic linking', () => {
+  it('forks a process with loaded side modules while one waits, resumes both, and replays them on executing and trusting replicas', async context => {
+    const file = (name: string) => new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))
+    const names = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']
+    const { get, send, reopen } = await fixture(context, file('main.wasm'), {}, {
+      maxMemoryBytes: 1024 * 1024,
+      descriptor: async (cas, memory) => {
+        const libraries: Record<string, string> = {}
+        for (const name of names.slice(0, 3)) {
+          libraries[bytesToHex(sha256Sync(file(name)))] = await putWasmContinuationProgram(cas,
+            await compileWasmContinuationPrototype(file(name), { ...memory, allowWasi: true, side: true }))
+        }
+        const lib = (await putTreeDag(cas, Object.fromEntries(names.map(name => [name, file(name)])), 'public')).ref
+        return { packages: { lib }, libraries }
+      },
+    })
+    const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
+    expect(await send('spawn', {
+      entry: '_start', wasi: true, env: { LD_LIBRARY_PATH: '/pkg/lib' }, tty: { cols: 80, rows: 24, raw: true },
+    })).toMatchObject({ outcome: 'accepted' })
+    // libb waits for input inside its own frame; fork there.
+    for (const data of 'ab') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
+    const loaded = 'start\na: liba count=1007 main_counter=101\n'
+    expect(await get()).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: loaded })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    for (const data of 'Xtq') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    expect(done).toMatchObject({
+      status: 'exited', exitCode: 0,
+      stdout: `${loaded}b: liba got X a_count=1008\nb_entry=52 same=1\nmain caught 10\ncatcher=-8\n`,
+    })
+    // The fork has the same modules at the same addresses. Its dlopen of a library with an
+    // unresolved symbol fails and changes nothing; the loaded modules still work.
+    for (const data of 'Yuaq') expect(await input(data, 'b')).toMatchObject({ outcome: 'accepted' })
+    const fork = await get('b')
+    expect(fork).toMatchObject({
+      status: 'exited', exitCode: 0,
+      stdout: `${loaded}b: liba got Y a_count=1008\nb_entry=52 same=1\n` +
+        'dlopen libunresolved.so: /pkg/lib/libunresolved.so: symbol not found: nobody_defines_this\n' +
+        'a: liba count=1008 main_counter=101\n',
+    })
     for (const mode of ['execute', 'trust'] as const) {
       const cold = await reopen(mode)
       for (const [pid, row] of [['a', done], ['b', fork]] as const) {
