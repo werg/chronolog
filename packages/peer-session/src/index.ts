@@ -110,6 +110,12 @@ export * from './application-binding.js'
 
 // Unified LogService, LogSession, Datalog authority registers, and Derivations (Prolly/Datalog/Kernel re-exported via @chronolog/authority).
 export * from './log-session.js'
+// Offline finality certificates (`chronolog-finality-certificate/v1`); the segment type is renamed
+// beside the authority's `FinalitySegment` register entry
+export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
+  finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
+  verifyFinalityCertificate, createFinalityCertificate, certifyDomain,
+  type FinalityCut, type FinalitySegment as FinalityCertificateSegment, type FinalityCertificate, type FinalityHeldFact, type FinalityVerdict } from './finality-certificate.js'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'
