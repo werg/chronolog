@@ -36,7 +36,8 @@ export type OrderingLane = 'authored-order' | 'settled-sequence'
 
 /** What makes a domain final (§3): a verifier and its policy. Only the anchor quorum for now. */
 export interface VerifierBinding {
-  readonly verifier: 'anchor-quorum'
+  /** A 'finality' registry name (`anchor-quorum`, the standard one), resolved where the binding starts. */
+  readonly verifier: string
   readonly policy: SettlementPolicy
 }
 
@@ -67,6 +68,11 @@ export interface DomainRecord {
   readonly privacy: DomainPrivacy
   /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
   readonly factFuel?: number
+  /**
+   * The registry names the domain uses (§4; rotated by `domain_uses`): a replica loads only these
+   * programs and a binding names only these. Absent: what the domain's bindings name.
+   */
+  readonly uses?: readonly string[]
 }
 
 /** A domain as `createLog` takes it: everything but its name and topics has a default. */
@@ -82,6 +88,8 @@ export interface DomainOptions {
   readonly privacy?: Partial<DomainPrivacy>
   /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
   readonly factFuel?: number
+  /** The registry names the domain uses; default none declared (what its bindings name). */
+  readonly uses?: readonly string[]
 }
 
 export interface ForkOriginMetadata {
@@ -394,6 +402,12 @@ export type AuthorityFactResult =
  * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no
  * fact), else the `rebind` fact it submitted. `programHash` is the program's `bindingProgramHash`.
  */
+/**
+ * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
+ * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
+ */
+export type BindTopicResult = AuthorityFactResult | RebindTopicResult
+
 export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
@@ -402,12 +416,6 @@ export type RebindTopicResult =
 export interface LogSessionSnapshot {
   readonly pinId: number
   readonly stateRoot: string
-/**
- * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
- * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
- */
-export type BindTopicResult = AuthorityFactResult | RebindTopicResult
-
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly importedViewRoots: Readonly<Record<string, string>>

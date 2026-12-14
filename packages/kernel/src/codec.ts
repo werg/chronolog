@@ -137,7 +137,12 @@ export interface EncryptedFactEnvelope {
   readonly content?: readonly string[]
 }
 
-export interface LegacyDerivationRecordV1 {
+/**
+ * A `chronolog-drv/v1` record: a kind-tagged derivation identity, hashed whole by
+ * `computeDerivationHash`. Still written: a fork's `bootstrapDerivationHash` is one
+ * (`log-session-branches.ts`, kind `fork-bootstrap`).
+ */
+export interface DerivationRecordV1 {
   readonly v: 1
   readonly format: 'chronolog-drv/v1'
   readonly kind: 'checkpoint' | 'index' | 'view' | 'build' | 'fork-bootstrap' | 'rewrap' | 'clean-fork'
@@ -167,7 +172,7 @@ export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDeriv
 
 export interface DerivationRecordV2 {
   readonly format: 'chronolog-drv/v2'
-  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
+  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
   readonly fn: string
   readonly inputs: readonly UnifiedDerivationInput[]
   readonly params: Readonly<Record<string, unknown>>
@@ -177,8 +182,8 @@ export interface DerivationRecordV2 {
   }
 }
 
-/** Unified derivation descriptor: canonical `chronolog-drv/v2` plus pinned historical `chronolog-drv/v1` reader. */
-export type DerivationRecord = DerivationRecordV2 | LegacyDerivationRecordV1
+/** A derivation record: a `chronolog-drv/v2` node, or a kind-tagged `chronolog-drv/v1` identity. */
+export type DerivationRecord = DerivationRecordV2 | DerivationRecordV1
 
 export class KernelCodecError extends Error {
   constructor(

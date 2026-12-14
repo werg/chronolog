@@ -87,7 +87,7 @@ describe('Phase 0 contracts: semantic intent identity & JetRegistry', () => {
 
     expect(registry.resolve(progHash)?.jetId).toBe('jet-generic')
     expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1' })?.jetId).toBe('jet-riscv')
-    expect(registry.resolve(progHash, { profileId: 'wasi-proc-v1' })?.jetId).toBe('jet-generic')
+    expect(registry.resolve(progHash, { profileId: 'wasi-proc-v2' })?.jetId).toBe('jet-generic')
     expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1', disableJets: true })).toBeNull()
 
     // Quarantine falls back cleanly to null (canonical CAS execution)

@@ -3,6 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, contentResourceHashes, parseCasRef } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
+import { MACHINE_PROFILE } from './machine-derivation.js'
 import { continuationFixture } from './continuation-test-fixture.js'
 import { ContinuationChain, continuationDefinitionRef, continuationRequest,
   advanceContinuationRound, validateContinuationDefinition } from './continuation-chain.js'
@@ -70,7 +71,7 @@ describe('finite continuation prefixes through the existing derivation table', (
       const readsRoot = await env.put({ context: null })
       const signerHex = 'c'.repeat(64)
       const { table, counts } = env.createTable({ mode: 'trust', trustedSigners: new Set([signerHex]), threshold: 1 },
-        () => [{ signerHex, outputRoot: falseOutput, readsRoot, factId: 'd'.repeat(64) }])
+        () => [{ runtime: MACHINE_PROFILE, signerHex, outputRoot: falseOutput, readsRoot, factId: 'd'.repeat(64) }])
       await table.resolve(request)
       expect(table.known(request)?.basis).toBe('claimed')
       const chain = await env.open(table)
@@ -89,7 +90,7 @@ describe('finite continuation prefixes through the existing derivation table', (
       const { outputRoot, readsRoot } = producer.table.known(request)!
       const signerHex = 'c'.repeat(64)
       const { table, counts } = env.createTable({ mode: 'claims-only', trustedSigners: new Set([signerHex]), threshold: 1 },
-        () => [{ signerHex, outputRoot, readsRoot, factId: 'd'.repeat(64) }])
+        () => [{ runtime: MACHINE_PROFILE, signerHex, outputRoot, readsRoot, factId: 'd'.repeat(64) }])
       await table.resolve(request)
       expect(table.known(request)?.basis).toBe('claimed')
       const chain = await env.open(table), before = chain.frontier

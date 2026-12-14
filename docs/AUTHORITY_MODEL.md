@@ -223,7 +223,16 @@ Seals stay, and gain these resources:
 - `govern` on `page` freezes the whole authority (a "sealed set").
 
 The existing ones stay: `bind`, `release`, `lane`, `finality`, `privacy`, `authority_rules`,
-`registry:<name>`. Sealing needs `seal` on the target plus dominance over what it freezes.
+`registry:<name>`, plus `uses` (a domain's registry names). Sealing needs `seal` on the target plus
+dominance over what it freezes.
+
+Seals only accumulate: nothing lifts one. A sealed binding never changes. A rebind is refused even
+when it would be a no-op, because the seal check comes first. A sealed registry entry never
+rotates. A binding has a revision: 0 when bound, and up by one on every accepted change. A
+rebind's `from` must name the current program hash and revision. A stale or replayed rebind is
+then refused, even after an A → B → A round trip has made its program hash current again. `SealRatchet.tla` models these rules over bind, rebind,
+registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
+any fact sequence.
 
 ### 2.8 Admission, invites, delegation, quorum and recovery as data
 
@@ -244,7 +253,7 @@ These stop naming roles in their own fields and become grants:
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
 | `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
-| keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope })` lists them; `removeMember` removes one). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`).. Grants and group memberships name a scope's keyrings as `keyring:<scope>`. A keyring admitted before scopes (bound to account `keyring:<scope>`) keeps opening what it opened; the first device holding `admit` to open the page moves it in one `keyring_migrate` fact (the account binding goes, `acct:keyring:<scope>` grants and memberships become `keyring:<scope>`), with nothing for the user to do. `keyring_migrate` goes once no supported client writes the old form. |
+| keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope })` lists them; `removeMember` removes one). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`).. Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
 The admission settings `mode` (`attested`/`approval`) and `approvalScope` remain: they decide how
 keys bind to accounts. They no longer decide what anyone may do.
@@ -269,6 +278,14 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `withdraw`, `bad_notice_confirm` | `moderate` (domain of the facts / page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
+
+**One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
+`[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
+refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
+`authority-index/v6` rows) hold every register whether it is empty or not. An unset scalar
+(`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
+row with its unset value. So a state has exactly one root, whatever the history that reached it,
+and no field is kept out of the root just so that older roots stay the same.
 
 ## 4. Migrating the presets
 

@@ -55,8 +55,11 @@ export type DerivePolicy =
 type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
 export interface DerivationClaim {
-  /** Profile named by the signed claim. An untagged legacy claim applies only to the machine profile. */
-  readonly runtime?: string | null
+  /**
+   * Profile named by the signed claim (`runtime`). A claim that names none (`null`, as Chronolog wrote
+   * before b8781dde) counts for nothing: page logs carried over keep only re-tagged claims.
+   */
+  readonly runtime: string | null
   readonly signerHex: string
   readonly outputRoot: string
   /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
@@ -283,7 +286,7 @@ export class DerivationTable implements DeriveHost {
   #eligibleClaimOutputs(drvHash: string, profile: DerivationAnswer['profile'], policy: ClaimPolicy): Map<string, Map<string, Set<string>>> {
     const bySigner = new Map<string, Map<string, Set<string>>>()
     for (const c of this.#options.claims?.(drvHash) ?? []) {
-      if ((c.runtime ?? MACHINE_PROFILE) !== profile || (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) || c.readsRoot === null) continue
+      if (c.runtime !== profile || (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) || c.readsRoot === null) continue
       let runs = bySigner.get(c.signerHex)
       if (runs === undefined) bySigner.set(c.signerHex, runs = new Map<string, Set<string>>())
       let outs = runs.get(c.readsRoot)

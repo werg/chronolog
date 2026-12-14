@@ -56,8 +56,7 @@ interface DomainRecord {
   readonly lane: OrderingLane                // §2
   readonly finality: VerifierBinding         // §3
   readonly privacy: DomainPrivacy            // §6
-  readonly interpreters?: readonly string[]  // §4: names from the log's interpreter registry
-  readonly proofVerifiers?: readonly string[]// §4: names from the log's proof-verifier registry
+  readonly uses?: readonly string[]          // §4: the registry names the domain uses
 }
 ```
 
@@ -247,9 +246,41 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   Observations, page-proof certificates, finality verifiers (zk validity, fraud proofs) and the
   evidence framework call a verifier only through the registry.
 
-A domain lists the names it uses, so a replica loads only those programs. Rotating an entry is an
-authority fact. Evidence produced under the old entry keeps verifying with the old ref, which stays
-named in the record of the cut it decided (§7).
+The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
+`finality`, `rules`, `hook`) for the log's whole life. Every log starts with the standard entries
+(`program-registry.ts`): `anchor-quorum` (finality), `risc0-sequence` (proof,
+`SEQUENCE_VERIFIER_CAS_REF`) and `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`).
+They are implicit, so they do not change the registers or their roots. A `registry_entry` fact
+rotates an entry for the facts authored after it, and `registryAt(registers, name, position)`
+answers the entry at a position.
+
+A domain lists the names it uses (`uses`, seeded by the genesis and rotated by `domain_uses`), so a
+replica loads only those programs. A domain that lists none uses what its bindings name. The fold
+refuses three kinds of name:
+- a name the registry lacks, or one of another kind (`REGISTRY_NAME_UNKNOWN`);
+- a name the domain does not list (`REGISTRY_NAME_UNLISTED`);
+- a `uses` list that drops the domain's finality verifier (`REGISTRY_NAME_UNLISTED`).
+
+A genesis binding must name a standard `finality` entry, because the log's own entries come after
+its genesis.
+
+A finality binding names its verifier by registry name. The name resolves where the binding's
+segment starts, so a later rotation of the entry never changes an existing segment's program. A
+domain moves to the rotated build only by binding again. Evidence produced under the old entry
+therefore keeps verifying with the old ref, which stays named in the record of the cut it decided
+(§7).
+
+The session takes a program's body from one of three places:
+- inline in its registry entry;
+- this device's CAS;
+- the host's content fetch. A peer CAS fetch of program bodies is still to come.
+
+The runtime checks the bytes against the ref before it compiles them. A body that cannot be had,
+or does not hash to its ref, is reported as `FINALITY_PROGRAM_UNAVAILABLE`, and that segment
+decides nothing. No write waits on it.
+
+Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `uses` on a domain its
+list, and `finality` on a domain its binding.
 
 ## 5. Programmable authority
 

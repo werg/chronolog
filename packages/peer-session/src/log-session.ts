@@ -8,6 +8,7 @@ import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
+import { STANDARD_REGISTRY } from './program-registry.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
@@ -15,8 +16,8 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensWrites, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, readBlobDag } from '@chronolog/records'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -1408,9 +1409,10 @@ export class LogSession {
    * Rebind a bound topic to another pinned program through the log's authority (a `rebind` fact,
    * needs `bind` on the topic). The topic keeps its domain, `initialState` and state, and runs the
    * new program from the fact's authority position on. Idempotent: when the topic already runs the
-   * program (same `bindingProgramHash`) nothing is submitted. Otherwise the fact names the program
-   * the topic runs now as `from`, so a concurrent rebind that settled first makes it a no-op (same
-   * program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of flipping the topic back. Refusals:
+   * program (same `bindingProgramHash`) nothing is submitted. Otherwise the fact names the binding as
+   * this device sees it now (`from`: program hash and revision), so a concurrent rebind that settled
+   * first makes it a no-op (same program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of
+   * flipping the topic back, even when the topic went back to the program in between. Refusals:
    * `AUTHORITY_REBIND_UNBOUND` (no such binding: use `bindTopic`), `AUTHORITY_SEALED`,
    * `AUTHORITY_UNAUTHORIZED`. `initialState`, when given and different, replaces the binding's
    * recorded initial state; the topic's live state is kept (a rebind never re-seeds a topic).
@@ -1443,7 +1445,7 @@ export class LogSession {
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
     if (bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
     if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
-    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: bound.programHash }])
+    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } }])
     return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res as Extract<AuthorityFactResult, { readonly ok: false }>
   }
 
@@ -2332,7 +2334,67 @@ export class LogSession {
     return this.#verifierRuntime ??= new SessionFinality({
       // A program the sandbox needed has loaded: decide its domain again (nothing waited for it)
       onProgramReady: domain => { if (this.#closing === null) void this.#refold([domain]).catch(() => undefined) },
+      loadBody: ref => this.#loadProgramBody(ref),
     })
+  }
+
+  /** Most bytes a finality verifier program body may have (the pinned-wasm profile caps its memory anyway). */
+  static readonly #MAX_PROGRAM_BYTES = 16 << 20
+
+  /** Peer links that serve program bodies (`log-peer-facts.ts`), in the order they attached. */
+  readonly #bodyPeers = new Set<{ fetchBody(ref: string): Promise<Uint8Array | null> }>()
+
+  /** A peer link that can serve program bodies; the returned function detaches it. */
+  attachBodyPeer(peer: { fetchBody(ref: string): Promise<Uint8Array | null> }): () => void {
+    this.#bodyPeers.add(peer)
+    return () => { this.#bodyPeers.delete(peer) }
+  }
+
+  /** This device's copy of a program body: inline in its registry entry, or in its own CAS (never fetched). */
+  async #heldProgramBody(ref: string): Promise<Uint8Array | null> {
+    const held = this.#authorityView?.programs.held(ref)
+    if (held !== undefined) return held
+    const cas = this.#modulePrograms?.options.cas
+    return cas === undefined ? null : readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })
+  }
+
+  /**
+   * A program body for a peer that asked for it: only one this log's registry names (any entry, at
+   * any position) and this device holds itself, so a peer link is never a relay for other content.
+   */
+  async peerProgramBody(ref: string): Promise<Uint8Array | null> {
+    const registry = this.#authorityView?.latest().registers.registry
+    const named = [...STANDARD_REGISTRY.values()].some(e => e.ref === ref) ||
+      [...(registry?.values() ?? [])].some(segments => segments.some(s => s.ref === ref))
+    return named ? this.#heldProgramBody(ref) : null
+  }
+
+  /**
+   * A program body a registry entry names (§4): inline in its entry or in this device's CAS, else
+   * from a linked peer (each asked in turn, a peer's answer checked against the ref), else from the
+   * host as a fallback. None of them has it: `FINALITY_PROGRAM_UNAVAILABLE` at once, never a wait for
+   * a peer to appear. The runtime checks the bytes against the ref again before it runs them.
+   */
+  async #loadProgramBody(ref: string): Promise<Uint8Array> {
+    const held = await this.#heldProgramBody(ref)
+    if (held !== null) return held
+    for (const peer of [...this.#bodyPeers]) {
+      const bytes = await peer.fetchBody(ref)
+      if (bytes !== null) return bytes
+    }
+    const cas = this.#modulePrograms?.options.cas
+    if (cas !== undefined) {
+      const hash = parseCasRef(ref)
+      await this.#fetchContentInto(cas, [hash])
+      const fetched = await readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })
+      if (fetched !== null) return fetched
+    }
+    throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`)
+  }
+
+  /** The registry entry `name` has at `position`, as this replica's authority view folds it. */
+  #resolveRegistry(name: string, position: number) {
+    return registryAt(this.#authorityView?.latest().registers ?? {}, name, position)
   }
 
   /** The binding segments of `domain` (`domain_finality`; the genesis seeds the first). */
@@ -2690,6 +2752,7 @@ export class LogSession {
     }
     const book = this.#anchorBook(domain)
     const result = this.#verifiers.decide(domain, {
+      resolve: (name, position) => this.#resolveRegistry(name, position),
       bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
       segmentsOf: policy => view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }],
       ...(base ? { floor: base.throughMs } : {}),
@@ -2970,6 +3033,7 @@ export class LogSession {
     for (let round = 0; round < 8; round++) {
       facts = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
       const trial = this.#verifiers.decide(AUTHORITY_DOMAIN, {
+        resolve: (name, position) => this.#resolveRegistry(name, position),
         bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
         segmentsOf: policy => view.signerSegments(policy.roles, policy.keys), commit: false,
         ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),

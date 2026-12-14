@@ -278,5 +278,13 @@
     "replace": "const forbidFloats = host.forbidFloats ?? this.#forbidFloats",
     "suite": "packages/materializer/src/wasm-forbid-floats.test.ts",
     "test": "never promotes a warm default cache entry to strict, or relaxes sandbox policy per call"
+  },
+  {
+    "id": "wasm-v1-profile-accepted",
+    "source": "packages/records/src/derivation-shape.ts",
+    "find": "['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v2',",
+    "replace": "['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2',",
+    "suite": "packages/records/src/cas-objects.test.ts",
+    "test": "refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID"
   }
 ]

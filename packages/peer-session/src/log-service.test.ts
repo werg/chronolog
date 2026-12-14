@@ -192,22 +192,27 @@ describe('hosted log service', () => {
     expect(requests.map(r => r.method)).toEqual(['GET', 'POST'])
   })
 
-  it('negotiates binary content on GET and POST with a smaller body and a JSON fallback', async () => {
+  it('answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED', async () => {
     const bytes = new Uint8Array(4096).fill(255)
     const hash = computeCasHash(bytes)
     const result = { nodes: [{ hash, encoded: encodeCasNode(bytes), partition: 'public' }], absent: [] }
-    const handler = createLogServiceHandler({ call: async () => result })
+    const call = vi.fn(async () => result)
+    const handler = createLogServiceHandler({ call })
     const base = 'https://service.test/log'
     const args = encodeLogWire(['log', [hash]])
     const url = `${base}/getContent?a=${encodeURIComponent(args)}`
-    const json = (await handler(new Request(url)))!
-    expect(json.headers.get('content-type')).toBe('application/json')
-    expect(json.headers.get('vary')).toBe('Accept')
-    const text = await json.text()
+    // A JSON-only request (no Accept, or JSON alone), by GET or POST, is refused before any work
+    for (const init of [{}, { headers: { accept: 'application/json' } }, { method: 'POST', body: args }]) {
+      const refused = (await handler(new Request(init.method === 'POST' ? `${base}/getContent` : url, init)))!
+      expect(refused.status).toBe(406)
+      expect((decodeLogWire(await refused.text()) as { error: string }).error).toMatch(/^LOG_CONTENT_CBOR_REQUIRED:/u)
+    }
+    expect(call).not.toHaveBeenCalled()
+    const text = encodeLogWire({ result })
     for (const pullByGet of [true, false]) {
       const client = connectLogService(base, { pullByGet, fetch: async (input, init) => {
         const request = new Request(input, init)
-        expect(request.headers.get('accept')).toBe('application/cbor, application/json')
+        expect(request.headers.get('accept')).toBe('application/cbor')
         const response = (await handler(request))!
         expect(response.headers.get('content-type')).toBe('application/cbor')
         expect(response.headers.get('vary')).toBe('Accept')
@@ -221,8 +226,6 @@ describe('hosted log service', () => {
       expect(got.nodes[0]!.encoded).toBeInstanceOf(Uint8Array)
       expect(got).toEqual(result)
     }
-    const legacy = connectLogService(base, { fetch: async () => new Response(text, { headers: { 'content-type': 'application/json' } }) })
-    expect(await legacy.getContent('log', [hash])).toEqual(result)
   })
 
   it('serves immutable content GETs without caching absent, empty or refused answers', async () => {
@@ -233,12 +236,12 @@ describe('hosted log service', () => {
       return { nodes: hashes.includes(hash) ? [node] : [], absent: hashes.filter(h => h !== hash) }
     })
     const handler = createLogServiceHandler({ call })
-    const get = async (args: unknown) => (await handler(new Request(`https://host/log/getContent?a=${encodeURIComponent(encodeLogWire(args))}`)))!
+    const get = async (args: unknown) => (await handler(new Request(`https://host/log/getContent?a=${encodeURIComponent(encodeLogWire(args))}`, { headers: { accept: 'application/cbor' } })))!
     const options = { encodings: ['deflate-raw'] }
     const ok = await get(['log', [hash], options])
     expect(call).toHaveBeenCalledWith('getContent', ['log', [hash], options])
     expect(ok.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
-    expect(decodeLogWire(await ok.text())).toEqual({ result: { nodes: [node], absent: [] } })
+    expect(decodeKernelCbor(new Uint8Array(await ok.arrayBuffer()))).toEqual({ result: { nodes: [node], absent: [] } })
     for (const hashes of [[hash, 'f'.repeat(64)], []]) {
       const response = await get(['log', hashes])
       expect(response.status).toBe(200)

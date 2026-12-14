@@ -296,26 +296,10 @@
     "test": "enrolls an owner keyring only for an enroller who could grant owner, or whose scope's keyrings own the page"
   },
   {
-    "id": "authority-keyring-migrate-without-admit",
-    "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "          const refused = need('admit', PAGE, 'moving keyrings off their accounts')",
-    "replace": "          const refused = null",
-    "suite": "packages/peer-session/src/datalog-authority.test.ts",
-    "test": "keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact"
-  },
-  {
-    "id": "authority-keyring-migrate-drops-grants",
-    "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "            next.grants.set(grantKey(to, g.role, g.target), { ...g, subject: to })\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/datalog-authority.test.ts",
-    "test": "keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact"
-  },
-  {
     "id": "authority-rebind-ignores-stale-from",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "          if (bound.programHash !== a.from) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)",
-    "replace": "          if (bound.programHash === undefined) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)",
+    "find": "          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {\n",
+    "replace": "          if (bound.programHash === undefined) {\n",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
   },
@@ -382,5 +366,53 @@
     "replace": "    if (bound !== undefined && bound.domain === params.domain && bound.topic === '') {\n      const { domain: _domain, ...rebind } = params\n",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again"
+  },
+  {
+    "id": "authority-keyring-account-form-admitted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.accountId?.startsWith('keyring:') === true) {",
+    "replace": "          if (false) {",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "refuses keyrings in the account form: no keyring:<scope> account, and no keyring_migrate relation"
+  },
+  {
+    "id": "authority-admit-noncanonical-decodes",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      if (t.length !== 3 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || !(t[2] === null || isKeyringScope(t[2])) || (t[1] !== null && t[2] !== null)) return null",
+    "replace": "      if (t.length < 2 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || (t[1] !== null && isKeyringScope(t[2]))) return null",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "encodes admit in one form, [key, account | null, keyring scope | null], and decodes no other"
+  },
+  {
+    "id": "authority-register-map-omitted-when-empty",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      keyringScopes: this.keyringScopes,\n",
+    "replace": "      ...(this.keyringScopes.size > 0 ? { keyringScopes: this.keyringScopes } : {}),\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "commits every register, empty or not: one record shape and one row set per state"
+  },
+  {
+    "id": "authority-register-scalar-omitted-when-unset",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      quorum: this.quorum,\n",
+    "replace": "      ...(this.quorum !== null ? { quorum: this.quorum } : {}),\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "commits every register, empty or not: one record shape and one row set per state"
+  },
+  {
+    "id": "authority-rebind-ignores-revision",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {\n",
+    "replace": "          if (bound.programHash !== a.from.programHash) {\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
+  },
+  {
+    "id": "authority-rebind-revision-not-incremented",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            revision: bound.revision + 1,\n",
+    "replace": "            revision: bound.revision,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
   }
 ]

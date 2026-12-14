@@ -166,5 +166,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "never joins a branch from a base it cannot replay: a forged tail, another log's child or a child bound at another state is refused"
+  },
+  {
+    "id": "finality-program-body-unchecked",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "      if (programRef(b) !== program.ref) throw new Error(",
+    "replace": "      if (false) throw new Error(",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a body that does not stand for the ref is reported and decides nothing; the body that does decides"
+  },
+  {
+    "id": "finality-unavailable-program-unreported",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "          this.#report({ code: 'FINALITY_PROGRAM_UNAVAILABLE',",
+    "replace": "          void ({ code: 'FINALITY_PROGRAM_UNAVAILABLE',",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a body that does not stand for the ref is reported and decides nothing; the body that does decides"
+  },
+  {
+    "id": "finality-segment-resolves-latest-entry",
+    "source": "packages/peer-session/src/log-session-finality.ts",
+    "find": "input.resolve(b.verifier.verifier, b.from))",
+    "replace": "input.resolve(b.verifier.verifier, Number.POSITIVE_INFINITY))",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write"
   }
 ]

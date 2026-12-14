@@ -9,7 +9,6 @@ export type ExecutionProfileId =
   | 'esm-quickjs'
   | 'wasm-pure'
   | 'wasi-cas-v1'
-  | 'wasi-proc-v1'
   | 'wasi-proc-v2'
   | 'wasi-proc-v3'
   | 'wasm-continuation-v1'

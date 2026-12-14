@@ -112,11 +112,38 @@ describe('rebinding a topic to another pinned program through the authority', ()
     expect(await w.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(await a.session.rebindTopic({ topic: 'nowhere', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
     // The authority refuses it too, whatever the client checked
-    const unbound = await a.session.submitAuthority([{ relation: 'rebind', topic: 'nowhere', module: v2, exportName: 'default', imports: {}, builtins: {}, from: before! }])
+    const unbound = await a.session.submitAuthority([{ relation: 'rebind', topic: 'nowhere', module: v2, exportName: 'default', imports: {}, builtins: {}, from: { programHash: before!, revision: 0 } }])
     expect(unbound).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
     expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
     expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
     expect(boundHash(a.session)).toBe(before)
+  }, 120_000)
+})
+
+describe('a rebind names the binding revision it saw', () => {
+  it('refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
+    const a = await device(host, genesis, owner)
+    const [v1, v2, v3] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3)]
+    const hash = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {} })
+    const revision = () => a.session.bindings().find(b => b.topic === 'board')?.revision
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
+    expect(revision()).toBe(0)
+    expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
+    expect(await a.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: true })
+    // A repeat changes nothing, the revision included
+    expect(await a.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: false })
+    expect([boundHash(a.session), revision()]).toEqual([hash(v1), 2])
+    await a.session.publishContent([v3.slice('cas:sha256-'.length)])
+    const rebind = (revision: number) => ({ relation: 'rebind' as const, topic: 'board', module: v3, exportName: 'default', imports: {}, builtins: {},
+      from: { programHash: hash(v1), revision } })
+    // Authored when the topic first ran v1: the program matches, the revision does not
+    expect(await a.session.submitAuthority([rebind(0)])).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
+    expect([boundHash(a.session), revision()]).toEqual([hash(v1), 2])
+    expect((await a.session.submitAuthority([rebind(2)])).ok).toBe(true)
+    expect([boundHash(a.session), revision()]).toEqual([hash(v3), 3])
   }, 120_000)
 })
 

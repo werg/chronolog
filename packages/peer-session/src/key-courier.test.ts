@@ -150,7 +150,7 @@ describe('Milestone 3: narrow courier role', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const issuer = createLogIdentity({ accountId: 'issuer' })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const keyring = createLogIdentity({ accountId: 'keyring:home' })
+    const keyring = createLogIdentity()
     const newcomer = createLogIdentity({ accountId: 'owner' })
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
@@ -168,7 +168,7 @@ describe('Milestone 3: narrow courier role', () => {
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
-    await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'courier', accountId: 'keyring:home', wrapKeyHex })
+    await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'courier', keyringScope: 'home', wrapKeyHex })
     expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])

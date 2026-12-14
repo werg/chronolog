@@ -100,16 +100,37 @@ The signature is ML-DSA-65 over the array without its last element. A frame is a
 | `envelopes` | `d`, `envelopes` | Encrypted envelopes of a private domain |
 | `anchors` | `d`, `statements` | Signed anchor statements ([order and finality](FINALITY.md)) |
 | `presence` | `frames` | Signed presence frames, on link open |
+| `body-want` | `ref` | A program body by its `cas:sha256-` ref (at most 4 asked of a peer at once) |
+| `body` | `ref`, `at`, `total`, `bytes` | A chunk of that body: at most 512 KiB, in order, at most 16 MiB in all |
+| `body-none` | `ref` | The peer has no body to give: it holds none, its registry names none, or its budget is spent |
 
 When a link opens, the lower key starts two reconciliations of every domain both ends read, the authority domain included: one over facts (items `(authorTime, fact id)`; time 0 under hardened metadata) and one over anchor statements (`(atMs, statement hash)`). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
 
 Then each new fact and statement is pushed as it appears, in parallel with the service: this device's own writes and statements when made, and every fact or statement a peer gave this device, to every other link, once (deduplicated per link). A link never sends an item to a peer that is known to hold it.
 
+**Program bodies** ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). Some programs a registry entry names are not embedded in the client and not inline in their entry, such as a rotated finality verifier. A device looks for such a body in this order:
+1. its own copy: inline in the entry, or in its CAS;
+2. each linked peer in turn, with `body-want`;
+3. the host's content fetch, as a fallback only.
+
+When none of them has the body, the program is `FINALITY_PROGRAM_UNAVAILABLE` at once, and its segment decides nothing. Nothing waits for a peer to appear, and no write waits for the body.
+
+A peer serves a body only under these conditions:
+- the log's registry names it, in any entry and at any position;
+- it holds the body itself, never by fetching it, so a link is never a relay for other content;
+- it is within `PEER_BODY_BUDGET_BYTES` (32 MiB) per link per minute. Past that the asker gets `body-none`.
+
+A peer that stays silent for `PEER_BODY_TIMEOUT_MS` (10 s) counts as `body-none`. The asker checks the assembled bytes against the ref before anything uses them, and the finality runtime checks them again before compiling. These are protocol violations that close the link:
+- a body whose bytes do not hash to the ref;
+- a chunk out of order;
+- a body larger than 16 MiB;
+- a body nobody asked for.
+
 ## Trust
 
 | From | Trusted with | Checked by the receiver |
 | --- | --- | --- |
-| A linked peer | Nothing | Each public fact by its author's signature, label, target and write policy. Each anchor statement by its signature, chain link and whether the domain's settlement policy names its signer. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Anything invalid closes the link |
+| A linked peer | Nothing | Each public fact by its author's signature, label, target and write policy. Each anchor statement by its signature, chain link and whether the domain's settlement policy names its signer. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Each program body by its ref. Anything invalid closes the link |
 | The service relay | Delivery only | Every signal frame's signature, log id, recipient digest, expiry and skew, and the sender's right to signal. The rendezvous binds both nonces and the sequence inside signed frames |
 | The service as storage | Nothing; at most availability | Everything it returns is checked like a peer's. Its cursors are opaque positions in its own storage. If the log's policy names the service's key, its anchor statements count as one signer's |
 | A signal's author | Its own frames | The signature binds the author, session, sequence and time |
@@ -173,7 +194,7 @@ The ICE configuration is the page's input. Chronolog does not choose STUN or TUR
 | File | What it covers |
 | --- | --- |
 | [log-peer-mesh.test.ts](../packages/peer-session/src/log-peer-mesh.test.ts) | Five members get facts over links while the service pull is paused, then agree with the service and after reopening; a Worker member; a member no link reaches gets facts from the service; a private domain never reaches a non-reader; redial after a dropped link with a stable operation id; a removed member's link closes at once; dials to a peer that can never be reached grow with the log of the time, and relayed bytes with them; two sessions sharing one device key are each linked and each receive a third member's signals, and one no link reaches gets them over the relay though the other is linked; a page holding a Worker's connections lists each session of a device, and a link can be asked for one session |
-| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged fact and a forged anchor statement from a peer are rejected; a private domain is sent only to a peer that may read it |
+| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged fact and a forged anchor statement from a peer are rejected; a private domain is sent only to a peer that may read it; a peer serves a program body its registry names within its budget, and nothing past it; a wrong or oversized body is a violation; a peer without the body is unavailable at once |
 | [log-signals.test.ts](../packages/peer-session/src/log-signals.test.ts) | Relay-forged and altered frames are rejected; group frames reach only group members, over links and over the relay; presence join, expiry and leave; a member alone sends the relay nothing after announcing and answers a newcomer at once; a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh; a relay burst goes one request at a time; a signer closes a window though nothing is written after it; with no pushed stream, a relayed frame turns on second-by-second reads; a burst of opening links is one presence frame, and in a full mesh nobody forwards presence; presence reaches every member over a partial mesh's links |
 | [log-server-load.test.ts](../packages/peer-session/src/log-server-load.test.ts) | Requests, sockets, mesh formation, a returning member's first link (at most 2 s) and the cost model for an idle page and a page of six |
 | [log-peer-mesh-scale.test.ts](../packages/verify/src/log-peer-mesh-scale.test.ts) | Twelve members, at most eight links each, and a fact crossing the ring in several hops |
