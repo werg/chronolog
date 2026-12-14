@@ -2,7 +2,7 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyBinding, mldsa65Representative } from '@chronolog/crypto'
-import { canonicalJson, decodeOperationCore, domainSeparatedBytes, V2_OP_DOMAIN, operationIdDigest } from '@chronolog/protocol'
+import { canonicalJson, decodeOperationCore, signingDomainBytes, V2_OP_DOMAIN, operationIdDigest } from '@chronolog/protocol'
 const dir = new URL('../proofs/sequence/fixtures/', import.meta.url)
 const witness = JSON.parse(await readFile(new URL('authenticate.json', dir), 'utf8')) as {
   mode: string; batches: {operations: {core: number[]; signature: number[]}[]}[]
@@ -10,7 +10,7 @@ const witness = JSON.parse(await readFile(new URL('authenticate.json', dir), 'ut
 const rows = witness.batches[0]!.operations.map(o => {
   const core = decodeOperationCore(Uint8Array.from(o.core))
   return { operationId: bytesToHex(operationIdDigest(core)), publicKey: bytesToHex(core.author),
-    mu: bytesToHex(mldsa65Representative(core.author, domainSeparatedBytes(V2_OP_DOMAIN, Uint8Array.from(o.core)))), signature: bytesToHex(Uint8Array.from(o.signature)) }
+    mu: bytesToHex(mldsa65Representative(core.author, signingDomainBytes(V2_OP_DOMAIN, Uint8Array.from(o.core)))), signature: bytesToHex(Uint8Array.from(o.signature)) }
 }).sort((a,b) => a.operationId < b.operationId ? -1 : 1)
 const bindings = rows.map(r => [r.operationId, bytesToHex(mldsa65PublicKeyBinding(hexToBytes(r.publicKey))), r.mu])
 const domain = utf8('chronolog/sequence-external-bindings/v1'), body = utf8(canonicalJson(bindings))

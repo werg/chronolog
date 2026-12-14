@@ -112,7 +112,6 @@ import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
 const AUTO_GC_BYTES = 32 * 1024 * 1024
 /** Delivered envelope digests `settleDelivered` notes before it settles them in one write. */
 const SETTLE_BATCH = 4096
-import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy, type KeyGroupTraceEvent, type InvitationCapsule, type PrepareInvitationInput, type ReceiveBridgeCapsule, type DeviceBridgeCapsule, type ReceiveBridgeView } from './key-groups.js'
 import type { KernelSettlementBatch, KernelTraceEvent } from '@chronolog/materializer'
 import { keyedMapGet } from '@chronolog/protocol'
@@ -3435,8 +3434,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const addedCas = publication === null ? 0 : await publication.cas.putManyVerified(facts.casNodes)
       const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk), () => { persistenceStarted = true })
       const materialize = result.materialize || addedCas > 0
-      // The attestations and checkpoint signatures the reducers will check, verified in parallel now.
-      if (materialize) await prewarmReducerSignatures(facts.publicOps ?? [], facts.evidence ?? [], this.#hostKeys())
       const announce = result.changed || addedCas > 0
       if (announce && announceNow) this.#facts.emit()
       return { materialize, changed: result.changed, announce, retained: result.retainedOpIds, publication }
@@ -3453,13 +3450,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       await ingested.publication?.finish()
     })()
     return { materialized }
-  }
-
-  /** Host attestation keys the `$admission` state names (candidates for `prewarmReducerSignatures`). */
-  #hostKeys(): string[] {
-    const state = this.#kernel.topic('$admission') as { readonly admission?: { readonly hostKey?: unknown } } | null
-    const key = state?.admission?.hostKey
-    return typeof key === 'string' ? [key] : []
   }
 
   async collectGarbage(): Promise<{ readonly kept: number; readonly deleted: number }> {

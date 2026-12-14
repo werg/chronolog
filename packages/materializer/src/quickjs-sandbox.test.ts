@@ -252,10 +252,10 @@ describe('QuickJsSandbox signature verification memo', () => {
     const second = await new QuickJsSandbox().invoke(call)
     expect(second).toEqual(first)
     expect((perfCounters()['mldsa65.verify'] ?? 0) - run).toBe(2)
-    // A result the platform pre-verified (async) is what the synchronous builtin then reads.
-    const { prewarmMLDSA65, clearMLDSA65Memo } = await import('@chronolog/protocol')
+    // A result the platform verified first is what the synchronous builtin then reads.
+    const { verifyMLDSA65Sync, clearMLDSA65Memo } = await import('@chronolog/protocol')
     clearMLDSA65Memo()
-    await prewarmMLDSA65([{ publicKey: hexToBytes(pub), message: utf8(msg), signature: hexToBytes(sig) }])
+    expect(verifyMLDSA65Sync(hexToBytes(pub), utf8(msg), hexToBytes(sig))).toBe(true)
     const warmed = perfCounters()['mldsa65.verify'] ?? 0
     expect(await new QuickJsSandbox().invoke(call)).toEqual(first)
     expect((perfCounters()['mldsa65.verify'] ?? 0) - warmed).toBe(1)

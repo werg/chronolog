@@ -1,4 +1,4 @@
-import { perfCount, sha256, sha256Sync } from '@chronolog/canonical'
+import { perfCount, sha256Sync } from '@chronolog/canonical'
 import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys } from './mldsa65.js'
 
@@ -46,11 +46,9 @@ export const DOMAINS = {
 } as const
 export type ProtocolDomain = (typeof DOMAINS)[keyof typeof DOMAINS]
 
-export function domainSeparatedBytes(domain: ProtocolDomain, payload: Uint8Array): Uint8Array {
+/** What a protocol signature covers: the domain name, a zero byte, the payload (not `@chronolog/canonical`'s length-prefixed hash framing). */
+export function signingDomainBytes(domain: ProtocolDomain, payload: Uint8Array): Uint8Array {
   return concatBytes(utf8(domain), Uint8Array.of(0), payload)
-}
-export async function hashDomain(domain: ProtocolDomain, payload: Uint8Array): Promise<Uint8Array> {
-  return sha256(domainSeparatedBytes(domain, payload))
 }
 
 /**
@@ -204,7 +202,7 @@ export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   return mldsa65PublicKey(seed)
 }
 export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, privateKey: SigningPrivateKey): Promise<Uint8Array> {
-  return signMLDSA65(privateKey, domainSeparatedBytes(domain, payload))
+  return signMLDSA65(privateKey, signingDomainBytes(domain, payload))
 }
 
 // Fixed-size digest cache keys keep large PQ keys/signatures from multiplying cache memory.
@@ -289,9 +287,6 @@ export function verifyMLDSA65MuSync(publicKey: Uint8Array, mu: Uint8Array, signa
 export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {
   return verifyMLDSA65Sync(publicKey, message, signature)
 }
-export async function prewarmMLDSA65(items: Iterable<{ readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array }>): Promise<void> {
-  for (const item of items) verifyMLDSA65Sync(item.publicKey, item.message, item.signature)
-}
-export async function verifyDomain(domain: ProtocolDomain, payload: Uint8Array, signature: Uint8Array, publicKey: Uint8Array): Promise<boolean> {
-  return verifyMLDSA65(publicKey, domainSeparatedBytes(domain, payload), signature)
+export function verifyDomain(domain: ProtocolDomain, payload: Uint8Array, signature: Uint8Array, publicKey: Uint8Array): boolean {
+  return verifyMLDSA65Sync(publicKey, signingDomainBytes(domain, payload), signature)
 }
