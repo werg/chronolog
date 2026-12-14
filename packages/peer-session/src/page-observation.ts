@@ -4,6 +4,7 @@
  * Nothing here reads a notary receipt, a service watermark or a service cursor: order and authority
  * positions come from what the authors signed (`(authorTime, factId)`).
  */
+import { domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, encodeUnsignedFactPayload, verifySignedFact,
   type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
@@ -18,8 +19,8 @@ import { AUTHORITY_DOMAIN, genesisLogId, type BindRegister } from './datalog-aut
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms } from './log-programs.js'
-import { AUTHORITY_SPEC, targetMatchesLog } from './log-session-genesis.js'
-import type { DomainLogGenesis, DomainSpec } from './log-session-types.js'
+import { authorityRecordOf, genesisRecordOf, targetMatchesLog } from './log-session-genesis.js'
+import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { pageConsentProjection, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
 
 const HASH = /^[0-9a-f]{64}$/u
@@ -256,21 +257,20 @@ function programContent(bindings: Iterable<BindRegister>, domain: string): strin
 
 // ── Replay ──
 
-function domainSpecOf(genesis: DomainLogGenesis, domain: string): DomainSpec {
-  if (domain === AUTHORITY_DOMAIN) return AUTHORITY_SPEC
-  const spec = genesis.domains.find(d => d.domain === domain)
+function domainSpecOf(genesis: DomainLogGenesis, domain: string): DomainRecord {
+  const spec = genesisRecordOf(genesis, domain)
   if (spec === undefined) throw new Error(`PAGE_OBSERVATION_UNKNOWN_DOMAIN:${domain}`)
   return spec
 }
 
-function checkFacts(genesis: DomainLogGenesis, spec: DomainSpec, facts: readonly SignedFact[]): void {
+function checkFacts(genesis: DomainLogGenesis, spec: DomainRecord, facts: readonly SignedFact[]): void {
   for (const fact of facts) {
-    if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
+    if (fact.label !== domainLabel(spec) || !targetMatchesLog(fact.target, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
     if (!verifySignedFact(fact)) throw new Error('PAGE_OBSERVATION_FACT_SIGNATURE')
   }
 }
 
-function oracleOf(view: LogAuthorityView): AuthorityOracle {
+function oracleOf(view: LogAuthorityView, spec: DomainRecord): AuthorityOracle {
   return {
     can: (principalHex, action, resource, position) => view.can(principalHex, action, resource, position),
     isSealed: (capability, resource, position) => view.isSealed(capability, resource, position),
@@ -279,7 +279,8 @@ function oracleOf(view: LogAuthorityView): AuthorityOracle {
     account: (principalHex, position) => view.account(principalHex, position),
     // A withdrawn fact never happened: the covered set's latest withdrawals apply wherever it stands
     withdrawn: factId => view.withdrawn(factId, Number.MAX_SAFE_INTEGER),
-    fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
+    // The domain's declared per-fact budget, as the session folds it
+    fuelBudget: () => ({ mode: 'metered', max: factFuelOf(spec) }),
   }
 }
 
@@ -329,7 +330,7 @@ export async function foldPageDomain(input: {
   const spec = domainSpecOf(genesis, domain)
   const authority = authoredOrder(input.authority), facts = authoredOrder(input.facts)
   if (authority.length + facts.length > PAGE_OBSERVATION_MAX_FACTS) throw new Error('PAGE_OBSERVATION_TOO_MANY_FACTS')
-  checkFacts(genesis, AUTHORITY_SPEC, authority)
+  checkFacts(genesis, authorityRecordOf(genesis), authority)
   checkFacts(genesis, spec, facts)
   const authorityKey = authority.map(computeFactId).join(','), domainIds = facts.map(computeFactId)
   const key = `${genesis.logId}:${domain}`
@@ -347,9 +348,9 @@ export async function foldPageDomain(input: {
     view = new LogAuthorityView(genesis)
     view.ingest(authority)
     programs = new ModulePrograms({ logId: genesis.logId, cas: input.cas, sandbox: input.sandbox })
-    engine = new DomainFoldEngine({ domain: spec.domain, label: spec.label, isDefaultDomain: spec.isDefaultDomain, topics: spec.topics })
+    engine = new DomainFoldEngine(foldEngineOptionsOf(spec))
   }
-  const oracle = oracleOf(view)
+  const oracle = oracleOf(view, spec)
   for (const fact of facts.slice(start)) {
     const at = fact.authorTime ?? 0
     await syncBindings(engine, view, programs, domain, at)
@@ -400,7 +401,7 @@ function proofFacts(genesis: DomainLogGenesis, domain: string, facts: readonly S
   if (ordered.some(f => f.target.kind !== 'log')) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:fact-target')
   if (ordered.length === 0) throw new Error('PAGE_OBSERVATION_PROOF_EMPTY')
   if (ordered.length > PAGE_PROOF_MAX_FACTS) throw new Error('PAGE_OBSERVATION_PROOF_TOO_MANY_FACTS')
-  return { label: spec.label, facts: ordered }
+  return { label: domainLabel(spec), facts: ordered }
 }
 
 /** Facts one page-fact proof covers (the pinned guest's limit). */
@@ -512,7 +513,7 @@ export async function createPageProofObservation(input: {
   const spec = domainSpecOf(input.genesis, input.domain)
   const statement = readPageSequenceJournal(input.bundle.projection.journal)
   if (statement.source !== input.genesis.logId) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
-  if (statement.label !== spec.label || canonicalJson(statement.program as unknown as JsonValue) !== canonicalJson(program as unknown as JsonValue)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+  if (statement.label !== domainLabel(spec) || canonicalJson(statement.program as unknown as JsonValue) !== canonicalJson(program as unknown as JsonValue)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const genesisHash = await cas.put(encodeKernelCbor(input.genesis), [], 'public')
   const refs = await putPageSequenceProof(cas, input.bundle)
@@ -656,7 +657,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
       if (options.verifierWasm === undefined) throw new Error('PAGE_OBSERVATION_VERIFIER_REQUIRED')
       if (casRef(computeCasHash(options.verifierWasm, [])) !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')
     }
-    const label = domainSpecOf(genesis, certificate.page.domain).label
+    const label = domainLabel(domainSpecOf(genesis, certificate.page.domain))
     const fuel = new FuelMeter(8_000_000)
     const bundle = await readPageSequenceProof(cas, certificate.proof, fuel)
     const statement = await verifyPageSequenceProof(bundle, { source: certificate.source, label, program: certificate.projection.program }, {

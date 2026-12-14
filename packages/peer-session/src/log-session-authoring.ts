@@ -1,3 +1,5 @@
+import { domainLabel } from './domain-records.js'
+import { metadataHiddenAt } from './log-session-genesis.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { compareAuthored } from './log-entries.js'
@@ -34,7 +36,7 @@ import {
   buildSignedOuterNoticeHeader,
   encryptFactForGroup,
 } from './log-session-identity.js'
-import type { DomainSpec, FoldedCut, PendingOutboxItem } from './log-session-types.js'
+import type { DomainRecord, FoldedCut, PendingOutboxItem } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
@@ -42,12 +44,12 @@ import type { LogSession } from './log-session.js'
 export interface LogSessionAuthoringAccess {
   /** The author time for a new fact of `domain`: the clock, kept above the newest anchor and the last write. */
   authorNow(domain: string): number
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
-  guestCredentialParts(spec: DomainSpec): readonly FactPart[]
+  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
   readonly service: LogServiceApi | null
@@ -76,7 +78,7 @@ export interface LogSessionAuthoringAccess {
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
   notifyAuthored(domain: string, factId: string): void
-  readonly trustAxes: LogSession['trustAxes']
+  readonly privacyAt: LogSession['privacyAt']
   pseudonymFor(group: string, epoch: number): Uint8Array
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
@@ -134,13 +136,13 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
 
   const nowMs = params.authorTimeMs ?? session.authorNow(params.domain)
   const currentEpoch =
-    spec.label === 'public'
+    domainLabel(spec) === 'public'
       ? undefined
-      : (params.authoredEpoch ?? session.getGroupKey(spec.label)?.epoch ?? 1)
+      : (params.authoredEpoch ?? session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
 
   // A device that holds no write here writes as a guest (`guest_writes`): to this log only, with
   // its sign-in credential when it has one (`writeAsGuest`)
-  const asGuest = spec.label === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
+  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
     session.authorityView.latest().registers.guestWrites !== null
   const credential = session.guestCredentialParts(spec)
   const unsigned: UnsignedFact = {
@@ -148,7 +150,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
       author: session.identity.publicKey,
       authorTime: nowMs,
       target: asGuest ? { kind: 'log', logId: session.logId } : (params.target ?? { kind: 'log', logId: session.logId }),
-      label: spec.label,
+      label: domainLabel(spec),
       ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
       parts: [
         {
@@ -335,7 +337,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
           author: session.identity.publicKey,
           authorTime: options.nowMs,
           target: claimTarget,
-          label: spec.label,
+          label: domainLabel(spec),
           ...(options.currentEpoch !== undefined ? { epoch: options.currentEpoch } : {}),
           parts: allParts,
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
@@ -358,9 +360,9 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
   epoch: number,
   epochKey: Uint8Array,
 ): Promise<EncryptedFactEnvelope> {
-  const hideMetadata = session.trustAxes.metadata === 'hardened'
+  const sealMetadata = metadataHiddenAt(session, item.domain, item.fact.authorTime ?? 0)
   const header =
-    !hideMetadata && item.authoredView !== undefined
+    !sealMetadata && item.authoredView !== undefined
       ? buildSignedOuterNoticeHeader({
           fact: item.fact,
           group,
@@ -376,8 +378,8 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
     authorSigningSeed: session.identity.signingSeed,
     groupKey: epochKey,
     epoch,
-    hideMetadata,
-    ...(hideMetadata ? { pseudonymSeed: session.pseudonymFor(group, epoch) } : {}),
+    sealMetadata,
+    ...(sealMetadata ? { pseudonymSeed: session.pseudonymFor(group, epoch) } : {}),
     ...(header !== undefined ? { outerNoticeHeader: header } : {}),
   })
 }

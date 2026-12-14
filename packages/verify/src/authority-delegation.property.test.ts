@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
+  STANDARD_RULES,
   AuthorityRegisters,
   applyAuthorityFact,
   createAuthorityFact,
@@ -98,7 +99,7 @@ describe('delegation (Layer 3)', () => {
     fc.assert(fc.property(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), (initialCap, approval, initialDefault, steps) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'writer',
+        authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'writer',
         openRoles: [], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)

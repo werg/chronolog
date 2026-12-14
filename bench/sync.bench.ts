@@ -104,7 +104,7 @@ async function scenario(reducer: string, n: number): Promise<ScenarioResult> {
   const label = privateLog ? 'ab'.repeat(32) : 'public', key = generateEpochKey()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label, isDefaultDomain: true, topics: ['kv'] }],
+    domains: [{ domain: 'app', privacy: { content: privateLog ? { group: label } : 'public' }, isDefaultDomain: true, topics: ['kv'] }],
     ...(privateLog ? { initialGroups: [groupEpoch(label, key)] } : {}),
   })
   const meterA: Meter = { up: 0, down: 0, calls: 0 }, meterB: Meter = { up: 0, down: 0, calls: 0 }

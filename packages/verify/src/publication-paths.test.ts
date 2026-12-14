@@ -8,7 +8,7 @@ it('applies signed host path reservations to page-log releases at the first comp
   for (const reservedPathRoots of [[], ['api', '~*']]) {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['releases'] }] })
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['releases'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
     const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })

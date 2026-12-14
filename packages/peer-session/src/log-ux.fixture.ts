@@ -19,8 +19,8 @@ export async function openMessages(encrypted = false) {
   const genesis = await createLog(host, {
     creator: identity,
     // The service anchors alone with a short window, so writes become final within a test
-    settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }),
-    domains: [{ domain: 'app', label, isDefaultDomain: true, topics: ['messages'] }],
+    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }),
+    domains: [{ domain: 'app', privacy: { content: encrypted ? { group: label } : 'public' }, isDefaultDomain: true, topics: ['messages'] }],
     ...(encrypted ? { initialGroups: [groupEpoch(label, key)] } : {}),
   })
   const open = async () => {

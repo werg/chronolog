@@ -13,8 +13,8 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-    { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    { domain: 'fs', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
   ] })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

@@ -160,6 +160,9 @@
       "@chronolog/peer-session/proofs": [
         "packages/peer-session/src/proofs.ts"
       ],
+      "@chronolog/peer-session/canonical": [
+        "packages/peer-session/src/canonical.ts"
+      ],
       "@chronolog/peer-session/settlement": [
         "packages/peer-session/src/settlement.ts"
       ],

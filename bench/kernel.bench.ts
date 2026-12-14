@@ -605,8 +605,8 @@ async function benchBootCatchupAndNegentropy() {
 
   const genesis = await createLog(host, {
     creator: alice,
-    admissionPreset: 'attestedAdmission',
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    rules: 'attestedAdmission',
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })

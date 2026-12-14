@@ -16,6 +16,18 @@ import type { AnalyzedProgram, DatalogTuple, DatalogValue, EvaluatorHooks, Refer
 import { decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
 import type { FactPart, SignedFact } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
+import {
+  domainPrivacyProblem,
+  GENESIS_POSITION,
+  laneProblem,
+  presetOf,
+  RULE_SOURCE_MAX_BYTES,
+  segmentAt,
+  STANDARD_RULES,
+  verifierBindingProblem,
+} from './domain-records.js'
+import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
+import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
@@ -23,9 +35,21 @@ export type AuthorityRole = 'owner' | 'admin' | 'key-courier' | 'writer' | 'read
 const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'key-courier', 'writer', 'reader'])
 /** The role order of the preset's `role_implies` chain: a role holds every weaker one. */
 const ROLE_RANK: Readonly<Record<AuthorityRole, number>> = { owner: 4, admin: 3, 'key-courier': 2, writer: 1, reader: 0 }
-/** Capabilities a seal can freeze. */
-export type SealableAction = 'bind' | 'release'
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release'])
+/**
+ * Capabilities a seal can freeze. `bind` and `release` seal a topic or branch; `lane`, `finality` and
+ * `privacy` a domain's declaration; `registry:<name>` a registry entry and `authority_rules` the rule
+ * set, both on the resource `authority` (the authority domain they live in).
+ */
+export type SealableAction = 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'authority_rules' | `registry:${string}`
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy', 'authority_rules'])
+/** A registry entry's name. */
+const REGISTRY_NAME = /^[a-z0-9][a-z0-9._/-]{0,127}$/u
+/** Whether `action` on `resource` is a seal a log may state. */
+function validSeal(action: string, resource: string): boolean {
+  if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN
+  if (action === 'authority_rules') return resource === AUTHORITY_DOMAIN
+  return SEALABLE.has(action)
+}
 const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** A topic's on-log program binding. */
@@ -75,14 +99,18 @@ const OPEN_ROLES: ReadonlySet<string> = new Set(['reader', 'writer'])
 /** Organization group rules a log keeps at most (`org_group_role`). */
 const MAX_ORG_GROUP_RULES = 256
 
-export type AdmissionPreset = 'attestedAdmission' | 'openAdmission'
-
 /** The parts of a log's genesis that its authority rules read. */
 export interface AuthorityGenesis {
   readonly logId: string
   readonly creatorPublicKeyHex: string
   readonly creatorAccountId?: string
-  readonly admissionPreset: AdmissionPreset
+  /** The rule set the log starts under (a CAS ref, `STANDARD_RULES`). */
+  readonly authorityRules: string
+  /**
+   * The initial domain records (the authority domain's included): they seed the lane, finality and
+   * privacy registers. Absent: no domain is declared, and domain relations name unknown domains.
+   */
+  readonly domains?: readonly DomainRecord[]
   readonly trustedIssuers: readonly string[]
   /** Role of a self-admitted account that has no on-log `account_role` (attested admission). */
   readonly defaultSelfAdmitRole: AuthorityRole
@@ -691,6 +719,76 @@ export type AuthorityAssertion =
    * taken once the join admits the device, or kept with its join request until an admitter lets it in.
    */
   | { readonly relation: 'display_name'; readonly displayName: string | null }
+  /**
+   * Rotate a domain's ordering lane (needs `admin`; refused once `lane` on the domain is sealed).
+   * Only `authored-order` is supported so far (`DOMAIN_LANE_UNSUPPORTED`).
+   */
+  | { readonly relation: 'domain_lane'; readonly domain: string; readonly lane: OrderingLane }
+  /** Rotate what makes a domain final (needs `admin`; refused once `finality` on the domain is sealed). */
+  | { readonly relation: 'domain_finality'; readonly domain: string; readonly verifier: VerifierBinding }
+  /**
+   * Rotate what an application domain exposes, for facts authored after it (needs `admin`; refused
+   * once `privacy` on the domain is sealed). The authority domain stays public.
+   */
+  | { readonly relation: 'domain_privacy'; readonly domain: string; readonly privacy: DomainPrivacy }
+  /**
+   * Name a program in one of the log's registries (needs `admin`; refused once `registry:<name>` is
+   * sealed on `authority`). A rule set or hook carries its body inline (`PROGRAM_BODY_NOT_INLINE`).
+   */
+  | {
+      readonly relation: 'registry_entry'
+      readonly registry: RegistryKind
+      readonly name: string
+      readonly ref: string
+      readonly profile: string
+      readonly body?: Uint8Array
+    }
+  /**
+   * Bind the authority rule set and its hooks (needs `admin`; refused once `authority_rules` is
+   * sealed on `authority`). A non-standard rule set carries its source inline, hooks their wasm.
+   */
+  | {
+      readonly relation: 'authority_rules'
+      readonly rules: string
+      readonly source?: string
+      readonly hooks?: { readonly authorize?: AuthorityHookBody; readonly post?: AuthorityHookBody }
+    }
+
+/** The log's program registries (docs/SOVEREIGN_DOMAINS.md §4). */
+export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'rules' | 'hook'
+const REGISTRY_KINDS: ReadonlySet<string> = new Set(['interpreter', 'proof', 'finality', 'rules', 'hook'])
+/** A hook's program, inline in its `authority_rules` fact. */
+export interface AuthorityHookBody { readonly ref: string; readonly wasm: Uint8Array }
+
+/** A domain's lane from `from` on (`domain_lane`; the genesis seeds the first). */
+export interface LaneSegment { readonly from: number; readonly lane: OrderingLane }
+/** A domain's finality binding from `from` on (`domain_finality`). */
+export interface FinalitySegment { readonly from: number; readonly verifier: VerifierBinding }
+/** A domain's privacy from `from` on (`domain_privacy`). */
+export interface PrivacySegment { readonly from: number; readonly privacy: DomainPrivacy }
+/** A registry entry from `from` on (`registry_entry`). */
+export interface RegistrySegment { readonly from: number; readonly registry: RegistryKind; readonly ref: string; readonly profile: string }
+/** The authority rule set (and its hooks' refs) from `from` on (`authority_rules`). */
+export interface AuthorityRulesSegment {
+  readonly from: number
+  readonly rules: string
+  readonly hooks?: { readonly authorize?: string; readonly post?: string }
+}
+
+/** The finality binding in force for `domain` at `position`, or undefined for a domain the registers do not know. */
+export function domainFinalityAt(regs: Pick<AuthorityRegistersRecord, 'domainFinality'>, domain: string, position: number): VerifierBinding | undefined {
+  return segmentAt(regs.domainFinality?.get(domain), position)?.verifier
+}
+/** The privacy in force for `domain` at `position`. */
+export function domainPrivacyAt(regs: Pick<AuthorityRegistersRecord, 'domainPrivacy'>, domain: string, position: number): DomainPrivacy | undefined {
+  return segmentAt(regs.domainPrivacy?.get(domain), position)?.privacy
+}
+/** The lane in force for `domain` at `position`. */
+export function domainLaneAt(regs: Pick<AuthorityRegistersRecord, 'domainLane'>, domain: string, position: number): OrderingLane | undefined {
+  return segmentAt(regs.domainLane?.get(domain), position)?.lane
+}
+
+const MAX_PROFILE = 256
 
 /** The longest display name, in UTF-16 code units. */
 const MAX_DISPLAY_NAME = 64
@@ -1285,6 +1383,22 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'recover', tuple: [a.principalHex] }
     case 'display_name':
       return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
+    case 'domain_lane':
+      return { kind: 'assertion', relation: 'domain_lane', tuple: [a.domain, a.lane] }
+    case 'domain_finality':
+      return { kind: 'assertion', relation: 'domain_finality', tuple: [a.domain, bytesToHex(encodeKernelCbor(a.verifier))] }
+    case 'domain_privacy':
+      return { kind: 'assertion', relation: 'domain_privacy', tuple: [a.domain, bytesToHex(encodeKernelCbor(a.privacy))] }
+    case 'registry_entry':
+      return { kind: 'assertion', relation: 'registry_entry', tuple: [a.registry, a.name, a.ref, a.profile, ...(a.body !== undefined ? [a.body] : [])] }
+    case 'authority_rules': {
+      const hooks = a.hooks === undefined ? undefined : {
+        ...(a.hooks.authorize !== undefined ? { authorize: [a.hooks.authorize.ref, a.hooks.authorize.wasm] } : {}),
+        ...(a.hooks.post !== undefined ? { post: [a.hooks.post.ref, a.hooks.post.wasm] } : {}),
+      }
+      const rest = { ...(a.source !== undefined ? { source: a.source } : {}), ...(hooks !== undefined ? { hooks } : {}) }
+      return { kind: 'assertion', relation: 'authority_rules', tuple: [a.rules, ...(Object.keys(rest).length > 0 ? [bytesToHex(encodeKernelCbor(rest))] : [])] }
+    }
 
   }
 }
@@ -1354,6 +1468,14 @@ const HEX32 = /^[0-9a-f]{64}$/u
 const validPseudonyms = (list: readonly string[]): boolean =>
   list.every((h, i) => HEX32.test(h) && (i === 0 || list[i - 1]! < h))
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v)
+/** The kernel CBOR a hex tuple element carries, or undefined when it does not decode. */
+const decodedHex = (hex: string): unknown => {
+  try {
+    return decodeKernelCbor(hexToBytes(hex))
+  } catch {
+    return undefined
+  }
+}
 const isRole = (v: unknown): v is AuthorityRole => typeof v === 'string' && ROLES.has(v)
 
 /** Decode one fact part into an authority assertion, or null when it is not one. */
@@ -1495,7 +1617,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[1])) return null
       return { relation: 'member_wrap_key', principalHex: t[0], wrapKeyHex: t[1] }
     case 'seal':
-      if (t.length !== 2 || !isStr(t[0]) || !SEALABLE.has(t[0]) || !isStr(t[1])) return null
+      if (t.length !== 2 || !isStr(t[0]) || !isStr(t[1]) || !validSeal(t[0], t[1])) return null
       return { relation: 'seal', action: t[0] as SealableAction, resource: t[1] }
     case 'release': {
       if (t.length !== 4 || typeof t[3] !== 'string' || !/^(?:[0-9a-f]{2})+$/u.test(t[3])) return null
@@ -1615,6 +1737,48 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'display_name':
       if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
       return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
+    case 'domain_lane':
+      // A lane the protocol does not name is malformed; a named but unsupported one is refused when applied
+      if (t.length !== 2 || !isStr(t[0]) || (t[1] !== 'authored-order' && t[1] !== 'settled-sequence')) return null
+      return { relation: 'domain_lane', domain: t[0], lane: t[1] }
+    case 'domain_finality': {
+      if (t.length !== 2 || !isStr(t[0]) || !isStr(t[1])) return null
+      const verifier = decodedHex(t[1])
+      if (verifierBindingProblem(verifier) !== null) return null
+      return { relation: 'domain_finality', domain: t[0], verifier: verifier as VerifierBinding }
+    }
+    case 'domain_privacy': {
+      if (t.length !== 2 || !isStr(t[0]) || !isStr(t[1])) return null
+      const privacy = decodedHex(t[1])
+      if (domainPrivacyProblem(privacy) !== null) return null
+      return { relation: 'domain_privacy', domain: t[0], privacy: privacy as DomainPrivacy }
+    }
+    case 'registry_entry': {
+      if ((t.length !== 4 && t.length !== 5) || !isStr(t[0]) || !REGISTRY_KINDS.has(t[0]) || typeof t[1] !== 'string' || !REGISTRY_NAME.test(t[1])
+        || typeof t[2] !== 'string' || !MODULE_REF.test(t[2]) || !isStr(t[3]) || t[3].length > MAX_PROFILE || (t.length === 5 && !(t[4] instanceof Uint8Array))) return null
+      return { relation: 'registry_entry', registry: t[0] as RegistryKind, name: t[1], ref: t[2], profile: t[3], ...(t.length === 5 ? { body: t[4] as Uint8Array } : {}) }
+    }
+    case 'authority_rules': {
+      if ((t.length !== 1 && t.length !== 2) || typeof t[0] !== 'string' || !MODULE_REF.test(t[0]) || (t.length === 2 && !isStr(t[1]))) return null
+      if (t.length === 1) return { relation: 'authority_rules', rules: t[0] }
+      const rest = decodedHex(t[1] as string)
+      if (rest === null || typeof rest !== 'object' || Array.isArray(rest) || !Object.keys(rest).every(k => k === 'source' || k === 'hooks')) return null
+      const { source, hooks } = rest as { source?: unknown; hooks?: unknown }
+      if (source !== undefined && typeof source !== 'string') return null
+      let parsedHooks: { authorize?: AuthorityHookBody; post?: AuthorityHookBody } | undefined
+      if (hooks !== undefined) {
+        if (hooks === null || typeof hooks !== 'object' || Array.isArray(hooks)) return null
+        const entries = Object.entries(hooks as Record<string, unknown>)
+        if (entries.length === 0) return null
+        parsedHooks = {}
+        for (const [kind, hook] of entries) {
+          if ((kind !== 'authorize' && kind !== 'post') || !Array.isArray(hook) || hook.length !== 2 || typeof hook[0] !== 'string' || !MODULE_REF.test(hook[0]) || !(hook[1] instanceof Uint8Array)) return null
+          parsedHooks[kind] = { ref: hook[0], wasm: hook[1] }
+        }
+      }
+      if (source === undefined && parsedHooks === undefined) return null
+      return { relation: 'authority_rules', rules: t[0], ...(source !== undefined ? { source } : {}), ...(parsedHooks !== undefined ? { hooks: parsedHooks } : {}) }
+    }
     default:
       return null
   }
@@ -2102,6 +2266,16 @@ export interface AuthorityRegistersRecord {
   readonly withdrawn?: ReadonlySet<string>
   /** Members' display names, by `displayNameKey`. */
   readonly displayNames?: ReadonlyMap<string, string>
+  /** Each domain's lane segments (`domain_lane`), seeded from the genesis. */
+  readonly domainLane?: ReadonlyMap<string, readonly LaneSegment[]>
+  /** Each domain's finality segments (`domain_finality`), seeded from the genesis. */
+  readonly domainFinality?: ReadonlyMap<string, readonly FinalitySegment[]>
+  /** Each domain's privacy segments (`domain_privacy`), seeded from the genesis. */
+  readonly domainPrivacy?: ReadonlyMap<string, readonly PrivacySegment[]>
+  /** Registry entries' segments by name (`registry_entry`). */
+  readonly registry?: ReadonlyMap<string, readonly RegistrySegment[]>
+  /** The authority rule set's segments (`authority_rules`), seeded from the genesis. */
+  readonly authorityRules?: readonly AuthorityRulesSegment[]
 }
 
 /**
@@ -2492,6 +2666,16 @@ export class AuthorityRegisters {
   readonly withdrawn = new Set<string>()
   /** Members' display names (`display_name`), by `displayNameKey`. */
   readonly displayNames = new Map<string, string>()
+  /** Each domain's lane segments, oldest first (`domain_lane`; the genesis seeds the first). */
+  readonly domainLane = new Map<string, readonly LaneSegment[]>()
+  /** Each domain's finality segments, oldest first (`domain_finality`). */
+  readonly domainFinality = new Map<string, readonly FinalitySegment[]>()
+  /** Each domain's privacy segments, oldest first (`domain_privacy`). */
+  readonly domainPrivacy = new Map<string, readonly PrivacySegment[]>()
+  /** Registry entries' segments by name, oldest first (`registry_entry`). */
+  readonly registry = new Map<string, readonly RegistrySegment[]>()
+  /** The authority rule set's segments, oldest first (`authority_rules`; the genesis seeds the first). */
+  authorityRules: readonly AuthorityRulesSegment[] = []
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -2505,6 +2689,12 @@ export class AuthorityRegisters {
       r.accounts.set(genesis.creatorPublicKeyHex, genesis.creatorAccountId)
       r.accountRoles.set(genesis.creatorAccountId, 'owner')
     }
+    for (const d of genesis.domains ?? []) {
+      r.domainLane.set(d.domain, [{ from: GENESIS_POSITION, lane: d.lane }])
+      r.domainFinality.set(d.domain, [{ from: GENESIS_POSITION, verifier: d.finality }])
+      r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
+    }
+    r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
     return r
   }
 
@@ -2551,6 +2741,11 @@ export class AuthorityRegisters {
     for (const v of this.banned) r.banned.add(v)
     for (const v of this.withdrawn) r.withdrawn.add(v)
     for (const [k, v] of this.displayNames) r.displayNames.set(k, v)
+    for (const [k, v] of this.domainLane) r.domainLane.set(k, v)
+    for (const [k, v] of this.domainFinality) r.domainFinality.set(k, v)
+    for (const [k, v] of this.domainPrivacy) r.domainPrivacy.set(k, v)
+    for (const [k, v] of this.registry) r.registry.set(k, v)
+    r.authorityRules = this.authorityRules
     return r
   }
 
@@ -2597,6 +2792,11 @@ export class AuthorityRegisters {
       ...(this.banned.size > 0 ? { banned: this.banned } : {}),
       ...(this.withdrawn.size > 0 ? { withdrawn: this.withdrawn } : {}),
       ...(this.displayNames.size > 0 ? { displayNames: this.displayNames } : {}),
+      domainLane: this.domainLane,
+      domainFinality: this.domainFinality,
+      domainPrivacy: this.domainPrivacy,
+      ...(this.registry.size > 0 ? { registry: this.registry } : {}),
+      authorityRules: this.authorityRules,
     }
   }
 
@@ -2641,6 +2841,11 @@ export class AuthorityRegisters {
     for (const v of record.banned ?? []) r.banned.add(v)
     for (const v of record.withdrawn ?? []) r.withdrawn.add(v)
     for (const [k, v] of record.displayNames ?? []) r.displayNames.set(k, v)
+    for (const [k, v] of record.domainLane ?? []) r.domainLane.set(k, v)
+    for (const [k, v] of record.domainFinality ?? []) r.domainFinality.set(k, v)
+    for (const [k, v] of record.domainPrivacy ?? []) r.domainPrivacy.set(k, v)
+    for (const [k, v] of record.registry ?? []) r.registry.set(k, v)
+    r.authorityRules = record.authorityRules ?? []
     return r
   }
 
@@ -2669,7 +2874,8 @@ function sv(s: string): DatalogValue {
   return v
 }
 
-function getIncrementalAuthorityEngine(preset: AdmissionPreset, logId: string): IncrementalDatalogViews {
+function getIncrementalAuthorityEngine(rules: string, logId: string): IncrementalDatalogViews {
+  const preset = presetOf(rules)
   const key = `${preset}:${logId}`
   let engine = authorityEngines.get(key)
   if (engine === undefined) {
@@ -2702,7 +2908,7 @@ export function evaluateAuthority(
     return evaluateAuthorityOnce(genesis, regs, nowMs, pendingJoin)
   } catch (err) {
     if (!(err instanceof DatalogEnginePoisonedError)) throw err
-    authorityEngines.delete(`${genesis.admissionPreset}:${genesis.logId}`)
+    authorityEngines.delete(`${presetOf(genesis.authorityRules)}:${genesis.logId}`)
     return evaluateAuthorityOnce(genesis, regs, nowMs, pendingJoin)
   }
 }
@@ -2717,7 +2923,7 @@ function evaluateAuthorityOnce(
   pendingJoin?: PendingJoin,
 ): ReferenceResult {
   const input = authorityEvaluationInput(genesis, regs, nowMs, pendingJoin)
-  return getIncrementalAuthorityEngine(genesis.admissionPreset, genesis.logId).syncBaseFactsSync(input.facts, input.options)
+  return getIncrementalAuthorityEngine(genesis.authorityRules, genesis.logId).syncBaseFactsSync(input.facts, input.options)
 }
 
 /**
@@ -2749,7 +2955,7 @@ export function authorityEvaluationInput(
   }
   const revoked: DatalogTuple[] = [...regs.revoked].map(d => [sv(d)])
 
-  if (genesis.admissionPreset === 'openAdmission') {
+  if (presetOf(genesis.authorityRules) === 'openAdmission') {
     return {
       program: ANALYZED_OPEN_ADMISSION,
       facts: {
@@ -2857,6 +3063,16 @@ export type AuthorityRejection =
   | 'AUTHORITY_RECOVERY_REQUESTS_FULL'
   /** The recovery keyring signs only `recover`, and only `guardians` changes it. */
   | 'AUTHORITY_RECOVERY_KEYRING'
+  /** A domain relation names a domain the log does not declare. */
+  | 'AUTHORITY_UNKNOWN_DOMAIN'
+  /** A lane the runtime cannot fold yet (`settled-sequence`). */
+  | 'DOMAIN_LANE_UNSUPPORTED'
+  /** A rule set or hook named by ref only: the authority fold evaluates nothing it does not hold. */
+  | 'PROGRAM_BODY_NOT_INLINE'
+  /** An inline program body that does not hash to the ref its fact names. */
+  | 'PROGRAM_BODY_MISMATCH'
+  /** An inline program body over its size limit. */
+  | 'PROGRAM_BODY_TOO_LARGE'
 
 export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
@@ -2864,6 +3080,22 @@ export type AuthorityApplyResult =
 
 type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
 const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
+
+/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
+function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
+  return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
+}
+
+/** Why an inline program body cannot stand for `ref` (`checkInlineProgram`), or null. */
+function inlineBodyRefusal(ref: string, bytes: Uint8Array, maxBytes: number): AuthorityRejected | null {
+  try {
+    checkInlineProgram(ref, bytes, maxBytes)
+    return null
+  } catch (err) {
+    const code = err instanceof Error && err.message === 'PROGRAM_BODY_TOO_LARGE' ? 'PROGRAM_BODY_TOO_LARGE' : 'PROGRAM_BODY_MISMATCH'
+    return reject(code, `the inline body does not stand for ${ref}`)
+  }
+}
 
 /**
  * Apply one authority fact at authority time `nowMs`. `current` is the evaluation of `regs`;
@@ -3075,7 +3307,7 @@ export function applyAuthorityFact(
           break
         }
         case 'join': {
-          if (genesis.admissionPreset !== 'attestedAdmission') {
+          if (presetOf(genesis.authorityRules) !== 'attestedAdmission') {
             return reject('AUTHORITY_MALFORMED', 'this log does not take attested joins')
           }
           const body: JoinAttestationBody = {
@@ -3537,6 +3769,67 @@ export function applyAuthorityFact(
           const key = displayNameKey(author, next.accounts.get(author))
           if (a.displayName === null) next.displayNames.delete(key)
           else next.displayNames.set(key, a.displayName)
+          break
+        }
+        case 'domain_lane': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', "changing a domain's lane needs admin")
+          if (next.isSealed('lane', a.domain)) return reject('AUTHORITY_SEALED', `the lane of ${a.domain} is sealed`)
+          const segments = next.domainLane.get(a.domain)
+          if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
+          const unsupported = laneProblem(a.lane)
+          if (unsupported !== null) return reject('DOMAIN_LANE_UNSUPPORTED', unsupported)
+          next.domainLane.set(a.domain, withSegment(segments, { from: nowMs + 1, lane: a.lane }))
+          break
+        }
+        case 'domain_finality': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', "changing a domain's finality needs admin")
+          if (next.isSealed('finality', a.domain)) return reject('AUTHORITY_SEALED', `the finality of ${a.domain} is sealed`)
+          const segments = next.domainFinality.get(a.domain)
+          if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier }))
+          break
+        }
+        case 'domain_privacy': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', "changing a domain's privacy needs admin")
+          if (next.isSealed('privacy', a.domain)) return reject('AUTHORITY_SEALED', `the privacy of ${a.domain} is sealed`)
+          const segments = next.domainPrivacy.get(a.domain)
+          if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain stays public')
+          next.domainPrivacy.set(a.domain, withSegment(segments, { from: nowMs + 1, privacy: a.privacy }))
+          break
+        }
+        case 'registry_entry': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'changing a registry needs admin')
+          if (next.isSealed(`registry:${a.name}`, AUTHORITY_DOMAIN)) return reject('AUTHORITY_SEALED', `registry entry ${a.name} is sealed`)
+          const evaluated = a.registry === 'rules' || a.registry === 'hook'
+          if (evaluated && a.body === undefined) return reject('PROGRAM_BODY_NOT_INLINE', `a ${a.registry} entry carries its body inline`)
+          if (a.body !== undefined) {
+            const refused = inlineBodyRefusal(a.ref, a.body, a.registry === 'rules' ? RULE_SOURCE_MAX_BYTES : PROGRAM_INLINE_MAX_BYTES)
+            if (refused !== null) return refused
+          }
+          next.registry.set(a.name, withSegment(next.registry.get(a.name) ?? [], { from: nowMs + 1, registry: a.registry, ref: a.ref, profile: a.profile }))
+          break
+        }
+        case 'authority_rules': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'binding the authority rules needs admin')
+          if (next.isSealed('authority_rules', AUTHORITY_DOMAIN)) return reject('AUTHORITY_SEALED', 'the authority rules are sealed')
+          const standard = Object.values(STANDARD_RULES).includes(a.rules)
+          if (a.source === undefined && !standard) return reject('PROGRAM_BODY_NOT_INLINE', 'a rule set that is not standard carries its source inline')
+          if (a.source !== undefined) {
+            const refused = inlineBodyRefusal(a.rules, utf8(a.source), RULE_SOURCE_MAX_BYTES)
+            if (refused !== null) return refused
+          }
+          for (const hook of [a.hooks?.authorize, a.hooks?.post]) {
+            if (hook === undefined) continue
+            const refused = inlineBodyRefusal(hook.ref, hook.wasm, PROGRAM_INLINE_MAX_BYTES)
+            if (refused !== null) return refused
+          }
+          const hooks = a.hooks === undefined ? undefined : {
+            ...(a.hooks.authorize !== undefined ? { authorize: a.hooks.authorize.ref } : {}),
+            ...(a.hooks.post !== undefined ? { post: a.hooks.post.ref } : {}),
+          }
+          next.authorityRules = withSegment(next.authorityRules, { from: nowMs + 1, rules: a.rules, ...(hooks !== undefined ? { hooks } : {}) })
           break
         }
       }

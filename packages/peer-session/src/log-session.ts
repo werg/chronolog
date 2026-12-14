@@ -1,8 +1,9 @@
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { ForeignImportCut } from './log-session-types.js'
-import { AUTHORITY_SPEC, authorityGenesisOf, settlementOf } from './log-session-genesis.js'
+import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
+import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
-import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
@@ -80,8 +81,8 @@ import {
 } from './log-session-identity.js'
 import { familyRootOf, targetMatchesLog, computeGenesisLogId } from './log-session-genesis.js'
 import type {
-  TrustAxesConfig,
-  DomainSpec,
+  DomainRecord,
+  DomainPrivacy,
   LogChangeSource,
   DomainLogGenesis,
   BootCheckpoint,
@@ -128,8 +129,11 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 
 export {
   type AuthorityChange,
-  type TrustAxesConfig,
-  type DomainSpec,
+  type DomainRecord,
+  type DomainOptions,
+  type DomainPrivacy,
+  type OrderingLane,
+  type VerifierBinding,
   type ForkOriginMetadata,
   type LogChangeSource,
   type DomainLogGenesis,
@@ -198,7 +202,26 @@ export {
   type GroupEpochSpec,
   groupEpoch,
   computeGenesisLogId,
+  authorityRecordOf,
+  genesisRecordOf,
+  logRecordsOf,
+  finalityOf,
+  metadataHiddenAt,
+  type PrivacySource,
 } from './log-session-genesis.js'
+export {
+  DEFAULT_DOMAIN_PRIVACY,
+  DEFAULT_FACT_FUEL,
+  MAX_FACT_FUEL,
+  GENESIS_POSITION,
+  STANDARD_RULES,
+  type StandardRuleSet,
+  presetOf,
+  anchorBinding,
+  domainRecordOf,
+  domainLabel,
+  factFuelOf,
+} from './domain-records.js'
 export {
   DEFAULT_DELEGATION_VIEW,
   MAX_LOCKBOX_PRESENCE,
@@ -268,6 +291,8 @@ export {
 export type { ContentFetchLimits } from './content-fetch.js'
 
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
+/** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
+const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 
 export class LogSession {
   readonly logId: string
@@ -280,25 +305,14 @@ export class LogSession {
   readonly #host: LogServiceApi | null
   readonly #now: () => number
   /**
-   * The trust axes this session acts under: each is the stronger of what the log's genesis sets
-   * (learned at boot) and what this session was opened with. A device never weakens a log's choice.
+   * The privacy in force for `domain` at author time `position`: the log's `domain_privacy` register
+   * (the genesis seeds it), or the domain's record while the authority is not read yet.
    */
-  get trustAxes(): TrustAxesConfig {
-    const g = this.#genesisAxes
-    if (g === null) return this.#localAxes
-    const rank = (v: string) => ['default', 'intermediate', 'hardened'].indexOf(v)
-    const harder = <T extends string>(a: T, b: T): T => (rank(b) > rank(a) ? b : a)
-    return {
-      admission: harder(this.#localAxes.admission, g.admission),
-      dataPath: harder(this.#localAxes.dataPath, g.dataPath),
-      metadata: harder(this.#localAxes.metadata, g.metadata),
-    }
+  privacyAt(domain: string, position: number): DomainPrivacy | undefined {
+    return this.#authorityView?.privacyAt(domain, position) ?? this.#specOf(domain)?.privacy
   }
 
-  readonly #localAxes: TrustAxesConfig
-  #genesisAxes: TrustAxesConfig | null = null
-
-  readonly #domainSpecs = new Map<string, DomainSpec>()
+  readonly #domainSpecs = new Map<string, DomainRecord>()
   readonly #engines = new Map<string, DomainFoldEngine>()
   readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
   readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly importedViewRoots: Readonly<Record<string, string>> }>()
@@ -417,7 +431,7 @@ export class LogSession {
           cas: modules.cas,
           // Outputs, read sets and checkpoints are stored and published as plain content: a private
           // domain's would leak, so its derivations are refused until they are sealed
-          ...(this.#domainSpecs.get(binding.domain)?.label !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
+          ...(domainLabel(this.#domainSpecs.get(binding.domain)) !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
           sandbox: modules.sandbox,
           allowed: new Set(descriptors),
           policy: derive?.policy ?? { mode: 'execute' },
@@ -463,20 +477,9 @@ export class LogSession {
         return table
       },
     })
-    this.#localAxes = {
-      admission: options.trustAxes?.admission ?? 'default',
-      dataPath: options.trustAxes?.dataPath ?? 'default',
-      metadata: options.hideMetadata ? 'hardened' : (options.trustAxes?.metadata ?? 'default'),
-    }
-
     for (const spec of options.domains) {
       this.#domainSpecs.set(spec.domain, spec)
-      const engine = new DomainFoldEngine({
-        domain: spec.domain,
-        label: spec.label,
-        isDefaultDomain: spec.isDefaultDomain,
-        topics: spec.topics,
-      })
+      const engine = new DomainFoldEngine(foldEngineOptionsOf(spec))
       for (const prog of options.programs ?? []) {
         this.#programs.set(prog.hash, prog)
         engine.registerProgram(prog)
@@ -545,7 +548,7 @@ export class LogSession {
   }
 
   /** Domains of this session, with their labels. */
-  get domains(): readonly DomainSpec[] {
+  get domains(): readonly DomainRecord[] {
     return [...this.#domainSpecs.values()]
   }
 
@@ -585,7 +588,7 @@ export class LogSession {
   ): readonly { readonly authorTimeMs: number; readonly factId: string; readonly fact: SignedFact }[] {
     const spec = this.#domainSpecs.get(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+    if (domainLabel(spec) !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
     const history = this.#settledHistory.get(domain) ?? []
     const out: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
     for (const rec of history) {
@@ -1849,8 +1852,8 @@ export class LogSession {
   #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
   /** Credential/name assertions attached when this device writes as a guest (`guest_writes`). */
-  #guestCredentialParts(spec: DomainSpec): readonly FactPart[] {
-    const asGuest = spec.label === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
+  #guestCredentialParts(spec: DomainRecord): readonly FactPart[] {
+    const asGuest = domainLabel(spec) === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
       this.#authorityView.latest().registers.guestWrites !== null
     return asGuest && this.#guestCredential !== null ? [
       credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation),
@@ -1890,7 +1893,8 @@ export class LogSession {
         // A withdrawn fact never happened: the latest withdrawals apply wherever it stands
         withdrawn: (factId: string) => this.#authorityView!.withdrawn(factId, Number.MAX_SAFE_INTEGER),
       } : {}),
-      fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
+      // The per-fact budget the topic's domain declares (`DomainRecord.factFuel`)
+      fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
     }
   }
 
@@ -2151,14 +2155,31 @@ export class LogSession {
     return book
   }
 
+  /**
+   * The finality policy in force for `domain`: the `domain_finality` register's latest binding (the
+   * genesis seeds it). Step 3 judges evidence by each segment's own binding instead.
+   */
   #settlement(domain: string): ResolvedSettlement | null {
     const genesis = this.#genesis
     if (genesis === null) return null
-    return settlementOf(genesis, domain)
+    const binding = this.#authorityView?.finalityAt(domain, Number.MAX_SAFE_INTEGER) ?? genesisRecordOf(genesis, domain)?.finality
+    return binding === undefined ? null : resolveSettlement(binding.policy)
   }
 
-  #specOf(domain: string): DomainSpec | undefined {
-    return domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : this.#domainSpecs.get(domain)
+  #authorityRecord: DomainRecord | null = null
+
+  /** The domain record holding `topic`, if any. */
+  #domainOfTopic(topic: string): DomainRecord | undefined {
+    for (const spec of this.#domainSpecs.values()) if (spec.topics.includes(topic)) return spec
+    return undefined
+  }
+
+  #specOf(domain: string): DomainRecord | undefined {
+    if (domain !== AUTHORITY_DOMAIN) return this.#domainSpecs.get(domain)
+    // Until the genesis is held the authority domain's finality is unknown; its other fields are fixed
+    const genesis = this.#genesis ?? { authorityFinality: UNKNOWN_AUTHORITY_FINALITY }
+    if (this.#authorityRecord?.finality !== genesis.authorityFinality) this.#authorityRecord = authorityRecordOf(genesis)
+    return this.#authorityRecord
   }
 
   /** Whether an entry dated `t` is past this device's clock plus the domain's skew (held until due). */
@@ -2271,7 +2292,7 @@ export class LogSession {
     let added = 0
     for (;;) {
       const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter,
-        ...(domain === AUTHORITY_DOMAIN || this.#domainSpecs.get(domain)?.label === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
       if (typeof response.next !== 'string' || typeof response.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
       if (response.anchors.length > 0) this.#takeAnchors(response.anchors)
       anchorsAfter = response.nextAnchors
@@ -2389,12 +2410,7 @@ export class LogSession {
   /** An engine with the domain's programs and initial bindings, nothing applied. */
   #freshEngine(domain: string): DomainFoldEngine {
     const spec = this.#domainSpecs.get(domain)!
-    const engine = new DomainFoldEngine({
-      domain: spec.domain,
-      label: spec.label,
-      isDefaultDomain: spec.isDefaultDomain,
-      topics: spec.topics,
-    })
+    const engine = new DomainFoldEngine(foldEngineOptionsOf(spec))
     for (const prog of this.#programs.values()) engine.registerProgram(prog)
     for (const b of this.#initialBindings) {
       if (b.domain === domain) {
@@ -2866,9 +2882,8 @@ export class LogSession {
   exportNegentropyItems(domain: string): readonly NegentropyItem[] {
     const known = this.#knownFacts.get(domain)
     if (!known) return []
-    const hideTime = this.trustAxes.metadata === 'hardened'
     return [...known.entries()].map(([factId, fact]) => ({
-      timestamp: hideTime ? 0 : (fact.authorTime ?? 0),
+      timestamp: metadataHiddenAt(this, domain, fact.authorTime ?? 0) ? 0 : (fact.authorTime ?? 0),
       id: factId,
     }))
   }
@@ -2903,12 +2918,12 @@ export class LogSession {
   get linkNewsAt(): number { return this.#linkNewsAt }
 
   /** The domains peers exchange: the application domains and the authority domain. */
-  peerDomains(): DomainSpec[] {
-    return [AUTHORITY_SPEC, ...[...this.#domainSpecs.values()].filter(spec => spec.domain !== AUTHORITY_DOMAIN)]
+  peerDomains(): DomainRecord[] {
+    return [this.#specOf(AUTHORITY_DOMAIN)!, ...[...this.#domainSpecs.values()].filter(spec => spec.domain !== AUTHORITY_DOMAIN)]
   }
 
   /** The domain's spec (the authority domain included), or undefined for an unknown domain. */
-  peerDomain(domain: string): DomainSpec | undefined {
+  peerDomain(domain: string): DomainRecord | undefined {
     return this.#specOf(domain)
   }
 
@@ -2916,7 +2931,6 @@ export class LogSession {
   peerItems(domain: string): NegentropyItem[] {
     const spec = this.peerDomain(domain)
     if (spec === undefined) return []
-    const hideTime = this.trustAxes.metadata === 'hardened'
     const out: NegentropyItem[] = []
     if (domain === AUTHORITY_DOMAIN) {
       for (const [id, fact] of this.#authorityView?.facts() ?? []) out.push({ timestamp: fact.authorTime ?? 0, id })
@@ -2925,8 +2939,8 @@ export class LogSession {
     const known = this.#knownFacts.get(domain)
     if (known === undefined) return out
     for (const [id, fact] of known) {
-      if (spec.label !== 'public' && !this.#canPassOn(domain, id)) continue
-      out.push({ timestamp: hideTime ? 0 : (fact.authorTime ?? 0), id })
+      if (domainLabel(spec) !== 'public' && !this.#canPassOn(domain, id)) continue
+      out.push({ timestamp: metadataHiddenAt(this, domain, fact.authorTime ?? 0) ? 0 : (fact.authorTime ?? 0), id })
     }
     return out
   }
@@ -2962,16 +2976,16 @@ export class LogSession {
     for (const id of factIds) {
       const fact = known.get(id)
       if (fact === undefined) continue
-      if (spec.label === 'public') { facts.push(fact); continue }
+      if (domainLabel(spec) === 'public') { facts.push(fact); continue }
       const received = this.#receivedEnvelopes.get(domain)?.get(id)?.encryptedEnvelope ?? this.#peerEnvelopes.get(domain)?.get(id)
       if (received !== undefined) { envelopes.push(received); continue }
       const item = this.#pendingOutbox.find(i => i.domain === domain && i.factId === id)
       if (item === undefined) continue
-      const newest = this.getGroupKey(spec.label)
+      const newest = this.getGroupKey(domainLabel(spec))
       const epoch = Math.max(item.authoredEpoch ?? 1, newest?.epoch ?? 1)
-      const key = this.getGroupKey(spec.label, epoch)?.key
+      const key = this.getGroupKey(domainLabel(spec), epoch)?.key
       if (key === undefined) continue
-      const envelope = await this.#wrapFactForEpoch(item, spec.label, epoch, key)
+      const envelope = await this.#wrapFactForEpoch(item, domainLabel(spec), epoch, key)
       let map = this.#peerEnvelopes.get(domain)
       if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
       map.set(id, envelope)
@@ -3000,7 +3014,7 @@ export class LogSession {
     for (const f of facts) {
       let id: string
       try {
-        if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }
+        if (domainLabel(spec) !== 'public' || f.label !== domainLabel(spec) || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }
         id = computeFactId(f)
         const held = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true : known!.has(id)
         if (held) { accepted.push(id); continue }
@@ -3013,7 +3027,7 @@ export class LogSession {
         continue
       }
       if (this.#refusedWrites.has(id)) continue
-      if (this.#isFuture(domain, f.authorTime ?? 0)) { this.#holdFuture(domain, { domain, label: spec.label, factId: id, authorTime: f.authorTime ?? 0, publicFact: f }); continue }
+      if (this.#isFuture(domain, f.authorTime ?? 0)) { this.#holdFuture(domain, { domain, label: domainLabel(spec), factId: id, authorTime: f.authorTime ?? 0, publicFact: f }); continue }
       known!.set(id, f)
       this.#ingestClaims(f, f.authorTime ?? 0)
       this.#store?.putFact(domain, id, f)
@@ -3048,7 +3062,7 @@ export class LogSession {
     for (const env of envelopes) {
       let fact: SignedFact
       try {
-        if (spec.label === 'public' || env.label !== spec.label || !targetMatchesLog(env.target, genesis)) { rejected += 1; continue }
+        if (domainLabel(spec) === 'public' || env.label !== domainLabel(spec) || !targetMatchesLog(env.target, genesis)) { rejected += 1; continue }
         const named = env.outerNoticeHeader?.factHash
         if (named !== undefined && known.has(named) && (this.#peerEnvelopes.get(domain)?.has(named) === true || this.#receivedEnvelopes.get(domain)?.has(named) === true)) { accepted.push(named); continue }
         if (!verifyEnvelopeOuter(env, () => true).ok) { rejected += 1; continue }
@@ -3056,7 +3070,7 @@ export class LogSession {
         if (key === null) continue
         // Checks the inner fact's signature
         fact = await decryptFactFromGroup(env, key)
-        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
+        if (fact.label !== domainLabel(spec) || !targetMatchesLog(fact.target, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       const id = computeFactId(fact)
       accepted.push(id)
@@ -3339,8 +3353,6 @@ export class LogSession {
       withHostClock: (...args) => this.#withHostClock(...args),
       get lastBootResponse() { return session.#lastBootResponse },
       set lastBootResponse(value) { session.#lastBootResponse = value },
-      get genesisAxes() { return session.#genesisAxes },
-      set genesisAxes(value) { session.#genesisAxes = value },
       get skewMs() { return session.#skewMs },
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
@@ -3472,7 +3484,7 @@ export class LogSession {
         this.#emitPeerFacts({ domain, factIds: [factId], source: 'author' })
       },
       authorNow: domain => this.#authorNow(domain),
-      get trustAxes() { return session.trustAxes },
+      privacyAt: (domain, position) => this.privacyAt(domain, position),
       pseudonymFor: (...args) => this.#pseudonymFor(...args),
       modulePrograms: this.#modulePrograms,
       hostHolds: this.#hostHolds,
@@ -3488,7 +3500,7 @@ export class LogSession {
     return this.#noticesAccessView = {
       get host() { return session.host },
       getGroupKey: (...args) => this.getGroupKey(...args),
-      get trustAxes() { return session.trustAxes },
+      privacyAt: (domain, position) => this.privacyAt(domain, position),
       subscriptionsByGroup: this.#subscriptionsByGroup,
       withHostClock: (...args) => this.#withHostClock(...args),
       request: (...args) => this.#request(...args),
@@ -3544,3 +3556,5 @@ export class LogSession {
     }
   }
 }
+
+

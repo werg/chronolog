@@ -16,6 +16,7 @@ import {
   groupEpoch,
   sealGroupLockbox,
   type LogPrincipalIdentity,
+  metadataHiddenAt,
 } from './log-session.js'
 
 const notes: DomainProgram = {
@@ -42,7 +43,7 @@ async function teamLog(program: DomainProgram = notes) {
     sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+    domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(group, key, 1)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
@@ -177,7 +178,7 @@ describe('log session robustness', () => {
     const readerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, readerPseudonym.publicKey])],
     })
     await admitPrincipal(host, genesis.logId, {
@@ -194,7 +195,6 @@ describe('log session robustness', () => {
         domains: genesis.domains,
         programs: [notes],
         initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
-        hideMetadata: true,
       })
     const sneaky = session(reader)
     await sneaky.bootFromHost()
@@ -238,7 +238,7 @@ describe('log session robustness', () => {
   it('opens a log whose genesis was built a day before (offline), but not one dated ahead', async () => {
     const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const domains = [{ domain: 'team', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
+    const domains = [{ domain: 'team', isDefaultDomain: true, topics: ['notes'] }]
     const day = 24 * 60 * 60 * 1000
     const genesis = await createLog(host, { creator: owner, domains, createdAtMs: Date.now() - day })
     const writer = new LogSession({
@@ -288,9 +288,8 @@ describe('log session robustness', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1)],
-      trustAxes: { metadata: 'hardened' },
     })
     await admitPrincipal(host, genesis.logId, {
       admitter: owner, principalHex: member.publicKeyHex, role: 'writer',
@@ -308,7 +307,7 @@ describe('log session robustness', () => {
     // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
     const own = session(member)
     await own.bootFromHost()
-    expect(own.trustAxes.metadata).toBe('hardened')
+    expect(metadataHiddenAt(own, 'team', Date.now())).toBe(true)
     expect(await own.fetchLockbox(group, 1, member.publicKeyHex)).not.toBeNull()
     const courier = session(owner)
     await courier.bootFromHost()

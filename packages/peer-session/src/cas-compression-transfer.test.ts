@@ -129,7 +129,7 @@ describe('compressed content on the log service', () => {
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
       creator: identity,
-      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'] }],
+      domains: [{ domain: 'files', isDefaultDomain: true, topics: ['files'] }],
     })
     const { cas, root, leaves } = await source()
     const session = (store: ContentAddressedStore) => new LogSession({

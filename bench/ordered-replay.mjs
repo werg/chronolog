@@ -17,8 +17,8 @@ for (let run = 0; run < repeats; run++) {
   const [owner, tailAuthor, lateAuthor] = [0, 1, 2].map(() => createLogIdentity())
   // Nothing is ever final ('none'), so a fact authored in the past is never refused as late
   const genesis = await createLog(host, {
-    creator: owner, settlement: 'none',
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['journal'] }],
+    creator: owner, finality: 'none',
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
     initialAuthority: [tailAuthor, lateAuthor].map(a => ({ relation: 'admit', principalHex: a.publicKeyHex, role: 'writer' })),
   })
   const open = identity => LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })

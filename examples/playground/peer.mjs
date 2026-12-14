@@ -54,8 +54,8 @@ async function handle({ action, input }) {
     case 'identity': return identity.publicKeyHex
     case 'create': {
       const genesis = await createLog(host, {
-        creator: identity, settlement: 'none',
-        domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['seats'] }],
+        creator: identity, finality: 'none',
+        domains: [{ domain: 'app', isDefaultDomain: true, topics: ['seats'] }],
         initialAuthority: [{ relation: 'admit', principalHex: input, role: 'writer' }],
       })
       const schemas = {}

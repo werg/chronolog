@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { signFact } from '@chronolog/kernel'
 import {
+  STANDARD_RULES,
   AuthorityRegisters,
   applyAuthorityFact,
   createAuthorityFact,
@@ -69,7 +70,7 @@ describe('join-carried display names (Layer 3)', () => {
     fc.assert(fc.property(fc.array(action, { minLength: 1, maxLength: 10 }), actions => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'writer',
+        authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'writer',
         openRoles: ['writer'], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)

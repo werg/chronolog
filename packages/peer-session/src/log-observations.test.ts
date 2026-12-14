@@ -36,8 +36,8 @@ async function page(service: LogService, options: { readonly private?: boolean }
   const genesis = await createLog(service, {
     creator: owner,
     domains: [
-      { domain: 'outbox', label: 'public', isDefaultDomain: true, topics: [] },
-      { domain: 'poll', label, isDefaultDomain: false, topics: ['votes'] },
+      { domain: 'outbox', isDefaultDomain: true, topics: [] },
+      { domain: 'poll', privacy: { content: options.private === true ? { group: label } : 'public' }, isDefaultDomain: false, topics: ['votes'] },
     ],
     ...(options.private === true ? {
       initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],

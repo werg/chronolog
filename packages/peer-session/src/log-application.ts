@@ -1,3 +1,4 @@
+import { domainLabel } from './domain-records.js'
 import { observeOperation } from './operation-observer.js'
 /**
  * The application session over a log service: what apps and pages call (`topic`, `query`,
@@ -859,7 +860,7 @@ export class LogApplicationSession {
     this.#attests = attests
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
-      const label = options.genesis.domains.find(d => d.isDefaultDomain && d.label !== 'public')?.label
+      const label = domainLabel(options.genesis.domains.find(d => d.isDefaultDomain && domainLabel(d) !== 'public'))
       return label ?? this.session.authority?.latest().registers.groups.keys().next().value
     }
     this.#contentStore = new Content({
@@ -873,7 +874,7 @@ export class LogApplicationSession {
         // content, a public checkpoint among it); private content still needs the group's key.
         // While starting from checkpoints the authority is not pulled yet: the group key the boot
         // answer's lockbox gave is what opens a private bundle
-        isReader: pk => this.isReader(pk) || this.#readingCheckpoints || options.genesis.domains.some(d => d.label === 'public'),
+        isReader: pk => this.isReader(pk) || this.#readingCheckpoints || options.genesis.domains.some(d => domainLabel(d) === 'public'),
         currentEpoch: group => {
           const g = group ?? defaultGroup()
           return g === undefined ? 0 : (this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? 0)
@@ -1029,11 +1030,11 @@ export class LogApplicationSession {
       peerMayRead: (device, domain) => {
         const spec = app.session.peerDomain(domain)
         if (spec === undefined || !app.isReader(device)) return false
-        return spec.label === 'public' || app.holdsGroup(spec.label, device)
+        return domainLabel(spec) === 'public' || app.holdsGroup(domainLabel(spec), device)
       },
       selfReads: domain => {
         const spec = app.session.peerDomain(domain)
-        return spec !== undefined && (spec.label === 'public' || app.session.getGroupKey(spec.label) !== null)
+        return spec !== undefined && (domainLabel(spec) === 'public' || app.session.getGroupKey(domainLabel(spec)) !== null)
       },
       connect: async (peer, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
@@ -1280,7 +1281,7 @@ export class LogApplicationSession {
     // This device's clock, kept above the newest anchor statement (no service clock is trusted)
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
     let target: { readonly kind: 'family'; readonly rootLogId: string } | undefined
-    const publicDomain = this.genesis.domains.find(d => d.domain === domain)?.label === 'public'
+    const publicDomain = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
     if (submission.target === 'family' && !publicDomain) {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
     }
@@ -1309,7 +1310,7 @@ export class LogApplicationSession {
       // Its commands (a guest's credential, an evidence part, comes after them and has no outcome)
       parts: authored.fact.parts.filter(p => p.kind !== 'assertion').length,
       authorTimeMs,
-      visibility: this.genesis.domains.find(d => d.domain === domain)?.label === 'public' ? 'public' : 'encrypted',
+      visibility: domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted',
     }
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
@@ -1347,7 +1348,7 @@ export class LogApplicationSession {
     const { outcomes, topicStates } = await this.session.simulateCommand({
       domain, parts,
       ...(submission.operationId !== undefined ? { commandId: submission.operationId } : {}),
-      ...(this.#writeTarget === 'family' && this.genesis.domains.find(d => d.domain === domain)?.label === 'public'
+      ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
         ? { target: { kind: 'family', rootLogId: familyRootOf(this.genesis) } } : {}),
       ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
@@ -1738,7 +1739,7 @@ export class LogApplicationSession {
   /** The key group a topic's domain is encrypted under (null for a public topic). */
   groupOfTopic(topic: string): string | null {
     const domain = this.session.domainOfTopic(topic)
-    const label = this.genesis.domains.find(d => d.domain === domain)?.label
+    const label = domainLabel(this.genesis.domains.find(d => d.domain === domain))
     return label === undefined || label === 'public' ? null : label
   }
 
@@ -1856,7 +1857,7 @@ export class LogApplicationSession {
     const groups = new Set<string>(at.registers.staleGroups)
     if (keyer) {
       for (const d of this.genesis.domains) {
-        if (d.label !== 'public' && !at.registers.groups.has(d.label)) groups.add(d.label)
+        if (domainLabel(d) !== 'public' && !at.registers.groups.has(domainLabel(d))) groups.add(domainLabel(d))
       }
     }
     const targets = [...groups].filter(group => this.holdsGroup(group) &&
@@ -2782,8 +2783,8 @@ export class LogApplicationSession {
   } {
     const facts: { domain: string; factId: string; fact: SignedFact }[] = []
     const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
-    for (const { domain, label } of this.genesis.domains) {
-      if (label !== 'public') continue
+    for (const { domain, privacy } of this.genesis.domains) {
+      if (privacy.content !== 'public') continue
       const page = this.session.familyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
         facts.push({ domain, factId: f.factId, fact: f.fact })
@@ -2804,8 +2805,8 @@ export class LogApplicationSession {
   }> {
     const facts: { domain: string; factId: string; fact: SignedFact }[] = []
     const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
-    for (const { domain, label } of this.genesis.domains) {
-      if (label !== 'public') continue
+    for (const { domain, privacy } of this.genesis.domains) {
+      if (privacy.content !== 'public') continue
       const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
         facts.push({ domain, factId: f.factId, fact: f.fact })
@@ -3121,7 +3122,7 @@ export class LogApplicationSession {
       // A reducer can create new CAS nodes without a corresponding input
       // declaration. Readers must be able to fetch every omitted subtree
       // before a lean public checkpoint becomes a boot candidate.
-      if (spec.label === 'public' && bundle.externalPublicRoots.length) {
+      if (domainLabel(spec) === 'public' && bundle.externalPublicRoots.length) {
         for (let i = 0; i < bundle.externalPublicRoots.length; i += 4096) {
           const batch = bundle.externalPublicRoots.slice(i, i + 4096)
           try {
@@ -3141,10 +3142,10 @@ export class LogApplicationSession {
       for (let at = 0; at < bytes.byteLength || at === 0; at += CHECKPOINT_PART_BYTES) {
         const part = bytes.subarray(at, Math.min(bytes.byteLength, at + CHECKPOINT_PART_BYTES))
         const ref = await this.#contentStore.put(part, {
-          visibility: spec.label === 'public' ? 'public' : 'private',
+          visibility: domainLabel(spec) === 'public' ? 'public' : 'private',
           mediaType: 'application/vnd.chronolog.checkpoint+cbor',
           // Convergent under the group's key: devices publishing the same checkpoint put the same content
-          ...(spec.label === 'public' ? {} : { group: spec.label, deduplicate: true }),
+          ...(domainLabel(spec) === 'public' ? {} : { group: domainLabel(spec), deduplicate: true }),
         })
         const root = rootOf(ref)
         await this.session.publishContent([root])
@@ -3247,13 +3248,13 @@ export class LogApplicationSession {
   /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
   #mayUseSignals(author: string): boolean {
     if (this.isReader(author)) return true
-    return logSignalDomain(this.genesis)?.label === 'public' && this.guestWrites()?.who === 'anyone'
+    return domainLabel(logSignalDomain(this.genesis)) === 'public' && this.guestWrites()?.who === 'anyone'
   }
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */
   #signalGroup(): string | null {
     const domain = logSignalDomain(this.genesis)
-    return domain === undefined || domain.label === 'public' ? null : domain.label
+    return domain === undefined || domainLabel(domain) === 'public' ? null : domainLabel(domain)
   }
 
   #signalAad(topic: string): Uint8Array {

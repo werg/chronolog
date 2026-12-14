@@ -57,7 +57,7 @@ async function keyringLog() {
   const key = generateEpochKey()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'notes', label: GROUP, isDefaultDomain: true, topics: ['notes'] }],
+    domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

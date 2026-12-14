@@ -124,7 +124,7 @@ try {
   const owner = createLogIdentity(), key = generateEpochKey(), group = 'c3'.repeat(32)
   const genesis = await createLog(service.service, {
     creator: owner,
-    domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['messages'] }],
+    domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['messages'] }],
     initialAuthority: [
       { relation: 'admit', principalHex: browserKey, role: 'writer' },
       { relation: 'group_policy', group, policy: { roles: ['writer'] } },

@@ -921,7 +921,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       // replays). The trial is about removal and rewrap, not admission.
       const genesis = await createLog(host, {
         creator: admin,
-        domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'] }],
+        domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
         initialGroups: [groupEpoch(groupId, epoch1Key)],
         initialAuthority: ids.slice(1).map(member => ({ relation: 'admit' as const, principalHex: member.publicKeyHex, role: 'writer' as const })),
       })
@@ -1631,7 +1631,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       expect(totalHealingRounds).toBeGreaterThanOrEqual(30)
     })
 
-    it('converges a 5-peer LogSession mesh with hideMetadata=true (authorTime=0) over direct P2P Negentropy reconciliation', async () => {
+    it('converges a 5-peer LogSession mesh with sealed author times (authorTime=0) over direct P2P Negentropy reconciliation', async () => {
       const rng = mulberry32(0x705e_5510)
       const host = new LogService({ now: clock.now })
       const ids = Array.from({ length: 5 }, (_, i) => createLogIdentity({ accountId: `acct:mesh-${i}` }))
@@ -1650,7 +1650,8 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
       const genesis = await createLog(host, {
         creator: ids[0]!,
-        domains: [{ domain: 'mesh', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+        // Author times sealed: sync items carry time 0
+        domains: [{ domain: 'mesh', isDefaultDomain: true, topics: ['notes'], privacy: { authorTime: 'sealed', author: 'pseudonym' } }],
       })
       for (const id of ids.slice(1)) {
         await admitPrincipal(host, genesis.logId, { admitter: ids[0]!, principalHex: id.publicKeyHex, role: 'writer' })
@@ -1666,7 +1667,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             domains: genesis.domains,
             programs: [notesProg],
             initialBindings: [{ domain: 'mesh', topic: 'notes', programHash: notesProg.hash, initialState: [] }],
-            hideMetadata: true,
           }),
       )
 

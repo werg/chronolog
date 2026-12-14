@@ -46,7 +46,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
         ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
       const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const genesis = await createLog(host, { creator: owner, domains: [
-        { domain: 'process', label: 'public', isDefaultDomain: true, topics: ['process'] },
+        { domain: 'process', isDefaultDomain: true, topics: ['process'] },
       ] })
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
       await writer.bootFromHost()
@@ -90,8 +90,8 @@ describe('Layer 3 — same-fact attestation isolation', () => {
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const genesis = await createLog(host, { creator: owner, domains: [
-        { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['public'] },
-        { domain: 'private', label: group, isDefaultDomain: false, topics: ['private'] },
+        { domain: 'public', isDefaultDomain: true, topics: ['public'] },
+        { domain: 'private', privacy: { content: { group } }, isDefaultDomain: false, topics: ['private'] },
       ], initialGroups: [groupEpoch(group, key)] })
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
       await writer.bootFromHost(); writer.setGroupKey(group, 1, key)
@@ -119,8 +119,8 @@ describe('Layer 3 — same-fact attestation isolation', () => {
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
         const owner = createLogIdentity()
         const genesis = await createLog(host, { creator: owner, domains: [
-          { domain: 'left', label: 'public', isDefaultDomain: true, topics: ['left'] },
-          { domain: 'right', label: 'public', isDefaultDomain: false, topics: ['right'] },
+          { domain: 'left', isDefaultDomain: true, topics: ['left'] },
+          { domain: 'right', isDefaultDomain: false, topics: ['right'] },
         ] })
         let release!: () => void
         const bothStarted = new Promise<void>(resolve => { release = resolve })

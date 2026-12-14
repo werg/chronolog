@@ -1,8 +1,9 @@
+import { domainLabel } from './domain-records.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, verifyEnvelopeOuter, type SignedFact } from '@chronolog/kernel'
 import { AuthorityRegisters, AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority } from './datalog-authority.js'
 import { authorityGenesisOf, targetMatchesLog } from './log-session-genesis.js'
-import type { DomainLogGenesis, DomainSpec, StoredLogEntry } from './log-session-types.js'
+import type { DomainLogGenesis, DomainRecord, StoredLogEntry } from './log-session-types.js'
 
 export * from './log-signatures.js'
 
@@ -48,7 +49,7 @@ export function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnv
  * its id, it targets this log under the domain's label, its author time is the body's, and the
  * author's (or the envelope's outer) signature holds. A body withdrawn by the log may be absent.
  */
-export function validLogEntry(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry): boolean {
+export function validLogEntry(genesis: DomainLogGenesis, spec: DomainRecord, e: StoredLogEntry): boolean {
   return wellFormedLogEntry(genesis, spec, e) && logEntrySignatureHolds(e)
 }
 
@@ -57,13 +58,13 @@ export function validLogEntry(genesis: DomainLogGenesis, spec: DomainSpec, e: St
  * hashing to its id. A public entry's id is the SHA-256 of its fact with the signature, so an entry
  * whose id a device already holds as verified is that verified fact, byte for byte.
  */
-export function wellFormedLogEntry(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry): boolean {
-  if (e.domain !== spec.domain || e.label !== spec.label) return false
+export function wellFormedLogEntry(genesis: DomainLogGenesis, spec: DomainRecord, e: StoredLogEntry): boolean {
+  if (e.domain !== spec.domain || e.label !== domainLabel(spec)) return false
   const body = e.publicFact ?? e.encryptedEnvelope
   // Withdrawn or pruned: the caller checks which (the withdrawn register, a checkpoint)
   if (!body) return spec.domain !== AUTHORITY_DOMAIN
-  return (e.publicFact !== undefined) === (spec.label === 'public') && !!e.publicFact !== !!e.encryptedEnvelope && targetMatchesLog(body.target, genesis) &&
-    body.label === spec.label && e.authorTime === (body.authorTime ?? 0) && entryFactId(e) === e.factId
+  return (e.publicFact !== undefined) === (domainLabel(spec) === 'public') && !!e.publicFact !== !!e.encryptedEnvelope && targetMatchesLog(body.target, genesis) &&
+    body.label === domainLabel(spec) && e.authorTime === (body.authorTime ?? 0) && entryFactId(e) === e.factId
 }
 
 /** The author's signature of a public entry, or the outer signature of an envelope (a withdrawn body has none to check). */

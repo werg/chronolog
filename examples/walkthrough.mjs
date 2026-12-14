@@ -53,11 +53,11 @@ const notesProgram = {
 
 const genesis = await createLog(host, {
   creator: alice,
-  admissionPreset: 'attestedAdmission',
+  rules: 'attestedAdmission',
   trustedIssuers: [host.identity.publicKeyHex],
   domains: [
-    { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'authored' },
-    { domain: 'private', label: privateGroupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' },
+    { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
+    { domain: 'private', privacy: { content: { group: privateGroupId } }, isDefaultDomain: true, topics: ['notes'] },
   ],
   initialGroups: [groupEpoch(privateGroupId, epoch1Key)],
 })

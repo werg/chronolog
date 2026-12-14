@@ -85,7 +85,7 @@ describe('hosted log service', () => {
     const store = new MemoryBytesStore()
     const host = openLogServiceHost({ identity: createLogIdentity(), store })
     const owner = createLogIdentity(), corrupted = createLogIdentity(), intact = createLogIdentity()
-    const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     await admitPrincipal(host, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
     // The admission's record is altered in storage (one signature byte): it no longer hashes to its id
     const prefix = `${LogStoreKeys.domain(logId, 'authority')}/e/`
@@ -216,7 +216,7 @@ describe('hosted log service', () => {
     const { client } = overHttp(service)
     const owner = createLogIdentity({ accountId: 'artifact-owner' })
     const { logId } = await createLog(client, { creator: owner, domains: [
-      { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['t'] },
+      { domain: 'd', isDefaultDomain: true, topics: ['t'] },
     ] })
     const node = (data: Uint8Array) => ({ hash: computeCasHash(data), encoded: encodeCasNode(data, []), partition: 'public' as const })
     const upload = (nodes: ReturnType<typeof node>[]) => signHostRequest({
@@ -254,13 +254,12 @@ describe('hosted log service', () => {
         recipientWrapPublicKey: who.wrapPublicKey,
         pseudonymSeed,
       })
-    const domains = [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
-    ]
     const genesis = await createLog(client, {
       creator: owner,
-      domains,
+      domains: [
+        { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+        { domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] },
+      ],
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, memberPseudonym.publicKey])],
     })
     await admitPrincipal(client, genesis.logId, {
@@ -281,7 +280,6 @@ describe('hosted log service', () => {
           { domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] },
           { domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] },
         ],
-        hideMetadata: true,
       })
     const memberSession = session(client, member)
     expect((await memberSession.bootFromHost()).unwrappedLockboxCount).toBe(1)
@@ -322,7 +320,7 @@ describe('hosted log service', () => {
       const writer = openLogServiceHost({ identity, store })
       const genesis = await createLog(writer, {
         creator: owner,
-        domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }],
+        domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }],
       })
       const session = new LogSession({
         logId: genesis.logId, identity: owner, host: writer, domains: genesis.domains, programs: [notes],
@@ -586,8 +584,8 @@ describe('hosted log service', () => {
     const genesis = await createLog(host, {
       creator: owner,
       domains: [
-        { domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['app'] },
-        { domain: 'priv', label: 'team', isDefaultDomain: false, topics: ['secret'] },
+        { domain: 'pub', isDefaultDomain: true, topics: ['app'] },
+        { domain: 'priv', privacy: { content: { group: 'ee'.repeat(32) } }, isDefaultDomain: false, topics: ['secret'] },
       ],
     })
     const emptyMsg = { v: 1 as const, ranges: [] }
@@ -685,8 +683,8 @@ describe('hosted log service', () => {
       creator: owner,
       initialAuthority: [{ relation: 'guest_writes', guestWrites: who === null ? null : { who, topics: null } }],
       ...(privateDefault ? { domains: [
-        { domain: 'feed', label: 'public', isDefaultDomain: false, topics: ['feed'] },
-        { domain: 'team', label: 'team', isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'feed', isDefaultDomain: false, topics: ['feed'] },
+        { domain: 'team', privacy: { content: { group: 'ee'.repeat(32) } }, isDefaultDomain: true, topics: ['notes'] },
       ] } : {}),
     })
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer, issuedAtMs: Date.now(), body: {} })
@@ -712,7 +710,7 @@ describe('hosted log service', () => {
     const owner = createLogIdentity()
     const guest = createLogIdentity()
     const group = 'a'.repeat(64), key = generateEpochKey()
-    const genesis = await createLog(host, { creator: owner, initialGroups: [groupEpoch(group, key)], domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['app'] }] })
+    const genesis = await createLog(host, { creator: owner, initialGroups: [groupEpoch(group, key)], domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['app'] }] })
     const { logId } = genesis
     const attempts: string[] = []
     const watchSignals: LogServiceApi['watchSignals'] = async (request, onSignals, signal) => {
@@ -800,8 +798,8 @@ describe('hosted log service', () => {
     const genesis = await createLog(host, {
       creator: owner,
       domains: [
-        { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+        { domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] },
       ],
       initialGroups: [groupEpoch(group, key, 1, [pseudonym.publicKey])],
     })

@@ -16,6 +16,7 @@
     "./testing": "./src/log-testing.ts",
     "./effects": "./src/log-effects.ts",
     "./proofs": "./src/proofs.ts",
+    "./canonical": "./src/canonical.ts",
     "./log-service": "./src/log-service.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./reducer-env": "./reducer-env.d.ts"

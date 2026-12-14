@@ -184,8 +184,8 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const genesis = await createLog(host, {
             creator: owner,
             // The service signs the anchors: writes are final SLACK_MS after their author time
-            settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-            domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
+            finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+            domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
           })
           await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
           const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

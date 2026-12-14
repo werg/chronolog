@@ -51,7 +51,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const now = () => ms
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 60_000, intervalMs: 0 }, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }] })
+      const genesis = await createLog(host, { creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 60_000, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }] })
       const device = new MemoryBytesStore()
       const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, now, syncIntervalMs: 0 })
       let app = await open()
@@ -152,7 +152,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.array(json, { minLength: 1, maxLength: 3 }), fc.array(fc.integer({ min: 0, max: 9 }), { minLength: 1, maxLength: 4 }), async (configs, writes) => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity(), reader = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }] })
+      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
       await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()

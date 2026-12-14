@@ -108,7 +108,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
         const owner = createLogIdentity()
         const genesis = await createLog(host, { creator: owner, domains: [
-          { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'] },
+          { domain: 'os', isDefaultDomain: true, topics: ['process'] },
         ] })
         const warm = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
           modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },

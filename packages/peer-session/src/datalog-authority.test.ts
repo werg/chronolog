@@ -15,6 +15,7 @@ import {
   signJoinAttestation,
 } from './datalog-authority.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, defaultJoinRoleOf, delegatedMembers, delegationViewChanges, delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, keyFingerprint, parseGroupPolicy, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import { STANDARD_RULES } from './domain-records.js'
 import type { AuthorityAssertion, AuthorityGenesis, AuthorityRole, DelegationGrant, DelegationViewChanges, HostRequestAction, SourceGenesis } from './datalog-authority.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -60,7 +61,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     logId: LOG,
     creatorPublicKeyHex: owner.publicKeyHex,
     creatorAccountId: 'acct:owner',
-    admissionPreset: 'attestedAdmission',
+    authorityRules: STANDARD_RULES.attestedAdmission,
     trustedIssuers: [issuer.publicKeyHex],
     defaultSelfAdmitRole: 'writer',
     openRoles: ['writer', 'reader'],
@@ -179,7 +180,7 @@ describe('authority as signed facts', () => {
   })
 
   it('takes open joins only with open roles', () => {
-    const { submit, can } = setup({ admissionPreset: 'openAdmission' })
+    const { submit, can } = setup({ authorityRules: STANDARD_RULES.openAdmission })
     const visitor = createLogIdentity()
     const climber = createLogIdentity()
     expect(submit(visitor, [{ relation: 'open_join', role: 'writer' }]).ok).toBe(true)
@@ -315,7 +316,7 @@ describe('host intake of encrypted envelopes', () => {
     const writerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, groupKey, 1, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
       ...extra,
     })
@@ -359,7 +360,7 @@ describe('host intake of encrypted envelopes', () => {
   it('accepts hidden-author envelopes only from pseudonyms the log lists for the epoch', async () => {
     const { host, owner, writer, group, genesis, groupKey, factBy, writerPseudonym } = await privateLog()
     const hiddenAs = (seed: Uint8Array) =>
-      encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true, pseudonymSeed: seed })
+      encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, sealMetadata: true, pseudonymSeed: seed })
     expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
     // A pseudonym the log never listed is refused, whoever holds the epoch key
     const stranger = createPseudonym()
@@ -388,7 +389,7 @@ describe('host intake of encrypted envelopes', () => {
     const hiddenAs = async (seed: Uint8Array) =>
       host.submitEntry(genesis.logId, {
         domain: 'private',
-        encryptedEnvelope: await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true, pseudonymSeed: seed }),
+        encryptedEnvelope: await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, sealMetadata: true, pseudonymSeed: seed }),
       })
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
@@ -405,7 +406,7 @@ describe('host intake of encrypted envelopes', () => {
     const owner = createLogIdentity({ accountId: 'acct:owner' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'pub', isDefaultDomain: true, topics: ['notes'] }],
       ingressRateLimit: { maxPerWindow: 2, windowMs: 10_000 },
     })
     const post = () =>
@@ -465,7 +466,7 @@ describe('host actions need signed facts or signed requests', () => {
     const key1 = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key1)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -543,7 +544,7 @@ describe('host actions need signed facts or signed requests', () => {
     const pseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key1, 1, [pseudonym.publicKey])],
     })
     const seal = (epochKey: Uint8Array, pseudonymSeed: Uint8Array) =>
@@ -574,7 +575,6 @@ describe('host actions need signed facts or signed requests', () => {
         domains: genesis.domains,
         programs: [notes],
         initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
-        hideMetadata: true,
       })
 
     for (const lie of [await seal(generateEpochKey(), pseudonym.seed), await seal(key1, createPseudonym().seed)]) {
@@ -773,7 +773,7 @@ describe('open roles, organization groups and join requests', () => {
     const service = new LogService()
     const creator = createLogIdentity({ accountId: 'acct:owner' })
     const attested = await createLog(service, { creator })
-    const open = await createLog(service, { creator, admissionPreset: 'openAdmission' })
+    const open = await createLog(service, { creator, rules: 'openAdmission' })
     expect([attested.openRoles, open.openRoles]).toEqual([[], ['writer', 'reader']])
     const visitor = createLogIdentity()
     const join = (logId: string) => service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join', role: 'writer' }] }))

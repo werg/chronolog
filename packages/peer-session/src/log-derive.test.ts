@@ -65,7 +65,7 @@ describe('chronolog:derive in a log session', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const alice = createLogIdentity({ accountId: 'alice' })
       const erin = createLogIdentity({ accountId: 'erin' })
-      const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+      const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
       const session = async (identity: typeof alice, policy: DerivePolicy, attest = false) => {
         const { sandbox, counter } = counting(quickjs)
         const s = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy, attest } } })

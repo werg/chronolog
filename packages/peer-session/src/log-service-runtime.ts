@@ -1,5 +1,6 @@
+import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCut, type ExportedViewCut } from './log-entries.js'
-import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, settlementPolicyProblem, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
+import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, encodeSignedFact, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
@@ -13,14 +14,14 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { authorityAllows } from './log-authority-view.js'
 import { declaredContent } from './log-programs.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainSpec, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
+import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -28,7 +29,7 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertCreatorKey, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
+import { assertCreatorKey, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
@@ -491,14 +492,12 @@ export class LogService {
 
   async #openLog(params: OpenLogParams): Promise<DomainLogGenesis> {
     const { genesis } = params
-    if (genesis.v !== 1 || computeGenesisLogId(genesis) !== genesis.logId) {
+    if (genesis.v !== 2 || computeGenesisLogId(genesis) !== genesis.logId) {
       throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
     }
     assertCreatorKey(genesis.creatorPublicKeyHex)
-    for (const policy of [genesis.settlement, ...genesis.domains.flatMap(d => d.settlement === undefined ? [] : [d.settlement])]) {
-      const problem = settlementPolicyProblem(policy)
-      if (problem !== null) throw new Error(`GENESIS_SETTLEMENT_INVALID: ${problem}`)
-    }
+    // Every domain record valid (lane, finality, privacy, fuel), names distinct, a standard rule set
+    assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
     // A genesis may be built long before it is opened (offline, or a retried upload): its age
     // grants nothing, since the creator's facts are judged at their author times.
     // Only a genesis dated ahead of this clock is refused, so the log's clock never starts there.
@@ -706,8 +705,9 @@ export class LogService {
 
   /**
    * A recipient's sealed lockbox for a group epoch. A lockbox opens only for its recipient, but
-   * whether one exists says who is in a group: a log that hides metadata (`trustAxes.metadata:
-   * 'hardened'`) answers only a request signed by the recipient or by a key courier (`deliver_keys`).
+   * whether one exists says who is in a group: a log any of whose domains seals author times
+   * (`DomainPrivacy.authorTime`) answers only a request signed by the recipient or by a key courier
+   * (`deliver_keys`).
    */
   fetchLockbox(
     logId: string,
@@ -718,7 +718,7 @@ export class LogService {
   ): Promise<GroupLockbox | null> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      if (log.genesis.trustAxes.metadata === 'hardened' || options?.reader !== undefined) {
+      if (this.#hidesMetadata(log) || options?.reader !== undefined) {
         const reader = options?.reader
         if (reader === undefined) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: this log answers signed lockbox requests only')
         const body = reader.body as { group?: unknown; epoch?: unknown; recipientHex?: unknown } | null
@@ -990,9 +990,22 @@ export class LogService {
     return { entries, more: false, next }
   }
 
+  /**
+   * Whether the log seals author times: in a domain sealed under `group`, or in any domain when no
+   * group is named (lockbox lookups say who is in a group, whichever domain uses it). The domains'
+   * privacy as the service's registers hold it now; per-domain rotation refines this (step 9).
+   */
+  #hidesMetadata(log: HostLogState, group?: string): boolean {
+    for (const d of log.genesis.domains) {
+      if (group !== undefined && domainLabel(d) !== group) continue
+      if (domainPrivacyAt(log.authority, d.domain, Number.MAX_SAFE_INTEGER)?.authorTime === 'sealed') return true
+    }
+    return false
+  }
+
   /** How far ahead of this clock a domain's facts may be dated (the policy's, or the default's with no policy). */
   #maxFutureSkewMs(genesis: DomainLogGenesis, domain: string): number {
-    return settlementOf(genesis, domain)?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs
+    return finalityOf(genesisRegistersOf(genesis), domain)?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs
   }
 
   async #submitAuthorityFact(
@@ -1168,8 +1181,8 @@ export class LogService {
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
       const seqNow = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
-      for (const spec of [AUTHORITY_SPEC, ...log.genesis.domains]) {
-        if (spec.label !== 'public' && !authenticated) continue
+      for (const spec of logRecordsOf(log.genesis)) {
+        if (domainLabel(spec) !== 'public' && !authenticated) continue
         const domain = spec.domain
         const cp = request.checkpoints === false || domain === AUTHORITY_DOMAIN || log.authority.approvalScope === 'every'
           ? null : await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
@@ -1182,7 +1195,7 @@ export class LogService {
         const page = await this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES)
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        anchors[domain] = settlementOf(log.genesis, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES)).anchors
+        anchors[domain] = finalityOf(log.authority, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES)).anchors
       }
       return { authenticated, principalHex, genesis: log.genesis,
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
@@ -1388,7 +1401,7 @@ export class LogService {
   async #admitEntry(
     log: HostLogState,
     logId: string,
-    spec: DomainSpec,
+    spec: DomainRecord,
     params: {
       readonly domain: string
       readonly publicFact?: SignedFact
@@ -1474,8 +1487,8 @@ export class LogService {
     } else {
       return { ok: false, code: 'INVALID_SIGNATURE', reason: 'Must provide publicFact or encryptedEnvelope' }
     }
-    if (label !== spec.label) {
-      return { ok: false, code: 'UNAUTHORIZED', reason: `Domain ${params.domain} holds label ${spec.label}, not ${label}` }
+    if (label !== domainLabel(spec)) {
+      return { ok: false, code: 'UNAUTHORIZED', reason: `Domain ${params.domain} holds label ${domainLabel(spec)}, not ${label}` }
     }
 
     // A withdrawn fact is never sequenced again
@@ -1615,10 +1628,10 @@ export class LogService {
   }
 
   /** Check a read of `domain`: public, or a signed `pull` request by a reader of the log. */
-  async #checkDomainRead(log: HostLogState, domain: string, reader: SignedHostRequest<{ readonly domain: string }> | undefined): Promise<DomainSpec> {
-    const spec = [AUTHORITY_SPEC, ...log.genesis.domains].find(d => d.domain === domain)
+  async #checkDomainRead(log: HostLogState, domain: string, reader: SignedHostRequest<{ readonly domain: string }> | undefined): Promise<DomainRecord> {
+    const spec = logRecordsOf(log.genesis).find(d => d.domain === domain)
     if (!spec) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-    if (spec.label !== 'public' || reader !== undefined) {
+    if (domainLabel(spec) !== 'public' || reader !== undefined) {
       if (reader === undefined || reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
       const checked = await this.#checkRequest(log, reader, 'pull', 'read')
       if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
@@ -1725,7 +1738,7 @@ export class LogService {
     if (!own && !verifyAnchorStatement(s)) return 'ANCHOR_INVALID'
     if (s.logId !== logId) return 'ANCHOR_WRONG_LOG'
     if (s.domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === s.domain)) return 'ANCHOR_UNKNOWN_DOMAIN'
-    const policy = settlementOf(log.genesis, s.domain)
+    const policy = finalityOf(log.authority, s.domain)
     if (policy === null) return 'ANCHOR_NO_POLICY'
     if (s.atMs > this.#now() + policy.maxFutureSkewMs) return 'ANCHOR_FROM_FUTURE'
     if (!own && !(await this.#maySign(log, policy, s.signer))) return 'ANCHOR_SIGNER_UNKNOWN'
@@ -1771,7 +1784,7 @@ export class LogService {
 
   /** Whether this service's key signs any of the log's domains. */
   #signsFor(genesis: DomainLogGenesis): boolean {
-    return [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)].some(d => settlementOf(genesis, d)?.keys.includes(this.identity.publicKeyHex) === true)
+    return [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)].some(d => finalityOf(genesisRegistersOf(genesis), d)?.keys.includes(this.identity.publicKeyHex) === true)
   }
 
   /** Run the anchoring duty of a log this service signs for, after `delayMs` (an earlier run wins). */
@@ -1806,7 +1819,7 @@ export class LogService {
         const log = await this.#getLog(id)
         let nextAt: number | null = null
         for (const domain of [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)]) {
-          const policy = settlementOf(log.genesis, domain)
+          const policy = finalityOf(log.authority, domain)
           if (policy === null || !policy.keys.includes(this.identity.publicKeyHex)) continue
           const due = await this.#anchorDomain(log, domain, policy, signed)
           if (due !== null) nextAt = nextAt === null ? due : Math.min(nextAt, due)
@@ -1828,7 +1841,7 @@ export class LogService {
     const now = this.#now()
     const domains: { domain: string; policy: ResolvedSettlement; duty: AnchorDuty | null }[] = []
     for (const domain of [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)]) {
-      const policy = settlementOf(log.genesis, domain)
+      const policy = finalityOf(log.authority, domain)
       if (policy === null || !policy.keys.includes(this.identity.publicKeyHex)) continue
       domains.push({ domain, policy, duty: await this.#get<AnchorDuty>(EntryKeys.duty(logId, domain)) })
     }
@@ -1928,9 +1941,9 @@ export class LogService {
   }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const dom = [AUTHORITY_SPEC,...log.genesis.domains].find(d=>d.domain===domain)
+      const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
       if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-      if (dom.label !== 'public' || options?.reader !== undefined) {
+      if (domainLabel(dom) !== 'public' || options?.reader !== undefined) {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
         const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
         if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
@@ -1950,9 +1963,9 @@ export class LogService {
   ): Promise<readonly StoredLogEntry[]> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const dom = [AUTHORITY_SPEC,...log.genesis.domains].find(d=>d.domain===domain)
+      const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
       if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-      if (dom.label !== 'public' || options?.reader !== undefined) {
+      if (domainLabel(dom) !== 'public' || options?.reader !== undefined) {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
         const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
         if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
@@ -1997,7 +2010,7 @@ export class LogService {
       if (existingForSubscriber >= 64) {
         throw new Error('SUBSCRIPTION_LIMIT_EXCEEDED')
       }
-      const hardened = log.genesis.trustAxes.metadata === 'hardened'
+      const hardened = this.#hidesMetadata(log, request.body.group)
       const sub: NoticeSubscription = {
         // From the single-use request, so it stays unique when the log moves to another service
         subscriptionId: `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`,
@@ -2025,7 +2038,7 @@ export class LogService {
       const existing = log.subscriptions.get(subscriptionId)
       if (!existing) throw new Error(`SUBSCRIPTION_NOT_FOUND:${subscriptionId}`)
       if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')
-      const hardened = log.genesis.trustAxes.metadata === 'hardened'
+      const hardened = this.#hidesMetadata(log, existing.group)
       const updated = { ...existing, opaqueTags: hardened ? [] : [...new Set(opaqueTags)].sort() }
       log.subscriptions.set(subscriptionId, updated)
       this.#put(LogStoreKeys.subscription(request.logId, subscriptionId), updated)
@@ -2043,7 +2056,7 @@ export class LogService {
     senderHex: string,
     nowMs: number,
   ): Promise<void> {
-    const hardened = log.genesis.trustAxes.metadata === 'hardened'
+    const hardened = domainPrivacyAt(log.authority, entry.domain, entry.authorTime)?.authorTime === 'sealed'
     const notifyAllowed =
       !hardened &&
       outerNoticeHeader !== undefined &&
@@ -2203,7 +2216,7 @@ export class LogService {
       const checked = await this.#checkRequest(log, request, 'publish_export', 'bind')
       if (!checked.ok) throw new Error(checked.reason)
       const { domain, viewName } = request.body
-      const dom = [AUTHORITY_SPEC,...log.genesis.domains].find(d=>d.domain===domain)
+      const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
       if (!dom || domain === AUTHORITY_DOMAIN) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
       const signed = request.body.cut
@@ -2328,7 +2341,7 @@ export class LogService {
 
   async #restoreProgress(genesis: DomainLogGenesis): Promise<RestoreProgress> {
     const counts: Record<string,number> = {}
-    for (const {domain} of [AUTHORITY_SPEC, ...genesis.domains]) counts[domain] = (await this.#scan(EntryKeys.entries(genesis.logId,domain))).length
+    for (const {domain} of logRecordsOf(genesis)) counts[domain] = (await this.#scan(EntryKeys.entries(genesis.logId,domain))).length
     return counts
   }
 
@@ -2339,9 +2352,8 @@ export class LogService {
     return this.#run(async () => {
       const { genesis } = params
       const logId = genesis.logId
-      if (genesis.v !== 1 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
-      const problem = settlementPolicyProblem(genesis.settlement)
-      if (problem !== null) throw new Error(`GENESIS_SETTLEMENT_INVALID: ${problem}`)
+      if (genesis.v !== 2 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
+      assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
       await this.#checkRestoreRequest(logId, params.request, 'begin')
       const existing = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
       if (existing !== null) {
@@ -2370,7 +2382,7 @@ export class LogService {
       await this.#checkRestoreRequest(logId,request,'records')
       const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
       if (!staged) throw new Error('RESTORE_NOT_BEGUN')
-      const spec = [AUTHORITY_SPEC,...staged.genesis.domains].find(d=>d.domain===page.domain)
+      const spec = logRecordsOf(staged.genesis).find(d=>d.domain===page.domain)
       if (!spec || page.entries.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
       for (const entry of page.entries) {
         if (entry?.domain !== page.domain || !validLogEntry(staged.genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
@@ -2698,7 +2710,7 @@ export class LogService {
   #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): boolean {
     if (this.#isSuspended(log, principalHex)) return false
     if (authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)) return true
-    return (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') && logSignalDomain(log.genesis)?.label === 'public'
+    return (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') && domainLabel(logSignalDomain(log.genesis)) === 'public'
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */
@@ -2787,7 +2799,7 @@ export class LogService {
 }
 
 /** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
-export function logSignalDomain(genesis: DomainLogGenesis): DomainSpec | undefined {
+export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undefined {
   return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
 }
 

@@ -10,6 +10,7 @@ import {
   LogSession,
   sealGroupLockbox,
   type CreateDomainLogOptions,
+  type DomainOptions,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
 } from './log-session.js'
@@ -30,7 +31,7 @@ export interface CreateLogSessionTestOptions {
   readonly bindings: readonly LogSessionTestBinding[]
   /** Include an encrypted `'private'` domain with ML-KEM-768 lockboxes (auto-enabled if any binding targets `'private'`). */
   readonly privateDomain?: boolean
-  readonly admissionPreset?: CreateDomainLogOptions['admissionPreset']
+  readonly rules?: CreateDomainLogOptions['rules']
   readonly createdAtMs?: number
 }
 
@@ -91,18 +92,18 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
   const publicTopics = [...new Set(options.bindings.filter(b => b.domain === 'public').map(b => b.topic))]
   const privateTopics = [...new Set(options.bindings.filter(b => b.domain === 'private').map(b => b.topic))]
 
-  const domains: { readonly domain: string; readonly label: string; readonly isDefaultDomain: boolean; readonly topics: readonly string[]; readonly order: 'authored' }[] = []
+  const domains: DomainOptions[] = []
   if (publicTopics.length > 0 || !hasPrivate) {
-    domains.push({ domain: 'public', label: 'public', isDefaultDomain: true, topics: publicTopics.length > 0 ? publicTopics : ['default'], order: 'authored' })
+    domains.push({ domain: 'public', isDefaultDomain: true, topics: publicTopics.length > 0 ? publicTopics : ['default'] })
   }
   if (hasPrivate && privateGroupId !== null) {
-    domains.push({ domain: 'private', label: privateGroupId, isDefaultDomain: true, topics: privateTopics.length > 0 ? privateTopics : ['private'], order: 'authored' })
+    domains.push({ domain: 'private', isDefaultDomain: true, topics: privateTopics.length > 0 ? privateTopics : ['private'], privacy: { content: { group: privateGroupId } } })
   }
 
   const genesis = await createLog(host, {
     creator: identities[0]!,
     createdAtMs,
-    admissionPreset: options.admissionPreset ?? 'attestedAdmission',
+    rules: options.rules ?? 'attestedAdmission',
     trustedIssuers: [host.identity.publicKeyHex],
     domains,
     ...(hasPrivate && privateGroupId !== null && epoch1Key !== null ? { initialGroups: [groupEpoch(privateGroupId, epoch1Key)] } : {}),

@@ -27,7 +27,7 @@ interface Update { readonly topic: string; readonly input: unknown }
 async function openLog(): Promise<{ readonly session: LogSession; readonly sandbox: QuickJsSandbox }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['gate', 'result'] }] })
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['gate', 'result'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const sandbox = new QuickJsSandbox()
   const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })

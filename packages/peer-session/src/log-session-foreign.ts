@@ -1,3 +1,4 @@
+import { domainLabel } from './domain-records.js'
 import { compareAuthored, signExportedViewCut, verifyExportedViewCut, validLogEntry } from './log-entries.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { ForeignImportCut } from './log-session-types.js'
@@ -7,7 +8,7 @@ import { verifyProllyProof } from '@chronolog/prolly'
 import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
-import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
+import type { DomainRecord, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, isGrantList } from './log-session-wire-limits.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -25,7 +26,7 @@ export interface LogSessionForeignAccess {
   readonly identity: LogSession['identity']
   hostNow(): number
   authorNow(domain: string): number
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly submitAuthority: LogSession['submitAuthority']
   readonly checkpointBases: Map<string, LogCheckpointBase>
@@ -260,7 +261,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   if (!base || !session.host || (after && after.authorTimeMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
   const genesis = await session.logGenesis()
   const spec = session.domainSpecs.get(domain)
-  if (!spec || spec.label !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
+  if (!spec || domainLabel(spec) !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
   // The service pages in its own order: gather everything behind the checkpoint, then sort
   const behind: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
   let cursor = ''
@@ -297,7 +298,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const spec = session.domainSpecs.get(domain)
   if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-  if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+  if (domainLabel(spec) !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
   const root = familyRootOf(await session.logGenesis())
   const known = session.knownFacts.get(domain)
   const results: ({ factId: string; ok: true; known: boolean } | { factId: string; ok: false; code: string; reason: string })[] = []

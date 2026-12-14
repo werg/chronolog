@@ -81,7 +81,7 @@ a receiver that also holds a domain's anchor statements can check that a covered
 domain's accepted facts through a final cut `F`. The planned certificate field `cut: { throughMs,
 anchors }` will carry each settlement signer's statement chain for the domain up to the statement
 that seals `F` (a statement lists only newly covered entries, so a citation needs the chain, not one
-hash), checked against the genesis's settlement policy as `decideDomain` does. It is not implemented
+hash), checked against the domain's finality binding as `decideDomain` does. It is not implemented
 yet and stays optional: leaving it out changes nothing about what a certificate covers. Without it,
 the receiver uses the knowledge rule below.
 

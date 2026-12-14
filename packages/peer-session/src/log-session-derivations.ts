@@ -1,3 +1,4 @@
+import { domainLabel } from './domain-records.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
@@ -20,7 +21,7 @@ import type {
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
 import type { NotificationViewSpec } from './log-session-identity.js'
-import type { DomainSpec } from './log-session-types.js'
+import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
 /**
@@ -52,9 +53,9 @@ export interface LogSessionDerivationsAccess {
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly getGroupKey: LogSession['getGroupKey']
-  guestCredentialParts(spec: DomainSpec): readonly FactPart[]
+  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   readonly logId: LogSession['logId']
   commitAuthored(domain: string, unsigned: UnsignedFact, options: {
     readonly nowMs: number
@@ -170,7 +171,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
   for (const [domain, parts] of byDomain) {
     const spec = session.domainSpecs.get(domain)!
     const nowMs = session.now()
-    const currentEpoch = spec.label === 'public' ? undefined : (session.getGroupKey(spec.label)?.epoch ?? 1)
+    const currentEpoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
     const credential = session.guestCredentialParts(spec)
     const allParts = credential.length > 0 ? [...parts, ...credential] : parts
     const target = { kind: 'log' as const, logId: session.logId }
@@ -180,7 +181,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
       author: session.identity.publicKey,
       authorTime: nowMs,
       target,
-      label: spec.label,
+      label: domainLabel(spec),
       ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
       parts: allParts,
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),

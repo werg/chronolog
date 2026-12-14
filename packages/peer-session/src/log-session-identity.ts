@@ -289,7 +289,11 @@ export async function encryptFactForGroup(params: {
   readonly authorSigningSeed?: Uint8Array
   readonly groupKey: Uint8Array
   readonly epoch: number
-  readonly hideMetadata?: boolean
+  /**
+   * Seal the author time and the author (signed by the sender's pseudonym instead): what a domain
+   * whose privacy seals author times (`metadataHiddenAt`) sends.
+   */
+  readonly sealMetadata?: boolean
   /** The sender's pseudonym seed for this epoch; signs a hidden-author envelope. */
   readonly pseudonymSeed?: Uint8Array
   readonly paddingBucketBytes?: number
@@ -313,7 +317,7 @@ export async function encryptFactForGroup(params: {
     nonce: enc.nonce,
     ciphertext: enc.ciphertext,
   })
-  const hide = params.hideMetadata === true
+  const hide = params.sealMetadata === true
   const unsigned: EncryptedFactEnvelope = {
     v: 1,
     format: 'chronolog-enc-fact/v1',

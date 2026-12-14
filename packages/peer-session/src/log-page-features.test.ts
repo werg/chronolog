@@ -18,9 +18,9 @@ async function notesLog(topics: readonly string[] = ['notes']) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const peer = createLogIdentity()
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: [...topics] }],
+    domains: [{ domain: 'notes', isDefaultDomain: true, topics: [...topics] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -188,9 +188,9 @@ describe('members name themselves', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const laptop = createLogIdentity({ accountId: 'user:ada' })
     const phone = createLogIdentity({ accountId: 'user:ada' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: laptop,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.publicKeyHex, role: 'writer', accountId: 'user:ada' })
     const a = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -203,10 +203,10 @@ describe('members name themselves', () => {
   it('carries the name its person confirmed in the join, and shows it with a join request until approved', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
     })
@@ -240,9 +240,9 @@ export async function sqlLog() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const peer = createLogIdentity()
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['db'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
   const store = new MemoryBytesStore()

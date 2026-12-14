@@ -41,10 +41,10 @@ describe('Milestone 3: narrow key-courier role', () => {
     const agent = createLogIdentity({ accountId: 'agent:helper' })
     const newcomer = createLogIdentity({ accountId: 'bob' })
 
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -154,10 +154,10 @@ describe('Milestone 3: narrow key-courier role', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const keyring = createLogIdentity({ accountId: 'keyring:home' })
     const newcomer = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()

@@ -21,10 +21,10 @@ describe('tx.account: the account a write was signed in as', () => {
   it('every device of one account writes as it; a device without one, and anyone\'s write, as none; a signed-in guest as its own', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['who'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['who'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
     })

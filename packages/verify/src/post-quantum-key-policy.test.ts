@@ -76,7 +76,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
 
   it('refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const domains = [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }]
+    const domains = [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }]
     const real = createLogIdentity()
     const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) }
     // Refused while building the genesis, before anything reaches a service

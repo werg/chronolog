@@ -65,7 +65,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const names = new Map<string, string>([[a.publicKeyHex, 'a'], [b.publicKeyHex, 'b'], [c.publicKeyHex, 'c']])
     const group = bytesToHex(sha256Sync(utf8('traces:key-group')))
     const keys = new Map<number, Uint8Array>([[1, generateEpochKey()]])
-    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: [{ relation: 'admit', principalHex: b.publicKeyHex, role: 'writer' }] })
     const seal = (epoch: number, to: readonly LogPrincipalIdentity[]) => Promise.all(to.map(m => sealGroupLockbox({
       logId: genesis.logId, group, epoch, epochKey: keys.get(epoch)!, recipientPublicKeyHex: m.publicKeyHex, recipientWrapPublicKey: m.wrapPublicKey,
@@ -175,8 +175,8 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const service = createLogIdentity()
     const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
     const owner = createLogIdentity(), writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, settlement: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }] })
+    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -301,8 +301,8 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const now = () => ms
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
     const identity = createLogIdentity({ accountId: 'writer' })
-    const { logId, domains } = await createLog(host, { creator: identity, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-      domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['calc'] }] })
+    const { logId, domains } = await createLog(host, { creator: identity, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+      domains: [{ domain: 'd', isDefaultDomain: true, topics: ['calc'] }] })
     // The writer's device answers the derivation dishonestly (99 where execution gives 1)
     const run = writerBox.invoke.bind(writerBox)
     vi.spyOn(writerBox, 'invoke').mockImplementation(async input => input.method === 'derive' ? { ok: true, value: { output: 99, reads: {} } } : run(input))

@@ -45,7 +45,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       }, 'public')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity({ accountId: 'owner' })
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'] }] })
+      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }] })
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)

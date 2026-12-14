@@ -15,7 +15,7 @@ import { encodeKernelCbor } from '@chronolog/kernel'
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
 
-/** Who anchors a log or domain, and how its windows close (genesis `settlement`, `DomainSpec.settlement`). */
+/** Who anchors a log or domain, and how its windows close (genesis `settlement`, `DomainRecord.settlement`). */
 export type SettlementPolicy =
   | 'none'
   | {

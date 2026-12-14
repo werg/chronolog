@@ -169,7 +169,7 @@ describe('registry packages on application logs', () => {
     const identity = createLogIdentity()
     const open = async (topic: string) => {
       const genesis = await createLog(host, {
-        creator: identity, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: [topic] }],
+        creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: [topic] }],
       })
       const app = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()

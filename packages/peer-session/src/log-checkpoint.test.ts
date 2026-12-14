@@ -39,10 +39,10 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    settlement,
+    finality: settlement,
     domains: [
-      { domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'tasks'] },
-      ...(options.extraDomains ?? []).map(domain => ({ domain, label: 'public', isDefaultDomain: false, topics: [domain] })),
+      { domain: 'app', isDefaultDomain: true, topics: ['counter', 'tasks'] },
+      ...(options.extraDomains ?? []).map(domain => ({ domain, isDefaultDomain: false, topics: [domain] })),
     ],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -553,8 +553,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      settlement,
-      domains: [{ domain: 'app', label: groupId, isDefaultDomain: true, topics: ['counter'] }],
+      finality: settlement,
+      domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['counter'] }],
       initialGroups: [groupEpoch(groupId, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

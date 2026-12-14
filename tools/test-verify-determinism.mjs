@@ -403,7 +403,7 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');
     // Pin the fixture's clock, keys and nonce so every host signs the exact same bytes.
     const identity = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(5) });
-    const { genesis: template } = buildLogGenesis({ creator: identity, settlement: 'none', createdAtMs: 0 });
+    const { genesis: template } = buildLogGenesis({ creator: identity, finality: 'none', createdAtMs: 0 });
     const body = { ...template, nonce: '07'.repeat(16) };
     const logId = computeGenesisLogId(body);
     const genesis = { ...body, logId };

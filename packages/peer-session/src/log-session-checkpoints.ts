@@ -1,3 +1,4 @@
+import { domainLabel } from './domain-records.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
@@ -8,7 +9,7 @@ import { AUTHORITY_DOMAIN, effectiveRole, type AuthorityRole } from './datalog-a
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
-import type { BootCheckpoint, DomainSpec, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
+import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBundle, checkpointStateRoot, decodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 
@@ -21,7 +22,7 @@ export interface LogSessionCheckpointsAccess {
   /** Decide a domain's facts against the statements held (the authority's first). */
   decide(domain: string): DomainDecisions | null
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   authorityView: LogAuthorityView | null
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -51,7 +52,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
       const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
-      const { nodes, externalPublicRoots } = await contentClosure(session, state, spec.label === 'public')
+      const { nodes, externalPublicRoots } = await contentClosure(session, state, domainLabel(spec) === 'public')
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size }

@@ -116,7 +116,7 @@ it('replica state roots are identical with compression on, off and mixed, also a
     async (inputs, mixedWriter) => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const identity = createLogIdentity()
-      const genesis = await createLog(host, { creator: identity, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['value'] }] })
+      const genesis = await createLog(host, { creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['value'] }] })
       const stores: MemoryBytesStore[] = []
       const open = async (mode: CasCompression) => {
         const store = new MemoryBytesStore()

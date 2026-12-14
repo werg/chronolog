@@ -47,8 +47,8 @@ export async function replayWorkload({ length, repeats, runtime = {}, makeStore,
   const owner = createLogIdentity(), authors = distances.map(() => createLogIdentity())
   // Nothing is ever final ('none'), so a fact authored in the past is never refused as late
   const genesis = await createLog(host, {
-    creator: owner, settlement: 'none',
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['journal'] }],
+    creator: owner, finality: 'none',
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
     initialAuthority: authors.map(a => ({ relation: 'admit', principalHex: a.publicKeyHex, role: 'writer' })),
   })
   const open = (identity, store) => LogApplicationSession.open({ ...runtime, host, genesis, identity, store, syncIntervalMs: 0 })

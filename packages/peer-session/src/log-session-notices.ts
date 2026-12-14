@@ -1,3 +1,5 @@
+import { domainLabel } from './domain-records.js'
+import { metadataHiddenAt } from './log-session-genesis.js'
 import type { OuterNoticeHeader, SignedFact } from '@chronolog/kernel'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
 import {
@@ -6,7 +8,7 @@ import {
   type NotificationViewSpec,
   decryptFactFromGroup,
 } from './log-session-identity.js'
-import type { DomainSpec, StoredLogEntry, NoticeSubscription, ProcessedNoticeReport } from './log-session-types.js'
+import type { DomainRecord, StoredLogEntry, NoticeSubscription, ProcessedNoticeReport } from './log-session-types.js'
 import { entryFactId } from './log-entries.js'
 import { reportBadNotice, confirmBadNotice } from './log-session-authority-commands.js'
 import { errorMessage } from './log-session-wire-limits.js'
@@ -15,7 +17,7 @@ import type { LogSession } from './log-session.js'
 export interface LogSessionNoticesAccess {
   readonly host: LogSession['host']
   readonly getGroupKey: LogSession['getGroupKey']
-  readonly trustAxes: LogSession['trustAxes']
+  readonly privacyAt: LogSession['privacyAt']
   readonly subscriptionsByGroup: Map<string, { subscriptionId: string; selectors: readonly string[]; layer1Wakeups: boolean }>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
@@ -23,7 +25,19 @@ export interface LogSessionNoticesAccess {
   readonly identity: LogSession['identity']
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
   readonly notificationViews: Map<string, NotificationViewSpec>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
+}
+
+/**
+ * Whether a key group's notices go without opaque tags: some domain sealed under the group seals
+ * author times now (`metadataHiddenAt`). Notices are per group, not per domain, so a group shared
+ * by a sealed and a shown domain is treated as sealed.
+ */
+function groupHidesMetadata(session: LogSessionNoticesAccess, group: string): boolean {
+  for (const spec of session.domainSpecs.values()) {
+    if (domainLabel(spec) === group && metadataHiddenAt(session, spec.domain, Number.MAX_SAFE_INTEGER)) return true
+  }
+  return false
 }
 
 // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
@@ -35,7 +49,7 @@ export async function subscribeNotices(session: LogSessionNoticesAccess, params:
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const keyInfo = session.getGroupKey(params.group)
   const opaqueTags =
-    keyInfo !== null && session.trustAxes.metadata !== 'hardened'
+    keyInfo !== null && !groupHidesMetadata(session, params.group)
       ? params.selectors.map(s => computeOpaqueNoticeTag(deriveNotifyKey(keyInfo.key, params.group, keyInfo.epoch), s))
       : []
   const existing = session.subscriptionsByGroup.get(params.group)
@@ -53,7 +67,7 @@ export async function subscribeNotices(session: LogSessionNoticesAccess, params:
       logId: session.logId,
       subscriberHex: session.identity.publicKeyHex,
       group: params.group,
-      opaqueTags: session.trustAxes.metadata === 'hardened' ? [] : [...new Set(opaqueTags)].sort(),
+      opaqueTags: groupHidesMetadata(session, params.group) ? [] : [...new Set(opaqueTags)].sort(),
       layer1Wakeups: params.layer1Wakeups ?? existing.layer1Wakeups,
     }
   }
@@ -95,7 +109,7 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
             const newKey = await session.obtainGroupKey(notice.group, notice.newEpoch)
             if (newKey !== null) {
               const subMeta = session.subscriptionsByGroup.get(notice.group)
-              if (subMeta && session.trustAxes.metadata !== 'hardened') {
+              if (subMeta && !groupHidesMetadata(session, notice.group)) {
                 const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
                 const refreshedTags = subMeta.selectors.map(s => computeOpaqueNoticeTag(notifyKey, s))
                 await session.withHostClock(() => session.host!.updateSubscriptionTags(
@@ -217,8 +231,8 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
 /** The domains a notice of `group` can name a fact in: those holding that label (`preferred` first). */
 function noticeDomains(session: LogSessionNoticesAccess, group: string, preferred?: string): string[] {
   const out: string[] = []
-  if (preferred !== undefined && session.domainSpecs.get(preferred)?.label === group) out.push(preferred)
-  for (const [name, spec] of session.domainSpecs) if (spec.label === group && name !== preferred) out.push(name)
+  if (preferred !== undefined && domainLabel(session.domainSpecs.get(preferred)) === group) out.push(preferred)
+  for (const [name, spec] of session.domainSpecs) if (domainLabel(spec) === group && name !== preferred) out.push(name)
   if (out.length === 0 && preferred !== undefined && session.domainSpecs.has(preferred)) out.push(preferred)
   return out
 }

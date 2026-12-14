@@ -119,10 +119,10 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
-    ...(options.settlement !== undefined ? { settlement: options.settlement(service) } : {}),
+    ...(options.settlement !== undefined ? { finality: options.settlement(service) } : {}),
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
     ],
     initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
     initialGroups: [groupEpoch(SECRET, secretKey)],

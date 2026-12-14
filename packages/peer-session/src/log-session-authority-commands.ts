@@ -2,9 +2,10 @@ import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from '
 import { DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
-import { createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
+import { anchorBinding, assertGenesisRecords, domainRecordOf, STANDARD_RULES } from './domain-records.js'
 import { assertCreatorKey, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
 import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
 
@@ -20,8 +21,8 @@ async function settleAuthorityFact(
 }
 
 /**
- * Build a log's genesis and the creator's first authority facts, with no service: its settlement
- * policy, a fresh nonce and the log id hashing it all. `issuerPublicKeyHex` is the default trusted
+ * Build a log's genesis and the creator's first authority facts, with no service: its domain
+ * records, its rule set, a fresh nonce and the log id hashing it all. `issuerPublicKeyHex` is the default trusted
  * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
  * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
@@ -31,31 +32,28 @@ export function buildLogGenesis(
 ): { readonly genesis: DomainLogGenesis; readonly facts: readonly SignedFact[] } {
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
+  const finality = options.finality ?? DEFAULT_SETTLEMENT
+  const rules = options.rules ?? 'attestedAdmission'
+  if (!Object.hasOwn(STANDARD_RULES, rules)) throw new Error(`AUTHORITY_RULES_UNKNOWN: ${String(rules)}`)
   const body: Omit<DomainLogGenesis, 'logId'> = {
-    v: 1,
+    v: 2,
     nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
-    settlement: options.settlement ?? DEFAULT_SETTLEMENT,
     creatorPublicKeyHex: options.creator.publicKeyHex,
     createdAtMs,
-    admissionPreset: options.admissionPreset ?? 'attestedAdmission',
-    trustAxes: {
-      admission: options.trustAxes?.admission ?? 'default',
-      dataPath: options.trustAxes?.dataPath ?? 'default',
-      metadata: options.trustAxes?.metadata ?? 'default',
-    },
-    domains: options.domains ?? [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'] },
-    ],
+    authorityRules: STANDARD_RULES[rules],
+    authorityFinality: anchorBinding(finality),
+    domains: (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality)),
     badNoticeThreshold: options.badNoticeThreshold ?? 2,
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
     defaultSelfAdmitRole: options.defaultSelfAdmitRole ?? 'writer',
     // Only an open-admission log starts open to anyone; an attested log opens roles explicitly (`open_roles`)
-    openRoles: options.openRoles ? [...options.openRoles] : (options.admissionPreset ?? 'attestedAdmission') === 'openAdmission' ? ['writer', 'reader'] : [],
+    openRoles: options.openRoles ? [...options.openRoles] : rules === 'openAdmission' ? ['writer', 'reader'] : [],
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : {}),
   }
+  assertGenesisRecords(body, AUTHORITY_DOMAIN)
   const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
   const initial: AuthorityAssertion[] = [
     ...(options.initialAuthority ?? []),
@@ -68,7 +66,7 @@ export function buildLogGenesis(
 }
 
 /**
- * Create a log on `service`: build its genesis here (its settlement policy, a fresh nonce, the log
+ * Create a log on `service`: build its genesis here (its domain records and finality, a fresh nonce, the log
  * id hashing it all), sign the creator's facts for its first key groups, and open it. The service is
  * only a store: it signs anchors only if the policy names its key (`notaryPolicy(info.anchorKeyHex)`).
  */

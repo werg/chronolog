@@ -3,6 +3,7 @@ import fc from 'fast-check'
 import { combineShares } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
+  STANDARD_RULES,
   AuthorityRegisters,
   applyAuthorityFact,
   createAuthorityFact,
@@ -98,7 +99,7 @@ describe('guardian recovery (Layer 3)', () => {
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
-        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader', openRoles: [], maxAttestationSkewMs: 300_000,
+        authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader', openRoles: [], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
       const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []

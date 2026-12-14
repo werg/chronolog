@@ -130,7 +130,7 @@ afterEach(() => { for (const sandbox of sandboxes.splice(0)) sandbox.dispose() }
 async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['sql'] }] })
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sql'] }] })
   for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
   const open = async (identity: Identity, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
     const session = await LogSession.open({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver: driver })) } })

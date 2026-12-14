@@ -5,6 +5,7 @@
  * page's outbox from that page's log and verifies each delivery. No host computes or vouches for a
  * result: services only store and relay content.
  */
+import { domainLabel } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
@@ -506,7 +507,7 @@ export class PageOutbox {
   /** Bind the outbox topic in public domain `domain` (an administrator, once). */
   async install(domain: string): Promise<void> {
     const spec = this.#host.genesis.domains.find(d => d.domain === domain)
-    if (spec === undefined || spec.label !== 'public') throw new Error('PAGE_OUTBOX_DOMAIN_NOT_PUBLIC')
+    if (spec === undefined || domainLabel(spec) !== 'public') throw new Error('PAGE_OUTBOX_DOMAIN_NOT_PUBLIC')
     const bound = this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC)
     if (bound !== undefined && this.#host.session.programOf(bound, PAGE_OUTBOX_TOPIC) !== undefined) return
     const module = casRef(await this.#host.cas.put(utf8(PAGE_OUTBOX_PROGRAM), [], 'public'))
@@ -527,7 +528,7 @@ export class PageOutbox {
     if (!/^[0-9a-f]{64}$/u.test(target)) throw new Error('PAGE_OUTBOX_TARGET_INVALID')
     const entry = (await this.#observations.exports()).find(e => e.name === name)
     if (entry === undefined) throw new Error(`PAGE_OBSERVATION_EXPORT_UNKNOWN:${name}`)
-    const label = this.#host.genesis.domains.find(d => d.domain === entry.domain)?.label
+    const label = domainLabel(this.#host.genesis.domains.find(d => d.domain === entry.domain))
     if (entry.projection.kind !== 'page-sequence' && label !== 'public') throw new Error('PAGE_OUTBOX_PRIVATE_REPLAY')
     if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) throw new Error('PAGE_OUTBOX_NOT_INSTALLED')
     const consent = await this.#observations.consentOf(name)

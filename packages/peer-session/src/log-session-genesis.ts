@@ -1,9 +1,10 @@
 import { resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { FactTarget } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
+import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { pseudonymHash } from './log-session-identity.js'
-import type { DomainSpec, DomainLogGenesis } from './log-session-types.js'
+import type { DomainLogGenesis, DomainPrivacy, DomainRecord } from './log-session-types.js'
 
 /**
  * The fork family a log belongs to (REDESIGN §8.5): the root log a copy descends from, or the log
@@ -70,23 +71,61 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     logId: genesis.logId,
     creatorPublicKeyHex: genesis.creatorPublicKeyHex,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
-    admissionPreset: genesis.admissionPreset,
+    authorityRules: genesis.authorityRules,
     trustedIssuers: genesis.trustedIssuers,
     defaultSelfAdmitRole: genesis.defaultSelfAdmitRole,
     openRoles: genesis.openRoles,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
+    domains: [authorityRecordOf(genesis), ...genesis.domains],
   }
 }
 
-export const AUTHORITY_SPEC: DomainSpec = {
-  domain: AUTHORITY_DOMAIN,
-  label: 'public',
-  isDefaultDomain: true,
-  topics: ['authority'],
+/** The authority domain's record: public, in authored order, final under the genesis's `authorityFinality`. */
+export function authorityRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinality'>): DomainRecord {
+  return {
+    domain: AUTHORITY_DOMAIN,
+    topics: ['authority'],
+    isDefaultDomain: true,
+    lane: 'authored-order',
+    finality: genesis.authorityFinality,
+    privacy: DEFAULT_DOMAIN_PRIVACY,
+  }
 }
 
-/** The settlement policy of `domain` (the authority domain follows the genesis's). */
-export function settlementOf(genesis: Pick<DomainLogGenesis, 'settlement' | 'domains'>, domain: string): ResolvedSettlement | null {
-  const spec = genesis.domains.find(d => d.domain === domain)
-  return resolveSettlement(spec?.settlement ?? genesis.settlement)
+/** Every domain's initial record, the authority domain's first. */
+export function logRecordsOf(genesis: Pick<DomainLogGenesis, 'authorityFinality' | 'domains'>): DomainRecord[] {
+  return [authorityRecordOf(genesis), ...genesis.domains]
+}
+
+/** The initial record of `domain` as the genesis states it (the authority domain's included). */
+export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinality' | 'domains'>, domain: string): DomainRecord | undefined {
+  return domain === AUTHORITY_DOMAIN ? authorityRecordOf(genesis) : genesis.domains.find(d => d.domain === domain)
+}
+
+const GENESIS_REGISTERS = new WeakMap<DomainLogGenesis, AuthorityRegisters>()
+
+/** The authority registers the genesis seeds, before any authority fact (cached per genesis). */
+export function genesisRegistersOf(genesis: DomainLogGenesis): AuthorityRegisters {
+  let regs = GENESIS_REGISTERS.get(genesis)
+  if (regs === undefined) GENESIS_REGISTERS.set(genesis, regs = AuthorityRegisters.initial(authorityGenesisOf(genesis)))
+  return regs
+}
+
+/**
+ * The finality policy in force for `domain` at `position`, from the `domain_finality` register (the
+ * genesis seeds it): null for `'none'` (nothing is ever final) or a domain the registers do not know.
+ */
+export function finalityOf(registers: Pick<AuthorityRegisters, 'domainFinality'>, domain: string, position = Number.MAX_SAFE_INTEGER): ResolvedSettlement | null {
+  const binding = domainFinalityAt(registers, domain, position)
+  return binding === undefined ? null : resolveSettlement(binding.policy)
+}
+
+/** What can say a domain's privacy at a position: a session (`LogSession.privacyAt`) or an authority view. */
+export interface PrivacySource {
+  privacyAt(domain: string, position: number): DomainPrivacy | undefined
+}
+
+/** Whether `domain` seals author times at `t` (`DomainPrivacy.authorTime`): envelopes hide them and sync items carry 0. */
+export function metadataHiddenAt(session: PrivacySource, domain: string, t: number): boolean {
+  return session.privacyAt(domain, t)?.authorTime === 'sealed'
 }

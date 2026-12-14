@@ -10,6 +10,7 @@ import fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateProgram, tupleKeyHex } from '@chronolog/datalog'
 import {
+  STANDARD_RULES,
   AuthorityRegisters,
   applyAuthorityFact,
   authorityEvaluationInput,
@@ -40,7 +41,7 @@ function authorityLog(name: string) {
     logId: bytesToHex(sha256Sync(utf8(`authority-incremental:${name}`))),
     creatorPublicKeyHex: owner.publicKeyHex,
     creatorAccountId: 'acct:owner',
-    admissionPreset: 'attestedAdmission',
+    authorityRules: STANDARD_RULES.attestedAdmission,
     trustedIssuers: [issuer.publicKeyHex],
     defaultSelfAdmitRole: 'writer',
     openRoles: ['writer', 'reader'],

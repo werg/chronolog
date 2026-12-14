@@ -35,6 +35,7 @@ import {
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {
+  STANDARD_RULES,
   LogApplicationSession,
   LogService,
   type LogSession,
@@ -76,7 +77,7 @@ async function openBenchLog(topic: string) {
   const identity = createLogIdentity()
   const host = new LogService()
   const genesis = await createLog(host, {
-    creator: identity, domains: [{ domain: 'app', label: 'public', topics: [topic], isDefaultDomain: true }],
+    creator: identity, domains: [{ domain: 'app', topics: [topic], isDefaultDomain: true }],
   })
   const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await app.sync()
@@ -262,7 +263,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     logId,
     creatorPublicKeyHex: owner.publicKeyHex,
     creatorAccountId: 'acct:owner',
-    admissionPreset: 'attestedAdmission',
+    authorityRules: STANDARD_RULES.attestedAdmission,
     trustedIssuers: [],
     defaultSelfAdmitRole: 'writer',
     openRoles: ['writer', 'reader'],
@@ -343,7 +344,7 @@ async function measureDelegationImport(size: number): Promise<{
 }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const homeOwner = createLogIdentity({ accountId: 'acct:home' })
-  const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
+  const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
   const home = await createLog(host, { creator: homeOwner, domains })
   const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
     publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body })
@@ -354,7 +355,7 @@ async function measureDelegationImport(size: number): Promise<{
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
     logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-    admissionPreset: 'attestedAdmission', trustedIssuers: [], defaultSelfAdmitRole: 'writer', openRoles: [], maxAttestationSkewMs: 300_000,
+    authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [], defaultSelfAdmitRole: 'writer', openRoles: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
@@ -430,7 +431,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const owner = createLogIdentity()
   const group = 'd'.repeat(64)
   const key = generateEpochKey()
-  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
   admin.session.setGroupKey(group, 1, key)
@@ -584,8 +585,8 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['kv'] }],
+    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }
   const writer = await LogApplicationSession.open({ ...options, identity, store: new MemoryBytesStore() })

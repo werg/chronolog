@@ -4,7 +4,7 @@ import type { AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
-import type { DomainSpec, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
+import type { DomainRecord, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
 
@@ -20,7 +20,7 @@ export interface LogSessionPersistenceAccess {
   genesis: DomainLogGenesis | null
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]

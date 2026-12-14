@@ -54,11 +54,11 @@ async function setup(context: TestContext) {
   const host = new LogService({ identity: issuer, store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
     trustedIssuers: [issuer.publicKeyHex],
     domains: [
-      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'] },
+      { domain: 'os', isDefaultDomain: true, topics: ['process'] },
     ],
   })
   const app = await LogApplicationSession.open({

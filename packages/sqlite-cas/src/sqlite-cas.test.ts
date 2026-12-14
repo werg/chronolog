@@ -20,7 +20,7 @@ async function pageLog(driver: SqliteDriver, topics: Readonly<Record<string, str
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: Object.keys(topics) }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(topics) }],
   })
   for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
   const open = async (identity: Identity, sqliteDriver: SqliteDriver = driver, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {

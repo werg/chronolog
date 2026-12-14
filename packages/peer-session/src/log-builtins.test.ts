@@ -25,7 +25,7 @@ function countingSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; load
 async function page(module: 'chronolog/sql' | 'chronolog/crdt', service?: ConstructorParameters<typeof LogService>[0]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...service })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }] })
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()

@@ -60,8 +60,8 @@ of them, but doesn't have to be.
 
 Authored order is `(authorTime, factId)` for every domain, including the authority domain. A fact's
 author time is part of what its author signs. Envelopes of a private domain carry the inner fact's
-author time in clear unless metadata is hardened. With hardened metadata a replica learns it only by
-decrypting the envelope, and a blind signer doesn't learn it.
+author time in clear unless the domain's privacy seals it (`privacy.authorTime: 'sealed'`). Then a
+replica learns it only by decrypting the envelope, and a blind signer doesn't learn it.
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
 anchor time it holds for the domain + 1, newest fact time it holds in the domain or the authority
@@ -197,8 +197,12 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ## Policies
 
-The genesis carries the policy. `settlement` applies to every domain, including the authority
-domain, and `DomainSpec.settlement` can override it for one application domain:
+Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
+so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis seeds each
+domain's binding and the authority domain's (`authorityFinality`), and an admin rotates one with a
+`domain_finality` authority fact, which `seal` with action `finality` can freeze
+([sovereign domains](SOVEREIGN_DOMAINS.md)). `createLog`'s `finality` option is the policy of the
+authority domain and of every domain that names none of its own (`DomainOptions.finality`):
 
 ```ts
 type SettlementPolicy =
@@ -448,8 +452,12 @@ Chronolog OS and Tendriller migrate as follows.
 
 | Removed or changed | Replacement |
 | --- | --- |
-| `DomainLogGenesis.notaryPublicKeyHex`, `watermarkLagMs` | `settlement: SettlementPolicy` (log level), `DomainSpec.settlement` |
-| `CreateDomainLogOptions.watermarkLagMs` | `settlement` |
+| `DomainLogGenesis.notaryPublicKeyHex`, `watermarkLagMs` | `authorityFinality` and each `DomainRecord.finality` (`VerifierBinding`), rotated by `domain_finality` |
+| `CreateDomainLogOptions.watermarkLagMs` | `finality` (and `DomainOptions.finality`) |
+| `DomainLogGenesis.settlement`, `DomainSpec.settlement`, `settlementOf` | `authorityFinality`, `DomainRecord.finality`, `finalityOf(registers, domain)` |
+| `DomainLogGenesis.admissionPreset`, `CreateDomainLogOptions.admissionPreset` | `authorityRules` (a `STANDARD_RULES` ref), `CreateDomainLogOptions.rules` |
+| `DomainLogGenesis.trustAxes`, `LogSessionOptions.trustAxes` and `hideMetadata`, `LogSession.trustAxes` | `DomainRecord.privacy` (`authorTime: 'sealed'`, `author: 'pseudonym'`, `hostView`), `metadataHiddenAt`, `LogSession.privacyAt` |
+| `DomainSpec` (`label`) | `DomainRecord` (`privacy.content`), `domainLabel(record)` |
 | `DomainSpec.order` (`'arrival'` and `'authored'`) | Removed: every domain is authored |
 | `LogServiceInfo.notaryPublicKeyHex` | `anchorKeyHex?` (a service's anchoring key) and `issuerPublicKeyHex?` (guest join attestations). `trustedIssuers` defaults to the service's issuer key |
 | `NotaryReceipt`, `signNotaryReceipt`, `verifyNotaryReceipt`, `compareReceipt`, `validReceiptedEntry`, `evaluateNotaryAuthority`, `notaryTimeKey`, `DEFAULT_NOTARY_WATERMARK_LAG_MS` | `AnchorStatement`, `signAnchorStatement`, `verifyAnchorStatement`, `validLogEntry`, `evaluateLogAuthority` (authored order), `logTimeKey`, `DEFAULT_SETTLEMENT`, `notaryPolicy`, `committeePolicy` |

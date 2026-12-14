@@ -16,6 +16,7 @@ import fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
+  STANDARD_RULES,
   AuthorityRegisters,
   RegisterRowOrder,
   applyAuthorityFact,
@@ -91,7 +92,7 @@ describe('page-log authority: the committed index and stored rows change by what
           logId: sha(`authority-index:${run++}`),
           creatorPublicKeyHex: owner.publicKeyHex,
           creatorAccountId: 'acct:owner',
-          admissionPreset: 'attestedAdmission',
+          authorityRules: STANDARD_RULES.attestedAdmission,
           trustedIssuers: [],
           defaultSelfAdmitRole: 'writer',
           openRoles: ['writer', 'reader'],

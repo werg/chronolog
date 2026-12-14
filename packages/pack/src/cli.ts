@@ -997,7 +997,7 @@ async function cmdInspect(args: readonly string[], cwd: string, out: (s: string)
     const { computeGenesisLogId, decodeKernelCbor } = await import('@chronolog/peer-session')
     try {
       const genesis = decodeKernelCbor(rawBytes) as DomainLogGenesis
-      if (genesis.v !== 1 || !Array.isArray(genesis.domains) || computeGenesisLogId(genesis) !== genesis.logId) throw new Error('Invalid genesis')
+      if (genesis.v !== 2 || !Array.isArray(genesis.domains) || computeGenesisLogId(genesis) !== genesis.logId) throw new Error('Invalid genesis')
       report = { kind: 'genesis', logId: genesis.logId, domains: genesis.domains }
     } catch {
       throw new Error(`INSPECT_UNRECOGNIZED_FORMAT:${fullPath}`)

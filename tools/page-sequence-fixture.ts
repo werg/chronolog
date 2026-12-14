@@ -51,8 +51,8 @@ const key = generateEpochKey()
 const genesis = await createLog(service, {
   creator: owner,
   domains: [
-    { domain: 'app', label: 'public', isDefaultDomain: true, topics: [] },
-    { domain: 'ballots', label: GROUP, isDefaultDomain: false, topics: ['ballots'] },
+    { domain: 'app', isDefaultDomain: true, topics: [] },
+    { domain: 'ballots', privacy: { content: { group: GROUP } }, isDefaultDomain: false, topics: ['ballots'] },
   ],
   initialAuthority: [{ relation: 'group_policy', group: GROUP, policy: { roles: ['writer'] } }],
   initialGroups: [groupEpoch(GROUP, key)],

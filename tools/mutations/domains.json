@@ -1,0 +1,66 @@
+[
+  {
+    "id": "domains-privacy-without-admin",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', \"changing a domain's privacy needs admin\")\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_privacy: an admin rotates it from the next author time; a writer, a sealed domain, an unknown domain and a malformed record are refused"
+  },
+  {
+    "id": "domains-registry-ignores-seal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (next.isSealed(`registry:${a.name}`, AUTHORITY_DOMAIN)) return reject('AUTHORITY_SEALED', `registry entry ${a.name} is sealed`)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref"
+  },
+  {
+    "id": "domains-inline-body-unhashed",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    checkInlineProgram(ref, bytes, maxBytes)\n    return null",
+    "replace": "    checkInlineProgram(programRef(bytes), bytes, maxBytes)\n    return null",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref"
+  },
+  {
+    "id": "domains-hook-body-not-inline",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const evaluated = a.registry === 'rules' || a.registry === 'hook'",
+    "replace": "          const evaluated = a.registry === 'rules'",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref"
+  },
+  {
+    "id": "domains-rules-source-not-inline",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.source === undefined && !standard) return reject(",
+    "replace": "          if (a.source === undefined && standard) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "authority_rules: a rule set that is not standard carries its source, hooks their wasm, each hashing to its ref"
+  },
+  {
+    "id": "domains-settled-lane-accepted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (unsupported !== null) return reject('DOMAIN_LANE_UNSUPPORTED', unsupported)",
+    "replace": "          if (unsupported !== null && a.lane !== 'settled-sequence') return reject('DOMAIN_LANE_UNSUPPORTED', unsupported)",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_lane: authored order is accepted, the settled-sequence lane is refused as unsupported and an unknown lane as malformed"
+  },
+  {
+    "id": "domains-privacy-rotates-at-its-own-time",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "withSegment(segments, { from: nowMs + 1, privacy: a.privacy })",
+    "replace": "withSegment(segments, { from: nowMs, privacy: a.privacy })",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "privacyAt, finalityAt and laneAt switch at the fact after the rotation, and the view keeps inline bodies"
+  },
+  {
+    "id": "domains-fact-fuel-ignored",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  return record?.factFuel ?? DEFAULT_FACT_FUEL",
+    "replace": "  return DEFAULT_FACT_FUEL",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "folds a fact under its domain's declared budget: a bigger budget accepts what the default refuses as fuel exhausted"
+  }
+]

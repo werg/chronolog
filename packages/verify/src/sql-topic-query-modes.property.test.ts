@@ -100,7 +100,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     const writer = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

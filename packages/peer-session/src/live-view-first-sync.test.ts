@@ -52,7 +52,7 @@ describe('live views over a first sync (tendriller#166)', () => {
     const topics = ['obligation', 'thread', 'fixture']
     const genesis = await createLog(host, {
       creator: identity, initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics }],
+      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics }],
     })
     const open = async () => {
       const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })

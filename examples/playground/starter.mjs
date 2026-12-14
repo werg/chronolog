@@ -15,7 +15,7 @@ const alice = createLogIdentity()
 const bob = createLogIdentity()
 const genesis = await createLog(host, {
   creator: alice,
-  domains: [{ domain: 'app', label: 'public', topics: ['score'], isDefaultDomain: true }],
+  domains: [{ domain: 'app', topics: ['score'], isDefaultDomain: true }],
   initialAuthority: [{ relation: 'admit', principalHex: bob.publicKeyHex, role: 'writer' }],
 })
 const peers = []

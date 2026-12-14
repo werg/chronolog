@@ -44,8 +44,8 @@ const PAYMENTS = `export default {
 async function effectFixture() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { creator: identity, settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }),
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payment'] }] })
+  const genesis = await createLog(host, { creator: identity, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payment'] }] })
   const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await session.sync()
   const module = `cas:sha256-${await session.cas.put(utf8(PAYMENTS), [], 'public')}`

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
+  STANDARD_RULES,
   AuthorityRegisters,
   applyAuthorityFact,
   createAuthorityFact,
@@ -54,7 +55,7 @@ describe('account-bound invitations (Layer 3)', () => {
       (bound, role, approval, attempts) => {
         const genesis: AuthorityGenesis = {
           logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-          admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+          authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
           openRoles: [], maxAttestationSkewMs: 300_000,
         }
         let regs = AuthorityRegisters.initial(genesis)
@@ -133,7 +134,7 @@ describe('approval scope (Layer 3)', () => {
       (scope, attempts) => {
         const genesis: AuthorityGenesis = {
           logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-          admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+          authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
           openRoles: [], maxAttestationSkewMs: 300_000,
         }
         let regs = AuthorityRegisters.initial(genesis)
@@ -200,7 +201,7 @@ describe('open roles and organization group rules (Layer 3)', () => {
     fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 8 }), steps => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+        authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
         openRoles: [], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
@@ -282,7 +283,7 @@ describe('quorum governance (Layer 3)', () => {
     fc.assert(fc.property(fc.integer({ min: 1, max: 3 }), fc.array(step, { minLength: 1, maxLength: 12 }), (threshold, steps) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+        authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
         openRoles: [], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
@@ -386,7 +387,7 @@ describe('group policies name device keys by fingerprint (Layer 3)', () => {
       (listed, members, whole) => {
         const genesis: AuthorityGenesis = {
           logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-          admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+          authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
           openRoles: [], maxAttestationSkewMs: 300_000,
         }
         let regs = AuthorityRegisters.initial(genesis)

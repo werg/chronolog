@@ -26,9 +26,9 @@ describe('the application session over a log service', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const peer = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'] }],
+      domains: [{ domain: 'tasks', isDefaultDomain: true, topics: ['tasks'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
 
@@ -121,9 +121,9 @@ describe('the application session over a log service', () => {
   it('keeps every one of several concurrent writes (each folds from the state the previous one left)', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     const setupStore = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store: setupStore })
@@ -146,9 +146,9 @@ describe('the application session over a log service', () => {
   it('writes at the author time asked for, and history lists provisional commands before they are final', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
@@ -191,9 +191,9 @@ describe('the application session over a log service', () => {
   it('finalizes a write the service refused for good as rejected, with the service\'s code, instead of waiting forever', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
@@ -217,9 +217,9 @@ describe('the application session over a log service', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'user:owner' })
     const agent = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: agent.publicKeyHex, role: 'writer', accountId: 'agent:helper' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -243,9 +243,9 @@ describe('the application session over a log service', () => {
   it('names a write\'s effects by the write itself (ctx.effectId), the same when the write is folded again', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
@@ -279,9 +279,9 @@ describe('final outcomes', () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const peer = createLogIdentity()
-    const genesis = await createLog(service, { settlement: quickFinality(service),
+    const genesis = await createLog(service, { finality: quickFinality(service),
       creator: owner,
-      domains: [{ domain: 'claims', label: 'public', isDefaultDomain: true, topics: ['claim'] }],
+      domains: [{ domain: 'claims', isDefaultDomain: true, topics: ['claim'] }],
     })
     await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
     const setupStore = new MemoryBytesStore()
@@ -342,7 +342,7 @@ describe('background sync scheduling', () => {
   it('backs off idle polls and respects Retry-After even when visibility kicks a sync', async () => {
     const host = new LogService(), owner = createLogIdentity()
     // No signers: nothing here waits on finality, and the device signs nothing between polls
-    const genesis = await createLog(host, { settlement: 'none', creator: owner })
+    const genesis = await createLog(host, { finality: 'none', creator: owner })
     const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
     vi.stubGlobal('document', doc)
     vi.useFakeTimers()
@@ -408,7 +408,7 @@ describe('background sync scheduling', () => {
     // The owner's device anchors alone on its own (injected) clock: its writes are final once it passes their window
     const SLACK = 1_000
     const host = new LogService(), owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
+    const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
     let now = Date.now()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       now: () => now, checkpoints: { publishEvery: 1, minIntervalMs: 30_000 } })
@@ -468,7 +468,7 @@ describe('notices of new facts pushed by the service', () => {
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(service, { settlement: notaryPolicy(service.info().anchorKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -548,9 +548,9 @@ describe('a new member\'s key on pushed notices alone', () => {
     const bob = createLogIdentity()
     const group = 'b'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(service, { settlement: quickFinality(service),
+    const genesis = await createLog(service, { finality: quickFinality(service),
       creator: owner,
-      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -607,9 +607,9 @@ describe('a waiting session keeps its timer while pushed', () => {
     const bob = createLogIdentity()
     const group = 'c'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(service, { settlement: quickFinality(service),
+    const genesis = await createLog(service, { finality: quickFinality(service),
       creator: owner,
-      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -647,8 +647,8 @@ it('delivers an epoch key as soon as the admission and wrap key are seen, before
   let ms = Date.now()
   const now = () => ms, owner = createLogIdentity(), member = createLogIdentity()
   const host = new LogService({now}), group = 'ab'.repeat(32), key = generateEpochKey()
-  const genesis = await createLog(host,{creator:owner,initialGroups:[groupEpoch(group,key)],settlement:{signers:{roles:['owner']},slackMs:50,intervalMs:0},
-    domains:[{domain:'app',label:group,topics:['app'],isDefaultDomain:true}]})
+  const genesis = await createLog(host,{creator:owner,initialGroups:[groupEpoch(group,key)],finality:{signers:{roles:['owner']},slackMs:50,intervalMs:0},
+    domains:[{domain:'app',privacy: { content: { group } },topics:['app'],isDefaultDomain:true}]})
   const app = await LogApplicationSession.open({genesis,identity:owner,host,store:new MemoryBytesStore(),now,syncIntervalMs:0})
   context.onTestFinished(() => app.close())
   app.session.setGroupKey(group,1,key)
@@ -668,7 +668,7 @@ describe('keys of earlier epochs', () => {
     const owner = createLogIdentity(), carol = createLogIdentity(), dave = createLogIdentity()
     const group = 'd'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -708,7 +708,7 @@ describe('keyrings', () => {
     const keyringSeeds = { signingSeed: new Uint8Array(32).fill(7), wrapSeed: new Uint8Array(64).fill(9) }
     const group = 'd'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -751,7 +751,7 @@ describe('enrolling a keyring again', () => {
     const owner = createLogIdentity()
     const group = 'c'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -878,7 +878,7 @@ describe('guardian recovery', () => {
     const guardians = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const group = 'e'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -971,9 +971,9 @@ describe('members and keys over a log service', () => {
     const carol = createLogIdentity()
     const group = 'a'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(service, { settlement: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: owner,
-      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -1040,9 +1040,9 @@ describe('members and keys over a log service', () => {
     const carol = createLogIdentity()
     const group = 'a'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const setupStore = new MemoryBytesStore()
@@ -1099,10 +1099,10 @@ describe('joining a log', () => {
   it('admits with an invitation bound to an account only the device signed in as that account', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'reader',
     })
@@ -1131,10 +1131,10 @@ describe('joining a log', () => {
   it('keeps an invitation as a join request while the log requires approval: a forwarded link lets no one in unseen', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
     })
@@ -1169,10 +1169,10 @@ describe('joining a log', () => {
   it('joins with an invitation (uses, expiry, withdrawal) and with the host sign-in attestation', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
     })
@@ -1218,10 +1218,10 @@ describe('approval mode and the owner grant', () => {
   it('binds a device to an account that carries grants only as verified, or by the owner', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
     })
@@ -1248,10 +1248,10 @@ describe('approval mode and the owner grant', () => {
   it('turns signed-in devices into requests an admitter approves or declines, and lowers the owner account devices role', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
     })
@@ -1332,10 +1332,10 @@ describe('approval mode and the owner grant', () => {
   it('lets an agent require approval but not lift it', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
     })
     const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -1358,10 +1358,10 @@ describe('approval mode and the owner grant', () => {
   it('governs by quorum once its administrators turn it on: a direct change becomes a proposal', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
     })
     const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -1407,9 +1407,9 @@ describe('delegation from a Home log', () => {
   it('gives the devices a Home lists roles on a page log, and takes them back when it drops them', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const person = createLogIdentity({ accountId: 'acct:ada' })
-    const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { settlement: quickFinality(host), creator: person, domains })
-    const pageGenesis = await createLog(host, { settlement: quickFinality(host), creator: person, domains })
+    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
     const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
       LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const home = await open(homeGenesis, person)
@@ -1451,9 +1451,9 @@ describe('delegation from a Home log', () => {
   it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const person = createLogIdentity({ accountId: 'acct:ada' })
-    const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { settlement: quickFinality(host), creator: person, domains })
-    const pageGenesis = await createLog(host, { settlement: quickFinality(host), creator: person, domains })
+    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
     const open = (genesis: typeof homeGenesis) =>
       LogApplicationSession.open({ genesis, identity: person, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const home = await open(homeGenesis)
@@ -1493,10 +1493,10 @@ describe('delegation from a Home log', () => {
   it('with no default join role, a Home drop takes a signed-in account\'s role away entirely', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const person = createLogIdentity({ accountId: 'acct:ada' })
-    const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { settlement: quickFinality(host), creator: person, domains })
-    const pageGenesis = await createLog(host, { settlement: quickFinality(host),
-      creator: person, domains, admissionPreset: 'attestedAdmission', trustedIssuers: [host.identity.publicKeyHex], defaultSelfAdmitRole: 'writer',
+    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host),
+      creator: person, domains, rules: 'attestedAdmission', trustedIssuers: [host.identity.publicKeyHex], defaultSelfAdmitRole: 'writer',
     })
     const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
       LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -1544,7 +1544,7 @@ describe('a session served over a message port', () => {
     const { utf8 } = await import('@chronolog/canonical')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -1656,7 +1656,7 @@ describe('two sessions over one device store (a profile in two tabs)', () => {
     const { utf8 } = await import('@chronolog/canonical')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -1699,7 +1699,7 @@ describe('a member who gets the key after writes were made', () => {
     const late = createLogIdentity()
     const group = 'c'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -1733,9 +1733,9 @@ describe('live signals over the log service', () => {
     const outsider = createLogIdentity()
     const group = 'c'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -1820,7 +1820,7 @@ describe('live signals pushed by the host', () => {
     } as unknown as LogServiceApi
     const owner = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(service), creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(host, { finality: quickFinality(service), creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.publicKeyHex, role: 'reader' })
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
@@ -1857,9 +1857,9 @@ describe('history on the log', () => {
     const reader = createLogIdentity()
     const group = 'b'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['notes', 'tags'] }],
+      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes', 'tags'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -1920,9 +1920,9 @@ describe('releases and routes on the log', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const changes: { branch: string; treeRoot: string | null }[] = []
@@ -1978,13 +1978,13 @@ describe('key group policies', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const shared = 'a'.repeat(64), personal = 'b'.repeat(64)
     const sharedKey = generateEpochKey(), personalKey = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator,
       domains: [
-        { domain: 'shared', label: shared, isDefaultDomain: true, topics: ['notes'] },
-        { domain: 'personal', label: personal, isDefaultDomain: false, topics: ['diary'] },
+        { domain: 'shared', privacy: { content: { group: shared } }, isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'personal', privacy: { content: { group: personal } }, isDefaultDomain: false, topics: ['diary'] },
       ],
-      admissionPreset: 'attestedAdmission',
+      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
       // The owner's own: no agent, no other account

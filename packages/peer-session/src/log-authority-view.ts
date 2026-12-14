@@ -6,7 +6,25 @@ import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
 import { vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { LOG_AUTHORITY_ACTIONS, logCapabilitiesOf } from '@chronolog/protocol'
-import { AuthorityRegisters, authorityPrincipals, effectiveRole, canDecideDerivation, derivationDecidersOf, evaluateAuthority, guestStanding, type BindRegister, type DerivationDecidersRegister } from './datalog-authority.js'
+import {
+  AuthorityRegisters,
+  authorityPrincipals,
+  effectiveRole,
+  canDecideDerivation,
+  derivationDecidersOf,
+  domainFinalityAt,
+  domainLaneAt,
+  domainPrivacyAt,
+  evaluateAuthority,
+  guestStanding,
+  partToAssertion,
+  type BindRegister,
+  type DerivationDecidersRegister,
+} from './datalog-authority.js'
+import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
+import { RULE_SOURCE_MAX_BYTES } from './domain-records.js'
+import { utf8 } from '@chronolog/canonical'
+import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
 export interface AuthorityAt {
   readonly timeMs: number
@@ -34,6 +52,8 @@ export class LogAuthorityView {
   #timeline: ReturnType<typeof evaluateLogAuthority> | undefined
   readonly #times = new Map<number, AuthorityAt>()
   #version = 0
+  /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
+  readonly programs = new ProgramBodies()
 
   constructor(genesis: DomainLogGenesis) {
     this.#genesis = genesis
@@ -54,6 +74,7 @@ export class LogAuthorityView {
       const id = computeFactId(fact)
       if (this.#facts.has(id)) continue
       this.#facts.set(id, fact)
+      this.#keepInlineBodies(fact)
       added++
     }
     if (added > 0) this.#refold()
@@ -66,6 +87,47 @@ export class LogAuthorityView {
     this.#excluded = new Set(refused)
     this.#refold()
     return true
+  }
+
+  /** Keep the inline program bodies a fact carries that match their refs (the fold decides whether the fact counts). */
+  #keepInlineBodies(fact: SignedFact): void {
+    const keep = (ref: string, bytes: Uint8Array, maxBytes: number): void => {
+      try {
+        checkInlineProgram(ref, bytes, maxBytes)
+        this.programs.putInline(ref, bytes, maxBytes)
+      } catch {
+        // A body that does not stand for its ref is not kept; the fold refuses its fact
+      }
+    }
+    for (const part of fact.parts) {
+      if (part.kind !== 'assertion' || (part.relation !== 'registry_entry' && part.relation !== 'authority_rules')) continue
+      const a = partToAssertion(part)
+      if (a?.relation === 'registry_entry' && a.body !== undefined) keep(a.ref, a.body, a.registry === 'rules' ? RULE_SOURCE_MAX_BYTES : PROGRAM_INLINE_MAX_BYTES)
+      if (a?.relation === 'authority_rules') {
+        if (a.source !== undefined) keep(a.rules, utf8(a.source), RULE_SOURCE_MAX_BYTES)
+        for (const hook of [a.hooks?.authorize, a.hooks?.post]) if (hook !== undefined) keep(hook.ref, hook.wasm, PROGRAM_INLINE_MAX_BYTES)
+      }
+    }
+  }
+
+  /** The registers after every fact this replica folded: each register's whole segment history. */
+  #latestRegisters(): AuthorityRegisters {
+    return this.#timeline?.registers ?? this.#initial
+  }
+
+  /** The privacy in force for `domain` at author time `position` (`domain_privacy`; the genesis seeds it). */
+  privacyAt(domain: string, position: number): DomainPrivacy | undefined {
+    return domainPrivacyAt(this.#latestRegisters(), domain, position)
+  }
+
+  /** The finality binding in force for `domain` at author time `position` (`domain_finality`). */
+  finalityAt(domain: string, position: number): VerifierBinding | undefined {
+    return domainFinalityAt(this.#latestRegisters(), domain, position)
+  }
+
+  /** The ordering lane in force for `domain` at author time `position` (`domain_lane`). */
+  laneAt(domain: string, position: number): OrderingLane | undefined {
+    return domainLaneAt(this.#latestRegisters(), domain, position)
   }
 
   #refold(): void {

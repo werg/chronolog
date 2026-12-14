@@ -1,3 +1,4 @@
+import { domainLabel, domainOptionsOf, foldEngineOptionsOf, presetOf } from './domain-records.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
@@ -32,7 +33,7 @@ import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type Mo
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type {
-  DomainSpec,
+  DomainRecord,
   DomainLogGenesis,
   CandidateState,
   CandidateProgram,
@@ -53,7 +54,7 @@ export function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
 }
 
 export interface LogSessionBranchesAccess {
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   readonly engines: Map<string, DomainFoldEngine>
   readonly domainOfTopic: LogSession['domainOfTopic']
@@ -66,7 +67,7 @@ export interface LogSessionBranchesAccess {
   authorityAllowsMe(action: string): boolean
   readonly authorityView: LogAuthorityView | null
   readonly logId: LogSession['logId']
-  guestCredentialParts(spec: DomainSpec): readonly FactPart[]
+  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   declarations(fact: Pick<UnsignedFact, 'label' | 'parts'>, extra?: readonly string[]): readonly string[]
   readonly simulatedNonces: Map<string, Uint8Array>
   suppressPendingAttestations: number
@@ -135,14 +136,14 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     simulate: async (parts, options = {}) => {
       if (parts.length === 0) throw new Error('SIMULATE_EMPTY')
       const nowMs = options.authorTimeMs ?? session.now()
-      const epoch = spec.label === 'public' ? undefined : (session.getGroupKey(spec.label)?.epoch ?? 1)
+      const epoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
       const unsigned: UnsignedFact = {
         v: 1,
         author: session.identity.publicKey,
         authorTime: nowMs,
-        target: spec.label === 'public' && !session.authorityAllowsMe('write') && session.authorityView?.latest().registers.guestWrites != null
+        target: domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') && session.authorityView?.latest().registers.guestWrites != null
           ? { kind: 'log', logId: session.logId } : (options.target ?? { kind: 'log', logId: session.logId }),
-        label: spec.label,
+        label: domainLabel(spec),
         ...(epoch !== undefined ? { epoch } : {}),
         parts: [
           ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
@@ -194,7 +195,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   if (options.scratchpad === true) {
     const parent = session.modulePrograms?.options
     if (parent === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
-    if (spec.label !== 'public' && session.getGroupKey(spec.label) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
+    if (domainLabel(spec) !== 'public' && session.getGroupKey(domainLabel(spec)) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
     await session.ensureDerivations()
     const cas = parent.cas.createOverlay({ readThrough: true })
     const derive = session.deriveOptions
@@ -205,7 +206,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         if (descriptors === null) return undefined
         return new session.derivations!.DerivationTable({
           cas, sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
-          ...(spec.label !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
+          ...(domainLabel(spec) !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
@@ -250,13 +251,13 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   ): { readonly fact: SignedFact; readonly nowMs: number } => {
     if (parts.length === 0) throw new Error('BRANCH_EMPTY')
     const nowMs = options.authorTimeMs ?? session.now()
-    const epoch = spec.label === 'public' ? undefined : (session.getGroupKey(spec.label)?.epoch ?? 1)
+    const epoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
     const unsigned: UnsignedFact = {
       v: 1,
       author: session.identity.publicKey,
       authorTime: nowMs,
       target: { kind: 'log', logId: session.logId },
-      label: spec.label,
+      label: domainLabel(spec),
       ...(epoch !== undefined ? { epoch } : {}),
       parts: [
         ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
@@ -344,7 +345,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     exportCas: async (roots: readonly string[], exportOptions: LogBranchExportCasOptions = {}): Promise<readonly LogBranchExportedCasNode[]> => {
       active()
       abort.signal.throwIfAborted()
-      if (spec.label !== 'public') throw new Error('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
+      if (domainLabel(spec) !== 'public') throw new Error('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
       const cas = scratchPrograms?.options.cas ?? session.modulePrograms?.options.cas
       if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
       const maxNodes = exportOptions.maxNodes ?? 4096
@@ -478,12 +479,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const parentThroughMs = session.finalThroughMs(domainName) ?? 0
 
   // Rebuild an isolated settled engine for the fork
-  const settledEngine = new DomainFoldEngine({
-    domain: spec.domain,
-    label: spec.label,
-    isDefaultDomain: spec.isDefaultDomain,
-    topics: spec.topics,
-  })
+  const settledEngine = new DomainFoldEngine(foldEngineOptionsOf(spec))
   for (const prog of session.programs.values()) settledEngine.registerProgram(prog)
   for (const b of session.initialBindings) {
     if (b.domain === domainName) settledEngine.bindInitial(b.topic, b.programHash, settledPrefix.topicStates[b.topic])
@@ -557,12 +553,13 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
 
   let childGenesis: DomainLogGenesis | undefined
   if (session.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
-    const parentSettlement = (await session.logGenesis()).settlement
+    const parent = await session.logGenesis()
     childGenesis = await createLog(session.host, {
       creator: session.identity,
-      // The child settles as its parent does (the same signers, window and quorum)
-      ...(parentSettlement !== undefined ? { settlement: parentSettlement } : {}),
-      domains: [...session.domainSpecs.values()],
+      // The child settles, orders and seals as its parent started (the same signers, window and quorum)
+      finality: parent.authorityFinality.policy,
+      rules: presetOf(parent.authorityRules),
+      domains: [...session.domainSpecs.values()].map(domainOptionsOf),
       origin: {
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),

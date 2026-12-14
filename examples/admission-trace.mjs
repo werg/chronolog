@@ -8,8 +8,8 @@ import { initializeSeats, reserveSeat, seatHolder, seatTopics } from './seat-log
 let clock = 1_000
 const now = () => clock
 const host = new LogService({ now, autoAnchor: false })
-const settlement = notaryPolicy(host.info().anchorKeyHex, { slackMs: 10, intervalMs: 0 })
-const peers = await openLocalLog({ topics: seatTopics, host, now, settlement }, 3)
+const finality = notaryPolicy(host.info().anchorKeyHex, { slackMs: 10, intervalMs: 0 })
+const peers = await openLocalLog({ topics: seatTopics, host, now, finality }, 3)
 const [alice, bob, reader] = peers
 try {
   clock += 100

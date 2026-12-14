@@ -36,6 +36,10 @@ A Rust authority jet was measured against the incremental path and deleted, beca
 
 Finality has one model: genesis-named signers' hash-chained anchor statements (`packages/peer-session/src/log-anchors.ts`, [finality](FINALITY.md)). There is no settlement tracker, takeover fence or consensus driver.
 
+### Domain records
+
+A page log's genesis states each domain's initial record (`DomainRecord`: topics, ordering `lane`, `finality` verifier binding, `privacy`, `factFuel`), the authority domain's finality (`authorityFinality`) and the authority rule set it starts under (`authorityRules`, a `STANDARD_RULES` CAS ref). The authority domain keeps them as registers of segments `{ from, value }` seeded at `GENESIS_POSITION`, and an admin rotates them with `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry` and `authority_rules` facts; a fact at author time `r` takes effect from `r + 1`, and `seal` (`lane`, `finality`, `privacy`, `registry:<name>`, `authority_rules`) freezes a choice for good. `LogAuthorityView.privacyAt`, `finalityAt` and `laneAt` read them ([sovereign domains](SOVEREIGN_DOMAINS.md)).
+
 ### Sovereign 3-Layer Fuel & Gas
 
 Resource accounting in `@chronolog/kernel` separates measurement from pricing (`packages/kernel/src/fuel.ts`):

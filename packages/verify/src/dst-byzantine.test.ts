@@ -50,7 +50,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
       const genesis = await createLog(host, {
         creator: admin!,
         initialGroups: [groupEpoch(group, key)],
-        domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['counter'] }],
+        domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],
       })
       for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.publicKeyHex, role: 'writer' })
       const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
@@ -120,7 +120,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     clusters.push(cluster)
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
     const [a, b] = [createLogIdentity(), createLogIdentity()]
-    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }] })
+    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.publicKeyHex, role: 'writer' })
     const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 0 }] }
     await cluster.addPeer({ ...base, id: 'a', identity: a })

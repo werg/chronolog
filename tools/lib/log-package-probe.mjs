@@ -17,8 +17,8 @@ const now = () => clock
 const host = new LogService({ now, autoAnchor: false })
 const identity = createLogIdentity()
 const genesis = await createLog(host, {
-  creator: identity, settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1000, intervalMs: 0 }),
-  domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['items', 'effects'] }],
+  creator: identity, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1000, intervalMs: 0 }),
+  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['items', 'effects'] }],
 })
 const source = `import { openDb } from 'chronolog:sqlite'
 export default {

@@ -19,6 +19,7 @@
  *
  * Wire: each message is `encodeLogWire` JSON, `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
  */
+import { domainLabel } from './domain-records.js'
 import { NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import type { PeerFrameLane } from '@chronolog/records'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -399,7 +400,7 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
   const signal = options.signal === undefined ? stop.signal : AbortSignal.any([stop.signal, options.signal])
   const reads = (session: LogSession) => (domain: string) => {
     const spec = session.peerDomain(domain)
-    return spec !== undefined && (spec.label === 'public' || session.getGroupKey(spec.label) !== null)
+    return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
   }
   const aLower = a.identity.publicKeyHex < b.identity.publicKeyHex
   const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: aLower, signal })

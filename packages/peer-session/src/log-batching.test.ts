@@ -8,7 +8,7 @@ async function openLog(now: () => number) {
   const owner = createLogIdentity()
   const genesis = await createLog(service, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
   })
   let n = 0
   const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: now() + n++, target: { kind: 'log', logId: genesis.logId }, label: 'public',
