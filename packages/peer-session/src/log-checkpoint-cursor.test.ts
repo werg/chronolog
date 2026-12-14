@@ -1,6 +1,7 @@
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import type { DomainProgram } from '@chronolog/kernel'
+import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
+import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -163,6 +164,46 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect((await damaged.query<{ n: number }>('counter', null)).n).toBe(130)
     expect(damaged.session.getEngine('app').computeStateRoot()).toBe(expected)
     for (const s of [damaged, app]) await s.close()
+  }, 120_000)
+
+  it('a catch-up past a checkpoint floor prewarms nothing behind it: only the facts the device checks reach the pool', async () => {
+    const { host, owner, genesis, now, settle } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { after: i })
+    await settle(app)
+    // A pool that records what the session sends it (no receipts: every signature is still checked here)
+    const sent: SignatureCheck[] = []
+    const pool: ComputeRunner = {
+      cap: 1, parallel: true, idle: 1, start: () => {},
+      runTask: async <O,>(kind: string, input: unknown) => {
+        if (kind === SIGNATURE_RECEIPTS_TASK) sent.push(...input as readonly SignatureCheck[])
+        return (input as readonly unknown[]).map(() => []) as O
+      },
+      runBatch: async () => [],
+    }
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now,
+      sandbox: new QuickJsSandbox(), reducerHost: pool as unknown as ReducerHost })
+    await reader.sync()
+    const floor = reader.session.checkpointBaseOf('app')?.throughMs
+    expect(reader.session.checkpointBaseOf('app')?.entryCount).toBe(40)
+    expect(floor).toBeDefined()
+    // Written after the reader's boot: a peer offering everything it holds brings 40 behind the
+    // floor, 5 the reader holds and these 10 new ones
+    for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
+    const offered = app.session.heldFacts('app')!
+    expect(offered.filter(f => (f.authorTime ?? 0) <= floor!).length).toBeGreaterThanOrEqual(40)
+    sent.length = 0
+    const result = await reader.session.ingestPeerFacts('app', offered)
+    expect(result.rejected).toBe(0)
+    expect(result.added.length).toBe(10)
+    const prewarmed = sent.map(c => 'fact' in c ? c.fact : undefined)
+    expect(prewarmed.every(f => f !== undefined && (f.authorTime ?? 0) > floor!)).toBe(true)
+    expect(prewarmed.length).toBe(10)
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
+    for (const s of [reader, app]) await s.close()
   }, 120_000)
 
   it("a sibling tab's cursor past a checkpoint this tab does not hold is not taken: the tab replays rather than fold the tail alone", async () => {

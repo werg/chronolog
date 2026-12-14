@@ -502,5 +502,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "a peer serves a body its registry names, checked against the ref, within the budget only"
+  },
+  {
+    "id": "peers-checkpoint-floor-prewarmed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (!held(id) && !behind(f)) checks.push({ fact: f })",
+    "replace": "if (!held(id)) checks.push({ fact: f })",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a catch-up past a checkpoint floor prewarms nothing behind it: only the facts the device checks reach the pool"
   }
 ]
