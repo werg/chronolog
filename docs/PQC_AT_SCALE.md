@@ -203,8 +203,8 @@ The 30-member census reproduced what looked like track R's failure: 44 of the 10
 ## Implementation status
 
 Phase 2 implemented items 1 and 2 on `pqc-scale`. The owner approved items 3–6 on 2026-12-14
-(link keys and MACs, key ids, presence hash chains, batch-signed facts); item 3 is implemented
-below, and the rest follow it in that order.
+(link keys and MACs, key ids, presence hash chains, batch-signed facts); items 3 and 5 (key ids)
+are implemented below, and the rest follow them in that order.
 
 ### Item 1: one wasm ML-DSA-65 implementation (done)
 
@@ -291,6 +291,47 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   never relayed, forwarded or re-shared, unsigned when every recipient is linked and signed once
   otherwise); `log-rtc.test.ts` (native WebRTC, direct and Worker, streams sealed).
   Mutations: 9 in `tools/mutations/peers.json` (`peers-link-*`).
+
+### Item 5: key ids (done for signal frames and the fact lane)
+
+- **Signal frames.** A signed frame's author field is the key's 32-byte id (its principal id,
+  `signalKeyId`, the subject the authority lists the device under) when the sender's own authority
+  lists it, else the whole key (a guest of an open log). The signature covers the frame as sent,
+  id included. A receiver resolves the id in the authority it folded (`devices`, `pid:<id>`) and
+  checks that the key it found hashes to the id, so a resolver is a lookup, never trusted to hash.
+  An id it cannot resolve is held unverified (bounded, like an unauthorized frame) until the
+  authority changes, and dropped at its expiry. The service relay resolves against the log's
+  authority and refuses an id it does not list (`SIGNAL_AUTHOR_UNKNOWN`).
+- **Fact lane.** Per link and direction (`LinkKeyIds`), a fact's or envelope's author and a
+  statement's signer go whole the first time the link carries them and as the 32-byte id after.
+  Both ends start with the two linked devices' keys (the rendezvous authenticated them). The lane
+  is reliable and ordered, so both ends agree on what was carried. A message that fails to encode
+  carries nothing, and both ends stop at 1,024 keys, after which keys go whole. The receiver puts
+  each key back before anything reads the message, so what is checked, stored and re-shared is the
+  fact as signed. An id the link never carried is a violation and closes the link.
+- **Not changed.** Facts as stored and as the service carries them keep the whole key: the fact id
+  and its signature cover it. The service wire already sends a repeated key once per message
+  (`$B`/`$r`). A fact format that names its author by id comes with item 6's fact v2.
+- `bench/checks/op-costs.check.ts`, before → after:
+  - Relayed `presenceUpdate`: 2,172 → 251 signed bytes.
+  - Relayed `signalFrame`: 2,099 → 178 signed bytes.
+  - Pushed bytes per relayed frame: 22,756 → 17,636 and 22,536 → 17,416.
+  - Rendezvous frames: 6,012 → 4,091 bytes on average, now gated at 4,900.
+  - `receivePublicViaPeer`: 22,879 → 12,376 link bytes.
+  - `receivePublicViaPeerOnly`: 12,987 → 9,737 link bytes.
+
+  Budgets were lowered to match.
+- Tests: `log-key-ids.test.ts` covers:
+  - the sender's choice between id and key;
+  - resolution;
+  - held-then-taken and expired-while-held frames;
+  - a resolver returning another key;
+  - another key signing under a listed id;
+  - the relay's refusal;
+  - the fact lane's whole-once-then-id rule, an uncarried id, and an unsent message.
+
+  `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
+- Mutations: 8 in `tools/mutations/peers.json` (`peers-keyid-*`).
 
 ### Census after items 1 and 2
 

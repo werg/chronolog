@@ -83,12 +83,12 @@ A device's own presence frame goes through the relay only when it announces itse
 **Signal frame** (`log-signal-frame.ts`). Canonical CBOR:
 
 ```
-[1, 'chronolog/log-signal/v1', logId, author (ML-DSA-65 key, 1952 B), session (16 B), seq,
+[1, 'chronolog/log-signal/v1', logId, author (key id, 32 B | ML-DSA-65 key, 1952 B), session (16 B), seq,
  issuedAtMs, expiresAtMs, topic, to (SHA-256 of the recipient key) | null, body, signature]
 body = [0, text] | [1, group, epoch, nonce, ciphertext]
 ```
 
-The signature is ML-DSA-65 over the array without its last element. A frame is at most 60 KiB and lives at most 120 s. A receiver accepts at most 30 s of clock skew. On a private log the body is sealed under the log key group. The frame id `authorDigest:session:seq` is the replay key. Forwarding and the relay (`{ f: frame }` as the relayed payload) carry the same signed bytes.
+The signature is ML-DSA-65 over the array without its last element. A device the log's authority lists names itself by its key id, its principal id (`signalKeyId`), and others send the whole key (a guest of an open log). A receiver resolves an id in the authority it folded and checks that the key hashes to the id. A frame whose id it cannot resolve is held unverified until the authority changes, or dropped when it expires. The service relay refuses an id the log's authority does not list (`SIGNAL_AUTHOR_UNKNOWN`). A frame is at most 60 KiB and lives at most 120 s. A receiver accepts at most 30 s of clock skew. On a private log the body is sealed under the log key group. The frame id `authorDigest:session:seq` is the replay key. Forwarding and the relay (`{ f: frame }` as the relayed payload) carry the same signed bytes.
 
 A frame whose every recipient the sender links directly is sent as a **link frame**, unsigned:
 
@@ -113,6 +113,8 @@ The link key authenticates it. Its author is the linked device, its session must
 | `body-want` | `ref` | A program body by its `cas:sha256-` ref (at most 4 asked of a peer at once) |
 | `body` | `ref`, `at`, `total`, `bytes` | A chunk of that body: at most 512 KiB, in order, at most 16 MiB in all |
 | `body-none` | `ref` | The peer has no body to give: it holds none, its registry names none, or its budget is spent |
+
+**Key ids on the lane** (`LinkKeyIds`). A fact's or envelope's author key and a statement's signer key go whole the first time a link carries them in a direction, then as the key's 32-byte principal id. Both ends start knowing the two linked devices' keys. The receiver puts each key back before it reads the message, so what it checks, stores and re-shares is the fact as signed. An id the link never carried is a violation (`PEER_FACT_KEY_UNKNOWN`). A link remembers at most 1,024 keys per direction, and both ends count alike, so past that keys go whole.
 
 When a link opens, the lower key starts two reconciliations of every domain both ends read, the authority domain included: one over facts (items `(authorTime, fact id)`; time 0 under hardened metadata) and one over anchor statements (`(atMs, statement hash)`). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
 

@@ -541,6 +541,7 @@ export class LogPeerMesh {
       selfReads: domain => host.selfReads(domain),
       initiator: host.publicKeyHex < device,
       signal,
+      peerKey: device,
       onPresence: frames => { for (const frame of frames) void host.signals.receiveFromLink(frame, device, session) },
       // A peer that sends invalid facts or breaks the protocol loses its link for a while
       onViolation: () => {

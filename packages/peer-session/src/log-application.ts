@@ -3840,6 +3840,7 @@ export class LogApplicationSession {
       lifetime: this.signal,
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
+      resolveKey: keyId => app.session.authority?.latest().registers.devices.get(`pid:${keyId}`) ?? null,
       isReader: device => app.isReader(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),

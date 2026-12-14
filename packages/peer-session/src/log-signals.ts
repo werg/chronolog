@@ -29,8 +29,8 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
-  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
-  isLinkSignalFrame, signLogSignalFrame, signalRecipientDigest,
+  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
+  isLinkSignalFrame, signLogSignalFrame, signalKeyId, signalRecipientDigest,
   type DecodedLogSignalFrame, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
 
@@ -103,6 +103,8 @@ export interface LogSignalDiagnostics {
     readonly duplicate: number
     readonly expired: number
     readonly unauthorized: number
+    /** Frames naming their author by a key id the authority does not list (held until it changes). */
+    readonly unknownAuthor: number
     readonly undecryptable: number
     readonly notJoined: number
     readonly notForMe: number
@@ -137,6 +139,8 @@ export interface LogSignalsHost {
   now(): number
   /** Whether `author` may send signals on this log (a reader, or a guest where guests write). */
   mayUseSignals(author: string): boolean
+  /** The device key the log's authority lists under a key id (`signalKeyId`), or null. */
+  resolveKey(keyId: string): string | null
   /** Whether `device` reads the log (the mesh links readers). */
   isReader(device: string): boolean
   seal(topic: string, text: string): Promise<LogSignalBody>
@@ -185,6 +189,7 @@ export class LogSignals {
   readonly #host: LogSignalsHost
   readonly #session = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
   readonly #selfDigest: string
+  readonly #selfKeyId: string
   #seq = 0
   readonly #seen = new Map<string, number>()
   readonly #subscribers = new Set<Subscriber>()
@@ -198,13 +203,14 @@ export class LogSignals {
   readonly #heldBack = new Map<string, { readonly bytes: Uint8Array; readonly claimed: readonly string[]; readonly untilMs: number }[]>()
   readonly #diag: Mutable<LogSignalDiagnostics> = {
     sent: 0, signed: 0, linkOnly: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, forwarded: 0, relayed: 0,
-    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
+    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, unknownAuthor: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
   }
   readonly presence: LogPresence
 
   constructor(host: LogSignalsHost, options: { readonly presenceTtlMs?: number } = {}) {
     this.#host = host
     this.#selfDigest = signalRecipientDigest(host.publicKeyHex)
+    this.#selfKeyId = signalKeyId(host.publicKeyHex)
     this.presence = new LogPresence(this, host, options.presenceTtlMs ?? DEFAULT_PRESENCE_TTL_MS)
   }
 
@@ -320,7 +326,8 @@ export class LogSignals {
 
   #sign(fields: LogSignalFrameFields): LogSignalFrame {
     this.#diag.signed += 1
-    return signLogSignalFrame(this.#host.signingSeed, fields)
+    // A device the authority lists names itself by key id: receivers resolve it there
+    return signLogSignalFrame(this.#host.signingSeed, fields, { byKeyId: this.#host.resolveKey(this.#selfKeyId) === this.#host.publicKeyHex })
   }
 
   /**
@@ -570,9 +577,14 @@ export class LogSignals {
   async #receive(bytes: Uint8Array, peer: string | null): Promise<boolean> {
     let decoded: DecodedLogSignalFrame
     try {
-      decoded = decodeLogSignalFrame(bytes, this.#host.logId)
-    } catch {
-      this.#diag.dropped.invalid += 1
+      decoded = decodeLogSignalFrame(bytes, this.#host.logId, this.#resolve)
+    } catch (error) {
+      if (error instanceof LogSignalAuthorUnknownError && error.expiresAtMs > this.#host.now()) {
+        // An author this device's authority does not list yet: held until it changes, never trusted
+        this.#diag.dropped.unknownAuthor += 1
+        if (this.#unresolved.length >= MAX_PARKED_FRAMES) this.#unresolved.shift()
+        this.#unresolved.push({ bytes, peer, expiresAtMs: error.expiresAtMs })
+      } else this.#diag.dropped.invalid += 1
       return false
     }
     const unchecked = decoded.frame
@@ -607,11 +619,19 @@ export class LogSignals {
 
   /** Frames from senders this device did not yet know as allowed, waiting for an authority change. */
   readonly #parked: { readonly frame: LogSignalFrame; readonly peer: string | null }[] = []
+  /** Frames whose author key id the authority did not list, as they came (their signature unchecked). */
+  readonly #unresolved: { readonly bytes: Uint8Array; readonly peer: string | null; readonly expiresAtMs: number }[] = []
+  readonly #resolve = (keyId: string): string | null => this.#host.resolveKey(keyId)
 
   /** The log's authority changed: frames held for an unknown sender are looked at again. */
   authorityChanged(): void {
-    if (this.#parked.length === 0) return
     const now = this.#host.now()
+    for (const { bytes, peer, expiresAtMs } of this.#unresolved.splice(0)) {
+      if (expiresAtMs <= now) continue
+      this.#diag.dropped.unknownAuthor -= 1
+      void this.#receive(bytes, peer).catch(() => undefined)
+    }
+    if (this.#parked.length === 0) return
     const parked = this.#parked.splice(0)
     for (const { frame, peer } of parked) {
       if (frame.expiresAtMs <= now) continue

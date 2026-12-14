@@ -36,7 +36,14 @@
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
  * Wire: each message is `encodeLogWire` JSON, `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
+ *
+ * Key ids (`LinkKeyIds`): a fact's or envelope's author key and a statement's signer key go whole
+ * the first time the link carries them, then as the key's 32-byte id (its principal id). Both ends
+ * start knowing the two linked devices' keys. The receiver puts each key back before anything else
+ * reads the message, so what is checked, stored and re-shared is the fact as signed; an id it never
+ * received is a violation.
  */
+import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import type { PeerFrameLane } from '@chronolog/records'
@@ -237,6 +244,92 @@ export function encodePeerFactMessage(message: PeerFactMessage): Uint8Array {
   return bytes
 }
 
+const KEY_BYTES = 1952
+const KEY_ID_BYTES = 32
+/** Keys a link remembers per direction (both ends count alike); past it, keys go whole. */
+const LINK_KEY_IDS = 1024
+
+/**
+ * The keys one link has carried, per direction: a key the other end holds goes as its id. The
+ * lane is reliable and ordered, so both ends agree on what was carried; a message that fails to
+ * encode carries nothing (`compress` returns what to `commit` once it is sent).
+ */
+export class LinkKeyIds {
+  /** Keys (hex) the peer holds: the two linked devices', and each this end sent whole. */
+  readonly #peerHolds = new Set<string>()
+  /** Keys this end received or started with, by id (hex). */
+  readonly #byId = new Map<string, string>()
+  readonly #ids = new Map<string, string>()
+
+  constructor(keys: readonly string[]) {
+    for (const key of new Set(keys)) {
+      this.#byId.set(this.#id(key), key)
+      this.#peerHolds.add(key)
+    }
+  }
+
+  #id(key: string): string {
+    let id = this.#ids.get(key)
+    if (id === undefined) {
+      if (this.#ids.size >= 4096) this.#ids.clear()
+      id = principalIdHexSync(hexToBytes(key))
+      this.#ids.set(key, id)
+    }
+    return id
+  }
+
+  #learn(key: string): void {
+    if (this.#byId.size < LINK_KEY_IDS) this.#byId.set(this.#id(key), key)
+  }
+
+  /** `message` with each key the peer holds as its id, and the keys it carries whole. */
+  compress(message: PeerFactMessage): { readonly message: PeerFactMessage; readonly carried: readonly string[] } {
+    const carried = new Set<string>()
+    // A key goes whole once (its first place in the message), then as its id
+    const short = (key: string): string | null => {
+      if (key.length !== KEY_BYTES * 2) return null
+      if (this.#peerHolds.has(key) || carried.has(key)) return this.#id(key)
+      // The peer remembers as many keys as this end counts, in the order they were carried
+      if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) carried.add(key)
+      return null
+    }
+    const bytes = (key: Uint8Array | null | undefined): Uint8Array | null | undefined => {
+      if (!(key instanceof Uint8Array) || key.length !== KEY_BYTES) return key
+      const id = short(bytesToHex(key))
+      return id === null ? key : hexToBytes(id)
+    }
+    let out: PeerFactMessage = message
+    if (message.t === 'facts') out = { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
+    else if (message.t === 'envelopes') out = { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) ?? null })) }
+    else if (message.t === 'anchors') out = { ...message, statements: message.statements.map(a => ({ ...a, signer: short(a.signer) ?? a.signer })) }
+    return { message: out, carried: [...carried] }
+  }
+
+  /** The keys a sent message carried whole: the peer holds them from now on. */
+  commit(carried: readonly string[]): void {
+    for (const key of carried) this.#peerHolds.add(key)
+  }
+
+  /** `message` with each id put back as its key; `PEER_FACT_KEY_UNKNOWN` for an id the link never carried. */
+  expand(message: PeerFactMessage): PeerFactMessage {
+    const key = (value: string): string => {
+      if (value.length === KEY_BYTES * 2) { this.#learn(value); return value }
+      if (value.length !== KEY_ID_BYTES * 2) return value
+      const known = this.#byId.get(value)
+      if (known === undefined) fail('PEER_FACT_KEY_UNKNOWN')
+      return known
+    }
+    const bytes = (value: unknown): unknown => {
+      if (!(value instanceof Uint8Array) || (value.length !== KEY_BYTES && value.length !== KEY_ID_BYTES)) return value
+      return hexToBytes(key(bytesToHex(value)))
+    }
+    if (message.t === 'facts') return { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
+    if (message.t === 'envelopes') return { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) as Uint8Array | null })) }
+    if (message.t === 'anchors') return { ...message, statements: message.statements.map(a => ({ ...a, signer: typeof a.signer === 'string' ? key(a.signer) : a.signer })) }
+    return message
+  }
+}
+
 /** Counters of one link's fact traffic. */
 export interface PeerFactStats {
   readonly sentMessages: number
@@ -265,6 +358,8 @@ export interface PeerFactLinkOptions {
   /** The lower key of the pair starts each reconciliation. */
   readonly initiator: boolean
   readonly signal: AbortSignal
+  /** The linked peer's device key: it holds its own key and this device's from the handshake (`LinkKeyIds`). */
+  readonly peerKey?: string
   /** Signed presence frames the peer sent on open. */
   readonly onPresence?: (frames: readonly Uint8Array[]) => void
   /** A protocol violation or invalid fact: the caller closes the link. */
@@ -332,8 +427,12 @@ export class PeerFactLink {
   #checkpointBudgetUsed = 0
   #checkpointBudgetSince = Number.NEGATIVE_INFINITY
 
+  readonly #keys: LinkKeyIds
+
   constructor(options: PeerFactLinkOptions) {
     this.#o = options
+    // Both ends know both keys only from a handshake that named the peer: without one, nothing is assumed
+    this.#keys = new LinkKeyIds(options.peerKey === undefined ? [] : [options.session.identity.publicKeyHex, options.peerKey])
     options.signal.addEventListener('abort', () => { this.#closed = true; this.#endBodies(); this.#wakeIdle() }, { once: true })
   }
 
@@ -516,7 +615,9 @@ export class PeerFactLink {
   #send(message: PeerFactMessage): void {
     if (this.#closed) return
     let bytes: Uint8Array
-    try { bytes = encodePeerFactMessage(message) } catch { return }
+    const { message: wire, carried } = this.#keys.compress(message)
+    try { bytes = encodePeerFactMessage(wire) } catch { return }
+    this.#keys.commit(carried)
     this.#sendTail = this.#track(this.#sendTail.then(async () => {
       if (this.#closed) return
       await this.#o.lane.send(bytes, { signal: this.#o.signal })
@@ -545,7 +646,7 @@ export class PeerFactLink {
     try {
       for await (const bytes of this.#o.lane.frames(this.#o.signal)) {
         this.#receivedMessages += 1
-        const message = decodePeerFactMessage(bytes)
+        const message = this.#keys.expand(decodePeerFactMessage(bytes))
         await this.#track(this.#handle(message))
       }
     } catch (error) {
@@ -843,8 +944,8 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
     return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
   }
   const aLower = a.identity.publicKeyHex < b.identity.publicKeyHex
-  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: aLower, signal })
-  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !aLower, signal })
+  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: aLower, signal, peerKey: b.identity.publicKeyHex })
+  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !aLower, signal, peerKey: a.identity.publicKeyHex })
   la.start()
   lb.start()
   try {

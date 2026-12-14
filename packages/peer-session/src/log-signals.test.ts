@@ -357,7 +357,8 @@ describe('signals on the mesh and the relay', () => {
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
-        const author = verifyLogSignalFrame(frame, logId).author
+        const devices = (await service.authorityRegisters(logId)).devices
+        const author = verifyLogSignalFrame(frame, logId, keyId => devices.get(`pid:${keyId}`) ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
         try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
       },

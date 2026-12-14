@@ -7,8 +7,12 @@
  * expiry is a duplicate of a (sender, session, sequence) the receiver has already seen.
  *
  * Wire (canonical CBOR array):
- *   [1, 'chronolog/log-signal/v1', logId, author (1952 B), session (16 B), seq, issuedAtMs,
+ *   [1, 'chronolog/log-signal/v1', logId, author, session (16 B), seq, issuedAtMs,
  *    expiresAtMs, topic, to (32-byte SHA-256 of the recipient's key, or null), body, signature]
+ * with `author` the sender's key id (its 32-byte principal id, `signalKeyId`) when the log's
+ * authority lists the key, else the whole ML-DSA-65 key (1952 B: a guest of an open log). A
+ * receiver resolves an id against the authority it folded, and checks that the key it found hashes
+ * to the id; an id it cannot resolve is held until its authority changes, never trusted.
  * with `body` = [0, text] (clear, `encodeLogWire` of the payload) or
  * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). The signature
  * covers every field before it.
@@ -20,7 +24,7 @@
  * is the linked device, its session must be the linked session, and the link transcript binds the
  * log. A link frame is not transferable: a receiver never forwards or re-shares one.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, principalIdHexSync, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
@@ -66,6 +70,24 @@ export class LogSignalFrameError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'LogSignalFrameError' }
 }
 
+/**
+ * A frame names its author by a key id the receiver could not resolve (its authority does not list
+ * the key yet, or never will): held until the authority changes, dropped at `expiresAtMs`.
+ */
+export class LogSignalAuthorUnknownError extends LogSignalFrameError {
+  constructor(readonly keyId: string, readonly expiresAtMs: number) { super('SIGNAL_AUTHOR_UNKNOWN') }
+}
+
+/** A device key (hex) the log's authority lists under `keyId` (`signalKeyId`), or null. */
+export type SignalKeyResolver = (keyId: string) => string | null
+
+/** A device key's id in frames: its principal id (hex), the subject the log's authority lists it under. */
+export function signalKeyId(publicKeyHex: string): string {
+  return principalIdHexSync(hexToBytes(publicKeyHex))
+}
+
+const KEY_ID_BYTES = 32
+
 /** SHA-256 (hex) of a device key: how a frame names its recipient. */
 export function signalRecipientDigest(publicKeyHex: string): string {
   return bytesToHex(sha256Sync(hexToBytes(publicKeyHex)))
@@ -84,9 +106,14 @@ function assertFields(fields: LogSignalFrameFields): void {
 }
 
 /** Sign a frame with the device's ML-DSA-65 seed. */
-export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields): LogSignalFrame {
+/**
+ * Sign a frame. `byKeyId`: name the author by its key id rather than its whole key, for a device the
+ * log's authority lists (receivers resolve the id there); a guest of an open log sends its key.
+ */
+export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields, options: { readonly byKeyId?: boolean } = {}): LogSignalFrame {
   assertFields(fields)
-  const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, hexToBytes(fields.author), hexToBytes(fields.session), BigInt(fields.seq),
+  const author = options.byKeyId === true ? hexToBytes(signalKeyId(fields.author)) : hexToBytes(fields.author)
+  const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, author, hexToBytes(fields.session), BigInt(fields.seq),
     BigInt(fields.issuedAtMs), BigInt(fields.expiresAtMs), fields.topic, fields.to === null ? null : hexToBytes(fields.to), bodyCbor(fields.body)]
   const signature = signMLDSA65Sync(signingSeed, encodeCanonicalCbor(unsigned))
   const bytes = encodeCanonicalCbor([...unsigned, signature])
@@ -125,15 +152,18 @@ export interface DecodedLogSignalFrame {
   readonly signed: Uint8Array
   readonly signature: Uint8Array
   readonly authorKey: Uint8Array
+  /** Whether the frame named its author by key id (resolved through the authority). */
+  readonly byKeyId: boolean
 }
 
 /**
  * Decode a frame and check its log binding, without its signature: a receiver drops what it
  * would drop anyway (a replay, an expired frame, one for another device) before paying for the
- * signature (`checkLogSignalFrame`). Throws `LogSignalFrameError` for a malformed or foreign frame.
- * Nothing in the result may be acted on before the signature holds.
+ * signature (`checkLogSignalFrame`). Throws `LogSignalFrameError` for a malformed or foreign frame,
+ * and `LogSignalAuthorUnknownError` for an author key id `resolve` does not resolve (or resolves to
+ * a key of another id). Nothing in the result may be acted on before the signature holds.
  */
-export function decodeLogSignalFrame(bytes: Uint8Array, logId: string): DecodedLogSignalFrame {
+export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: SignalKeyResolver | null = null): DecodedLogSignalFrame {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   let value: CborValue
   try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }
@@ -142,18 +172,29 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string): DecodedL
   if (f[0] !== 1n || f[1] !== LOG_SIGNAL_FRAME_DOMAIN) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   if (f[2] !== logId) throw new LogSignalFrameError('SIGNAL_FRAME_FOREIGN')
   const author = f[3], session = f[4], to = f[9], body = f[10], signature = f[11]
-  if (!(author instanceof Uint8Array) || author.length !== MLDSA65_PUBLIC_KEY_BYTES || !(session instanceof Uint8Array) || session.length !== 16 ||
+  if (!(author instanceof Uint8Array) || (author.length !== MLDSA65_PUBLIC_KEY_BYTES && author.length !== KEY_ID_BYTES) || !(session instanceof Uint8Array) || session.length !== 16 ||
     typeof f[8] !== 'string' || !TOPIC.test(f[8]) || !(to === null || (to instanceof Uint8Array && to.length === 32)) ||
     !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const seq = safe(f[5]), issuedAtMs = safe(f[6]), expiresAtMs = safe(f[7])
   if (expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const decoded = decodeBody(body)
-  const authorHex = bytesToHex(author), sessionHex = bytesToHex(session)
+  const byKeyId = author.length === KEY_ID_BYTES
+  let authorKey = author
+  if (byKeyId) {
+    const keyId = bytesToHex(author)
+    const resolved = resolve?.(keyId) ?? null
+    // The authority's key must be the one the id names: a resolver is a lookup, never trusted to hash
+    if (resolved === null || !/^[0-9a-f]+$/u.test(resolved) || resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2 || signalKeyId(resolved) !== keyId) {
+      throw new LogSignalAuthorUnknownError(keyId, expiresAtMs)
+    }
+    authorKey = hexToBytes(resolved)
+  }
+  const authorHex = bytesToHex(authorKey), sessionHex = bytesToHex(session)
   const frame: LogSignalFrame = {
     logId, author: authorHex, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
     body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq), signed: true,
   }
-  return { frame, signed: encodeCanonicalCbor(f.slice(0, 11)), signature, authorKey: author }
+  return { frame, signed: encodeCanonicalCbor(f.slice(0, 11)), signature, authorKey, byKeyId }
 }
 
 function decodeBody(body: CborValue | undefined): LogSignalBody {
@@ -210,6 +251,6 @@ export function checkLogSignalFrame(decoded: DecodedLogSignalFrame): LogSignalFr
  * malformed, foreign or forged frame. Freshness, replay and authorization are the receiver's
  * (`LogSignals`), against its own clock and the log's authority.
  */
-export function verifyLogSignalFrame(bytes: Uint8Array, logId: string): LogSignalFrame {
-  return checkLogSignalFrame(decodeLogSignalFrame(bytes, logId))
+export function verifyLogSignalFrame(bytes: Uint8Array, logId: string, resolve: SignalKeyResolver | null = null): LogSignalFrame {
+  return checkLogSignalFrame(decodeLogSignalFrame(bytes, logId, resolve))
 }

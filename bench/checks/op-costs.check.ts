@@ -226,6 +226,10 @@ describe('signatures and bytes per page-log operation', () => {
       const rtcFrames = (rtc1['signal.sign:rtc'] ?? 0) - (rtc0['signal.sign:rtc'] ?? 0)
       const rtcBytes = (rtc1['signal.bytes:rtc'] ?? 0) - (rtc0['signal.bytes:rtc'] ?? 0)
       console.log(`RTC_RENDEZVOUS ${JSON.stringify({ frames: rtcFrames, bytes: rtcBytes, bytesPerFrame: Math.round(rtcBytes / Math.max(1, rtcFrames)), kem: { keygen: (rtc1['link.kem.keygen'] ?? 0) - (rtc0['link.kem.keygen'] ?? 0), encapsulate: (rtc1['link.kem.encapsulate'] ?? 0) - (rtc0['link.kem.encapsulate'] ?? 0) } })}`)
+      // Each signed rendezvous frame names its listed author by key id and carries the link KEM:
+      // 4,091 bytes (6,012 with the whole key; 5,629 before the KEM)
+      expect(rtcFrames).toBeGreaterThan(0)
+      expect(rtcBytes / rtcFrames).toBeLessThanOrEqual(4_900)
       await writer.write('feed', 'add', 'warm')
       await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
       // As deployed: the link carries the fact and the service's change notice still reaches the owner

@@ -13,7 +13,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { LogSignals, createLogIdentity, signLogSignalFrame, verifyLogSignalFrame, type LogSignalsHost } from '@chronolog/peer-session'
+import { LogSignals, createLogIdentity, decodeLogSignalFrame, signLogSignalFrame, signalKeyId, verifyLogSignalFrame, type LogSignalsHost } from '@chronolog/peer-session'
 import { logPeerSignaling } from '@chronolog/peer-session/webrtc'
 import type { LogApplicationSession } from '@chronolog/peer-session'
 
@@ -25,15 +25,19 @@ type Action = 'deliver' | 'drop' | 'duplicate' | 'delay' | 'rewrite' | 'imperson
 const LOG_ID = 'ab'.repeat(32)
 const SIGNATURE_BYTES = 3309
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+/** The device keys the log's authority lists (Mallory's too: listed is not allowed), by key id. */
+const listed = new Map<string, string>()
+const list = (key: string) => { listed.set(signalKeyId(key), key) }
+const resolveKey = (keyId: string) => listed.get(keyId) ?? null
 
 /** `frame` with its fields changed (`change`) under its original signature, or re-signed by `signer` with the author kept. */
 function forge(bytes: Uint8Array, change: (text: string) => string, signer?: Identity): Uint8Array {
-  const frame = verifyLogSignalFrame(bytes, LOG_ID)
+  const { frame, byKeyId } = decodeLogSignalFrame(bytes, LOG_ID, resolveKey)
   const text = frame.body.kind === 'clear' ? frame.body.text : ''
   const altered = signLogSignalFrame(signer?.signingSeed ?? createLogIdentity().signingSeed, {
     logId: frame.logId, author: frame.author, session: frame.session, seq: frame.seq, issuedAtMs: frame.issuedAtMs,
     expiresAtMs: frame.expiresAtMs, topic: frame.topic, to: frame.to, body: { kind: 'clear', text: change(text) },
-  }).bytes
+  }, { byKeyId }).bytes
   if (signer !== undefined) return altered
   // The same signature over another body: splice the original's in
   const out = altered.slice()
@@ -49,6 +53,7 @@ const rewriteBody = (text: string) => text.replace(/"seq":(\d+)/u, (_, n: string
  * whatever the relay does reaches the rendezvous only as a frame its named author signed.
  */
 function relay(actions: readonly Action[], mallory: Identity) {
+  list(mallory.publicKeyHex)
   const inboxes = new Map<string, (frame: Frame) => void>()
   const seen: Frame[] = []
   let next = 0
@@ -68,7 +73,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
       case 'impersonate': {
         // Named as the sender, signed by a device the log does not let read; and Mallory as herself
         deliver({ ...frame, bytes: forge(frame.bytes, rewriteBody, mallory) })
-        const own = verifyLogSignalFrame(frame.bytes, LOG_ID)
+        const own = verifyLogSignalFrame(frame.bytes, LOG_ID, resolveKey)
         deliver({ ...frame, bytes: signLogSignalFrame(mallory.signingSeed, { ...own, author: mallory.publicKeyHex, body: { kind: 'clear', text: own.body.kind === 'clear' ? own.body.text.replaceAll(own.author, mallory.publicKeyHex) : '' } }).bytes })
         deliver(frame); return
       }
@@ -82,10 +87,12 @@ function relay(actions: readonly Action[], mallory: Identity) {
   }
   return {
     app(identity: Identity, readers: ReadonlySet<string>, lifetime: AbortSignal): LogApplicationSession {
+      for (const key of [identity.publicKeyHex, ...readers]) list(key)
       const host: LogSignalsHost = {
         logId: LOG_ID, publicKeyHex: identity.publicKeyHex, signingSeed: identity.signingSeed, lifetime,
         now: () => Date.now(),
         mayUseSignals: key => readers.has(key),
+        resolveKey,
         isReader: key => readers.has(key),
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),

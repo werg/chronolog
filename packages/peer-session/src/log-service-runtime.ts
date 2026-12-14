@@ -35,7 +35,7 @@ import {
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
-import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
+import { LogSignalAuthorUnknownError, signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
 interface HostLogState {
   readonly genesis: DomainLogGenesis
   /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
@@ -2966,7 +2966,8 @@ export class LogService {
 
   /**
    * Relay a signed signal frame (`log-signal-frame.ts`) to the log's other readers (or to one,
-   * `to`). The frame authenticates the request: it is signed by its author and bound to this log,
+   * `to`). The frame authenticates the request: it is signed by its author (named by key id when
+   * the log's authority lists it: `SIGNAL_AUTHOR_UNKNOWN` when it does not) and bound to this log,
    * its topic, its recipient, a per-session sequence and its issue time, so the sender signs once
    * rather than a frame and a request around it. Replays inside the freshness window are refused.
    */
@@ -2974,7 +2975,10 @@ export class LogService {
     const { author, topic, ring } = await this.#run(async () => {
       const log = await this.#getLog(logId)
       let f: LogSignalFrame
-      try { f = verifyLogSignalFrame(frame, log.genesis.logId) } catch { throw new Error('SIGNAL_REQUEST_INVALID') }
+      // An author named by key id is resolved against this log's authority; an id it does not list is refused
+      try { f = verifyLogSignalFrame(frame, log.genesis.logId, keyId => log.authority.devices.get(`pid:${keyId}`) ?? null) } catch (error) {
+        throw new Error(error instanceof LogSignalAuthorUnknownError ? 'SIGNAL_AUTHOR_UNKNOWN' : 'SIGNAL_REQUEST_INVALID', { cause: error })
+      }
       const now = this.#now()
       if (Math.abs(now - f.issuedAtMs) > REQUEST_FRESHNESS_MS || f.expiresAtMs <= now) throw new Error('SIGNAL_REQUEST_STALE')
       if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')

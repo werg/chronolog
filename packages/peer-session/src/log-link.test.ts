@@ -301,7 +301,7 @@ describe('links between members', () => {
     const lifetime = new AbortController()
     const signals = new LogSignals({
       logId, publicKeyHex: member.publicKeyHex, signingSeed: member.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true,
+      mayUseSignals: () => true, isReader: () => true, resolveKey: () => null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined,
     })

@@ -790,5 +790,69 @@
     "replace": "    void this.#serviceAnswered",
     "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
     "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-keyid-signs-whole-key",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "{ byKeyId: this.#host.resolveKey(this.#selfKeyId) === this.#host.publicKeyHex }",
+    "replace": "{ byKeyId: false }",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "a device sends by key id exactly when its own authority lists it; a guest of an open log sends its key"
+  },
+  {
+    "id": "peers-keyid-resolver-trusted",
+    "source": "packages/peer-session/src/log-signal-frame.ts",
+    "find": "resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2 || signalKeyId(resolved) !== keyId)",
+    "replace": "resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "never trusts a resolver: a key that does not hash to the id is unknown, and a listed id signed by another key is forged"
+  },
+  {
+    "id": "peers-keyid-unknown-not-held",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "        this.#unresolved.push({ bytes, peer, expiresAtMs: error.expiresAtMs })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first"
+  },
+  {
+    "id": "peers-keyid-relay-unresolved",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "keyId => log.authority.devices.get(`pid:${keyId}`) ?? null)",
+    "replace": "() => null)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "the service relay resolves an id against the log's authority and refuses one it does not list"
+  },
+  {
+    "id": "peers-keyid-carried-before-sent",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) carried.add(key)\n",
+    "replace": "      if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) { carried.add(key); this.#peerHolds.add(key) }\n",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an id the link never carried is a violation, and a message that was never sent carried nothing"
+  },
+  {
+    "id": "peers-keyid-unknown-id-accepted",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      if (known === undefined) fail('PEER_FACT_KEY_UNKNOWN')",
+    "replace": "      if (known === undefined) return value",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an id the link never carried is a violation, and a message that was never sent carried nothing"
+  },
+  {
+    "id": "peers-keyid-link-keys-unseeded",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      this.#byId.set(this.#id(key), key)\n      this.#peerHolds.add(key)\n",
+    "replace": "      this.#byId.set(this.#id(key), key)\n",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "a key goes whole once per link, then as its id; the two linked devices' keys never go whole"
+  },
+  {
+    "id": "peers-keyid-seeded-without-peer",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "new LinkKeyIds(options.peerKey === undefined ? [] : [options.session.identity.publicKeyHex, options.peerKey])",
+    "replace": "new LinkKeyIds([options.session.identity.publicKeyHex, ...(options.peerKey === undefined ? [] : [options.peerKey])])",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "serves a checkpoint only to a peer that may read its domain, with every node its bundle reaches"
   }
 ]
