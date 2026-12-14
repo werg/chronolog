@@ -47,7 +47,7 @@
     "package:materializer": "node tools/package-standalone.mjs materializer",
     "package:derivations": "node tools/package-standalone.mjs derivations",
     "package:standalone": "node tools/package-standalone.mjs --all --output artifacts/standalone",
-    "package:all": "pnpm package:standalone && pnpm package:authority && pnpm package:session && pnpm package:pack && pnpm package:consensus-engines",
+    "package:all": "pnpm package:standalone && pnpm package:authority && pnpm package:session && pnpm package:pack",
     "test:external-dx": "node tools/test-external-dx.mjs",
     "release:bump": "node tools/bump-versions.mjs",
     "release:bootstrap": "node tools/bootstrap-npm.mjs",
@@ -65,8 +65,7 @@
     "export:lean": "node tools/export-core-proof.mjs",
     "verify:lean-export": "node tools/export-core-proof.mjs --check",
     "std:generate": "node tools/compile-std-programs.mjs",
-    "std:check": "node tools/compile-std-programs.mjs --check && node tools/check-reducer-env.mjs",
-    "package:consensus-engines": "node tools/package-consensus-engines.mjs"
+    "std:check": "node tools/compile-std-programs.mjs --check && node tools/check-reducer-env.mjs"
   },
   "devDependencies": {
     "@chronolog/authority": "workspace:*",

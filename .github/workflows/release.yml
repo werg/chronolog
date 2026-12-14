@@ -119,7 +119,6 @@ jobs:
           if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
           node tools/package-authority.mjs "${flags[@]}" --output artifacts/authority
           node tools/package-pack.mjs "${flags[@]}" --output artifacts/pack
-          node tools/package-consensus-engines.mjs "${flags[@]}" --output artifacts/consensus-engines
           node tools/package-standalone.mjs --all "${flags[@]}" --output artifacts/standalone
           node tools/package-peer-session.mjs "${flags[@]}" --output artifacts/peer-session
           node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
@@ -138,7 +137,6 @@ jobs:
             artifacts/peer-session-relay/*.tgz
             artifacts/authority/*.tgz
             artifacts/pack/*.tgz
-            artifacts/consensus-engines/*.tgz
             artifacts/standalone/*/*.tgz
       - uses: actions/upload-artifact@v6
         with:
@@ -148,7 +146,6 @@ jobs:
             artifacts/peer-session-relay/*.tgz
             artifacts/authority/*.tgz
             artifacts/pack/*.tgz
-            artifacts/consensus-engines/*.tgz
             artifacts/standalone/*/*.tgz
           if-no-files-found: error
           retention-days: 90
@@ -248,7 +245,6 @@ jobs:
             'evidence/standalone/datalog/*.tgz' \
             'evidence/standalone/kernel/*.tgz' \
             'evidence/authority/chronolog-authority-*.tgz' \
-            'evidence/consensus-engines/chronolog-consensus-engines-*.tgz' \
             'evidence/standalone/sqlite-cas/*.tgz' \
             'evidence/standalone/materializer/*.tgz' \
             'evidence/standalone/derivations/*.tgz' \

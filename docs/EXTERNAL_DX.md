@@ -155,9 +155,8 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, and all 7 presets. |
 | `@chronolog/kernel` | Yes | Height-stratified settlement clocks, sovereign 3-layer fuel, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
-| `@chronolog/materializer` | Yes | Standalone `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, standard modules, and derivation evaluator for custom runtimes. |
+| `@chronolog/materializer` | Yes | Standalone `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
 | `@chronolog/derivations` | Yes | Verifiable derivation claims, challenges, sanctions, and clean-fork SQLite-CAS reconstruction. |
-| `@chronolog/consensus-engines` | WASM (WASI) | Optional pinned Rust Raft (`raft-rs`) and BFT (`Malachite`) step-engine WebAssembly binaries and manifests. |
 
 ---
 

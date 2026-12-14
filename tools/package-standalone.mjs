@@ -1,4 +1,5 @@
 import { buildStandalonePackage, REPO_ROOT } from './lib/package-builder.mjs'
+import { cargoNotices } from './lib/cargo-notices.mjs'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -232,22 +233,37 @@ export const STANDALONE_SPECS = {
     },
     assets: [
       { src: 'packages/materializer/reducer-env.d.ts', dest: 'reducer-env.d.ts' },
+      // The Raft/Malachite step reactor: read and compiled only by createWasiProtocolEngine.
+      { src: 'packages/materializer/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
     ],
     extraExports: {
       './reducer-env': { types: './reducer-env.d.ts' },
+      './engine.wasm': './wasm/engine.wasm',
+    },
+    extraInputs: ['protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml', 'tools/lib/cargo-notices.mjs'],
+    async extraNotices(root) {
+      return '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1')
     },
     keywords: ['chronolog', 'quickjs', 'wasm', 'deterministic', 'sandbox', 'reducers'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
+        import { readFile } from 'node:fs/promises'
         import { TopicKernel, QuickJsSandbox } from '@chronolog/materializer'
         import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
         import { typedReducer } from '@chronolog/materializer/reducer-types'
+        import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
+        import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
         assert.equal(typeof TopicKernel, 'function')
         assert.equal(typeof QuickJsSandbox, 'function')
         assert.ok(Object.keys(STANDARD_MODULE_SOURCES).includes('chronolog/reducer'))
         const r = typedReducer({ reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } } })
         assert.equal(typeof r.reduce, 'function')
+        const bytes = await readFile(new URL(import.meta.resolve('@chronolog/materializer/engine.wasm')))
+        for (const manifest of Object.values(PROTOCOL_ENGINE_MANIFESTS)) {
+          const engine = await createWasiProtocolEngine({ bytes, manifest })
+          assert.equal(engine.artifact.target, 'wasm32-wasip1-step')
+        }
       `)
     },
   },
