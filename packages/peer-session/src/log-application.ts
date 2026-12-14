@@ -24,6 +24,7 @@ import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
+import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, signedInGuestMaySignal, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
@@ -297,6 +298,13 @@ export interface LogSubmission {
    * stored the signal has no effect. Never part of the fact.
    */
   readonly signal?: AbortSignal
+  /**
+   * A small picture of what the author saw when writing (a window's thumbnail), at most
+   * `PREVIEW_MAX_BYTES`, on a topic the write updates (the first by default; public domains only).
+   * Stored as public content and signed into the write by reference: readers fetch it only when they
+   * show it (`app.previews`). It is never state.
+   */
+  readonly preview?: { readonly bytes: Uint8Array; readonly mediaType: string; readonly topic?: string }
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -1303,6 +1311,19 @@ export class LogApplicationSession {
   }
 
   /**
+   * Previews writes carry (`LogSubmission.preview`): `list(topic, { author })`, the `latest` one,
+   * and `read(preview)` for its bytes, fetched alone and only then. Call `read` when the preview
+   * shows (a visible summary); a hidden one costs nothing.
+   */
+  readonly previews = {
+    list: (topic: string, options: { readonly author?: string } = {}): readonly LogPreview[] =>
+      this.session.previews({ topic, ...(options.author !== undefined ? { authorHex: options.author } : {}) }),
+    latest: (topic: string, options: { readonly author?: string } = {}): LogPreview | null =>
+      this.previews.list(topic, options).at(-1) ?? null,
+    read: (preview: PreviewAttachment): Promise<Uint8Array | null> => this.session.readPreview(preview),
+  }
+
+  /**
    * What the user needs now (`LogSession.demand`): `demand.observe({ topic })` while a window shows
    * it, `lease.act()` while the user interacts (steps waiting for a claim run now), `release()` when
    * it closes, and `demand.verify({ topic })` for the user's Verify.
@@ -1386,6 +1407,16 @@ export class LogApplicationSession {
     if ((submission.target ?? this.#writeTarget) === 'family' && publicDomain) {
       target = { kind: 'family', rootLogId: familyRootOf(this.genesis) }
     }
+    let preview: PreviewAttachment | undefined
+    if (submission.preview !== undefined) {
+      const { bytes, mediaType, topic = first.topic } = submission.preview
+      if (!publicDomain) throw Object.assign(new Error(`PREVIEW_PRIVATE_DOMAIN:${domain}`), { code: 'PREVIEW_PRIVATE_DOMAIN' })
+      if (bytes.byteLength < 1 || bytes.byteLength > PREVIEW_MAX_BYTES) throw Object.assign(new Error('PREVIEW_TOO_LARGE'), { code: 'PREVIEW_TOO_LARGE' })
+      // One leaf (it is at most one chunk), put here and on the log service before the write names it
+      const ref = `cas:sha256-${await this.cas.put(bytes, [], 'public')}`
+      await this.session.publishContent([ref.slice('cas:sha256-'.length)])
+      preview = { topic, ref, bytes: bytes.byteLength, mediaType }
+    }
     const authored = await this.session.authorCommand({
       domain,
       topic: first.topic,
@@ -1400,6 +1431,7 @@ export class LogApplicationSession {
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+      ...(preview !== undefined ? { previews: [preview] } : {}),
     })
     this.#hints?.authored([first, ...rest])
     const record: StoredOperation = {

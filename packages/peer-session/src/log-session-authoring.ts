@@ -24,6 +24,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedPartContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
+import { previewPart, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
 import { encodeLogWire } from './log-wire.js'
@@ -117,6 +118,11 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    */
   readonly content?: readonly string[]
   /**
+   * Previews of what the author saw, each on a topic the write commands (public domains only): a
+   * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
+   */
+  readonly previews?: readonly PreviewAttachment[]
+  /**
    * Attest the write's derivations (`chronolog:derive`):
    * - `true`: fold it once before signing, run every derivation it asks for, and carry a signed
    *   execution claim for each in the fact itself.
@@ -155,6 +161,12 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   const asGuest = spec.label === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
     session.authorityView.latest().registers.guestWrites !== null
   const credential = session.guestCredentialParts(spec)
+  const previewParts = (params.previews ?? []).map(p => {
+    // Preview content is public: a private domain's would show what its readers alone may see
+    if (spec.label !== 'public') throw new Error(`PREVIEW_PRIVATE_DOMAIN:${params.domain}`)
+    if (p.topic !== params.topic && !(params.more ?? []).some(m => m.topic === p.topic)) throw new Error(`PREVIEW_TOPIC_NOT_WRITTEN:${p.topic}`)
+    return previewPart(p)
+  })
   const unsigned: UnsignedFact = {
       v: 1,
       author: session.identity.publicKey,
@@ -173,6 +185,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
         },
         // Further commands in the same domain commit with the first, or not at all
         ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: m.input })),
+        ...previewParts,
         ...credential,
       ],
       ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),

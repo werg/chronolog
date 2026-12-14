@@ -198,5 +198,53 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
     "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-disproof-ignored",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue",
+    "replace": "if (this.#disproved.has(key)) continue",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-unstored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            this.#store?.putDisproof({ disproof: o.disproof, domain: binding.domain, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, claimers: o.claimers })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-unrestored",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+  },
+  {
+    "id": "lazy-preview-size-unchecked",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "node.links.length !== 0 || node.bytes.byteLength !== preview.bytes ||",
+    "replace": "node.links.length !== 0 ||",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-preview-unwritten-topic",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "if (previewProblem(p) !== null || !written.has(p.topic) || out.has(p.topic)) continue",
+    "replace": "if (previewProblem(p) !== null || out.has(p.topic)) continue",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-preview-oversized",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "p.bytes < 1 || p.bytes > PREVIEW_MAX_BYTES) return 'bytes'",
+    "replace": "p.bytes < 1) return 'bytes'",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
   }
 ]

@@ -190,11 +190,11 @@ state. This fits the model as an observation, with no new machinery:
 
 - The actor attaches a preview to a point it writes: a content reference to at most 16 KiB (a
   thumbnail), as an observation part of the fact, signed like the rest of it.
-- Folding the fact checks the signature and the size bound and records the reference. It fetches
-  nothing.
-- A visible summary holds an `observe` lease on the preview, not on the window's topic. That
-  fetches the one bounded node. A summary scrolled away or hidden releases it, and nothing is
-  fetched.
+- Folding the fact checks its signature, as for any fact; listing its previews checks the form
+  and the size bound. Neither fetches anything.
+- A visible summary reads the preview (`app.previews.read`), not the window's topic: one bounded
+  node, fetched alone. A read is the observation itself, so it needs no lease: a summary scrolled
+  away or hidden simply does not read, and nothing is fetched.
 - A preview is never state. No reducer reads it, no derivation takes it as input, and it is in no
   state root, output or read set. Two replicas agree on everything whether or not they fetched it.
 - Opening the window takes an `observe` (or `act`) lease on the topic itself, and the usual rules
@@ -202,6 +202,27 @@ state. This fits the model as an observation, with no new machinery:
 
 It is evidence of what the actor saw, not of what the state is: a stale or false preview misleads
 only until the window opens, and the actor signed it.
+
+The API:
+
+```ts
+// The author: a thumbnail of at most 16 KiB on a topic the write updates (the first by default)
+await app.submit({ updates: [{ topic: 'windows', command: 'move', input }], preview: { bytes, mediaType: 'image/webp' } })
+
+// A reader: listing costs nothing; read only while the summary is visible
+const shown = app.previews.latest('windows', { author: peerHex })   // LogPreview | null
+const bytes = shown && await app.previews.read(shown)               // one node, or null
+```
+
+- The part is an evidence assertion (`relation: 'preview'`, tuple `['v1', topic, ref, bytes,
+  mediaType]`), so it is no part of what the write asks: a retry with another thumbnail is the
+  same request. Signed-in guests may carry one.
+- Public domains only: a private domain's thumbnail would show what its readers alone may see
+  (`PREVIEW_PRIVATE_DOMAIN`).
+- A reader ignores a malformed preview, one on a topic the fact does not write, and all but the
+  first per topic; `read` returns null unless the node is a leaf of exactly the declared size.
+- `LogSession.previews({ domain, topic, authorHex })` and `readPreview` are the session-level
+  calls. Facts the log refused or withdrew show none.
 
 ## Verification
 
@@ -271,7 +292,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | fetches fixed (DX14j); page-level hydration follows [lazy memory](LAZY_MEMORY.md): Wasm that polls fuel unwinds at poll sites (option B) with recent dirty pages prefetched, Wasm that polls I/O restarts (option A), behind a measured gate |
 | `materializer/src/derivation-table.ts` `#descriptor` | A trusting replica missing a step's descriptor faulted it in through the fold, which fetches all it links: the program too | fixed: the table fetches the descriptor node alone |
 | `peer-session/src/log-session-derivations.ts` `verifyForRelease` | Verifying a claimed answer outside a fold had no way to fetch the program or state the run reads; it worked only because the fold had fetched them already | fixed: verification faults content in as the fold does |
-| Disproved claims | A replica that overturned a claim trusts it again after a reopen, until it verifies again | later: keep disproved claims in the store, as rejected snapshots are |
+| Disproved claims | A replica that overturned a claim trusted it again after a reopen, until it verified again | fixed: the session keeps each disproof in its store (`dc/`) and never takes that claim again; a sibling tab learns it at its next open |
 | `peer-session/src/log-session.ts:1170-1241` | Concurrent folds fetch the same nodes twice (U2) | fixed (DX14j): one in-flight map (`requestContent`); every request is counted, and an answer joined from another request is cut to the nodes asked for |
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
 | `peer-session/src/log-application.ts:931` `content.has` | Fetches the target's whole linked closure to answer yes or no | fixed: the root node alone answers |
@@ -305,9 +326,9 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 1. Done: counters, attestation state, explicit verify and the lazy-against-eager harness.
 2. Done: leases (`session.demand`), an `act` lease resolving pending steps and keeping its
    domain's fold moving, machine prefetch for acted-on topics, on DX14j's per-topic `verify` and
-   `deferUnclaimedMs`. `LazyReplicas.tla` now releases leases too. Next: previews (below), as an
-   `observe` lease on a point's bounded preview.
-3. Store disproved claims, so an overturn survives a reopen (like rejected snapshots).
+   `deferUnclaimedMs`. `LazyReplicas.tla` now releases leases too. Done after it: previews
+   (`app.previews`, below).
+3. Done: disproved claims are stored, so an overturn survives a reopen.
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.
    Still open: the lazy zk verifier and simulation reuse (U9).

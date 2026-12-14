@@ -259,6 +259,8 @@ export const EVIDENCE_ASSERTION_RELATIONS: ReadonlySet<string> = new Set([
   'credential',
   // The name a signed-in guest writes under (`guest_name`): who it says it is, not what it asks
   'guest_name',
+  // A small picture of what the author saw (`preview`): an observation, never state
+  'preview',
 ])
 
 /** True when a fact part is optional evidence (excluded from semantic invocation identity). */
