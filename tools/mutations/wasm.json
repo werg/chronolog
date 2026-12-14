@@ -173,7 +173,7 @@
     "find": "          if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }\n",
     "replace": "          if (res.overflow) return { output: { rejected: 'wasi:output_too_large' }, reads }\n",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
-    "test": "refuses a run whose output is over the limit, and a write over the memory ceiling"
+    "test": "refuses a run whose output is over the limit once its streams go by reference"
   },
   {
     "id": "wasm-v3-file-write-ceiling-unchecked",
@@ -181,7 +181,7 @@
     "find": "        if ((entry.append ? fdSize(entry) : entry.offset) + want > shared.descriptor.maxMemoryBytes) {",
     "replace": "        if (false) {",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
-    "test": "refuses a run whose output is over the limit, and a write over the memory ceiling"
+    "test": "refuses a write over the memory ceiling"
   },
   {
     "id": "wasm-v3-ref-file-unread",
@@ -237,7 +237,7 @@
     "find": "          if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return",
     "replace": "          if (!fitsWasiProcV3Output(output as unknown as JsonValue)) return",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
-    "test": "refuses a run whose stdout is over the capture ceiling, and a write over the memory ceiling"
+    "test": "refuses a run whose stdout is over the capture ceiling"
   },
   {
     "id": "wasm-v3-stdio-ref-provable",

@@ -53,7 +53,9 @@ describe('large drive files in wasi-proc-v3 runs', () => {
         { command: 'writeFile', arguments: { path: '/moved.txt', casRef: ref, mode: 0o644 } },
         { command: 'writeFile', arguments: { path: '/note.txt', base64: 'aGVsbG8=', mode: 0o644 } },
       ])
-      expect(decodeUtf8((await readBlobDag(m.cas, parseCasRef(ref), 'public'))!)).toBe(big)
+      const stored = await readBlobDag(m.cas, parseCasRef(ref), 'public')
+      expect(stored, 'the blob is stored with the answer').not.toBeNull()
+      expect(decodeUtf8(stored!)).toBe(big)
       expect(utf8(canonicalJson(raw)).byteLength).toBeLessThan(4096)
       expect(isInlineWasiProcV3Output(raw)).toBe(false)
     }, 120_000)
@@ -78,7 +80,9 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(output.stdout).toBe(body)
     const write = output.commands.find(c => c.command === 'writeFile')!
     expect(write.arguments.casRef).toBe(casRef(computeBlobDagHash(utf8(body + '!'))))
-    expect(decodeUtf8((await readBlobDag(m.cas, parseCasRef(write.arguments.casRef as string), 'public'))!)).toBe(body + '!')
+    const stored = await readBlobDag(m.cas, parseCasRef(write.arguments.casRef as string), 'public')
+    expect(stored, 'the appended blob is stored with the answer').not.toBeNull()
+    expect(decodeUtf8(stored!)).toBe(body + '!')
     // A trusting replica accepts these reads on this drive, and refuses them where the same path
     // and size name another blob.
     expect(await validateWasiProcV3Reads(m.cas, 'public', m.context, reads as unknown as JsonValue)).toBe(true)
@@ -97,7 +101,9 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     const { output, raw } = await m.run('cat', '/mnt/big.txt')
     expect(output).toMatchObject({ exitCode: 0, stdout: '', stderr: '', stdoutRef: casRef(computeBlobDagHash(utf8(big))) })
     expect(output).not.toHaveProperty('stderrRef')
-    expect(decodeUtf8((await readBlobDag(m.cas, parseCasRef(output.stdoutRef!), 'public'))!)).toBe(big)
+    const stored = await readBlobDag(m.cas, parseCasRef(output.stdoutRef!), 'public')
+    expect(stored, 'the stdout blob is stored with the answer').not.toBeNull()
+    expect(decodeUtf8(stored!)).toBe(big)
     expect(fitsWasiProcV3Output(raw)).toBe(true)
     expect(isInlineWasiProcV3Output(raw)).toBe(false)
     const small = await m.run('cat', '/mnt/small.txt')
@@ -105,13 +111,26 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(small.output).not.toHaveProperty('stdoutRef')
   })
 
-  it('refuses a run whose stdout is over the capture ceiling, and a write over the memory ceiling', async () => {
+  it('refuses a run whose stdout is over the capture ceiling', async () => {
     const m = await machine({ files: { '/huge.txt': text(WASI_PROC_V3_MAX_STDIO_BYTES + 1) } })
     const { output, reads } = await m.run('cat', '/mnt/huge.txt')
     expect(output).toEqual({ rejected: 'wasi:output_too_large' })
     expect(Object.keys(reads.entries)).toContain('/huge.txt')
     expect(fitsWasiProcV3Output({ stdout: text(70_000) })).toBe(false)
+  })
 
+  it('refuses a run whose output is over the limit once its streams go by reference', async () => {
+    // Long directory names: the commands alone outgrow the output limit, with almost no stdout.
+    const mkdirs = (n: number) => Array.from({ length: n }, (_, i) => ['mkdir', `/mnt/${'d'.repeat(200)}${i}`, ';;']).flat()
+    const m = await machine({ files: {} })
+    const few = await m.run(...mkdirs(8), 'write', '/mnt/note.txt', 'hi')
+    expect(few.output.exitCode).toBe(0)
+    expect(few.output.commands.filter(c => c.command === 'mkdir')).toHaveLength(8)
+    const many = await m.run(...mkdirs(400), 'write', '/mnt/note.txt', 'hi')
+    expect(many.output, 'commands over the output limit refuse the run').toEqual({ rejected: 'wasi:output_too_large' })
+  }, 120_000)
+
+  it('refuses a write over the memory ceiling', async () => {
     const ceiling = await machine({ files: { '/full.txt': text(4 * 1024 * 1024) } }, 4 * 1024 * 1024)
     const grown = await ceiling.run('append', '/mnt/full.txt', 'x')
     expect(grown.output.exitCode).not.toBe(0)

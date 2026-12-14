@@ -245,7 +245,8 @@ describe('a proved drive, pipe and child-process run', () => {
     }
     const answers = []
     for (const r of [await replica({ verifierWasm }), await replica({ verifierWasm: verifierWasm.slice() })]) {
-      await r.t.resolve(r.request)
+      const outcome = await r.t.resolve(r.request).then(() => 'answered', (err: unknown) => String(err))
+      expect(outcome, 'a replica with the pinned verifier answers').toBe('answered')
       answers.push(r.t.known(r.request)!)
     }
     expect(answers[0]!.basis).toBe('executed')
