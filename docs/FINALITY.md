@@ -1,9 +1,7 @@
 # Order and finality without a trusted clock
 
 Status: design for page logs (`LogSession`, `LogApplicationSession`, `LogService`), implemented on
-the `optional-notary` branch. It replaces the timestamp-receipt notary (`a070a4d6`). The last part of
-this page keeps the input-settlement rules of the older `ApplicationSession`, which were in
-`FINALITY_DESIGN.md`.
+the `optional-notary` branch. It replaces the timestamp-receipt notary (`a070a4d6`).
 
 A page log needs no server to order, fold or finalize its facts. The order is the one the authors
 sign. Finality is optional evidence from signers that the log names in its genesis. A service can
@@ -88,8 +86,8 @@ again on a later sync.
 **Arrival order is removed.** `order: 'arrival'` made the notary's receipt times the order, so it
 needed a trusted clock by definition. Anchors already bound backdating, which is what arrival order
 was used for. A domain that needs an order agreed by others, not the order its authors signed, needs
-consensus on a sequence. That is the `ApplicationSession` consensus contract described at the end
-of this page, not a page-log mode. `DomainSpec.order` is deleted.
+consensus on a sequence: a `settled-sequence` lane ([sovereign domains](SOVEREIGN_DOMAINS.md#2-ordering-lanes)),
+not arrival order. `DomainSpec.order` is deleted.
 
 ## Anchor statements
 
@@ -240,7 +238,8 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ### Guest limits
 
-A log that takes guest writes (`guest_writes`) limits them per window of `limits.windowMs`: each
+A log that takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`) limits
+them by its `guest_limits` per window of `limits.windowMs`: each
 guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
 (`perLog`), and each fact's size (`maxFactBytes`). Every replica and the service count the same way
 ([`log-guest-quota.ts`](../packages/peer-session/src/log-guest-quota.ts)):
@@ -550,7 +549,7 @@ An observation may also cite an anchor statement (by its hash) to show the facts
 known to that signer by the statement's `atMs`. That citation adds evidence about time, bounded by
 the signer's trust as described above. It is optional, and leaving it out changes nothing about what
 the observation covers. An anchor statement's `covers` list is itself such a coverage statement, made
-by a settlement signer. A verifier that wants finality checks the domain's policy and the statements
+by a signer of the domain's finality policy. A verifier that wants finality checks the domain's policy and the statements
 as `LogSession.finality` does. A verifier that only wants coverage checks the fact ids or the
 frontier digest.
 
@@ -615,14 +614,15 @@ Chronolog OS and Tendriller migrate as follows.
     rotation applied ahead of the authority cut.
   - Bound: the `aq` mode checks one replica against what the chains allow elsewhere with 1 fact,
     3 signers and quorum 2 (2 facts would exceed the checker's state bound); at least 100,000
-    states. `before_genesis` is a function of the fact alone and adds no transition. `PeerFactDelivery.tla` has no notary or watermark:
-  peers carry facts and statements, and a member's final cut comes from the statements it holds.
-  [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer: three
-  facts of one account in one window, two of them in one millisecond, submitted to the service in any
-  order, pulled by two replicas or handed to them over links. No replica folds more than the limit,
-  every final prefix is the service log's counted facts, and the service stores only facts that count
-  unless an earlier-authored one reached it later. Its mutations: a fold that ignores the limits, a
-  refused fact counted over a link, and a service that stores past the limit.
+    states. `before_genesis` is a function of the fact alone and adds no transition.
+  - `PeerFactDelivery.tla` has no notary or watermark: peers carry facts and statements, and a
+    member's final cut comes from the statements it holds.
+  - [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer:
+    three facts of one account in one window, two of them in one millisecond, submitted to the
+    service in any order, pulled by two replicas or handed to them over links. No replica folds more
+    than the limit, every final prefix is the service log's counted facts, and the service stores
+    only facts that count unless an earlier-authored one reached it later. Its mutations: a fold that
+    ignores the limits, a refused fact counted over a link, and a service that stores past the limit.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
@@ -631,15 +631,16 @@ Chronolog OS and Tendriller migrate as follows.
   committee members (one equivocator tolerated), a fact whose votes split two and two stays
   provisional and the cut waits before it; a finality program body only a linked peer holds is fetched
   from it (a silent source asked alongside holds nothing up), kept and served on, and one nobody
-  holds is unavailable at once while its domain's writes still fold; facts dated before the genesis are refused
-  (`before_genesis`) at once on every replica and after a reopen, and a service refuses to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  holds is unavailable at once while its domain's writes still fold; facts dated before the genesis
+  are refused (`before_genesis`) at once on every replica and after a reopen, and a service refuses
+  to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
   `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
   in more than `e` signers), one equivocator of four, cuts with late and hidden listings, and facts
   before the genesis. Each decision there is checked against the same call over the verifier's state
   (`AnchorChains`). `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
-  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in the fold` tests in
-  `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
+  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in
+  the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
   a third write is re-authored and lands in the next window, also when the device restarts between
   the refusal and the re-author; the service keeps refusing after a

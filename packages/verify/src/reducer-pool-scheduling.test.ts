@@ -28,7 +28,7 @@ import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { AnchorStatement, SettlementPolicy } from '../../peer-session/src/log-anchors.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
-import type { DomainLogGenesis, DomainSpec } from '../../peer-session/src/log-session-types.js'
+import type { DomainLogGenesis, DomainOptions } from '../../peer-session/src/log-session-types.js'
 import { ModulePrograms } from '../../peer-session/src/log-programs.js'
 import { bindingProgramHash } from '../../peer-session/src/datalog-authority.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
@@ -531,7 +531,7 @@ const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
-const DOMAIN: DomainSpec = { domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['list'] }
+const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const POLICY = { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
 const NOTES = 12
 
@@ -560,7 +560,7 @@ describe('one pool: compute tasks on worker threads', () => {
   beforeAll(async () => {
     const clock = { t: 10_000 }
     const owner = createLogIdentity({ accountId: 'owner' })
-    const built = buildLogGenesis({ creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN] })
+    const built = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     genesis = built.genesis
     authorityFacts = built.facts
     const writer = new LogSession(sessionOptions(genesis, owner, clock))

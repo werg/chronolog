@@ -63,9 +63,10 @@ It stages a JSON `{ command, arguments }` in `output.writes[topic]`, returning `
 request or `-3` for a topic not named by `inputs.writes`. Staging neither folds the command nor grants
 standing to write: the reducer and the target's `applyFrom` still authorize the resulting update.
 
-On page logs, `guest_writes` admits commands, not capabilities. Standard data commands accept the
-kernel-supplied `tx.guest`; `ctx.can('writer')`, explicit role/scope checks, administrative SQL and
-key/dispute governance retain their meaning. `derivation_deciders` controls which claims count;
+On page logs, a guest's write (`write` on topics granted to `@anyone` or `@signed-in`) admits
+commands, not capabilities. Standard data commands accept the kernel-supplied `tx.guest`;
+`ctx.can('writer')`, explicit role/scope checks, administrative SQL and key/dispute governance
+retain their meaning. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
