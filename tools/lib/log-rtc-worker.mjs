@@ -3,12 +3,33 @@ import {
   connectLogService, createLogIdentity, IndexedDbBytesStore, LogApplicationSession, QuickJsSandbox,
 } from '../../packages/peer-session/src/log-service.ts'
 
-const identity = createLogIdentity()
-const wasmModule = await globalThis.WebAssembly.compileStreaming(globalThis.fetch('/quickjs.wasm'))
+// Listen before the first await: a module Worker dispatches messages from its first await on, and one
+// that arrives before a listener exists is dropped, leaving the page's call to time out
+const requests = []
+let handleRequest
+globalThis.addEventListener('message', ({ data }) => {
+  if (!data?.port || !data.action) return
+  if (handleRequest === undefined) requests.push(data)
+  else handleRequest(data)
+})
+// A failure while starting reaches the page at once: a rejected top-level await may raise no error event
+let identity, wasmModule
+try {
+  identity = createLogIdentity()
+  wasmModule = await globalThis.WebAssembly.compileStreaming(globalThis.fetch('/quickjs.wasm'))
+} catch (error) {
+  globalThis.postMessage({ workerFailure: String(error?.stack ?? error) })
+  throw error
+}
 const signals = []
 let app, store, genesis, disconnected = false
 const host = connectLogService(globalThis.location.origin + '/log', {
-  signals: false,
+  signals: class extends globalThis.WebSocket {
+    constructor(url, protocols) {
+      if (disconnected) throw new Error('OFFLINE')
+      super(url, protocols)
+    }
+  },
   fetch(url, init) {
     if (disconnected) throw new Error('OFFLINE')
     return globalThis.fetch(url, init)
@@ -78,10 +99,8 @@ async function handle(action, input) {
     default: throw new Error('Unknown RTC test action')
   }
 }
-globalThis.addEventListener('message', ({ data }) => {
-  if (!data?.port || !data.action) return
-  void handle(data.action, data.input).then(
-    value => data.port.postMessage({ value }),
-    error => data.port.postMessage({ error: String(error) }),
-  )
-})
+handleRequest = data => void handle(data.action, data.input).then(
+  value => data.port.postMessage({ value }),
+  error => data.port.postMessage({ error: String(error) }),
+)
+for (const data of requests.splice(0)) handleRequest(data)

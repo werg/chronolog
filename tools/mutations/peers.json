@@ -376,6 +376,14 @@
     "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
   },
   {
+    "id": "peers-addressed-link-fails-on-relay",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (sent.size > 0) { await this.#relay(frame, toKey).catch(() => undefined); return }",
+    "replace": "if (sent.size > 0) { await this.#relay(frame, toKey); return }",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "an addressed signal a link took resolves with the relay down, though another session of the device is unreachable"
+  },
+  {
     "id": "peers-page-connections-by-device",
     "source": "packages/peer-session/src/worker-transport.ts",
     "find": "const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`",

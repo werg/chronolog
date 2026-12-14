@@ -19,6 +19,7 @@ import { NativeBytesStore } from '@chronolog/peer-session/native'
 import { createNativePeerConnection } from '@chronolog/transport-webrtc/native'
 import { chromium } from '@playwright/test'
 import { build } from 'esbuild'
+import { serveLogSignalSockets } from './lib/log-signal-sockets.js'
 import { waitFor } from './lib/wait-for.js'
 
 interface TestWindow { authoredRtcTest(action: string, input: unknown): Promise<unknown> }
@@ -55,7 +56,7 @@ if (values['build-only']) {
 assert(!source.dirty || values['allow-dirty'], 'Release qualification requires clean source; --allow-dirty runs diagnostic checks only')
 
 const checks: Array<{ id: string; passed: true }> = [], errors: string[] = []
-const host = { requests: 0, requestBytes: 0, responseBytes: 0, applicationRequests: 0, introductions: 0 }
+const host = { requests: 0, requestBytes: 0, responseBytes: 0, applicationRequests: 0 }
 const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
 const handleRequest = createLogServiceHandler(service)
 const browserRequests: Array<{ method: string; path: string }> = []
@@ -80,7 +81,6 @@ const server = createServer((request, response) => {
         chunks.push(bytes)
       }
       host.requestBytes += size
-      if (path.endsWith('/relaySignalFrame')) host.introductions++
       const headers = new Headers()
       for (const [name, value] of Object.entries(request.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
       const result = await handleRequest(new Request(base + (request.url ?? '/'), {
@@ -100,12 +100,14 @@ const server = createServer((request, response) => {
   }
   void run().catch((error: unknown) => { errors.push(String(error)); response.writeHead(500); response.end('fixture request failed') })
 })
+// Sessions send their signal frames (the WebRTC introductions among them) on the host's signal stream only
+const signalSockets = serveLogSignalSockets(server, '/log/signals', service)
 server.listen(0, '127.0.0.1'); await once(server, 'listening')
 const address = server.address(); assert(address !== null && typeof address !== 'string')
 base = `http://127.0.0.1:${address.port}`
 const closeHost = async (): Promise<void> => {
   if (hostClosed) return
-  hostClosed = true; server.closeAllConnections()
+  hostClosed = true; signalSockets.close(); server.closeAllConnections()
   await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error)))
 }
 const passed = (id: string): void => { checks.push({ id, passed: true }); process.stdout.write(`Passed: ${id}\n`) }
@@ -114,6 +116,10 @@ try {
     ...(process.env.CHRONOLOG_CHROMIUM_EXECUTABLE === undefined ? {} : { executablePath: process.env.CHRONOLOG_CHROMIUM_EXECUTABLE }) })
   context = await browser.newContext(); page = await context.newPage()
   page.on('pageerror', error => errors.push(error.message))
+  // The page's and its Worker's errors show as they happen, not as a later timeout
+  page.on('console', message => {
+    if (message.type() === 'error' || message.type() === 'warning') process.stderr.write(`browser ${message.type()}: ${message.text()}\n`)
+  })
   context.on('request', request => { browserRequests.push({ method: request.method(), path: new URL(request.url()).pathname }) })
   await page.goto(base); await page.waitForFunction(() => 'authoredRtcTest' in globalThis)
   const workerPage = page
@@ -133,7 +139,12 @@ try {
   const owned = await LogApplicationSession.open({
     identity: owner, store: nativeStore, genesis, syncIntervalMs: 0,
     host: connectLogService(base + '/log', {
-      signals: false,
+      signals: class extends WebSocket {
+        constructor(url: string, protocols?: string | string[]) {
+          if (hostClosed) throw new Error('OFFLINE')
+          super(url, protocols)
+        }
+      },
       fetch(url, init) {
         if (hostClosed) throw new Error('OFFLINE')
         return fetch(url, init)
@@ -173,7 +184,7 @@ try {
   }
   phase = 'first-authenticated-connection'
   const first = await connect()
-  assert(host.introductions > 0)
+  assert(signalSockets.stats.relayed > 0)
   const original = await publish('first', 'first connection')
   await waitFor(async () => owned.session.peerItems('app').some(item => item.id === original), 'first encrypted fact')
   passed('worker-native-authenticated-webrtc')
@@ -195,7 +206,7 @@ try {
   owned.setOnline(false)
   await page.waitForLoadState('networkidle')
   await closeHost()
-  const hostBefore = structuredClone(host), requestsBefore = structuredClone(browserRequests)
+  const hostBefore = structuredClone(host), signalsBefore = structuredClone(signalSockets.stats), requestsBefore = structuredClone(browserRequests)
   const browserId = await publish('browser-offline', 'browser with host stopped')
   const text = 'native with host stopped '.repeat(4096)
   const operation = await owned.write('messages', 'say', text, { operationId: 'native-offline' })
@@ -225,6 +236,7 @@ try {
   assert.deepEqual(reopened.messages, converged.messages)
   assert.equal(reopened.root, converged.root)
   assert.deepEqual(host, hostBefore)
+  assert.deepEqual(signalSockets.stats, signalsBefore)
   assert.deepEqual(browserRequests, requestsBefore)
   assert.deepEqual(errors, [])
   passed('offline-reopen-preserves-history-without-host-or-key-bootstrap')
@@ -239,12 +251,12 @@ try {
     runtime: { node: process.version, browser: browser.version() },
     topology: { transport: 'WebRTC ICE/DTLS/SCTP', browserStorage: 'IndexedDB', nativeStorage: 'SQLite',
       sessionOwner: 'DedicatedWorker', signaling: 'log service', hostStopped: true, epochProvisioning: 'explicit fixture enrollment' },
-    metrics: { host, browserRequests, reconnectElapsedMs, root: reopened.root, facts: reopened.facts, payloadHash: digest(text) },
+    metrics: { host, signals: signalSockets.stats, browserRequests, reconnectElapsedMs, root: reopened.root, facts: reopened.facts, payloadHash: digest(text) },
   }, null, 2) + '\n')
   process.stdout.write(`Browser/native log WebRTC qualification passed: ${join(output, 'report.json')}\n`)
 } catch (error) {
   await writeFile(join(output, 'report.json'), JSON.stringify({ format: 'chronolog-peer-session-webrtc-qualification/v1', passed: false,
-    source, phase, checks, errors, host, browserRequests, error: error instanceof Error ? error.stack : String(error) }, null, 2) + '\n')
+    source, phase, checks, errors, host, signals: signalSockets.stats, browserRequests, error: error instanceof Error ? error.stack : String(error) }, null, 2) + '\n')
   throw error
 } finally {
   await native?.close()

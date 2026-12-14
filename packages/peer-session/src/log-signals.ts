@@ -330,6 +330,10 @@ export class LogSignals {
         if (await route.trySend(frame.bytes).catch(() => false)) sent.add(member)
       }))
       if (sent.size > 0 && this.presence.members().every(e => e.device !== toKey || !e.online || sent.has(signalMember(e.device, e.session)))) return
+      // A link took it: the device has the frame, and the relay copy for its other sessions is
+      // best effort. A relay that is down (the host stopped) does not fail the send, since one of
+      // those sessions may be presence that has not lapsed yet (a session that closed with its links)
+      if (sent.size > 0) { await this.#relay(frame, toKey).catch(() => undefined); return }
       await this.#relay(frame, toKey)
       return
     }
