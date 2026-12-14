@@ -2880,11 +2880,11 @@ export class LogApplicationSession {
         // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
         // what unblocks it need not come with a notice; it backs off while nothing changes.
-        this.#kick(Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#waitStreak++, 5)))
+        this.#kick(backoffMs(Math.min(this.#waitStreak++, 5), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 }))
       } else if (this.#intervalMs === 0 && this.#settleWaiters.size > 0 && this.session.online) {
         // Without a timer, someone awaiting a final outcome would otherwise wait for an unrelated
         // write or sync after a failed pass: keep syncing, backing off, until it lands.
-        this.#kick(Math.min(5_000, 50 * 2 ** Math.min(this.#waitStreak++, 7)))
+        this.#kick(backoffMs(Math.min(this.#waitStreak++, 7), { baseMs: 50, maxMs: 5_000, jitter: 0 }))
       } else {
         this.#waitStreak = 0
       }
@@ -2915,7 +2915,7 @@ export class LogApplicationSession {
     const wait = due - this.session.nowMs()
     const delay = wait > 0
       ? (this.#anchorOverdue = 0, wait + 50)
-      : Math.min(60_000, 1_000 * 2 ** Math.min(this.#anchorOverdue++, 6))
+      : backoffMs(Math.min(this.#anchorOverdue++, 6), { baseMs: 1_000, maxMs: 60_000, jitter: 0 })
     const at = Date.now() + delay
     if (this.#anchorTimer !== null && this.#anchorTimerAt <= at) return
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
@@ -2955,7 +2955,7 @@ export class LogApplicationSession {
   #fallbackDelay(): number {
     if (this.#waiting()) { this.#idleStreak = 0; return this.#intervalMs }
     if (this.#visibilityDocument?.visibilityState === 'hidden') return 300_000
-    return Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#idleStreak++, 30))
+    return backoffMs(Math.min(this.#idleStreak++, 30), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 })
   }
 
   readonly #visibilityChanged = (): void => {
@@ -3449,10 +3449,11 @@ export class LogApplicationSession {
         const message = (err as Error | null)?.message
         if (message === 'SIGNAL_WATCH_UNAVAILABLE') {
           // No pushed stream now: read now and then, and try the stream again later.
-          pollUntil = Date.now() + Math.min(5 * 60_000, 5_000 * 2 ** Math.min(streamFailures++, 6))
+          pollUntil = Date.now() + backoffMs(Math.min(streamFailures++, 6), { baseMs: 5_000, maxMs: 5 * 60_000 })
         } else {
           const denied = message === 'SIGNAL_UNAUTHORIZED'
-          const delay = Math.min(60_000, (denied ? 10_000 : 2_000) * 2 ** Math.min(failures++, 5))
+          // A refusal is this member's alone (no herd to spread): only transient failures get jitter
+          const delay = backoffMs(Math.min(failures++, 5), { baseMs: denied ? 10_000 : 2_000, maxMs: 60_000, jitter: denied ? 0 : 0.5 })
           await this.#waitForSignalRetry(delay, denied ? authorityCount : undefined)
         }
       }

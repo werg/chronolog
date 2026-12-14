@@ -13,6 +13,7 @@
  * at once, with jittered exponential backoff after a failure; a closed link is redialled while it
  * is still wanted; a link to a peer that stops being a reader is closed.
  */
+import { backoffMs } from './backoff.js'
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'
@@ -66,7 +67,7 @@ export interface LogPeersOptions {
    * for (`connect`) therefore does not last: both members of a call ask for each other.
    */
   readonly lingerMs?: number
-  /** Redial backoff: `baseMs` doubling to `maxMs`, stretched by up to a quarter at random (defaults 1 s, 60 s). */
+  /** Redial backoff: `baseMs` doubling to `maxMs`, less up to a quarter at random (defaults 1 s, 60 s). */
   readonly retry?: { readonly baseMs?: number; readonly maxMs?: number }
 }
 
@@ -436,7 +437,7 @@ export class LogPeerMesh {
     if (this.#holds.has(peer) || this.#stop.signal.aborted) return
     const failures = (this.#failures.get(peer) ?? 0) + 1
     this.#failures.set(peer, failures)
-    const delay = Math.max(minimumMs, Math.min(this.#retryMax, this.#retryBase * 2 ** Math.min(failures - 1, 20)) * (1 + Math.random() / 4))
+    const delay = Math.max(minimumMs, backoffMs(failures - 1, { baseMs: this.#retryBase, maxMs: this.#retryMax, jitter: 0.25 }))
     const timer = setTimeout(() => {
       this.#holds.delete(peer)
       this.#reconcileSoon()
