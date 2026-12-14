@@ -1,5 +1,7 @@
 use chronolog_consensus_cores::raft::DurableRaftState;
 use chronolog_consensus_cores::step::{Profile, StepMachine, delta};
+use protobuf::Message as _;
+use raft::eraftpb::{Message, MessageType};
 use serde_json::{Value, json};
 fn answer(machine: &mut StepMachine, input: Value, durable: &mut Value) -> Value {
     let mut response = machine.step(input);
@@ -72,7 +74,7 @@ fn raft_prepared_effect_is_invisible_before_actual_ack_and_stale_ack_fences() {
     );
 }
 #[test]
-fn actual_raft_commits_and_reads_through_synchronous_effects() {
+fn actual_raft_commits_through_synchronous_effects() {
     let mut machine = StepMachine::new(Profile::RaftCft);
     let mut durable = serde_json::to_value(DurableRaftState::default()).unwrap();
     for (id, method, params) in [
@@ -86,7 +88,6 @@ fn actual_raft_commits_and_reads_through_synchronous_effects() {
         (4, "propose", json!({"value":[7,8,9]})),
         (5, "persist", json!({})),
         (6, "executed", json!({"index":2})),
-        (7, "readIndex", json!({"context":vec![3;32]})),
     ] {
         let result = answer(
             &mut machine,
@@ -97,11 +98,52 @@ fn actual_raft_commits_and_reads_through_synchronous_effects() {
     }
     let result = answer(
         &mut machine,
-        json!({"id":8,"method":"persist","params":{}}),
+        json!({"id":7,"method":"persist","params":{}}),
         &mut durable,
     );
-    assert_eq!(result["result"]["reads"][0]["index"], 2);
+    assert!(result["result"].get("reads").is_none(), "{result}");
     assert_eq!(durable["applied"], 2);
+}
+#[test]
+fn raft_serves_no_read_index_because_reads_come_from_the_log() {
+    let durable = serde_json::to_value(DurableRaftState::default()).unwrap();
+    let recover =
+        json!({"id":1,"method":"recover","params":{"node":1,"members":[1,2,3],"durable":durable}});
+    // The step ABI has no readIndex command.
+    let mut machine = StepMachine::new(Profile::RaftCft);
+    let mut journal = durable.clone();
+    assert!(
+        answer(&mut machine, recover.clone(), &mut journal)
+            .get("result")
+            .is_some()
+    );
+    let refused = answer(
+        &mut machine,
+        json!({"id":2,"method":"readIndex","params":{"context":vec![3;32]}}),
+        &mut journal,
+    );
+    assert_eq!(refused["error"], "unsupported method");
+    // A member's read-index request or response is refused before it reaches the core.
+    for kind in [MessageType::MsgReadIndex, MessageType::MsgReadIndexResp] {
+        let mut machine = StepMachine::new(Profile::RaftCft);
+        let mut journal = durable.clone();
+        assert!(
+            answer(&mut machine, recover.clone(), &mut journal)
+                .get("result")
+                .is_some()
+        );
+        let mut message = Message::default();
+        message.set_msg_type(kind);
+        message.from = 2;
+        message.to = 1;
+        message.term = 1;
+        let refused = answer(
+            &mut machine,
+            json!({"id":2,"method":"receive","params":{"bytes":message.write_to_bytes().unwrap(),"authenticatedSender":2}}),
+            &mut journal,
+        );
+        assert_eq!(refused["error"], "reads come from the log; no ReadIndex");
+    }
 }
 #[test]
 fn delta_roundtrip_keeps_unchanged_large_transcript_out_of_entry() {

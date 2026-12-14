@@ -50,15 +50,6 @@ pub struct PersistedEffects {
     pub outbound: Vec<OutboundIntent>,
     pub execute: Vec<CommittedInput>,
     pub execute_snapshot: Option<CheckpointInput>,
-    pub reads: Vec<ReadIndexReady>,
-}
-
-/// A quorum-confirmed ReadIndex result. The application still waits for accepted execution.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReadIndexReady {
-    pub index: u64,
-    pub context: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +318,7 @@ impl RaftHost {
 
     /// The caller authenticates sender, recipient and epoch before supplying a native message.
     /// Membership cannot change through this API; an epoch handoff constructs another instance.
+    /// There is no ReadIndex: reads come from the log, so read-index traffic is refused.
     fn decoded_received(&self, bytes: &[u8], authenticated_sender: u64) -> Result<Message> {
         self.writable()?;
         let message = decode::<Message>(bytes)?;
@@ -341,6 +333,12 @@ impl RaftHost {
                 .contains(authenticated_sender)
         {
             return Err("message authentication context mismatch".into());
+        }
+        if matches!(
+            message.get_msg_type(),
+            MessageType::MsgReadIndex | MessageType::MsgReadIndexResp
+        ) {
+            return Err("reads come from the log; no ReadIndex".into());
         }
         if message
             .entries
@@ -402,17 +400,6 @@ impl RaftHost {
         self.node
             .propose(Vec::new(), value)
             .map_err(|error| error.to_string())
-    }
-
-    /// Quorum-confirmed reads, never a clock-based leader lease. Context is caller-generated
-    /// and unique to a live invocation; restart callers issue a new request.
-    pub fn read_index(&mut self, context: Vec<u8>) -> Result<()> {
-        self.writable()?;
-        if context.len() != 32 {
-            return Err("read challenge must be 32 bytes".into());
-        }
-        self.node.read_index(context);
-        Ok(())
     }
 
     pub fn has_ready(&self) -> bool {
@@ -598,37 +585,26 @@ impl RaftHost {
     /// Raft traffic is lossy: the core retransmits whatever a peer has not acknowledged, so a
     /// newer message to a peer supersedes its undelivered older one (heartbeats, appends,
     /// votes, responses) and the outbox stays bounded however long a peer is unreachable.
-    /// Two kinds are not retransmitted on their own and are kept: a snapshot, until a newer
-    /// snapshot to the same peer (its leader waits for it), and read-index requests and
-    /// responses, each carrying a distinct caller context.
+    /// One kind is not retransmitted on its own and is kept: a snapshot, until a newer
+    /// snapshot to the same peer (its leader waits for it).
     fn stage_messages(
         next: &mut DurableRaftState,
         messages: Vec<Message>,
     ) -> Result<Vec<OutboundIntent>> {
-        let retained = |kind: MessageType| {
-            matches!(
-                kind,
-                MessageType::MsgReadIndex | MessageType::MsgReadIndexResp
-            )
-        };
         let mut outbound = Vec::new();
         let mut sequence = next.outbound_sequence;
         for message in messages {
             let kind = message.get_msg_type();
-            if !retained(kind) {
-                next.outbox.retain(|old| {
-                    old.to != message.to
-                        || decode::<Message>(&old.bytes).is_ok_and(|old| {
-                            let old = old.get_msg_type();
-                            retained(old)
-                                || (old == MessageType::MsgSnapshot
-                                    && kind != MessageType::MsgSnapshot)
-                        })
-                });
-                outbound.retain(|old: &OutboundIntent| {
-                    next.outbox.iter().any(|kept| kept.sequence == old.sequence)
-                });
-            }
+            next.outbox.retain(|old| {
+                old.to != message.to
+                    || decode::<Message>(&old.bytes).is_ok_and(|old| {
+                        old.get_msg_type() == MessageType::MsgSnapshot
+                            && kind != MessageType::MsgSnapshot
+                    })
+            });
+            outbound.retain(|old: &OutboundIntent| {
+                next.outbox.iter().any(|kept| kept.sequence == old.sequence)
+            });
             sequence = sequence.checked_add(1).ok_or("outbox sequence exhausted")?;
             let intent = OutboundIntent {
                 sequence,
@@ -672,18 +648,9 @@ impl RaftHost {
                 outbound: Vec::new(),
                 execute: self.pending_execution()?,
                 execute_snapshot: self.pending_snapshot()?,
-                reads: Vec::new(),
             });
         }
         let mut ready = self.pending.take().unwrap_or_else(|| self.node.ready());
-        let reads = ready
-            .take_read_states()
-            .into_iter()
-            .map(|read| ReadIndexReady {
-                index: read.index,
-                context: read.request_ctx,
-            })
-            .collect();
         let mut next = self.durable.clone();
         let snapshot = ready.snapshot().clone();
         if !snapshot.is_empty() {
@@ -763,7 +730,6 @@ impl RaftHost {
             outbound,
             execute: self.pending_execution()?,
             execute_snapshot: self.pending_snapshot()?,
-            reads,
         };
         self.poisoned = false;
         Ok(effects)
