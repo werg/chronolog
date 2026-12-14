@@ -122,8 +122,8 @@
   {
     "id": "wasm-derivation-zk-verifier-not-forwarded",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n",
-    "replace": "",
+    "find": "        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n        ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),\n",
+    "replace": "        ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),\n",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "answers a derivation that verifies a proof in-process with the same verdict on every replica"
   },
@@ -374,6 +374,94 @@
     "replace": "",
     "suite": "packages/verify/src/proc-tree-children.test.ts",
     "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-run-lane-not-used",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined",
+    "replace": "undefined",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-abort-ignored",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "const onAbort = (): void => { settle(() => { reject(signal.reason) }, false) }",
+    "replace": "const onAbort = (): void => undefined",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-aborted-worker-kept",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "settle(() => { reject(signal.reason) }, false)",
+    "replace": "settle(() => { reject(signal.reason) }, true)",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "options.signal?.throwIfAborted()\n    throw error",
+    "replace": "throw error",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-preview-not-abortable",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "      if (options.signal !== undefined) session.abortable.set(factId, options.signal)\n",
+    "replace": "",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-preview-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "        options.signal?.throwIfAborted()\n        throw error",
+    "replace": "        throw error",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-pipes-read-does-not-wait",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (rc === 6 && depth === 0 && ext.waitsElsewhere(fd)) {",
+    "replace": "if (false) {",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pipes-child-ends-closed-at-spawn",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "      ep.refs++\n      this.#pins.push(ep.id)\n    }\n    return stdio",
+    "replace": "    }\n    return stdio",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pipes-full-write-not-a-wait",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": ", ['wasi_snapshot_preview1.fd_write', 'eagain']",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "wasm-pipes-unbounded",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "ep.shared !== undefined ? SHARED_PIPE_CAPACITY : PIPE_CAPACITY",
+    "replace": "PIPE_CAPACITY",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "wasm-pipes-writers-elsewhere-ignored",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "      if (pipe?.writersElsewhere === true) { w.refs++; this.#pins.push(w.id) }\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
   },
   {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",

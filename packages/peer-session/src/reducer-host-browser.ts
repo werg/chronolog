@@ -5,6 +5,7 @@
  * (`serveTabWorkerOwner` does this itself), so no extra asset or bundle entry is needed.
  */
 import { createWorkerReducerHost, type ReducerLane, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
 
 /** Name prefix of a reducer worker (`<prefix><lane>`). */
 export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'
@@ -44,4 +45,15 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
   })
+}
+
+/**
+ * A run lane on nested dedicated Workers (`modules.derive.runLane`): each abortable one-shot run
+ * gets a fresh worker of this Worker's own script, named `chronolog-reducer:run`, terminated when
+ * the run ends or is aborted.
+ */
+export function createBrowserWasiRunLane(options: Pick<BrowserReducerHostOptions, 'url'> = {}): WasiRunLane {
+  const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
+  if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
+  return createWasiRunLane(() => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}run` })))
 }

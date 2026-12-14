@@ -50,8 +50,8 @@
   {
     "id": "operations-abort-signal-not-passed",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),\n",
-    "replace": "",
+    "find": "      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),\n      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),\n",
+    "replace": "      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),\n",
     "suite": "packages/verify/src/proc-tree-interrupt.test.ts",
     "test": "aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged"
   },

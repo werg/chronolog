@@ -298,6 +298,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['Ctrl-C that reaches only the job', "/\\ cQueued' = IF pStatus = \"waiting\" /\\ cStatus = \"running\" THEN cQueued + 1 ELSE cQueued", "/\\ cQueued' = cQueued", 'ChainGetsCtrlC'],
     ['a shared budget used up that spares the job', "/\\ pStatus' = IF how = \"xcpu\" /\\ ~own THEN \"ended\"", "/\\ pStatus' = IF FALSE THEN \"ended\"", 'SharedEndsBoth'],
   ],
+  ProcessPipes: [
+    ['a write that does not wake a waiting reader', "buf' = buf + 1 /\\ sent' = sent + 1 /\\ WakeR", "buf' = buf + 1 /\\ sent' = sent + 1 /\\ UNCHANGED r", 'NoLostWakeup'],
+    ['a writer that ends without waking its reader', "/\\ w' = \"ended\" /\\ wHolds' = FALSE /\\ WakeR\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", "/\\ w' = \"ended\" /\\ wHolds' = FALSE /\\ UNCHANGED r\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", 'NoLostWakeup'],
+    ['a killed writer that keeps its end', "/\\ w /= \"ended\"\n  /\\ w' = \"ended\" /\\ wHolds' = FALSE", "/\\ w /= \"ended\"\n  /\\ w' = \"ended\" /\\ wHolds' = wHolds", 'EndedHoldsNothing'],
+    ['end of file while the writer holds its end', 'ELSE IF wHolds THEN r\' = "wait"', 'ELSE IF FALSE THEN r\' = "wait"', 'EofAtEnd'],
+    ['a write past the pipe\'s capacity', 'ELSE IF buf < Cap THEN', 'ELSE IF buf <= Cap THEN', 'WithinCap'],
+    ['a killed reader that does not wake its writer', "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ WakeW\n  /\\ UNCHANGED <<buf, sent, got, wHolds>>\n\nNext", "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ UNCHANGED w\n  /\\ UNCHANGED <<buf, sent, got, wHolds>>\n\nNext", 'NoLostWakeup'],
+  ],
   QuantumSignals: [
     ['a signal delivered while a slice runs', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "running"} /\\ queued < MaxSignals', 'NothingWaitsBehindWork'],
     ['a step past its slice', '/\\ status = "running" /\\ work < Limit /\\ since < Slice', '/\\ status = "running" /\\ work < Limit', 'BoundedStep'],
@@ -354,6 +362,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   ChildProcesses: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  ProcessPipes: { maxStates: 100_000, maxDepth: 48, minStates: 50 },
   QuantumSignals: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
 }

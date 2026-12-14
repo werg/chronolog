@@ -576,6 +576,8 @@ export class LogSession {
   readonly #derivationAnswers = new Map<string, DerivationAnswer>()
   /** Only the exact preflight fact may contribute evidence. Simulations share the binding and its table. */
   readonly #derivationUses = new Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>()
+  /** Writes this device prepares that an abort may stop, by fact id (`attestDerivations`, `simulate`). */
+  readonly #abortable = new Map<string, AbortSignal>()
   readonly #overturnedDomains = new Set<string>()
   /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
   readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>()
@@ -790,6 +792,9 @@ export class LogSession {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
             if (node !== null) await this.fetchContent(node.links, undefined, { links: false })
           },
+          // What this device runs to prepare its own write can be aborted (`submit` with a signal).
+          abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
+          ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onRun: () => this.#costs.add('instantiations'),
@@ -2508,8 +2513,8 @@ export class LogSession {
    * Under the caller's domain lock, fold `fact` on a copy of live state, recording only
    * requests actually executed here. An answer taken from another writer is theirs.
    */
-  #attestDerivations(domain: string, fact: SignedFact, nowMs: number): Promise<Map<string, DerivationAnswer>> {
-    return attestDerivations(this.#derivationAccess, domain, fact, nowMs)
+  #attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>> {
+    return attestDerivations(this.#derivationAccess, domain, fact, nowMs, signal)
   }
 
   /**
@@ -4691,6 +4696,7 @@ export class LogSession {
       guestCredentialParts: (...args) => this.#guestCredentialParts(...args),
       declarations: (...args) => this.#declarations(...args),
       simulatedNonces: this.#simulatedNonces,
+      abortable: this.#abortable,
       get suppressPendingAttestations() { return session.#suppressPendingAttestations },
       set suppressPendingAttestations(value) { session.#suppressPendingAttestations = value },
       fold: (...args) => this.#fold(...args),
@@ -4739,6 +4745,7 @@ export class LogSession {
       engines: this.#engines,
       syncBindings: (...args) => this.#syncBindings(...args),
       derivationUses: this.#derivationUses,
+      abortable: this.#abortable,
       fold: (...args) => this.#fold(...args),
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
       latestForeignCut: this.#latestForeignCut,

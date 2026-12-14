@@ -56,7 +56,7 @@ export interface LogSessionAuthoringAccess {
   readonly simulatedNonces: Map<string, Uint8Array>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
-  attestDerivations(domain: string, fact: SignedFact, nowMs: number): Promise<Map<string, DerivationAnswer>>
+  attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   /** Run the steps left pending that the domain's fold waits on (this device acts on it), folding on. */
@@ -135,8 +135,9 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   /**
    * Abort this write while it is prepared on this device: checked before signing and after each
    * local run of its derivations (`attest: true`), before anything is stored or sent. An aborted
-   * write rejects with the signal's reason and leaves no fact and no claim. A run in progress
-   * finishes first (a sliced job step is bounded by its slice); its answer is dropped.
+   * write rejects with the signal's reason and leaves no fact and no claim. A one-shot run in
+   * progress stops at once on a run lane (`modules.derive.runLane`: its worker is terminated);
+   * otherwise it finishes first (a sliced job step is bounded by its slice) and its answer is dropped.
    */
   readonly signal?: AbortSignal
 }): Promise<{
@@ -227,6 +228,11 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     return content.length > 0 ? { ...u, content } : u
   }
   options.signal?.throwIfAborted()
+  // A run the abort stopped fails the fold that asked for it: the write rejects with the reason.
+  const attest = (f: SignedFact) => session.attestDerivations(domain, f, options.nowMs, options.signal).catch((error: unknown) => {
+    options.signal?.throwIfAborted()
+    throw error
+  })
   const deferExecution = options.attest === 'deferred' && session.service !== null && session.online
   // The preflight and final fold see the same canonical key order. Otherwise a reducer
   // deriving from JSON.stringify(input) could attest a different run than readers request.
@@ -248,7 +254,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)
     let separateClaims: FactPart[] | null = null
     if (options.attest === true && session.canIAttest(fact, options.nowMs)) {
-      const executions = await session.attestDerivations(domain, fact, options.nowMs)
+      const executions = await attest(fact)
       if (executions.size > 0) {
         const intentId = computeIntentId(fact)
         const claims = [...executions.values()].map(a => buildClaimPart({
@@ -259,7 +265,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
           fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), session.identity.signingSeed)))
           // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
           // it to the index, live fold or outbox. Stable requests reuse their executed answers.
-          const confirmed = await session.attestDerivations(domain, fact, options.nowMs)
+          const confirmed = await attest(fact)
           if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
             const b = confirmed.get(key)
             return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot

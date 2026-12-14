@@ -430,6 +430,8 @@ export interface CandidateSimulationOptions {
   readonly commandId?: string
   readonly target?: FactTarget
   readonly assumes?: readonly FactAssumption[]
+  /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
+  readonly signal?: AbortSignal
 }
 
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
@@ -548,6 +550,12 @@ export interface LogSessionOptions {
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number
+      /**
+       * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
+       * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes
+       * before the abort takes effect.
+       */
+      readonly runLane?: NonNullable<DerivationTableOptions['runLane']>
     }
   }
   /**

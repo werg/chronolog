@@ -1,6 +1,7 @@
 /** The Node reducer host (docs/KERNEL_WORKER.md): reducer workers on `worker_threads`. */
 import { Worker } from 'node:worker_threads'
 import { createWorkerReducerHost, type ReducerLane, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
 
 export interface NodeReducerHostOptions {
   /** The reducer worker module (`@chronolog/peer-session/reducer-worker`), or with `eval`, script source starting it. */
@@ -53,4 +54,17 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
   })
+}
+
+/**
+ * A run lane on `worker_threads` (`modules.derive.runLane`): each abortable one-shot run gets a
+ * fresh worker of the reducer worker module, terminated when the run ends or is aborted.
+ */
+export function createNodeWasiRunLane(options: Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'>): WasiRunLane {
+  return createWasiRunLane(() => nodeReducerEndpoint(new Worker(options.workerUrl, {
+    name: 'chronolog-reducer:run',
+    workerData: { lane: 'run' },
+    ...(options.eval === true ? { eval: true } : {}),
+    ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
+  })))
 }

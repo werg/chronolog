@@ -152,6 +152,38 @@
     "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
   },
   {
+    "id": "ecosystem-pipes-no-wake",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const woke = wakePipes(cur, pipesChanged, self.pid, tx, ctx, events, chain);",
+    "replace": "const woke = { ok: true };",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "ecosystem-pipes-killed-keeps-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "for (const id of applyPipes(cur, cur.procs[p.pid], null)) changed.add(id);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "ecosystem-pipes-ended-keeps-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "writers: write && !done ? [...without(before.writers), proc.pid].sort() : without(before.writers),",
+    "replace": "writers: write ? [...without(before.writers), proc.pid].sort() : without(before.writers),",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "ecosystem-pipes-others-unknown",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "writersElsewhere: pipe.writers.some(p => p !== pid)",
+    "replace": "writersElsewhere: false",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",

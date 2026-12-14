@@ -523,9 +523,19 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   (also through a page's owner port) take an `AbortSignal`. An abort while the device prepares
   the write, including running its derivations before signing (`attest: true`), rejects with the
   signal's reason and leaves no fact and no claim: nothing it computed is recorded, so nothing
-  needs to be deterministic about it. A run in progress finishes before the abort takes effect,
-  because Wasm cannot be interrupted on its own thread; a sliced job step is bounded by its
-  slice. Once the write is stored the abort has no effect.
+  needs to be deterministic about it. Once the write is stored the abort has no effect.
+- **A one-shot run stops at once on a run lane.** Wasm cannot be interrupted on its own thread,
+  and compiling a large program (CPython) to stop at slices just to make it abortable costs more
+  than it saves. So a session given a run lane (`derive.runLane`: `createNodeWasiRunLane`,
+  `createBrowserWasiRunLane`) runs each one-shot derivation of a write or preview prepared with
+  a signal on a worker of its own, the same code on the same content. An abort terminates that
+  worker: the write rejects at once, and the run leaves nothing behind, since the worker writes
+  to the session's store only when the run ends. The next run starts on a new worker. A run that
+  ends gives its worker back, and the lane keeps one idle worker warm, its compiled programs
+  cached. Without a lane, or without a signal, a one-shot run runs on the session's thread and an
+  abort takes effect when it ends. A sliced job step runs on the session's thread too: its slice
+  bounds it. `tools/bench-stoppable-runs.ts` measures a program's one-shot run on the thread and
+  on a lane, and its sliced build run to its end.
 - **Proofs.** A `posix/v1` [process proof](WASI_PROCESS_PROOFS.md) proves a whole one-shot run
   and refuses a step (`WASI_PROCESS_QUANTUM_UNSUPPORTED`), so no proof can place a signal at
   another point. Proving a sliced job means proving each step from its checkpoint and recorded
@@ -535,7 +545,7 @@ The bounded model [QuantumSignals](../specs/tla/QuantumSignals.tla) checks that 
 most one slice of work, that a signal lands only at a boundary, that no signal waits behind
 running code unless the program takes its signals itself, that an ignored signal ends nothing
 and that a finished process takes no signals. Tests:
-`wasm-continuation-slices.test.ts` and `proc-tree-interrupt.test.ts`.
+`wasm-continuation-slices.test.ts`, `proc-tree-interrupt.test.ts` and `wasi-run-lane.test.ts`.
 
 ### Child processes
 
@@ -568,10 +578,20 @@ fact where the job spawned it.
 - **Output.** A child writes to the standard output and error it shares with the job: what it
   writes shows in the job's `stdoutDelta` in the same fact and joins the job's streams when the
   job next runs.
+- **Pipes.** A child's descriptors 0 to 2 may be pipe ends, as `subprocess.run(capture_output=True)`,
+  `Popen` and a shell pipeline give them. Such a pipe becomes a pipe between processes, kept by
+  the process tree (`pipes` query): it holds up to 64 KiB, stored as content between steps, and
+  knows which processes hold its read and write ends. A blocking read of an empty pipe, a write
+  to a full one and a `poll` on such ends wait (`waitReason: 'pipe'`) while another process holds
+  the other end; a read once no writer is left is end of file, and a write once no reader is left
+  fails with `EPIPE`. In the fact where a step changes a pipe (its bytes or who holds it), the
+  processes waiting on it go on (up to the fact's 8 chained quanta; others are left ready to step).
+  A process that ends, by exiting or a signal, lets go of its ends. A descriptor set `O_NONBLOCK`
+  answers `EAGAIN` instead of waiting. Under `polls: 'io+fuel'`, `fd_write` is a wait point like
+  `fd_read`.
 - **What stays inside the step.** A command without a stoppable build, a program file, a child
-  whose descriptors 0 to 2 are not the job's own standard streams (a pipe or a socket, as
-  `subprocess.run(capture_output=True)` uses), a child's own children run inside its step, and
-  every child of a one-shot run. A child process gets no pipe or socket of the job's.
+  whose descriptor 0 to 2 is a socket, a child's own children, and every child of a one-shot run.
+  A child process gets only descriptors 0 to 2: its other descriptors close, as if close-on-exec.
 - **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
   trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
 
@@ -579,7 +599,12 @@ The bounded model [ChildProcesses](../specs/tla/ChildProcesses.tla) checks that 
 child never use more than the job's budget and that the job's ledger counts the child's fuel,
 that the reservation covers a running child and is released when it ends, that a job never
 waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
-that used a shared budget ends the job. Test: `proc-tree-children.test.ts`.
+that used a shared budget ends the job. The bounded model [ProcessPipes](../specs/tla/ProcessPipes.tla)
+checks that a pipe between processes loses and makes up no byte and holds no more than its
+capacity, that no process waits on a pipe that has already changed (a reader on bytes or on its
+writer's end, a writer on room or on its reader's end), that a process that ended holds no end,
+and that end of file comes only once the writer let go and every byte was read. Tests:
+`proc-tree-children.test.ts` and `proc-tree-pipes.test.ts`.
 
 ### Who may use a process
 
