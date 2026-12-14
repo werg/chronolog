@@ -10,8 +10,8 @@
   {
     "id": "lazy-descriptor-closure",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      if (node === null && this.#options.fetchClaimNodes !== undefined) {",
-    "replace": "      if (node === null && this.#options.fetchClaimNodes === undefined) {",
+    "find": "      if (node === null && this.#options.policy.mode !== 'execute' && this.#options.fetchClaimNodes !== undefined) {",
+    "replace": "      if (node === null && this.#options.policy.mode !== 'execute' && this.#options.fetchClaimNodes === undefined) {",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
   },
@@ -502,5 +502,21 @@
     "replace": "(program.format === WASM_CONTINUATION_TRANSFORM || program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM) &&",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "compiles the residency check only when asked: a new transform version, with a separate program identity"
+  },
+  {
+    "id": "lazy-executing-replica-descriptor-alone",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (node === null && this.#options.policy.mode !== 'execute' && this.#options.fetchClaimNodes !== undefined) {",
+    "replace": "      if (node === null && this.#options.fetchClaimNodes !== undefined) {",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "fetches a cold executing replica's program and package in a few closure answers, not one request per tree level"
+  },
+  {
+    "id": "lazy-program-prefetch-alone",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            if (node !== null) await this.fetchContent(node.links)\n",
+    "replace": "            if (node !== null) await this.fetchContent(node.links, undefined, { links: false })\n",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "fetches a cold executing replica's program and package in a few closure answers, not one request per tree level"
   }
 ]
