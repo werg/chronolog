@@ -156,7 +156,9 @@ describe('dynamic linking', () => {
     const host = {
       readFile: (path: string) => path === '/lib/liba.so' ? fixture('liba.so') : null, cwd: () => '/', libraryPath: () => [],
       charge: () => undefined, callGuest: <T>(call: () => T) => call(),
-      compile: (): never => { throw new Error('not reached') }, compiled: (): never => { throw new Error('not reached') },
+      // Resolving liba's imports fails before anything is built: building one fails the test
+      compile: (): never => expect.unreachable('built a library whose imports do not resolve'),
+      compiled: (): never => expect.unreachable('built a library whose imports do not resolve'),
     }
     const loaded = (n: number) => ({
       ...emptyDynamicLinkState(),
