@@ -222,7 +222,7 @@ describe('signals on the mesh and the relay', () => {
   }, 60_000)
 
   it('a signer closes a window once it passes, though nothing is written after it', async () => {
-    const page = await meshPage(2, { mesh: false, settlement: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { mesh: false, finality: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
     const [signer, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     const before = Date.now()
     void writer.write('feed', 'add', 'the last write')

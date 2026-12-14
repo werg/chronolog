@@ -1,3 +1,4 @@
+import { perfTime } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, evaluateLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -21,7 +22,7 @@ import {
   evaluationOf,
   guestStanding,
   isJoined,
-  opensWrites,
+  opensGuestWrites,
   partToAssertion,
   signsAs,
   type BindRegister,
@@ -180,7 +181,7 @@ export class LogAuthorityView {
   }
 
   #refold(): void {
-    this.#timeline = evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true)
+    this.#timeline = perfTime('fold.authority', () => evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true))
     this.#times.clear()
     this.#version++
   }
@@ -222,10 +223,10 @@ export class LogAuthorityView {
     return registers
   }
 
-  /** Whether the log took guest writes at any time (a grant opening writes to non-members, `opensWrites`). */
+  /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
   everTookGuests(): boolean {
-    if (opensWrites(this.#initial)) return true
-    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (opensWrites(snapshot)) return true
+    if (opensGuestWrites(this.#initial)) return true
+    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (opensGuestWrites(snapshot)) return true
     return false
   }
 
@@ -239,7 +240,7 @@ export class LogAuthorityView {
       registers = snapshot
     }
     const genesis = authorityGenesisOf(this.#genesis)
-    const evaluation = evaluationOf(genesis, registers)
+    const evaluation = perfTime('fold.authority.at', () => evaluationOf(genesis, registers))
     const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
     if (this.#times.size > 64) this.#times.clear()
     this.#times.set(timeMs, at)

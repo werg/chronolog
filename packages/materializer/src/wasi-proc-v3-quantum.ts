@@ -2,20 +2,7 @@ import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import {
-  assertCanonicalCbor,
-  base64ToBytes,
-  bytesToBase64,
-  bytesToHex,
-  concatBytes,
-  decodeUtf8,
-  DEFAULT_DECODE_LIMITS,
-  encodeCanonicalCbor,
-  equalBytes,
-  sha256Sync,
-  utf8,
-  type CborValue,
-} from '@chronolog/canonical'
+import { assertCanonicalCbor, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -32,7 +19,7 @@ import {
   digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest,
   wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
   runWasmContinuationQuantum,
   WASM_CONTINUATION_CHECKPOINT,
@@ -706,7 +693,7 @@ function buildQuantumWasiHost(init: {
         // open descriptions, output streams and remaining continuation fuel.
         const parent = { memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
         const childExt = makeExt(child)
-        const { exports } = new WebAssembly.Instance(program.module, {
+        const { exports } = instantiateWasm(program.module, {
           wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
         })
         if (typeof exports._start !== 'function') throw new Error('WASM_CONTINUATION_CHILD_ENTRY')
@@ -1407,6 +1394,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       try {
         return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } })
       } catch (error) {
+        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }
         if (!(error instanceof MissingDependencyError) || !await cas.ensureLoaded(error.hash, partition)) throw error
       }
     }
@@ -1554,7 +1542,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevCheckpointCbor,
     )
   } catch (err) {
-    if (err instanceof MissingDependencyError) throw err
+    if (err instanceof MissingDependencyError || err instanceof PendingWasmCompileError) throw err
     const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
     return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads }
   }

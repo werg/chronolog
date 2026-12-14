@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
@@ -142,7 +142,11 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
  * before installing the base. The cut must be inside the authority's final prefix here (so no later
  * authority fact can change who could sign it). Refused domains replay instead.
  */
-export async function installCheckpoints(session: LogSessionCheckpointsAccess,
+export async function installCheckpoints(...args: Parameters<typeof installCheckpointsNow>): ReturnType<typeof installCheckpointsNow> {
+  return perfTimeAsync('checkpoint.install', () => installCheckpointsNow(...args))
+}
+
+async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
   options?: {
     /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */

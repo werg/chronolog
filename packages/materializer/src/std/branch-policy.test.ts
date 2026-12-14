@@ -5,34 +5,32 @@ import { standardSandbox } from './standard-sandbox.fixture.js'
 import { branchAdmissionFromMembers, branchAdmissionOf, branchAttestedAccount, branchAttestedGroups, type BranchAdmissionMemberLike } from '@chronolog/protocol'
 
 interface Context { topic(name: string): unknown; can(role: string, key: string): boolean }
-// The std programs bundle this very module; a reducer reads admission through branchAdmissionOf(ctx).
-const rules = {
-  branchAttestedAccount: (ctx: Context, key: string) => branchAttestedAccount(branchAdmissionOf(ctx), key),
-  branchAttestedGroups: (ctx: Context, principal: { keys: string[] }) => branchAttestedGroups(branchAdmissionOf(ctx), principal),
-}
 const attestedBranchGroups = (principal: { keys: string[] }, members: readonly BranchAdmissionMemberLike[]) => branchAttestedGroups(branchAdmissionFromMembers(members), principal)
 
 describe('ML-DSA-65 branch identities', () => {
-  it('uses the full admitted key in flat, bucketed and nested account/group policies', () => {
+  it('a host reads attested accounts and groups from admitted records; a reducer reads no topic and knows administrators only', () => {
     const key = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES)
     const member: BranchAdmissionMemberLike = { publicKey: key, attested: { accountId: 'owner', attestation: { payload: { publicKey: key, groups: ['github-team:Example/Review'] } } } }
-    const expected = attestedBranchGroups({ keys: [key] }, [member])
-    expect([...expected]).toEqual(['github-team:example/review'])
-    for (const members of [{ [key]: member }, { ab: { [key]: member } }, { a: { b: { [key]: member } } }]) {
-      const ctx: Context = { topic: () => ({ members }), can: () => false }
-      expect(rules.branchAttestedAccount(ctx, key)).toBe('owner')
-      expect(rules.branchAttestedGroups(ctx, { keys: [key] })).toEqual(expected)
-      const other = key.slice(0, -2) + 'cd'
-      expect(rules.branchAttestedAccount(ctx, other)).toBeNull()
-      expect(rules.branchAttestedGroups(ctx, { keys: [other] })).toEqual(new Set())
-    }
+    const host = branchAdmissionFromMembers([member])
+    expect(branchAttestedAccount(host, key)).toBe('owner')
+    expect([...attestedBranchGroups({ keys: [key] }, [member])]).toEqual(['github-team:example/review'])
+    const other = key.slice(0, -2) + 'cd'
+    expect(branchAttestedAccount(host, other)).toBeNull()
+    expect(attestedBranchGroups({ keys: [other] }, [member])).toEqual(new Set())
     for (const bad of [key.slice(0, 64), key.toUpperCase(), 'zz' + key.slice(2)]) {
       const malformed = { ...member, publicKey: bad, attested: { ...member.attested, attestation: { payload: { publicKey: bad, groups: ['forged'] } } } }
-      const ctx: Context = { topic: () => ({ members: { [bad]: malformed, [bad.slice(0, 2)]: { [bad]: malformed } } }), can: () => false }
-      expect(rules.branchAttestedAccount(ctx, bad)).toBeNull()
-      expect(rules.branchAttestedGroups(ctx, { keys: [bad] })).toEqual(new Set())
+      expect(branchAttestedAccount(branchAdmissionFromMembers([malformed]), bad)).toBeNull()
       expect(attestedBranchGroups({ keys: [bad] }, [malformed])).toEqual(new Set())
     }
+    // A page log's reducer context has no admitted records: the reducer view never reads a topic
+    const topics: string[] = []
+    const ctx: Context = { topic: name => { topics.push(name); return { members: { [key]: member } } }, can: (role, k) => role === 'administrator' && k === key }
+    const reducer = branchAdmissionOf(ctx)
+    expect(reducer.isAdministrator(key)).toBe(true)
+    expect(reducer.isAdministrator(other)).toBe(false)
+    expect(branchAttestedAccount(reducer, key)).toBeNull()
+    expect(branchAttestedGroups(reducer, { keys: [key] })).toEqual(new Set())
+    expect(topics).toEqual([])
   })
 
   it('accepts complete publication owner, writer, reader and route keys and rejects malformed substitutions', async () => {

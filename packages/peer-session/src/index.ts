@@ -13,13 +13,6 @@ export * from '@chronolog/prolly'
 export * from '@chronolog/datalog'
 export * from '@chronolog/kernel'
 
-// Explicitly disambiguate shared fuel & crypto-size symbols across @chronolog/protocol, @chronolog/kernel, and @chronolog/datalog.
-export { DEFAULT_COST_SCHEDULE, computeTotalFuel } from '@chronolog/kernel'
-export type { CostSchedule, UsageVector } from '@chronolog/kernel'
-export {
-  DEFAULT_COST_SCHEDULE as DATALOG_DEFAULT_COST_SCHEDULE,
-  computeTotalFuel as computeDatalogFuel,
-} from '@chronolog/datalog'
 /**
  * Process-wide Chronolog performance counters (`vm.*` invocations and verify memo hits,
  * `session.open.*`, `kernel.*` timings, `envelope.decrypt`, ...) for diagnostics and benches.
@@ -114,7 +107,7 @@ export {
 } from '@chronolog/records'
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
-export { installMLDSA65Module } from '@chronolog/protocol'
+export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
@@ -162,6 +155,7 @@ export {
   type EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
+export * from './program-registry.js'
 export * from './delegation-import.js'
 export * from './notification-rules.js'
 export * from './negentropy-index.js'

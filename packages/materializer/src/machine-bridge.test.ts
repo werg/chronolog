@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, ZERO_USAGE } from '@chronolog/kernel'
 import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
@@ -36,10 +36,11 @@ export default {
 };
 `
 
-async function setup() {
+/** `withEmulator: false`: the emulator is granted and named, but not in the store. */
+async function setup(withEmulator = true) {
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
-  const emulator = await cas.put(EMULATOR, [], 'public')
+  const emulator = withEmulator ? await cas.put(EMULATOR, [], 'public') : computeCasHash(EMULATOR)
   const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
   ram.writeFrom(0, COUNTER_PROGRAM)
   const ramRoot = ram.commit()
@@ -310,9 +311,14 @@ export default {
     const jetSandbox = new QuickJsSandbox({ jetRegistry: registry })
     const auditSandbox = new QuickJsSandbox({ jetRegistry: registry, auditMode: true })
 
-    const jetted = await jetSandbox.invoke(invocation(env, null, [1000]))
-    const audited = await auditSandbox.invoke(invocation(env, null, [1000]))
+    // What the call reads is part of what both engines must agree on: the roots it reports
+    const jetReads: string[] = []
+    const auditReads: string[] = []
+    const jetted = await jetSandbox.invoke(invocation(env, null, [1000], { onCasRead: h => { jetReads.push(h) } }))
+    const audited = await auditSandbox.invoke(invocation(env, null, [1000], { onCasRead: h => { auditReads.push(h) } }))
     expect(jetted).toEqual(audited)
+    expect(jetReads).toEqual(auditReads)
+    expect(jetReads).toContain(env.emulator)
     expect(jetOpens).toBe(1)
     expect(jetCloses).toBe(1)
 
@@ -322,6 +328,17 @@ export default {
     expect(registry.isQuarantined(manifest.jetId)).toBe(true)
     const fallback = await jetSandbox.invoke(invocation(env, null, [1000]))
     expect(fallback).toEqual(audited)
+    expect(jetOpens).toBe(1)
+
+    // A store without the emulator: both engines stop at the same missing node, though this thread
+    // compiled the emulator for the canonical runs above
+    registry.unquarantine(manifest.jetId)
+    const bare = await setup(false)
+    const outcome = (p: Promise<unknown>) => p.then(value => ({ value }), (error: Error) => ({ error: error.name, message: error.message }))
+    const jetMissing = await outcome(jetSandbox.invoke(invocation(bare, null, [1000])))
+    const auditMissing = await outcome(auditSandbox.invoke(invocation(bare, null, [1000])))
+    expect(jetMissing).toEqual(auditMissing)
+    expect(JSON.stringify(jetMissing)).toContain(bare.emulator)
     expect(jetOpens).toBe(1)
   })
 

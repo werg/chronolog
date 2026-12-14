@@ -50,8 +50,8 @@ import {
   verifierBindingProblem,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { REGISTRY_NAME, registryEntryAt, type RegistryKind, type RegistrySegment } from './program-registry.js'
-import { compileAuthorityHook, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
+import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -99,7 +99,11 @@ export interface BindRegister {
   readonly initialState: unknown
   /** The binding's configuration (a JSON value), deep-frozen into the program's `ctx.config`; absent: `null`. */
   readonly config?: unknown
-  /** The program's identity: the hash of its module, export, imports, builtins and config. */
+  /** The 'interpreter' registry name the program runs under (`DEFAULT_INTERPRETER` unless the fact names another). */
+  readonly interpreter: string
+  /** The ref `interpreter` resolved to at the binding's position: a later rotation of the entry does not move it. */
+  readonly interpreterRef: string
+  /** The program's identity: the hash of its module, export, imports, builtins, interpreter ref and config. */
   readonly programHash: string
   /**
    * How often the binding changed: 0 at its `bind`, one more for each accepted `rebind` that changed
@@ -109,16 +113,20 @@ export interface BindRegister {
   readonly revision: number
 }
 
-/** The program hash a binding names: equal bindings run the same program with the same `ctx.config`. */
 /** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
 function sameInitialState(a: unknown, b: unknown): boolean {
   return bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
 }
 
-export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>): string {
+/**
+ * The program hash a binding names: equal bindings run the same program, under the same interpreter
+ * build, with the same `ctx.config`. `interpreterRef` is the ref the binding's interpreter name
+ * resolved to, so an interpreter change is a program change.
+ */
+export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef'>): string {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
   const config = b.config ?? null
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v1', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), ...(config === null ? [] : [config])])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v2', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, ...(config === null ? [] : [config])])))
 }
 
 /** Largest binding `config`, in canonical JSON bytes. */
@@ -652,6 +660,12 @@ export type AuthorityAssertion =
       readonly initialState: unknown
       /** The program's `ctx.config` (`isBindConfig`); part of its program hash. */
       readonly config?: unknown
+      /**
+       * The 'interpreter' registry name the program runs under, listed by the domain (default
+       * `DEFAULT_INTERPRETER`; a decoded fact always names it). Its ref at the fact's position is part
+       * of the program hash.
+       */
+      readonly interpreter?: string
     }
   /**
    * Rebind a bound `topic` to another pinned program (needs `bind` on the topic; refused once `bind`
@@ -676,6 +690,8 @@ export type AuthorityAssertion =
       readonly builtins: Readonly<Record<string, string>>
       readonly config?: unknown
       readonly initialState?: unknown
+      /** As `bind`'s: the interpreter name, default `DEFAULT_INTERPRETER`, always named once decoded. */
+      readonly interpreter?: string
       readonly from: { readonly programHash: string; readonly revision: number }
     }
   /**
@@ -872,21 +888,12 @@ export function domainFinalityAt(regs: Pick<AuthorityRegistersRecord, 'domainFin
 export function domainPrivacyAt(regs: Pick<AuthorityRegistersRecord, 'domainPrivacy'>, domain: string, position: number): DomainPrivacy | undefined {
   return segmentAt(regs.domainPrivacy?.get(domain), position)?.privacy
 }
-/**
- * The registry names `domain` uses at `position`, or undefined while it declares none (then it uses
- * what its bindings name). Not `segmentAt`: that answers the first segment for an earlier position,
- * and a domain whose first list starts after its genesis had none before it.
- */
+/** The registry names `domain` uses at `position` (the genesis seeds every domain's first list); undefined: no such domain. */
 export function domainUsesAt(regs: Pick<AuthorityRegistersRecord, 'domainUses'>, domain: string, position: number): readonly string[] | undefined {
-  let found: UsesSegment | undefined
-  for (const seg of regs.domainUses?.get(domain) ?? []) {
-    if (seg.from > position) break
-    found = seg
-  }
-  return found?.uses
+  return segmentAt(regs.domainUses.get(domain), position)?.uses
 }
-/** The registry entry `name` has at `position` (the log's own, else the standard one). */
-export function registryAt(regs: Partial<Pick<AuthorityRegistersRecord, 'registry'>>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
+/** The registry entry `name` has at `position` (the genesis seeds the standard entries). */
+export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry'>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
   return registryEntryAt(regs.registry, name, position)
 }
 /** The lane in force for `domain` at `position`. */
@@ -1327,13 +1334,15 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'bind',
-        tuple: [a.topic, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null, ...(a.config === undefined || a.config === null ? {} : { config: a.config }) }))],
+        tuple: [a.topic, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null,
+          interpreter: a.interpreter ?? DEFAULT_INTERPRETER, ...(a.config === undefined || a.config === null ? {} : { config: a.config }) }))],
       }
     case 'rebind':
       return {
         kind: 'assertion',
         relation: 'rebind',
         tuple: [a.topic, a.module, a.exportName, a.from.programHash, a.from.revision, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins,
+          interpreter: a.interpreter ?? DEFAULT_INTERPRETER,
           ...(a.config === undefined || a.config === null ? {} : { config: a.config }), ...(a.initialState === undefined ? {} : { initialState: a.initialState }) }))],
       }
     case 'seal':
@@ -1610,9 +1619,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'bind': {
       if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || !MODULE_REF.test(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
       try {
-        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; initialState?: unknown; config?: unknown }
+        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; initialState?: unknown; config?: unknown; interpreter?: unknown }
         if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
         if (rest.config !== undefined && (rest.config === null || !isBindConfig(rest.config))) return null
+        if (typeof rest.interpreter !== 'string' || !REGISTRY_NAME.test(rest.interpreter)) return null
         return {
           relation: 'bind',
           topic: t[0],
@@ -1623,6 +1633,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           builtins: rest.builtins,
           initialState: rest.initialState ?? null,
           ...(rest.config !== undefined ? { config: rest.config } : {}),
+          interpreter: rest.interpreter,
         }
       } catch {
         return null
@@ -1632,9 +1643,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !MODULE_REF.test(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !HEX32.test(t[3])
         || !isInt(t[4]) || t[4] < 0 || !isStr(t[5])) return null
       try {
-        const rest = decodeKernelCbor(hexToBytes(t[5])) as { imports?: unknown; builtins?: unknown; config?: unknown; initialState?: unknown }
+        const rest = decodeKernelCbor(hexToBytes(t[5])) as { imports?: unknown; builtins?: unknown; config?: unknown; initialState?: unknown; interpreter?: unknown }
         if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
         if (rest.config !== undefined && (rest.config === null || !isBindConfig(rest.config))) return null
+        if (typeof rest.interpreter !== 'string' || !REGISTRY_NAME.test(rest.interpreter)) return null
         return {
           relation: 'rebind',
           ...(Object.hasOwn(rest, 'initialState') ? { initialState: rest.initialState } : {}),
@@ -1644,6 +1656,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           imports: rest.imports,
           builtins: rest.builtins,
           ...(rest.config !== undefined ? { config: rest.config } : {}),
+          interpreter: rest.interpreter,
           from: { programHash: t[3], revision: t[4] },
         }
       } catch {
@@ -2604,6 +2617,17 @@ export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boo
 }
 
 /**
+ * Whether the log takes guest writes: some grant gives `write` to `@anyone`, `@signed-in` or an
+ * organization group on a target below the page (a topic or a domain). Only those make a key that
+ * has not joined a guest, counted against the guest limits (`guestStanding`); `write` on the page
+ * itself opens the page instead, and a visitor's write there joins it, as a member's.
+ */
+export function opensGuestWrites(regs: AuthorityRegisters): boolean {
+  return grantTuples(regs).some(([subject, role, target]) =>
+    target !== PAGE && isUnboundedSubject(subject) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
+}
+
+/**
  * The assertions that admit a key and grant it `role` on the page (`role: null`: no grant of its
  * own) and each of `also` (a role on another target: `{ role: 'reader', target: 'keys:<g>' }`),
  * bound to `accountId` when given: one fact's worth, for `initialAuthority` or `submitAuthority`.
@@ -2844,8 +2868,9 @@ export class AuthorityRegisters {
       r.domainLane.set(d.domain, [{ from: GENESIS_POSITION, lane: d.lane }])
       r.domainFinality.set(d.domain, [{ from: GENESIS_POSITION, verifier: d.finality }])
       r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
-      if (d.uses !== undefined) r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
+      r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
+    for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
     return r
   }
@@ -3184,9 +3209,17 @@ function registryNameRefusal(regs: AuthorityRegisters, name: string, kind: Regis
   return null
 }
 
-/** Why a domain whose listed names are `uses` (undefined: none declared) cannot name `name` (`REGISTRY_NAME_UNLISTED`), or null. */
+/**
+ * Why a binding in `domain` cannot run under interpreter `name` at `position`, or null: it must be an
+ * 'interpreter' entry (`REGISTRY_NAME_UNKNOWN`) the domain lists (`REGISTRY_NAME_UNLISTED`).
+ */
+function interpreterRefusal(regs: AuthorityRegisters, name: string, domain: string, position: number): AuthorityRejected | null {
+  return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(domainUsesAt(regs, domain, position), name, domain)
+}
+
+/** Why a domain whose listed names are `uses` cannot name `name` (`REGISTRY_NAME_UNLISTED`), or null. */
 function usesRefusal(uses: readonly string[] | undefined, name: string, domain: string): AuthorityRejected | null {
-  return uses === undefined || uses.includes(name) ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
+  return uses?.includes(name) === true ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
 }
 
 /** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
@@ -3759,11 +3792,17 @@ export function applyAuthorityFact(
           if (bound !== undefined && bound.domain !== a.domain) {
             return reject('AUTHORITY_MALFORMED', `${a.topic} is bound in domain ${bound.domain}`)
           }
+          // The interpreter as its name resolves here: its ref is part of the program hash
+          const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
+          const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
+          const programHash = bindingProgramHash({ ...a, interpreterRef })
           if (bound !== undefined) {
             // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
-            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break
+            if (bound.programHash === programHash && sameInitialState(bound.initialState, a.initialState)) break
             return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)
           }
+          const named = interpreterRefusal(next, interpreter, a.domain, nowMs + 1)
+          if (named !== null) return named
           next.bindings.set(a.topic, {
             topic: a.topic,
             domain: a.domain,
@@ -3773,7 +3812,9 @@ export function applyAuthorityFact(
             builtins: a.builtins,
             initialState: a.initialState,
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
-            programHash: bindingProgramHash(a),
+            interpreter,
+            interpreterRef,
+            programHash,
             revision: 0,
           })
           break
@@ -3784,12 +3825,16 @@ export function applyAuthorityFact(
           if (next.isSealed('bind', a.topic)) return reject('AUTHORITY_SEALED', `bind on ${a.topic} is sealed`)
           const bound = next.bindings.get(a.topic)
           if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topic} is not bound`)
-          const programHash = bindingProgramHash(a)
+          const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
+          const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
+          const programHash = bindingProgramHash({ ...a, interpreterRef })
           // Already running it: a repeat or a raced twin changes nothing
           if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
           if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
             return reject('AUTHORITY_REBIND_STALE', `${a.topic} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
           }
+          const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1)
+          if (named !== null) return named
           next.bindings.set(a.topic, {
             topic: a.topic,
             domain: bound.domain,
@@ -3799,6 +3844,8 @@ export function applyAuthorityFact(
             builtins: a.builtins,
             initialState: a.initialState === undefined ? bound.initialState : a.initialState,
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
+            interpreter,
+            interpreterRef,
             programHash,
             revision: bound.revision + 1,
           })
@@ -4341,8 +4388,42 @@ export function applyAuthorityFact(
   return { ok: true, registers: next, evaluation }
 }
 
+/**
+ * Compile, asynchronously, the hook bodies `facts` bind (`authority_rules`) and `registers` hold, so
+ * the fold (synchronous) finds each compiled instead of compiling it there (docs/KERNEL_WORKER.md,
+ * "Compiling WebAssembly"). Only a body that stands for its ref is compiled (the cache is keyed by
+ * ref); one the fold would refuse is left to it. Never fails: the fold decides every outcome.
+ */
+export async function prepareAuthorityHooks(source: {
+  readonly facts?: readonly SignedFact[]
+  readonly registers?: Pick<AuthorityRegistersRecord, 'authorityRules'>
+}): Promise<void> {
+  const bodies: [AuthorityHookKind, AuthorityHookBody][] = []
+  const take = (hooks: { readonly authorize?: AuthorityHookBody; readonly post?: AuthorityHookBody } | undefined) => {
+    if (hooks?.authorize !== undefined) bodies.push(['authorize', hooks.authorize])
+    if (hooks?.post !== undefined) bodies.push(['post', hooks.post])
+  }
+  for (const segment of source.registers?.authorityRules ?? []) take(segment.hooks)
+  for (const fact of source.facts ?? []) {
+    for (const part of fact.parts) {
+      if (part.kind !== 'assertion' || part.relation !== 'authority_rules') continue
+      const a = partToAssertion(part)
+      if (a?.relation === 'authority_rules') take(a.hooks)
+    }
+  }
+  await Promise.all(bodies.map(async ([kind, body]) => {
+    if (AUTHORITY_HOOKS.has(`${kind}:${body.ref}`) || inlineBodyRefusal(body.ref, body.wasm, PROGRAM_INLINE_MAX_BYTES) !== null) return
+    try { await compileAuthorityHookAsync(kind, body.ref, body.wasm) } catch { /* refused at the fold */ }
+  }))
+}
+
 /** Compiled hook programs by kind and body ref: a page that binds hooks compiles each body once. */
 const AUTHORITY_HOOKS = new Map<string, PinnedWasm>()
+
+/** Tests: forget the compiled hooks (with `clearPinnedWasmCache`, the next fold compiles again). */
+export function clearAuthorityHooks(): void {
+  AUTHORITY_HOOKS.clear()
+}
 function authorityHook(kind: AuthorityHookKind, body: AuthorityHookBody): PinnedWasm {
   const key = `${kind}:${body.ref}`
   let program = AUTHORITY_HOOKS.get(key)

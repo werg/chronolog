@@ -5,8 +5,10 @@
  * Invocations and derivation jobs (`derivation-job.ts`) run one at a time in arrival order; CAS and
  * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { kernelComputeTasks, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
@@ -148,8 +150,6 @@ class WorkerCas extends ContentAddressedStore {
 interface Mirror {
   readonly topics: Map<string, JsonValue>
   keys: readonly string[]
-  readonly capTopics: Map<string, JsonValue>
-  capKeys: readonly string[]
   imports: ReducerInvocationInput['imports']
   builtins: ReducerInvocationInput['builtins']
   topicBindings: ReducerInvocationInput['topicBindings'] | undefined
@@ -164,6 +164,9 @@ function applyTopics(map: Map<string, JsonValue>, keys: readonly string[], wire:
   return { record, keys: order }
 }
 
+/** The compute tasks a reducer worker serves (`{ t: 'compute' }`): the kernel's. */
+const COMPUTE_TASKS: ReadonlyMap<string, ComputeTask> = new Map(kernelComputeTasks.map(task => [task.kind, task]))
+
 export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReducerWorkerOptions = {}): void {
   const sandboxes = new Map<number, { readonly sandbox: QuickJsSandbox | Error; readonly mirror: Mirror }>()
   const dispose = (sid: number): void => { const old = sandboxes.get(sid)?.sandbox; if (old instanceof QuickJsSandbox) old.dispose() }
@@ -171,6 +174,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   const gets = new Map<number, (values: readonly (Uint8Array | null)[]) => void>()
   const asks = new Map<number, (reply: HostReadReply) => void>()
   const loopback = options.loopback === true
+  /** This worker's jets: those the running call was sent (one call runs at a time here). */
+  const jets = new WorkerJetRegistry()
   let nextRid = 0
   let current = 0
   let quickjs: WebAssembly.Module | undefined
@@ -198,6 +203,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   const driver = (): Promise<SqliteBuiltinDriver> => {
     if (options.loadSqliteDriver === undefined) return Promise.reject(new Error('REDUCER_WORKER_SQLITE_UNAVAILABLE'))
     const loader = options.loadSqliteDriver
+    if (sqlite === null) perfCount('reducer-worker.sqlite.load')
     const loading = sqlite ??= loader(sqliteModule)
     void loading.catch(() => { if (sqlite === loading) sqlite = null })
     return loading
@@ -233,6 +239,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(wire.sqlite ? { sqliteDriver: await driver() } : {}),
     ...(wire.builtins === true ? { builtins: sandboxBuiltins(sid, wire) } : {}),
     ...(wire.auditMode === undefined ? {} : { auditMode: wire.auditMode }),
+    // The jets each call is sent (`prepare`), as the session's registry would resolve them
+    jetRegistry: jets,
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
     ...(wire.vmImages === undefined ? {} : { vmImages: wire.vmImages }),
@@ -252,12 +260,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     if (wire.topicBindings !== undefined) mirror.topicBindings = wire.topicBindings ?? undefined
     const topics = applyTopics(mirror.topics, mirror.keys, wire.topics)
     mirror.keys = topics.keys
-    let capabilityView: ReducerInvocationInput['capabilityView']
-    if (wire.capabilityView !== undefined) {
-      const cap = applyTopics(mirror.capTopics, mirror.capKeys, wire.capabilityView.topics)
-      mirror.capKeys = cap.keys
-      capabilityView = { ...wire.capabilityView, topics: cap.record }
-    }
     const state = 'topic' in wire.state ? topics.record[wire.state.topic]! : wire.state.value
     // Proxies for the session callbacks the invocation offers; their answers last the whole call
     let hosted: Partial<ReducerInvocationInput> = {}
@@ -274,7 +276,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       imports: mirror.imports,
       builtins: mirror.builtins,
       ...(mirror.topicBindings === undefined ? {} : { topicBindings: mirror.topicBindings }),
-      ...(capabilityView === undefined ? {} : { capabilityView }),
       state,
       topics: topics.record,
       cas,
@@ -313,7 +314,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     const perf = perfCounters()
     resetPerfCounters()
     const puts = [...recorded.values()]
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], perf },
+    const report = jets.take()
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], perf, ...(report === undefined ? {} : { jets: report }) },
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 
@@ -324,10 +326,11 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs
-        const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], capTopics: new Map<string, JsonValue>(), capKeys: [], imports: {}, builtins: {}, topicBindings: undefined }
+        const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], imports: {}, builtins: {}, topicBindings: undefined }
         let sandbox: QuickJsSandbox | Error
         try {
           // In process the session's own options open it, synchronously (so it is there for the next message)
+          if (message.loopback === undefined) perfCount('reducer-worker.sandbox.open')
           sandbox = new QuickJsSandbox(message.loopback ?? await sandboxOptions(message.sid, message.options))
         } catch (error) {
           // Its invocations report the failure (a SQLite driver that did not load).
@@ -350,7 +353,24 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         }
         if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas)); return }
         const cas = casFor(message.cid)
+        await jets.prepare(message.jets)
         await run(message.id, cas, call(cas))
+        return
+      }
+      case 'compute': {
+        // No sandbox, CAS or host read: the task is a pure function of its input
+        // Its jets: the caller's own registry in process, those it sent on a worker
+        let value: unknown, error: ReturnType<typeof toWireError> | undefined
+        if (!loopback) await jets.prepare(message.jets)
+        const env = loopback ? (message.loopback?.jets === undefined ? {} : { jets: message.loopback.jets }) : { jets }
+        try { value = await runComputeTask(COMPUTE_TASKS, message.kind, message.input, env) } catch (cause) { error = toWireError(cause) }
+        // In process its counters were counted where they belong; a worker reports its own
+        let perf: Readonly<Record<string, number>> = {}
+        const report = loopback ? undefined : jets.take()
+        if (!loopback) { perf = perfCounters(); resetPerfCounters() }
+        const task = COMPUTE_TASKS.get(message.kind)
+        post({ t: 'done', id: message.id, ...(error === undefined ? { value } : { error }), puts: [], reads: [], perf, ...(report === undefined ? {} : { jets: report }) },
+          loopback || error !== undefined ? [] : task?.transferOut?.(value as never) ?? [])
         return
       }
       case 'job': {
@@ -363,18 +383,19 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
             if (proxy !== undefined) hosted = { ...hosted, ...proxy(hostReads) }
           }
         }
-        const call = (cas: ContentAddressedStore, jets?: DerivationJobEnv['jetRegistry']) => async () => {
+        const call = (cas: ContentAddressedStore, registry?: DerivationJobEnv['jetRegistry']) => async () => {
           const { runDerivationJob } = await import('./derivation-job.js')
-          return runDerivationJob(message.job, { ...hosted, cas, ...(jets === undefined ? {} : { jetRegistry: jets }) })
+          return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }) })
         }
         if (message.loopback !== undefined) {
-          // In process the session's jets apply, as in a bare sandbox (a worker thread has none)
+          // In process the session's jets apply, as in a bare sandbox; on a worker, those it sent
           const entry = sandboxes.get(message.sid)?.sandbox
           await runLoopback(message.id, call(message.loopback.cas, entry instanceof QuickJsSandbox ? entry.jetRegistry : undefined))
           return
         }
         const cas = casFor(message.cid)
-        await run(message.id, cas, call(cas), true)
+        await jets.prepare(message.jets)
+        await run(message.id, cas, call(cas, jets), true)
         return
       }
     }
@@ -398,6 +419,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     if (loopback) { void handle(message).catch(() => undefined); return }
     tail = tail.then(() => handle(message)).catch(() => undefined)
   })
+  // ML-DSA (signature-receipt tasks) compiles asynchronously, not on the first check
+  if (!loopback) void preloadMLDSA65().catch(() => undefined)
   // Announce this worker: until then the host treats a failure as workers being unavailable here.
   post({ t: 'ready' })
 }

@@ -134,14 +134,14 @@ export function closePagesAfterEach(): void {
  * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
  * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
  */
-export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number; readonly unlinkable?: readonly number[] } = {}): Promise<Page> {
+export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly finality?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number; readonly unlinkable?: readonly number[] } = {}): Promise<Page> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
-    ...(options.settlement !== undefined ? { finality: options.settlement(service) } : {}),
+    ...(options.finality !== undefined ? { finality: options.finality(service) } : {}),
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },

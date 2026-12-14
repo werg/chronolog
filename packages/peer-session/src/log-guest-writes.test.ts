@@ -602,6 +602,8 @@ describe('guest limits in the fold', () => {
     const genesis = await createLog(host, {
       finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: owner,
+      // Closed to anyone who has not joined: a guest writes only the topic `openGuests` opens
+      grants: [],
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -668,31 +670,34 @@ describe('guest limits in the fold', () => {
     await openGuests(owned, 'anyone', ['book'])
     const visitor = createLogIdentity()
     const guest = await open(visitor)
-    for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
+    const ab: string[] = []
+    for (const text of ['a', 'b']) { clock.t += 10; ab.push((await guest.write('book', 'sign', text)).id) }
     await guest.sync()
-    clock.t += 10
-    const third = signFact({ v: 1, author: visitor.publicKey, authorTime: clock.t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
-      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 'c' }], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+    // The owner closes a window over both: final
     await owned.sync()
-    await owned.session.ingestPeerFacts('app', [third])
-    // The owner's replica refuses it as the certificate will
-    expect(owned.session.refusalOf(computeFactId(third))).toMatchObject({ code: 'quota' })
+    clock.t += 10
+    await owned.session.publishAnchors()
     clock.t += 1_500
     await owned.session.publishAnchors()
     await owned.sync()
+    // The window's third write reaches the owner over a link: past the key's limit, refused as quota at once
+    clock.t += 10
+    const third = signFact({ v: 1, author: visitor.publicKey, authorTime: clock.t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 'c' }], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+    await owned.session.ingestPeerFacts('app', [third])
     const s = owned.session, thirdId = computeFactId(third)
+    expect(s.refusalOf(thirdId)).toMatchObject({ code: 'quota' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const { certificate, ref } = await certifyDomain(cas, {
       genesis, domain: 'app', authorityFacts: s.heldFacts(AUTHORITY_DOMAIN)!, facts: s.heldFacts('app')!,
       authorityStatements: s.anchorStatements(AUTHORITY_DOMAIN), statements: s.anchorStatements('app'),
     })
-    // The third write is past the key's limit: refused, and the only fact the commitment names
+    // The certificate commits to exactly the fact the session refused as quota, and the verifier counts it again
     expect(certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([thirdId]) })
     expect(certificate.quota!.facts).toHaveLength(s.heldFacts('app')!.length)
     const verdict = await verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
     expect(verdict.decided.refused).toContain(thirdId)
-    expect(verdict.decided.accepted).not.toContain(thirdId)
-    expect(verdict.cut.lane === 'authored-order' && verdict.cut.finalThroughMs).toBeGreaterThanOrEqual(third.authorTime!)
+    for (const id of ab) expect(verdict.decided.accepted).toContain(id)
     // A producer cannot choose the set: naming none, dropping a held fact or omitting the counts refuses
     await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, excluded: finalityExclusionCommitment([]) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
     await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, facts: certificate.quota!.facts.slice(1) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-facts')

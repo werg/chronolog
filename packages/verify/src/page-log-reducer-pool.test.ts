@@ -18,6 +18,7 @@ import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
+import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { LogApplicationSession } from '../../peer-session/src/log-application.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
@@ -174,7 +175,7 @@ describe('a long reducer call never stalls the page-log session', () => {
   it('on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it', async () => {
     const fixture = await logSetup()
     try {
-      const pool = createSourceReducerHost({ spareAfterMs: 100, startupTimeoutMs: 60_000 })
+      const pool = createSourceReducerHost({ maxWorkers: 4, spareAfterMs: 100, startupTimeoutMs: 60_000 })
       hosts.push(pool)
       // A started pool: until its first worker listens, calls run in process (that path is the contrast below)
       const warmup = pool.sandbox({})
@@ -215,7 +216,7 @@ describe('a long reducer call never stalls the page-log session', () => {
   it('a long wasi-proc-v3 derivation runs as a job on the pool: a peer fact, a query and writes complete meanwhile; in process they wait for it', async () => {
     const fixture = await logSetup()
     try {
-      const pool = createSourceReducerHost({ spareAfterMs: 100, startupTimeoutMs: 60_000 })
+      const pool = createSourceReducerHost({ maxWorkers: 4, spareAfterMs: 100, startupTimeoutMs: 60_000 })
       hosts.push(pool)
       const warmup = pool.sandbox({})
       await waitFor(() => pool.workersReady, 'the first worker', 60_000, () => pool.poolStats())
@@ -255,7 +256,7 @@ describe('reducer pool overhead and workers on demand', () => {
   it('an ordinary reduce on a worker costs one round trip more than in process, and sequential calls never start a second worker', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
-    const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }
+    const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
     const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
@@ -280,7 +281,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const N = 300
     const inProcess = new QuickJsSandbox()
     const rssBefore = process.memoryUsage().rss
-    const pool = createSourceReducerHost()
+    const pool = createSourceReducerHost({ maxWorkers: 2 })
     hosts.push(pool)
     const onWorker = pool.sandbox({})
     const loopbackHost = createWorkerReducerHost()
@@ -306,17 +307,20 @@ describe('reducer pool overhead and workers on demand', () => {
       expect(w.fuel).toBe(a.fuel)
       expect(l.fuel).toBe(a.fuel)
       // Counters: sequential warm calls start no worker, each runs on one, none waited; no thread for the in-process host
-      expect(pool.poolStats()).toEqual({ ...warm, workerCalls: warm.workerCalls + N })
+      expect(pool.poolStats()).toEqual({ ...warm, workerCalls: warm.workerCalls + N, byPriority: { ...warm.byPriority, ingest: warm.byPriority.ingest + N } })
       expect(warm).toMatchObject({ workerCalls: 20, inProcessCalls: 0, waited: 0 })
       expect(warm.spawned).toBeLessThanOrEqual(2)
-      expect(loopbackHost.poolStats()).toEqual({ workers: 0, spawned: 0, workerCalls: 0, inProcessCalls: N + 20, waited: 0 })
+      expect(loopbackHost.poolStats()).toEqual({
+        workers: 0, spawned: 0, workerCalls: 0, inProcessCalls: N + 20, waited: 0, computeTasks: 0, nestedInProcess: 0, longInProcess: 0, strandedInProcess: 0,
+        byPriority: { own: 0, ingest: N + 20, verify: 0, long: 0 },
+      })
     } finally {
       inProcess.dispose(); onWorker.dispose(); onLoopback.dispose()
     }
   }, 120_000)
 
   it('a spare worker beyond the first stops once idle while another is free', async () => {
-    const pool = createSourceReducerHost({ idleMs: 200, spareAfterMs: 50 })
+    const pool = createSourceReducerHost({ maxWorkers: 2, idleMs: 200, spareAfterMs: 50 })
     hosts.push(pool)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const ref = (await putPackageDag(cas, { name: 'test/spin', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': `export default { query(state, n) { let x = 0; for (let i = 0; i < n; i++) x = (x * 31 + i) % 1000003; return x; } };` }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref

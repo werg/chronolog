@@ -26,7 +26,7 @@ import {
 } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { bindingProgramHash, ModulePrograms, type BindRegister, type ModuleProgram } from '@chronolog/peer-session'
+import { bindingProgramHash, DEFAULT_INTERPRETER, ModulePrograms, QUICKJS_INTERPRETER_REF, type BindRegister, type ModuleProgram } from '@chronolog/peer-session'
 
 const CRYPTO = { 'chronolog:crypto': DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:crypto']! }
 const HEAVY_TICKS: CostSchedule = { ...DEFAULT_COST_SCHEDULE, weights: { ...DEFAULT_COST_SCHEDULE.weights, jsTicks: 97, bytesHashed: 3 } }
@@ -270,7 +270,7 @@ describe('fuel usage is a function of the call alone', () => {
       const { cas, imports } = await setup(p, 'public')
       const logId = 'cd'.repeat(32)
       const bind = (topic: string, module: string): BindRegister => {
-        const b = { topic, domain: 'app', module, exportName: 'default', imports, builtins: CRYPTO, initialState: null }
+        const b = { topic, domain: 'app', module, exportName: 'default', imports, builtins: CRYPTO, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
         return { ...b, programHash: bindingProgramHash(b), revision: 0 }
       }
       const w = bind('w', 'app/w')

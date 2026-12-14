@@ -15,7 +15,7 @@ import {
   normalizePageSignatureRows, putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, replayPageSequence, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof,
   type ObservationProjection, type PageSequenceProgram, type PageSequenceProofBundle, type ReducerSandbox,
 } from '@chronolog/materializer'
-import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, type BindRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms } from './log-programs.js'
@@ -443,6 +443,7 @@ export async function foldPageDomain(input: {
     start = cached.domainIds.length
   } else {
     view = new LogAuthorityView(genesis)
+    await prepareAuthorityHooks({ facts: authority })
     view.ingest(authority)
     programs = new ModulePrograms({ logId: genesis.logId, cas: input.cas, sandbox: input.sandbox })
     engine = new DomainFoldEngine(foldEngineOptionsOf(spec))

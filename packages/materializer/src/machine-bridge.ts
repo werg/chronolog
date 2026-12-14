@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry } from '@chronolog/kernel'
 import { MerklePageFile, type CasPartition, type ContentAddressedStore, type ReadMerklePageFileResult } from '@chronolog/records'
 
@@ -188,7 +188,7 @@ class WasmMachineReactorBackend implements MachineReactorBackend {
       },
       close: (h: number): number => pages.close(h),
     }
-    const instance = new WebAssembly.Instance(module, { chronolog_pages: imports })
+    const instance = instantiateWasm(module, { chronolog_pages: imports })
     ref.x = instance.exports as unknown as ReactorExports
     this.#x = ref.x
   }
@@ -243,7 +243,7 @@ export function machineEmulatorModule(cas: Pick<ContentAddressedStore, 'getSync'
   if (cached !== undefined) return cached
   const node = cas.getSyncView !== undefined ? cas.getSyncView(hash, 'any') : cas.getSync(hash, 'any')
   if (node === null) return missing(hash)
-  const mod = new WebAssembly.Module(node.bytes as Uint8Array<ArrayBuffer>)
+  const mod = compileWasmSync(node.bytes, 'machine-emulator')
   compiled.set(hash, mod)
   return mod
 }

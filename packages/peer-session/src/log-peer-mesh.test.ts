@@ -10,7 +10,7 @@ closePagesAfterEach()
 describe('the peer mesh of a page log', () => {
   it('links every pair of five members, carries facts over the links while the service pull is paused, and agrees after reopening', async () => {
     // The service anchors the log alone, with a short window, so the writes become final within the test
-    const page = await meshPage(5, { settlement: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(5, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(expectedLinks(page, [0, 1, 2, 3, 4]))
     // The page's ICE input reaches every connection
     for (let i = 0; i < 5; i++) expect(page.network.configurations.get(String(i))?.[0]?.iceServers).toEqual([{ urls: 'stun:stun.example.test' }])

@@ -3,6 +3,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { bindingProgramHash } from './datalog-authority.js'
+import { programRef } from './program-bodies.js'
+import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
 import {
   LogService,
   LogSession,
@@ -60,7 +62,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     const initialState = a.session.bindings().find(b => b.topic === 'board')?.initialState
     const v2 = await put(a.cas, 2)
     const first = await a.session.rebindTopic({ topic: 'board', module: v2 })
-    expect(first).toMatchObject({ ok: true, submitted: true, programHash: bindingProgramHash({ module: v2, exportName: 'default', imports: {}, builtins: {} }) })
+    expect(first).toMatchObject({ ok: true, submitted: true, programHash: bindingProgramHash({ module: v2, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF }) })
     expect(boundHash(a.session)).toBe(first.ok ? first.programHash : null)
     // Same state, same initial state: only the program changed
     expect(a.session.getEngine('board').getTopicState('board')).toEqual(before)
@@ -127,7 +129,7 @@ describe('a rebind names the binding revision it saw', () => {
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
     const a = await device(host, genesis, owner)
     const [v1, v2, v3] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3)]
-    const hash = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {} })
+    const hash = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF })
     const revision = () => a.session.bindings().find(b => b.topic === 'board')?.revision
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
     expect(revision()).toBe(0)
@@ -155,7 +157,7 @@ describe('bind on a bound topic', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
     return { host, genesis, owner, admin }
   }
-  const hashOf = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {} })
+  const hashOf = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF })
   const rawBind = (module: string, initialState: unknown) =>
     ({ relation: 'bind' as const, topic: 'board', domain: 'board', module, exportName: 'default', imports: {}, builtins: {}, initialState })
 
@@ -227,4 +229,36 @@ describe('bind on a bound topic', () => {
     expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis: old })).toThrow(/GENESIS_INVALID/u)
     expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis })).not.toThrow()
   })
+})
+
+describe('the interpreter a binding runs under', () => {
+  it('a topic rebound to another interpreter build has its writes refused as vm:module_rejected; rebound to QuickJS it runs again, and a rotated entry leaves the binding on its ref', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
+    const a = await device(host, genesis, owner)
+    const v1 = await put(a.cas, 1)
+    const other = programRef(utf8('another reducer runtime build'))
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
+    const binding = () => a.session.bindings().find(b => b.topic === 'board')
+    expect(binding()).toMatchObject({ interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF })
+    await post(a.session, 'one')
+    expect((await a.session.submitAuthority([
+      { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE },
+      { relation: 'domain_uses', domain: 'board', uses: [...STANDARD_USES, 'other-js'].sort() },
+    ])).ok).toBe(true)
+    // The same module under another interpreter is another program: its writes are refused here
+    expect(await a.session.rebindTopic({ topic: 'board', module: v1, interpreter: 'other-js' })).toMatchObject({ ok: true, submitted: true })
+    expect(binding()).toMatchObject({ interpreter: 'other-js', interpreterRef: other, revision: 1 })
+    const refused = await a.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'two' } })
+    expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringMatching(/^vm:module_rejected: interpreter other-js /u) })
+    // The nearest accepted write: back under QuickJS the topic runs, its state kept
+    expect(await a.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: true })
+    await post(a.session, 'three')
+    // Rotating the QuickJS entry moves no binding: the topic keeps the ref it resolved to
+    expect((await a.session.submitAuthority([{ relation: 'registry_entry', registry: 'interpreter', name: DEFAULT_INTERPRETER, ref: other, profile: REDUCER_SANDBOX_PROFILE }])).ok).toBe(true)
+    await post(a.session, 'four')
+    expect(binding()?.interpreterRef).toBe(QUICKJS_INTERPRETER_REF)
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }, { v: 1, text: 'three' }, { v: 1, text: 'four' }])
+  }, 120_000)
 })

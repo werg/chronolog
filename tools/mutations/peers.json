@@ -482,8 +482,8 @@
   {
     "id": "peers-body-none-waits",
     "source": "packages/peer-session/src/log-peer-facts.ts",
-    "find": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        request.done(null)\n        return",
-    "replace": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        return",
+    "find": "        this.#bodies.delete(message.ref)\n        request.waiting?.(null)\n        return",
+    "replace": "        this.#bodies.delete(message.ref)\n        return",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
   },
@@ -502,5 +502,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "a peer serves a body its registry names, checked against the ref, within the budget only"
+  },
+  {
+    "id": "peers-checkpoint-floor-prewarmed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (!held(id) && !behind(f)) checks.push({ fact: f })",
+    "replace": "if (!held(id)) checks.push({ fact: f })",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a catch-up past a checkpoint floor prewarms nothing behind it: only the facts the device checks reach the pool"
+  },
+  {
+    "id": "peers-checkpoint-floor-envelopes-prewarmed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) continue\n        checks.push({ envelope: env })",
+    "replace": "        checks.push({ envelope: env })",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a private catch-up past a checkpoint floor prewarms no envelope behind it"
+  },
+  {
+    "id": "peers-fold-snapshot-unsaved-on-close",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      this.#saveFolds()\n      if (this.#online && this.#foreignSubscriptions.size > 0) {",
+    "replace": "      if (this.#online && this.#foreignSubscriptions.size > 0) {",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
   }
 ]

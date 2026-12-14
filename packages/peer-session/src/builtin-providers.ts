@@ -3,6 +3,7 @@
  * device runtime a session uses when the caller gives none. Nothing here loads SQLite or QuickJS
  * until a provider's `load` runs, so passive entrypoints may import it.
  */
+import { compileWasm } from '@chronolog/canonical'
 import { BuiltinRuntime, type BuiltinLoadContext, type BuiltinProvider, type BuiltinRuntimeOptions } from '@chronolog/materializer/builtin-runtime'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 
@@ -51,7 +52,7 @@ export async function fetchWasmModule(url: string | URL, context: BuiltinLoadCon
     for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
   }
   context.progress({ phase: 'compiling', loadedBytes: bytes.byteLength, totalBytes: bytes.byteLength })
-  return WebAssembly.compile(bytes)
+  return compileWasm(bytes, 'builtin-provider')
 }
 
 /** The `chronolog:sqlite` provider: SQLite-CAS, loaded when a program first needs it (or a hint asks). */

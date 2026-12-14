@@ -8,7 +8,7 @@
  */
 import { bytesToHex } from '@chronolog/canonical'
 import { encodeSignedFact, type SignedFact } from '@chronolog/kernel'
-import { guestLimitsOf, guestStanding, opensWrites, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
+import { guestLimitsOf, guestStanding, opensGuestWrites, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
 
 /** One guest fact as the limits count it. */
 export interface GuestQuotaItem {
@@ -25,24 +25,24 @@ export const GUEST_QUOTA_CODE = 'quota'
 
 /**
  * `fact` as the guest limits count it, or null when they do not: it carries no command, no grant
- * opens writes to non-members at its time, its author may write there as a member, its write joins
- * an open page (a member's write, `guestStanding`'s `joins`), or it lacks guest standing for one of
- * its commands (the fold refuses it as unauthorized; it is not a guest write). `regs` are the
- * authority registers through the fact's author time; `isWriter` whether its author may write a
- * topic then.
+ * opens a topic to non-members at its time (`opensGuestWrites`), or for one of its commands its
+ * author has no guest standing (`guestStanding`: a joined device writes as itself, a member, and an
+ * unjoined key without `write` is refused by the fold as unauthorized) or its write joins an open
+ * page (`joins`: `write` on the page itself, a member's write). As the fold judges it: a guest is
+ * a key that has not joined whose `write` comes only from a grant below the page, so a topic grant
+ * to `@anyone` or `@signed-in` never makes it a member. `regs` are the authority registers through
+ * the fact's author time.
  */
 export function guestQuotaItem(
   id: string,
   fact: SignedFact,
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
-  isWriter: (authorHex: string, topic: string) => boolean,
 ): GuestQuotaItem | null {
-  if (!opensWrites(regs)) return null
+  if (!opensGuestWrites(regs)) return null
   const topics = fact.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
   if (topics.length === 0) return null
   const key = bytesToHex(fact.author)
-  if (isWriter(key, topics[0]!)) return null
   const t = fact.authorTime ?? 0
   let account: string | null = null
   for (const topic of topics) {

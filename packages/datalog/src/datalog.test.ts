@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  DEFAULT_COST_SCHEDULE,
+  DATALOG_DEFAULT_COST_SCHEDULE,
   DatalogParseError,
   FUEL_AND_NOTIFICATIONS_RULES,
   FuelExhaustedError,
@@ -448,7 +448,7 @@ describe('@chronolog/datalog Reference Interpreter core semantics', () => {
     try {
       evaluateProgram(src, {
         maxFuel: Math.floor(full1.totalFuel / 2),
-        costSchedule: DEFAULT_COST_SCHEDULE,
+        costSchedule: DATALOG_DEFAULT_COST_SCHEDULE,
       })
     } catch (err) {
       caught = err

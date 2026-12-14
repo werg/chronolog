@@ -2,7 +2,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { declaredContent } from './log-programs.js'
 import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { LogSessionStore } from './log-session-store.js'
@@ -151,7 +151,9 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   await session.syncClock()
   const res = await session.withHostClock(() => restoreLog({ service: host, history, signer: session.identity, now: () => session.hostNow() }))
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
-  const { registers } = evaluateLogAuthority(history.genesis, history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.publicFact ? [e.publicFact] : []))
+  const authorityFacts = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.publicFact ? [e.publicFact] : [])
+  await prepareAuthorityHooks({ facts: authorityFacts })
+  const { registers } = evaluateLogAuthority(history.genesis, authorityFacts)
   await restoreDeclaredContent(session, history.entries, registers.withdrawn)
   // This device's own lockboxes, for every epoch key it holds that the log lists
   const lockboxes: GroupLockbox[] = []

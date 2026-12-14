@@ -25,6 +25,19 @@ export class MissingDependencyError extends Error {
 }
 
 /**
+ * Host-level signal that a run reached a module past `WASM_SYNC_COMPILE_LIMIT` before it was
+ * compiled: the runner awaits `compile()` and runs again from the start (as after a missing CAS
+ * node, with a fresh meter), so a large module never compiles synchronously mid-run.
+ */
+export class PendingWasmCompileError extends Error {
+  readonly code = 'PENDING_WASM_COMPILE' as const
+  constructor(readonly compile: () => Promise<void>) {
+    super('PENDING_WASM_COMPILE')
+    this.name = 'PendingWasmCompileError'
+  }
+}
+
+/**
  * Uncatchable host-level signal that a whole Merkle page file read (a machine device snapshot or
  * boot bundle) hit an unloaded node. Carrying `pageFileRoot` lets the sandbox stream the entire
  * file asynchronously in one pass (or ask the session to fetch the file's whole closure once)

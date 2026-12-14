@@ -27,7 +27,7 @@
  * - `memory`: the host refused to grow memory below the module's maximum. That is a host fault, not
  *   the program's answer: a caller must not decide anything from it.
  */
-import { perfCount } from '@chronolog/canonical'
+import { perfCount, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import {
   instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
@@ -48,6 +48,11 @@ export const pinnedWasmCounters = {
   verifierFuel: 0,
   /** Calls a qualified jet answered instead of the program (counted by the jet's caller). */
   jetHits: 0,
+}
+
+/** Tests: forget every compiled pinned program (the next use compiles again). */
+export function clearPinnedWasmCache(): void {
+  COMPILED.clear()
 }
 
 export function resetPinnedWasmCounters(): void {
@@ -136,7 +141,7 @@ export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: Pinne
   if (cached !== undefined) return cached
   let module: WebAssembly.Module
   try {
-    module = new WebAssembly.Module(instrumentPinned(ref, bytes, options))
+    module = compileWasmSync(instrumentPinned(ref, bytes, options), 'pinned')
   } catch (err) {
     throw err instanceof PinnedWasmRejectedError ? err : new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
   }
@@ -159,7 +164,7 @@ export function compilePinnedWasmAsync(ref: string, bytes: Uint8Array, options: 
       const instrumented = instrumentPinned(ref, bytes, options)
       let module: WebAssembly.Module
       try {
-        module = await WebAssembly.compile(instrumented)
+        module = await compileWasm(instrumented, 'pinned')
       } catch (err) {
         throw new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
       }
@@ -180,7 +185,7 @@ export function cachedPinnedWasm(ref: string, options: PinnedWasmOptions): Pinne
 /** Call `entry` of `program` on `input` in a fresh instance (see the ABI above). */
 export function callPinnedWasm(program: PinnedWasm, entry: string, input: Uint8Array, options: PinnedWasmCallOptions): PinnedWasmOutcome {
   if (!program.exports.includes(entry)) throw new Error(`PINNED_WASM_ENTRY_UNKNOWN: ${entry}`)
-  const instance = new WebAssembly.Instance(program.module, {})
+  const instance = instantiateWasm(program.module)
   const x = instance.exports
   const memory = x['memory'] as WebAssembly.Memory
   const fuel = x[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global

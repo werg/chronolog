@@ -10,7 +10,7 @@ import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
 import { DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
-import { REGISTRY_NAME, STANDARD_REGISTRY } from './program-registry.js'
+import { REGISTRY_NAME, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0
@@ -106,11 +106,11 @@ export function usesProblem(uses: unknown): string | null {
 
 /**
  * Why a genesis binding cannot start a domain, or null: its verifier must be a standard 'finality'
- * entry (a log's own entries come after its genesis) and listed when the domain lists its names.
+ * entry (a log's own entries come after its genesis) the domain lists.
  */
-function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[] | undefined): string | null {
+function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[]): string | null {
   if (STANDARD_REGISTRY.get(binding.verifier)?.registry !== 'finality') return `REGISTRY_NAME_UNKNOWN: no finality verifier ${binding.verifier}`
-  if (uses !== undefined && !uses.includes(binding.verifier)) return `REGISTRY_NAME_UNLISTED: ${binding.verifier} is not listed`
+  if (!uses.includes(binding.verifier)) return `REGISTRY_NAME_UNLISTED: ${binding.verifier} is not listed`
   return null
 }
 
@@ -140,10 +140,8 @@ export function domainRecordProblem(record: unknown): string | null {
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${domain}: ${finality}`
   const privacy = domainPrivacyProblem(record['privacy'])
   if (privacy !== null) return `DOMAIN_PRIVACY_INVALID: ${domain}: ${privacy}`
-  if (record['uses'] !== undefined) {
-    const uses = usesProblem(record['uses'])
-    if (uses !== null) return `DOMAIN_RECORD_INVALID: ${domain}: ${uses}`
-  }
+  const uses = usesProblem(record['uses'])
+  if (uses !== null) return `DOMAIN_RECORD_INVALID: ${domain}: ${uses}`
   return factFuelProblem(record['factFuel'])
 }
 
@@ -160,7 +158,7 @@ export function genesisRecordsProblem(genesis: {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
   const finality = verifierBindingProblem(genesis.authorityFinality)
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
-  const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, undefined)
+  const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
   if (authorityBinding !== null) return authorityBinding
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
   const names = new Set<string>([authorityDomain])
@@ -201,7 +199,7 @@ export function domainRecordOf(options: DomainOptions, finality: SettlementPolic
       disclosure: { ...(options.privacy?.disclosure ?? DEFAULT_DOMAIN_PRIVACY.disclosure) },
     },
     ...(options.factFuel !== undefined ? { factFuel: options.factFuel } : {}),
-    ...(options.uses !== undefined ? { uses: [...options.uses] } : {}),
+    uses: [...(options.uses ?? STANDARD_USES)],
   }
   const problem = domainRecordProblem(record)
   if (problem !== null) throw new Error(problem)
@@ -218,7 +216,7 @@ export function domainOptionsOf(record: DomainRecord): DomainOptions {
     finality: record.finality.policy,
     privacy: record.privacy,
     ...(record.factFuel !== undefined ? { factFuel: record.factFuel } : {}),
-    ...(record.uses !== undefined ? { uses: record.uses } : {}),
+    uses: record.uses,
   }
 }
 

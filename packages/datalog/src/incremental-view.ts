@@ -22,7 +22,7 @@ import type { Atom, BodyLiteral, DatalogProgram, Expr, RuleStmt } from './parser
 import { atomRelationKey, parseProgram } from './parser.js'
 import type { ProllyCasStore } from './prolly-commit.js'
 import {
-  DEFAULT_COST_SCHEDULE,
+  DATALOG_DEFAULT_COST_SCHEDULE,
   evaluateChecks,
   evaluateExpr,
   evaluateProgram,
@@ -791,7 +791,7 @@ export class IncrementalDatalogViews {
   } {
     const prevOptions = this.#evaluateOptions
     const first = !this.#initialized
-    const meter = new FuelMeter(options.costSchedule ?? DEFAULT_COST_SCHEDULE, options.maxFuel)
+    const meter = new FuelMeter(options.costSchedule ?? DATALOG_DEFAULT_COST_SCHEDULE, options.maxFuel)
     let usedPredicateProgram = false
     const onPredicateUsed = (): void => { usedPredicateProgram = true }
 
@@ -1246,7 +1246,7 @@ export class IncrementalDatalogViews {
       else if (rel.startsWith('view::')) viewFacts.set(rel, copy)
       else baseFacts.set(rel, copy)
     }
-    const schedule = this.#evaluateOptions.costSchedule ?? DEFAULT_COST_SCHEDULE
+    const schedule = this.#evaluateOptions.costSchedule ?? DATALOG_DEFAULT_COST_SCHEDULE
     return new ReferenceResult({
       analyzed: this.analyzed,
       relations,

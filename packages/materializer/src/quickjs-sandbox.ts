@@ -66,7 +66,7 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
-import type { CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
@@ -456,15 +456,6 @@ export interface ReducerInvocationInput {
    */
   readonly derive?: DeriveHost | undefined
   readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
-  /** Atomic history inclusion fixes permission queries at its pre-state while data evolves. */
-  readonly capabilityView?: {
-    readonly imports: Readonly<Record<string, string>>
-    readonly builtins: Readonly<Record<string, string>>
-    readonly topicBindings: NonNullable<ReducerInvocationInput['topicBindings']>
-    readonly topics: Readonly<Record<string, JsonValue>>
-    readonly executionState: ExecutionStateView | null
-    readonly publicOnly: boolean
-  }
   readonly moduleSpecifier: string
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
@@ -569,6 +560,17 @@ export interface ReducerInvocationInput {
    * and run in a fresh QuickJS runtime so GC/memory-limit behaviour is history-independent.
    */
   readonly local?: boolean
+  /**
+   * Who waits for this call, for a pooled host's scheduling (`WorkerReducerHost`): default `own`
+   * for a local call, else `ingest`. Scheduling only: never posted to a worker, never part of a
+   * key, memo or result.
+   */
+  readonly priority?: ComputePriority
+  /**
+   * The call that made this one waits on it (a log query a derivation run asks while its reducer
+   * call waits): a pooled host never queues it behind other work. Scheduling only, as `priority`.
+   */
+  readonly nested?: boolean
 }
 
 export type ReducerInvocationResult =
@@ -1294,7 +1296,7 @@ export class QuickJsSandbox {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
             // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
             if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
-            await input.derive.resolve(err.request, deriveView(input))
+            await input.derive.resolve(err.request, deriveView(input), { priority: input.priority ?? (input.local === true ? 'own' : 'ingest'), nested: true })
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
@@ -1327,11 +1329,6 @@ export class QuickJsSandbox {
    */
   #nestedQuery(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
     const rawQueryInput = JSON.parse(inputJson) as unknown
-    if (input.capabilityView !== undefined && topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' &&
-        (rawQueryInput as { readonly kind?: unknown }).kind === 'can') {
-      const { capabilityView, ...rest } = input
-      return this.#nestedQuery(qjs, { ...rest, ...capabilityView }, depth, fuel, stack, topicName, inputJson)
-    }
     const local = input.local === true
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
@@ -2696,12 +2693,11 @@ export class QuickJsSandbox {
               const id = logged('open', optsJson, (list) => {
                 const useJet = this.#jetRegistry !== undefined && !this.#auditMode &&
                   this.#jetRegistry.resolve(emulator, { profileId: 'riscv-linux-v1' }) !== null
-                let module: WebAssembly.Module | undefined
-                if (useJet) {
-                  if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')
-                } else {
-                  module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
-                }
+                // Either engine needs the emulator here, checked the same way, so a call reads the same
+                // and trips on the same missing node whichever runs (a module this thread compiled
+                // before is no reason to skip it). Loading it charges nothing: no meter runs yet.
+                if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')
+                const module = useJet ? undefined : machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
                 const meter = nodesOf(charging(list))
                 const m = metered.run(meter, () => new MachineInstance({
                   cas: metered.cas,

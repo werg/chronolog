@@ -3,6 +3,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { FactTarget } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord } from './log-session-types.js'
 
@@ -99,6 +100,7 @@ export function authorityRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFina
     lane: 'authored-order',
     finality: genesis.authorityFinality,
     privacy: DEFAULT_DOMAIN_PRIVACY,
+    uses: STANDARD_USES,
   }
 }
 

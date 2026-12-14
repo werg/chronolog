@@ -286,5 +286,61 @@
     "replace": "['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2',",
     "suite": "packages/records/src/cas-objects.test.ts",
     "test": "refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID"
+  },
+  {
+    "id": "wasm-mldsa65-preload-sync",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "installed ?? await compileWasm(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')",
+    "replace": "installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')",
+    "suite": "packages/protocol/src/mldsa65-load.test.ts",
+    "test": "preload compiles off the first check: the first signature and verification compile nothing on this thread"
+  },
+  {
+    "id": "wasm-v3-large-module-compiled-sync",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "a large /pkg child stops the run to compile asynchronously, then runs; output, fuel and reads match the sync-only path"
+  },
+  {
+    "id": "wasm-process-proof-large-module-compiled-sync",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "a proof run of a large program compiles it asynchronously; the run and its witness match the sync-only path"
+  },
+  {
+    "id": "wasm-quantum-compile-not-restarted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path"
+  },
+  {
+    "id": "wasm-quantum-compile-signal-swallowed",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (err instanceof MissingDependencyError || err instanceof PendingWasmCompileError) throw err\n",
+    "replace": "    if (err instanceof MissingDependencyError) throw err\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path"
+  },
+  {
+    "id": "wasm-hook-prepared-without-ref-check",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": " || inlineBodyRefusal(body.ref, body.wasm, PROGRAM_INLINE_MAX_BYTES) !== null) return",
+    "replace": ") return",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a body that does not stand for its ref is never compiled under that ref: the fold still runs the real hook"
+  },
+  {
+    "id": "wasm-hook-compiled-in-fold",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    try { await compileAuthorityHookAsync(kind, body.ref, body.wasm) } catch { /* refused at the fold */ }\n",
+    "replace": "    void compileAuthorityHookAsync\n",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a large hook body bound by the facts compiles before the fold, which compiles nothing; outcomes match the sync-only path"
   }
 ]

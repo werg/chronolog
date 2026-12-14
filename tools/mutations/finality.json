@@ -214,5 +214,37 @@
     "replace": "  if (c.quota !== null && !quotaApplies(base)) fail('quota')",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-peer-body-not-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (cas !== undefined) await putBlobDag(cas, bytes, 'public')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write"
+  },
+  {
+    "id": "finality-body-sources-in-turn",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const sources: Promise<Uint8Array | null>[] = [...this.#bodyPeers].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))",
+    "replace": "    const sources: Promise<Uint8Array | null>[] = [[...this.#bodyPeers].reduce<Promise<Uint8Array | null>>((prev, peer) => prev.then(b => b ?? peer.fetchBody(ref, { signal: cancel.signal })), Promise.resolve(null))]",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write"
+  },
+  {
+    "id": "finality-before-genesis-past-ceiling",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const authorityFinal = Math.max(authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY, genesisFloor)",
+    "replace": "    const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen"
+  },
+  {
+    "id": "finality-bench-wait-check-blind",
+    "source": "packages/verify/src/bench-finality-waits.ts",
+    "find": "  return source.match(/\\bwhenFinal\\(/gu)?.length ?? 0\n",
+    "replace": "  return source.length < 0 ? 1 : 0\n",
+    "suite": "packages/verify/src/bench-finality-waits.test.ts",
+    "test": "finds no whenFinal( call in bench/*.ts or check-bench-regression.ts beyond the allowlist"
   }
 ]

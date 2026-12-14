@@ -81,7 +81,7 @@ formats; there is no legacy decoding or root-only checkpoint signature fallback.
 ## 2. Two-Way Public/Encrypted Control Partition
 
 On chains with `privateLog: true`:
-- Control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) may ONLY be mutated by `visibility: 'public'` operations.
+- Control topics (`CONTROL_TOPICS`: `$reducers`, `$admission`, `$keys`, `$publications`, `$builders`) may ONLY be mutated by `visibility: 'public'` operations.
 - Public operations can ONLY read `$*` topics and `public` CAS nodes.
 - Application (non-`$`) topics may ONLY be mutated by `visibility: 'encrypted'` operations (wrapped in `EncryptedOperationEnvelope` under an epoch key).
 - Every encrypted operation signs `encryptionContext: { group, epoch }`; public operations cannot carry it. A transport envelope can rewrap the original bytes under a newer epoch without changing this authored context.

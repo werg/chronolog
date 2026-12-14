@@ -30,6 +30,7 @@ import {
 } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
+import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
@@ -125,7 +126,10 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     const binding: BindRegister = {
       topic, domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
-      ...(p.config !== undefined ? { config: p.config } : {}), programHash: bindingProgramHash(p), revision: 0,
+      ...(p.config !== undefined ? { config: p.config } : {}),
+      // A candidate runs under this client's own runtime
+      interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF,
+      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0,
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)

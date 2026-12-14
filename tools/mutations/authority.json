@@ -346,7 +346,7 @@
   {
     "id": "authority-bind-identical-refused",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break\n",
+    "find": "            if (bound.programHash === programHash && sameInitialState(bound.initialState, a.initialState)) break\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS"

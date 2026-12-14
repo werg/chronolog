@@ -25,7 +25,7 @@ import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/cano
 import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, genesisLogId, opensWrites } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, genesisLogId, opensGuestWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { guestQuotaExcluded, guestQuotaItem, type GuestQuotaItem } from './log-guest-quota.js'
 import { AnchorBook, decideDomain, verifyAnchorStatement, type AnchorStatement, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
@@ -291,6 +291,8 @@ function decide(input: DecisionInput): Decision {
   const all: HeldFact[] = [...input.held].map(([id, h]) => ({ id, aliases: [id, ...(h.aliases ?? [])], t: h.shownTime ?? 0 }))
   // As the runtime's proposal: an excluded fact is decided elsewhere (its aliases' listings block nothing)
   const facts = all.filter(f => !excluded.has(f.id))
+  // The authority is final through the genesis from the start (as the session's #decideRaw)
+  const ceiling = Math.max(input.ceiling ?? Number.NEGATIVE_INFINITY, input.genesis.createdAtMs - 1)
   const decidedElsewhere = new Set(all.filter(f => excluded.has(f.id)).flatMap(f => f.aliases))
   for (const statement of input.evidence) {
     if (statement.logId !== input.genesis.logId || statement.domain !== input.domain || !verifyAnchorStatement(statement)) fail('evidence-statement')
@@ -301,8 +303,8 @@ function decide(input: DecisionInput): Decision {
     for (let round = 0; round < 8; round++) {
       const result = decideDomain({
         book, policy, facts, segments: view.signerSegments(policy.roles, policy.keys), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
-        signersKnownThrough: authority || policy.roles.length === 0 ? Number.POSITIVE_INFINITY : input.ceiling ?? Number.NEGATIVE_INFINITY,
-        ...(authority ? { selfDetermined: policy.roles.length > 0 } : { ceiling: input.ceiling ?? Number.NEGATIVE_INFINITY }),
+        signersKnownThrough: authority || policy.roles.length === 0 ? Number.POSITIVE_INFINITY : ceiling,
+        ...(authority ? { selfDetermined: policy.roles.length > 0 } : { ceiling }),
       })
       let newlyRefused = false
       for (const [id, d] of result.decisions) {
@@ -328,24 +330,25 @@ export function finalityExclusionCommitment(ids: Iterable<string>): string {
 }
 
 /**
- * Whether the guest limits can apply to `input.domain`'s held facts: a public domain, with guest
- * writes open at some held fact's time. A log with more than one public domain counts guests across
- * them all, which one domain's certificate cannot show yet.
+ * Whether the guest limits apply to `input.domain`, as the session decides it (#guestQuotaActive): a
+ * public domain of a log that takes guest writes now or ever did. A log with more than one public
+ * domain counts guests across them all, which one domain's certificate cannot show yet.
  */
 function quotaApplies(input: Pick<DecisionInput, 'genesis' | 'domain' | 'authorityFacts' | 'held'>): boolean {
   const spec = input.genesis.domains.find(d => d.domain === input.domain)
   if (spec === undefined || domainLabel(spec) !== 'public') return false
   const view = new LogAuthorityView(input.genesis)
   view.ingest(input.authorityFacts)
-  if (![...input.held.values()].some(h => opensWrites(view.registersAt(h.shownTime ?? 0)))) return false
+  if (!opensGuestWrites(view.latest().registers) && !view.everTookGuests()) return false
   if (input.genesis.domains.filter(d => domainLabel(d) === 'public').length > 1) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:quota-domains')
   return true
 }
 
 /**
  * The held facts the guest limits exclude, counted as the session counts them (log-session.ts
- * `#decidePublic`): over the held guest facts not withdrawn; when any is past a limit, again without
- * the facts a decision without exclusions refuses (a refused fact counts toward nothing).
+ * `#decidePublic`, from the verifier's own decisions): over the held guest facts not withdrawn; when
+ * any is past a limit, again without the facts the verifier refuses deciding with nothing excluded
+ * (a fact its verifier refused counts toward nothing).
  */
 function quotaExclusions(input: Omit<DecisionInput, 'excluded'>, facts: readonly SignedFact[]): Set<string> {
   const view = new LogAuthorityView(input.genesis)
@@ -355,8 +358,7 @@ function quotaExclusions(input: Omit<DecisionInput, 'excluded'>, facts: readonly
   for (const fact of facts) {
     const id = computeFactId(fact), t = fact.authorTime ?? 0
     if (view.withdrawn(id, Number.MAX_SAFE_INTEGER)) continue
-    const regs = view.registersAt(t)
-    const item = opensWrites(regs) ? guestQuotaItem(id, fact, genesis, regs, (author, topic) => view.can(author, 'write', topic, t)) : null
+    const item = guestQuotaItem(id, fact, genesis, view.registersAt(t))
     if (item !== null) items.push(item)
   }
   if (guestQuotaExcluded(items).size === 0) return new Set()

@@ -60,7 +60,7 @@ export interface DatalogCostSchedule {
   readonly sigVerifies: number
 }
 
-export const DEFAULT_COST_SCHEDULE: Readonly<DatalogCostSchedule> = Object.freeze({
+export const DATALOG_DEFAULT_COST_SCHEDULE: Readonly<DatalogCostSchedule> = Object.freeze({
   wasmOps: 1,
   jsTicks: 1,
   sqlSteps: 2,
@@ -84,7 +84,7 @@ export function createEmptyUsage(): DatalogUsageVector {
   }
 }
 
-export function computeTotalFuel(usage: Readonly<DatalogUsageVector>, schedule: Readonly<DatalogCostSchedule>): number {
+export function computeDatalogFuel(usage: Readonly<DatalogUsageVector>, schedule: Readonly<DatalogCostSchedule>): number {
   return (
     usage.wasmOps * schedule.wasmOps +
     usage.jsTicks * schedule.jsTicks +
@@ -760,7 +760,7 @@ export class ReferenceResult {
       rels.set(name, ts)
       if (params.baseRelationNames.has(name)) bases.set(name, ts.clone())
     }
-    const schedule = params.costSchedule ?? DEFAULT_COST_SCHEDULE
+    const schedule = params.costSchedule ?? DATALOG_DEFAULT_COST_SCHEDULE
     const hooks = params.hooks ?? {}
     const meter = new FuelMeter(schedule, undefined)
     if (params.usage !== undefined) {
@@ -2082,7 +2082,7 @@ export function evaluateProgram(
         ? input
         : analyzeProgram(input, options)
 
-  const schedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
+  const schedule = options.costSchedule ?? DATALOG_DEFAULT_COST_SCHEDULE
   const meter = new FuelMeter(schedule, options.maxFuel)
   const hooks = options.hooks ?? {}
 

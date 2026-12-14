@@ -69,3 +69,36 @@ export function wasiSpinWasm(message: string, loops: number): Uint8Array<ArrayBu
     ...section(11, [1, 0x00, ...i32Const(0), 0x0b, ...uleb(data.byteLength), ...data]),
   ])
 }
+
+/**
+ * A `wasi-proc-v3` program (for a descriptor with `queriesLog`) that asks the log one query,
+ * `chronolog_proc.log_query(topic, queryJson)`, and writes the answer (JSON) to stdout.
+ */
+export function wasiLogQueryWasm(topic: string, queryJson: string): Uint8Array<ArrayBuffer> {
+  const t = utf8(topic)
+  const q = utf8(queryJson)
+  const BUF = 1024
+  // Memory: 0..7 iov { ptr = BUF, len }, 8..11 nwritten, 16.. the topic, then the query, BUF.. the answer
+  const data = new Uint8Array(16 + t.byteLength + q.byteLength)
+  data.set(t, 16)
+  data.set(q, 16 + t.byteLength)
+  const body = [
+    1, 1, 0x7f, // one i32 local: the answer's length
+    ...i32Const(16), ...i32Const(t.byteLength), ...i32Const(16 + t.byteLength), ...i32Const(q.byteLength), ...i32Const(BUF), ...i32Const(1024),
+    0x10, 1, 0x21, 0, // log_query(...) -> local 0
+    ...i32Const(0), ...i32Const(BUF), 0x36, 2, 0, // iov.ptr = BUF
+    ...i32Const(4), 0x20, 0, 0x36, 2, 0, // iov.len = local 0
+    ...i32Const(1), ...i32Const(0), ...i32Const(1), ...i32Const(8), 0x10, 0, 0x1a, // fd_write(1, iov, 1, &n)
+    0x0b,
+  ]
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, [3, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0, 0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]),
+    ...section(2, [2, ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0x00, 0, ...str('chronolog_proc'), ...str('log_query'), 0x00, 2]),
+    ...section(3, [1, 1]),
+    ...section(5, [1, 0x01, 1, 2]),
+    ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 2]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0x00, ...i32Const(0), 0x0b, ...uleb(data.byteLength), ...data]),
+  ])
+}
