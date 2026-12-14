@@ -71,7 +71,7 @@ and leases only add the ability to say "not any more".
 | Fetch a topic's program | On the first fold that runs it, never at binding time |
 | Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, or the grace for a late claim passed. Otherwise leave it pending |
 | Re-execute a claimed answer | When the verification policy selects it, or on an explicit `verify`. Runs in the background after the fold and never delays what the user sees |
-| Release a result (`queryFinal`, an effect, a published checkpoint) | Nothing pending. Every claimed answer the policy selects has been verified. Under `always`, every one has |
+| Release a result | Nothing pending, and the release's policy met (below) |
 | Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A whole tree only for readers that read whole trees (a program, a package), within `CONTENT_TREE_FETCH_LIMITS` |
 | Prefetch (builtins, machine images, programs) | Only for targets with an `act` lease or a recent local run |
 
@@ -95,6 +95,21 @@ type VerificationPolicy = 'never' | 'always' | { readonly sample: number; readon
   (see the plan below).
 - A `{ mode: 'execute' }` derive policy is the eager reference. It never takes claims, so the
   verification policy has nothing to select.
+
+Releases have their own policy, because some cannot be taken back:
+
+- **Irreversible releases** (`queryFinal`, an effect, an HTTP answer used for one) default to
+  `always`: every claimed answer they rest on is executed here first, or replaced by a proof. An
+  application may opt a release out (`never`); it then rests on claims, and the release says so.
+- **Published checkpoints** follow the domain's policy. Their readers already trust the publisher's
+  fold, and a later checkpoint can supersede one.
+- **Display never waits on verification.** What the user sees is the fold, whatever its basis, with
+  its attestation state. Verification runs beside it, and an overturned claim folds again and
+  notifies. This is local execution, not a wait for finality.
+
+`DerivedCommands.tla` checks both release kinds: an irreversible release under `always` rests only
+on executed answers, and with the opt-out only on a claim whose window closed unchallenged; a
+checkpoint under `always` rests only on executed answers.
 
 ### Attestation state and cost counters
 
@@ -123,6 +138,30 @@ The counter names match the kit's lazy harness:
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 
 A page shows "Signed, not replayed" from `claimed > verified` and names the `claimers`.
+
+### Proofs
+
+A process proof shows that the pinned engine ran the step and observed the recorded reads. A
+replica that checks one knows the answer as surely as if it had run the step, without trusting the
+prover. Proofs are therefore the strongest form of laziness, and the session takes them as
+evidence like claims.
+
+- **Carrier.** A fact part `proof` names a derivation and a proof certificate stored as content:
+  `['wasi-process', derivationHash, certificateRef]`. The certificate node links the receipt,
+  journal, output and read set. An attester may put `proof: certificateRef` in its claim's context
+  instead, so one part carries both. Proofs need no decider standing: they are checked, not
+  believed.
+- **Index.** The claim index also indexes proofs per derivation. Log sessions pass them to each
+  derivation table as `proofs`, which `#fromProofs` already adopts.
+- **Order.** A trusting replica takes an eligible claim first: it is free. When the policy selects
+  that answer for verification, a proof that binds satisfies it without running the step; only
+  without one does the replica execute. An executing replica takes a binding proof before running
+  anything, as now. An answer from a proof counts as verified for every release.
+- **Cost bound.** A proof is checked only when its derivation is demanded or selected, at most a
+  few per derivation (spam costs the spammer nothing else), and only the nodes the check reads are
+  fetched. The verifier Wasm loads on the first check, from a loader the application supplies.
+- **Binding.** Adoption checks each executable from its package node alone. Once DX20's statement
+  carries the program limits (fuel, memory), adoption also checks them against the descriptor.
 
 ### Builds are derivations too
 
@@ -172,9 +211,9 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | Site | What happens | Status |
 |---|---|---|
 | `materializer/src/derivation-table.ts:406-419` | Under `trust`, a derivation with no claim yet runs at once (U4) | DX14j (`deferUnclaimedMs`); then the `act` lease and grace decide it |
-| `materializer/src/derivation-table.ts:394-405` | A `wasm-continuation-v1` step runs under every policy except `claims-only`; continuation claims are provenance only (U10) | later: needs `ContinuationConsent`/`ContinuationPrefixes` changes so a claimed step and its checkpoint can be taken, and the next step resumes from it |
+| `materializer/src/derivation-table.ts:394-405` | A `wasm-continuation-v1` step runs under every policy except `claims-only`; continuation claims are provenance only (U10) | planned (step 5): needs `ContinuationConsent`/`ContinuationPrefixes` changes so a claimed step and its checkpoint can be taken, and the next step resumes from it |
 | `peer-session/src/log-session-derivations.ts:195-206` `verifyForRelease` | `queryFinal` and `exportCheckpoint` re-execute every claimed answer of the domain (U3) | DX14j (`verify` option); then per-topic policy |
-| `peer-session/src/log-session.ts:422-476` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | later: claims carry a proof reference; the table's existing `#fromProofs` takes it |
+| `peer-session/src/log-session.ts:422-476` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | planned (step 4): a `proof` part or claim context carries the certificate; the table's `#fromProofs` takes it |
 | `materializer/src/wasi-process-proof.ts:723-726` | Adopting a proof reads each package's whole entry Wasm, though the binding check needs only the package node | fix now |
 | `materializer/src/wasi-proc-v3.ts:1879-1892`, `wasi-process-runner.ts:205-215` | A run reads the whole program before looking up the compile cache, which is keyed by hash | fix now |
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | fix now |
@@ -227,5 +266,8 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
    per-topic verification policy and explicit verify, built on DX14j's `verify` and
    `deferUnclaimedMs`.
 3. The fix-now items above, each with a test and, for a guard, a mutation.
-4. Later, in order of payoff: builds as claimed derivations, claimed continuation steps (model
-   change), domains folded on observation, proofs carried by claims, an on-log verification floor.
+4. Proofs carried by facts and given to the derivation tables.
+5. Claimed continuation steps (`ContinuationConsent` and `ContinuationPrefixes` change, with
+   mutations).
+6. Later: builds as claimed derivations (DX14), domains folded on observation, an on-log
+   verification floor.

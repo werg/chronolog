@@ -124,7 +124,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   DerivedCommands: [
     ['allowing banned accounts on the derivation allowlist', 'CanDecide(s) == ~s.bannedAccount /\\ (s.roleOrPrincipal \\/', 'CanDecide(s) == (s.roleOrPrincipal \\/', 'NoBannedAccountClaim'],
     ['allowlisting an unverified guest account', '(s.accountListed /\\ s.verifiedGuest)', 's.accountListed', 'AllowlistRequiresCredential'],
-    ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
+    ['releasing a claim before its challenge window closes', 'basis[r] = "claimed" /\\ effectVerify = "never" /\\ closed /\\ ~challenged', 'basis[r] = "claimed" /\\ effectVerify = "never"', 'NoReleaseFromChallengeableClaim'],
+    ['releasing an effect from a claim under the default always policy', 'effectVerify = "never" /\\ closed /\\ ~challenged', 'closed /\\ ~challenged', 'NoReleaseFromChallengeableClaim'],
+    ['publishing a checkpoint on a claim under always', 'basis[r] = "claimed" /\\ checkpointVerify = "never" /\\ ~challenged', 'basis[r] = "claimed" /\\ ~challenged', 'CheckpointUnderAlwaysExecuted'],
     ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
     ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],
     ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
@@ -302,6 +304,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
+  DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 250_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
