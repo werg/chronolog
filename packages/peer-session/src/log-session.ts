@@ -4048,6 +4048,8 @@ export class LogSession {
       anchorsAfter = response.nextAnchors
       this.#anchorCursors.set(domain, anchorsAfter)
       const page = await this.#ingestEntries(domain, response.entries)
+      perfCount('session.pull.pages')
+      perfCount('session.pull.entries', response.entries.length)
       added += page.added
       if (page.locked) break
       if (response.more && response.next === cursor) throw new Error('LOG_PAGE_STALLED')

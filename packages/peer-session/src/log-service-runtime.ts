@@ -1,7 +1,7 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCut, type ExportedViewCut } from './log-entries.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
-import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC } from './log-signals.js'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
@@ -272,7 +272,10 @@ export class LogService {
   readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
+    const queued = performance.now()
     const next = this.#queue.then(async () => {
+      const started = performance.now()
+      perfMax('service.queue.wait.maxMs', started - queued)
       this.#tx = new Map()
       try {
         const out = await fn()
@@ -296,6 +299,11 @@ export class LogService {
         this.#pendingReadNonce = null
         this.#casTx.clear()
         this.#touched.clear()
+        // How long this run held the queue every other request waits behind (docs/PERFORMANCE.md)
+        const held = performance.now() - started
+        perfCount('service.queue.runs')
+        perfCount('service.queue.hold.ms', held)
+        perfMax('service.queue.hold.maxMs', held)
       }
     })
     this.#queue = next.catch(() => undefined)

@@ -28,6 +28,11 @@ export function perfCount(name: string, n = 1): void {
   counts.set(name, (counts.get(name) ?? 0) + n)
 }
 
+/** Keep the largest `value` seen under `name` (a high-water mark, e.g. `<name>.maxMs`). */
+export function perfMax(name: string, value: number): void {
+  if (value > (counts.get(name) ?? Number.NEGATIVE_INFINITY)) counts.set(name, value)
+}
+
 /** Accumulate elapsed milliseconds of `fn` under `<name>.ms` and calls under `<name>`. */
 export function perfTime<T>(name: string, fn: () => T): T {
   const start = now()
@@ -45,7 +50,7 @@ export function perfCounters(): Record<string, number> {
   const out: Record<string, number> = {}
   for (const key of [...counts.keys()].sort()) {
     const value = counts.get(key)!
-    out[key] = key.endsWith('.ms') ? Math.round(value * 100) / 100 : value
+    out[key] = key.endsWith('.ms') || key.endsWith('Ms') ? Math.round(value * 100) / 100 : value
   }
   return out
 }

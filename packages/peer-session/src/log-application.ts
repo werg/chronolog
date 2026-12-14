@@ -22,7 +22,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -3183,7 +3183,8 @@ export class LogApplicationSession {
   /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
   async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], rebase?: ReadonlySet<string>) {
     const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)
-    for (const r of res.refused) this.checkpointNotes.set(r.domain, r.reason)
+    for (const r of res.refused) { this.checkpointNotes.set(r.domain, r.reason); perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`) }
+    perfCount('session.checkpoint.installed', res.installed.length)
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)
       const base = this.session.checkpointBaseOf(d)
@@ -3210,7 +3211,7 @@ export class LogApplicationSession {
   #holdEmptyDomains(): void {
     if (this.#checkpointTrust === 'none') return
     for (const spec of this.session.peerDomains()) {
-      if (!this.session.holdsFacts(spec.domain) && this.session.checkpointBaseOf(spec.domain) === undefined) this.session.holdForCheckpoint(spec.domain, true)
+      if (!this.session.holdsFacts(spec.domain) && this.session.checkpointBaseOf(spec.domain) === undefined) { this.session.holdForCheckpoint(spec.domain, true); perfCount('session.checkpoint.held') }
     }
   }
 
@@ -3219,7 +3220,7 @@ export class LogApplicationSession {
     for (const spec of this.session.peerDomains()) {
       if (!this.session.heldForCheckpoint(spec.domain)) continue
       if (this.session.holdsFacts(spec.domain)) { this.session.holdForCheckpoint(spec.domain, false); continue }
-      if (this.#readable(spec.domain)) return true
+      if (this.#readable(spec.domain)) { perfCount('session.checkpoint.due'); return true }
     }
     return false
   }
@@ -4049,6 +4050,8 @@ export class LogApplicationSession {
       // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives.
       for (const spec of this.session.peerDomains()) {
         if (!this.#readable(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
+        // Released with no checkpoint under it: the domain replays from its genesis
+        if (this.session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
         this.session.holdForCheckpoint(spec.domain, false)
         this.#peerOffers.delete(spec.domain)
         this.#mesh?.reconcileDomain(spec.domain)
@@ -4085,10 +4088,13 @@ export class LogApplicationSession {
       if (cp === null || cp.bundle === undefined) return
       if (rebase !== undefined ? !rebase.has(domain) : (this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
-        const bundle = await this.#readBundle(cp, false)
+        const bundle = await perfTimeAsync('session.checkpoint.read', () => this.#readBundle(cp, false))
         if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+        perfCount('session.checkpoint.read.bytes', bundle.byteLength)
         return { checkpoint: cp, bundle }
       } catch (err) {
+        // Why a checkpoint went unread, for diagnostics (its domain replays once released)
+        perfCount(`session.checkpoint.unreadable:${err instanceof Error ? err.message.split(':')[0] : 'error'}`)
         this.#noteRetryAfter(err)
         return { domain, error: err instanceof Error ? err.message : String(err) }
       }
@@ -4100,7 +4106,7 @@ export class LogApplicationSession {
       else candidates.push(result)
     }
     if (candidates.length === 0) return
-    await this.#installCheckpointCandidates(candidates, rebase)
+    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
   }
 
   /**
