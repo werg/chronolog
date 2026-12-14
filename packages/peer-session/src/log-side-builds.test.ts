@@ -2,13 +2,16 @@
 // build in its store and claims it on the page. A trusting device that runs the same process later
 // takes that build instead of compiling: it fetches the program and checks it against the build key.
 // A device whose policy verifies builds compiles them anyway and compares. A claimed build that is
-// not the build its key names is never run: the device compiles and reports the claim.
+// not the build its key names is never run: the device compiles and reports the claim. Claims from
+// signers it does not trust, or that its trusted signers dispute, are not taken. A main or job
+// program (here an `io` build) goes through the same rules with `buildContinuation`.
 import { readFileSync } from 'node:fs'
 import { signFact } from '@chronolog/kernel'
 import { buildClaimPart } from '@chronolog/derivations'
 import {
   clearPureWasiProcV3Memo, clearSideBuilds, compileWasmContinuation, compileWasmContinuationSide, putWasiProcV3Descriptor,
-  putWasmContinuationProgram, QuickJsSandbox, sideBuildKey, SIDE_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  putWasmContinuationProgram, QuickJsSandbox, sideBuildKey, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, WASM_CONTINUATION_BUILD_FORMAT,
+  type WasmContinuationProgram,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
@@ -27,7 +30,7 @@ export default {
   query(state) { return state ?? []; }
 };`
 
-type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*'; threshold: 1 }; attest?: boolean; verify?: VerifySetting }
+type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: boolean; verify?: VerifySetting }
 const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 
 async function page(context: TestContext) {
@@ -37,19 +40,19 @@ async function page(context: TestContext) {
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device with its own content store and local store, and the builds it kept there */
-  const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive) => {
+  const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive,
+    stores: { readonly bytes: MemoryBytesStore; readonly cas: ContentAddressedStore } = { bytes: new MemoryBytesStore(), cas: new ContentAddressedStore({ store: new MemoryBytesStore() }) }) => {
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
-    const bytes = new MemoryBytesStore()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { bytes, cas } = stores
     const session = await LogSession.open({ logId, domains, identity, host, store: bytes, modules: { cas, sandbox, derive } })
     await session.bootFromHost()
     await session.syncWithHost()
     const kept = async () => {
       await session.flush()
-      return (await bytes.entries()).map(e => e.key).filter(k => k.includes('/sb/')).map(k => k.slice(k.lastIndexOf('/') + 1)).sort()
+      return (await bytes.entries()).map(e => e.key).filter(k => /(?:^|\/)b\/[0-9a-f]{64}$/u.test(k)).map(k => k.slice(k.lastIndexOf('/') + 1)).sort()
     }
-    return { session, cas, kept }
+    return { session, cas, kept, stores }
   }
   const writer = async (accountId: string) => {
     const identity = createLogIdentity({ accountId })
@@ -79,10 +82,22 @@ async function page(context: TestContext) {
   }
   const buildOf = (name: string) => compileWasmContinuationSide(main, fixture(name))
   const keyOf = (name: string) => sideBuildKey(main, buildOf(name).sourceHash)
-  return { host, logId, a, device, writer, run, buildOf, keyOf }
+  /** `identity` claims `program` as the build `key` (stored on the log by A) */
+  const claim = async (identity: ReturnType<typeof createLogIdentity>, key: string, program: WasmContinuationProgram) => {
+    const ref = await putWasmContinuationProgram(a.cas, program, 'public')
+    await a.session.publishContent([ref.slice('cas:sha256-'.length)])
+    const fact = signFact({
+      v: 1, author: identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
+      parts: [buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+    }, identity.signingSeed)
+    expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
+    return ref
+  }
+  return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim }
 }
 
-describe('side module builds as claimed derivations', () => {
+describe('program builds as claimed derivations', () => {
   it('keeps and claims a build, and a trusting device takes it instead of compiling', async context => {
     const { a, device, writer, run, buildOf, keyOf } = await page(context)
     const done = await run(a.session, 'abXtsq')
@@ -110,17 +125,10 @@ describe('side module builds as claimed derivations', () => {
   }, 120_000)
 
   it('never takes a claimed build that is not the build its key names: the device compiles and reports it', async context => {
-    const { host, logId, a, device, writer, run, keyOf, buildOf } = await page(context)
+    const { device, writer, run, keyOf, buildOf, claim } = await page(context)
     const mallory = await writer('mallory')
     // Mallory claims liba's program as the build of libb
-    const wrong = await putWasmContinuationProgram(a.cas, buildOf('liba.so'), 'public')
-    await a.session.publishContent([wrong.slice('cas:sha256-'.length)])
-    const forged = signFact({
-      v: 1, author: mallory.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public',
-      parts: [buildClaimPart({ kind: 'execution', derivationHash: keyOf('libb.so'), outputRoot: wrong, runtime: SIDE_BUILD_FORMAT })],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, mallory.signingSeed)
-    expect(await host.submitEntry(logId, { domain: 'd', publicFact: forged })).toMatchObject({ ok: true })
+    const wrong = await claim(mallory, keyOf('libb.so'), buildOf('liba.so'))
     const b = await device(await writer('b'), { policy: TRUST })
     // B compiles libb (the claim fails its check) and liba (no claim): the same output as anywhere
     const done = await run(b.session, 'abXtsq')
@@ -129,6 +137,66 @@ describe('side module builds as claimed derivations', () => {
     const right = await putWasmContinuationProgram(b.cas, buildOf('libb.so'), 'public')
     expect(b.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: keyOf('libb.so'), claimedOutputRoot: wrong, executedOutputRoot: right,
+      claimers: [mallory.publicKeyHex],
+    }])
+  }, 120_000)
+  it('takes no build from a signer it does not trust, nor one its trusted signers disagree on', async context => {
+    const { owner, device, writer, run, buildOf, keyOf, claim, a } = await page(context)
+    const done = await run(a.session, 'abXtsq')
+    await a.session.syncWithHost()
+    const keys = [keyOf('liba.so'), keyOf('libb.so')].sort()
+    const mallory = await writer('mallory')
+    // B trusts only Mallory: the owner's builds, right as they are, are not taken
+    const b = await device(await writer('b'), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    expect(await run(b.session, 'abXtsq')).toBe(done)
+    expect(await b.kept()).toEqual(keys)
+    // Mallory claims another program for libb, one that passes every check a program shows
+    const liba = buildOf('liba.so'), libb = buildOf('libb.so')
+    await claim(mallory, keyOf('libb.so'), { ...libb, bytes: liba.bytes, moduleHash: liba.moduleHash })
+    // C trusts both: it takes liba, which only the owner claimed, and compiles libb, which they dispute
+    const c = await device(await writer('c'), { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex, mallory.publicKeyHex]), threshold: 1 } })
+    expect(await run(c.session, 'abXtsq')).toBe(done)
+    expect(await c.kept()).toEqual([keyOf('libb.so')])
+  }, 120_000)
+
+  it('builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules', async context => {
+    const { owner, a, device, writer, claim } = await page(context)
+    const at = { domain: 'd', topic: 'proc' }
+    const source = fixture('main.wasm')
+    const io = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, polls: 'io' } as const
+    const first = await a.session.buildContinuation(at, source, io)
+    expect(first).toMatchObject({ compiled: true })
+    expect(first.program.profile?.polls).toBe('io')
+    expect(await a.kept()).toEqual([first.key])
+    // Again on A: its own build, nothing compiled
+    expect(await a.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, key: first.key, programRef: first.programRef })
+    await a.session.syncWithHost()
+    // B trusts A's claim and fetches the program; C verifies builds and compiles the same one
+    const b = await device(await writer('b'), { policy: TRUST })
+    expect(await b.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, key: first.key, programRef: first.programRef })
+    expect(await b.kept()).toEqual([])
+    const c = await device(await writer('c'), { policy: TRUST, verify: 'always' })
+    expect(await c.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true, programRef: first.programRef })
+    expect(c.session.derivationEvidence).toEqual([])
+    // Other options are another build
+    const fuel = await b.session.buildContinuation(at, source, { ...io, polls: 'fuel' })
+    expect(fuel.compiled).toBe(true)
+    expect(fuel.key).not.toBe(first.key)
+    // C does not attest, so it claims nothing: D, trusting C alone, compiles
+    await c.session.syncWithHost()
+    const d = await device(await writer('d'), { policy: { mode: 'trust', trustedSigners: new Set([c.session.identity.publicKeyHex]), threshold: 1 } })
+    expect(await d.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true })
+    // C reopened from its stores takes its own build
+    await c.session.flush()
+    const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex]), threshold: 2 } }, c.stores)
+    expect(await reopened.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, programRef: first.programRef })
+    // A claim of another build under this key (the fuel build) is not taken: E compiles and reports it
+    const mallory = await writer('mallory')
+    const wrong = await claim(mallory, first.key, fuel.program)
+    const e = await device(await writer('e'), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    expect(await e.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true, programRef: first.programRef })
+    expect(e.session.derivationEvidence).toEqual([{
+      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: first.key, claimedOutputRoot: wrong, executedOutputRoot: first.programRef,
       claimers: [mallory.publicKeyHex],
     }])
   }, 120_000)

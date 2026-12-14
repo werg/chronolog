@@ -650,7 +650,7 @@
   {
     "id": "wasm-side-build-unchecked",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      if (taken !== undefined && isSideBuildOf(taken, main, side.hash)) built = taken\n",
+    "find": "      if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken\n",
     "replace": "      if (taken !== undefined) built = taken\n",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
@@ -658,16 +658,16 @@
   {
     "id": "wasm-side-build-not-kept",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition))\n",
+    "find": "      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition), WASM_CONTINUATION_BUILD_FORMAT)\n",
     "replace": "      void side\n",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
   },
   {
     "id": "wasm-side-build-key-unbound-limits",
-    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "    maxMemoryBytes: main.maxMemoryBytes, stackMemoryBytes: main.stackMemoryBytes, maxCounterBytes: main.maxCounterBytes,\n  }))))",
-    "replace": "    stackMemoryBytes: main.stackMemoryBytes, maxCounterBytes: main.maxCounterBytes,\n  }))))",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    limits: { maxMemoryBytes, stackMemoryBytes, maxCounterBytes },\n",
+    "replace": "    limits: { stackMemoryBytes, maxCounterBytes },\n",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
   },
@@ -686,5 +686,29 @@
     "replace": "      taken = storedSideBuild(cas, stored, partition)\n",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-continuation-build-key-unbound-polls",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    profile: { transform: WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },\n",
+    "replace": "    profile: { transform: WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, optimize, allowWasi, side },\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "wasm-continuation-build-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (program !== undefined && isContinuationBuildOf(program, sourceHash, compile)) return { key, program, programRef, compiled: false }\n",
+    "replace": "    if (program !== undefined) return { key, program, programRef, compiled: false }\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "wasm-continuation-build-check-ignores-polls",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    program.profile.polls === o.polls && program.profile.optimize === o.optimize &&\n",
+    "replace": "    program.profile.optimize === o.optimize &&\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
   }
 ]

@@ -8,7 +8,8 @@ import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { compileWasmContinuation, compileWasmContinuationSide, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
 import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
-import { clearSideBuilds, putWasmContinuationProgram, sideBuildKey, type SideBuilds } from './wasi-proc-v3-quantum.js'
+import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { sideBuildKey, type ProgramBuilds } from './program-builds.js'
 import {
   clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
@@ -305,10 +306,10 @@ describe('dynamic linking', () => {
     /** A device's kept builds: what it finds, and what its runs compiled */
     const device = (known: ReadonlyMap<string, string> = new Map()) => {
       const compiled = new Map<string, string>()
-      const builds: SideBuilds = { find: key => known.get(key)?.slice('cas:sha256-'.length), built: (key, ref) => { compiled.set(key, ref) } }
+      const builds: ProgramBuilds = { find: key => known.get(key)?.slice('cas:sha256-'.length), built: (key, ref) => { compiled.set(key, ref) } }
       return { builds, compiled }
     }
-    const run = async (builds: SideBuilds, on = cas) => {
+    const run = async (builds: ProgramBuilds, on = cas) => {
       clearPureWasiProcV3Memo()
       return (await executeWasiProcV3({
         cas: on, descriptor, partition: 'public', context: {}, builds,

@@ -626,7 +626,7 @@
   {
     "id": "peers-side-build-not-claimed",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef })\n",
+    "find": "        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef, format })\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
@@ -634,7 +634,7 @@
   {
     "id": "peers-side-build-not-persisted",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "        this.#store?.putSideBuild(key, programRef)\n",
+    "find": "        this.#store?.putBuild(key, programRef)\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
@@ -646,5 +646,45 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "never takes a claimed build that is not the build its key names: the device compiles and reports it"
+  },
+  {
+    "id": "peers-build-untrusted-signer-taken",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, nor one its trusted signers disagree on"
+  },
+  {
+    "id": "peers-build-disputed-taken",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const only = byOutput.size === 1 ? [...byOutput][0]! : null\n",
+    "replace": "    const only = byOutput.size >= 1 ? [...byOutput][0]! : null\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, nor one its trusted signers disagree on"
+  },
+  {
+    "id": "peers-build-claimed-without-attest",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public'",
+    "replace": "this.#specOf(domain)?.label === 'public'",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "peers-build-own-not-restored",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "peers-build-own-not-first",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (own !== undefined) return own.slice('cas:sha256-'.length)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
   }
 ]

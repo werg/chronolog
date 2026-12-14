@@ -21,7 +21,8 @@ import type {
   DerivationClaimIndex,
   DerivationTable,
   DerivationAnswer,
-  SideBuilds,
+  ProgramBuilds,
+  WasmContinuationCompileOptions,
 } from '@chronolog/materializer/derivation-table'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
@@ -363,18 +364,44 @@ export class LogSession {
     return hash === undefined || bound === undefined ? [] : [...bound].flatMap(([topic, h]) => h === hash ? [topic] : [])
   }
 
-  /** Side module builds this device compiled (`sideBuildKey` to the stored program), kept in its store. */
+  /** Builds this device made (build key to the stored program), kept in its store. */
   readonly #ownBuilds = new Map<string, string>()
-  /** Builds compiled here that this device claims with its next attestations, by key. */
-  readonly #pendingBuildClaims = new Map<string, { readonly domain: string; readonly programRef: string }>()
+  /** Builds made here that this device claims with its next attestations, by key. */
+  readonly #pendingBuildClaims = new Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>()
 
   /**
-   * The side module builds a `dlopen` in `domain` takes instead of compiling (`SideBuilds`): this
-   * device's own, else, under `trust`, the one enough trusted signers claimed. The verification
-   * policy (`modules.derive.verify`, lazy unless set) picks claimed builds to compile again: one
-   * that differs is reported (`derivationEvidence`, `overturn`) and the device keeps its own.
+   * The builds (`ProgramBuilds`, keyed by `buildKey`) a run for `topic` of `domain` takes instead
+   * of compiling: a side module's `dlopen`, a main or job program, a sliced run's `io` build, a
+   * pip-installed extension.
+   *  - `find`: this device's own build, else, under `trust`, the program that enough trusted
+   *    signers (`threshold`, `derivation_deciders`) claimed alike; claims that disagree are not
+   *    taken. The verification policy (`modules.derive.verify`, as for a checkpoint: lazy unless
+   *    set) picks claimed builds to compile anyway.
+   *  - `built`: keep a build made here (local store), report a claim it contradicts
+   *    (`derivationEvidence`, `overturn`), and claim it with the next attestations when this
+   *    device attests (`modules.derive.attest`) on a public domain.
+   * The caller checks what it takes against the key (`isContinuationBuildOf`).
    */
-  #sideBuildsFor(domain: string, topic: string): SideBuilds {
+  async programBuilds(at: { readonly domain: string; readonly topic: string }): Promise<ProgramBuilds> {
+    if (this.#specOf(at.domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${at.domain}`)
+    await this.#ensureDerivations()
+    return this.#buildsFor(at.domain, at.topic)
+  }
+
+  /**
+   * The continuation program `compileWasmContinuation(source, compile)` gives, taken from
+   * `programBuilds` when it holds it (fetched from the log as needed and checked) and compiled,
+   * kept and claimed otherwise. `compiled` says which.
+   */
+  async buildContinuation(at: { readonly domain: string; readonly topic: string }, source: Uint8Array, compile: WasmContinuationCompileOptions) {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
+    const partition = this.#specOf(at.domain)?.label === 'public' ? 'public' as const : 'private' as const
+    const builds = await this.programBuilds(at)
+    return this.#derivations!.buildContinuationProgram({ cas, partition, source, compile, builds, fetch: async hashes => { await this.fetchContent(hashes) } })
+  }
+
+  #buildsFor(domain: string, topic: string): ProgramBuilds {
     return {
       find: key => {
         const own = this.#ownBuilds.get(key)
@@ -386,14 +413,14 @@ export class LogSession {
         if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined
         return claimed.outputRoot.slice('cas:sha256-'.length)
       },
-      built: (key, programRef) => {
+      built: (key, programRef, format) => {
         const claimed = this.#claimedBuild(key)
         if (claimed !== null && claimed.outputRoot !== programRef) {
           this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
         }
         this.#ownBuilds.set(key, programRef)
-        this.#store?.putSideBuild(key, programRef)
-        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef })
+        this.#store?.putBuild(key, programRef)
+        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef, format })
       },
     }
   }
@@ -404,7 +431,7 @@ export class LogSession {
     if (policy === undefined || policy.mode !== 'trust') return null
     const byOutput = new Map<string, Set<string>>()
     for (const c of this.#derivationClaims?.claims(key) ?? []) {
-      if (c.runtime !== this.#derivations?.SIDE_BUILD_FORMAT || !this.#claimAllowed(c)) continue
+      if (c.runtime?.startsWith(this.#derivations?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.#claimAllowed(c)) continue
       if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue
       let signers = byOutput.get(c.outputRoot)
       if (signers === undefined) byOutput.set(c.outputRoot, signers = new Set())
@@ -586,7 +613,7 @@ export class LogSession {
             applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),
           } }),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
-          sideBuilds: this.#sideBuildsFor(binding.domain, binding.topic),
+          builds: this.#buildsFor(binding.domain, binding.topic),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onAnswer: a => {

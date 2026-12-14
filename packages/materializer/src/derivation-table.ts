@@ -18,8 +18,12 @@ import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-ru
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
-import type { SideBuilds } from './wasi-proc-v3-quantum.js'
-export { SIDE_BUILD_FORMAT, sideBuildKey, type SideBuilds } from './wasi-proc-v3-quantum.js'
+import type { ProgramBuilds } from './program-builds.js'
+export {
+  BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds,
+} from './program-builds.js'
+export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
+export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -165,8 +169,8 @@ export interface DerivationTableOptions {
    * the fold. Default: every failure is a fault.
    */
   readonly isDeterministicCode?: (code: string) => boolean
-  /** Side module builds kept beyond one run (`SideBuilds`): a continuation's `dlopen` takes one instead of compiling. */
-  readonly sideBuilds?: SideBuilds
+  /** Side module builds kept beyond one run (`ProgramBuilds`): a continuation's `dlopen` takes one instead of compiling. */
+  readonly builds?: ProgramBuilds
   /**
    * `trust` only: leave a derivation nobody has claimed unexecuted for now, for the facts `applies`
    * picks (another device's), for `forMs` from when this replica first asked. `resolve` interrupts
@@ -865,7 +869,7 @@ export class DerivationTable implements DeriveHost {
         ...(sb.jetRegistry !== undefined ? { jetRegistry: sb.jetRegistry } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
-        ...(this.#options.sideBuilds === undefined ? {} : { builds: this.#options.sideBuilds }),
+        ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),
         drvHash: keys.drvHash,
       })
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
