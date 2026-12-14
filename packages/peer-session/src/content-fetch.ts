@@ -12,6 +12,15 @@ export interface ContentFetchLimits {
   readonly maxEdges: number
 }
 
+/**
+ * Limits for fetching a content tree a reader reads whole (a WASI run's package, drive file or
+ * program, `FoldInterruptedError.trees`): toolchains such as clang with its headers or CPython with
+ * its standard library are 150 to 300 MB.
+ */
+export const CONTENT_TREE_FETCH_LIMITS: ContentFetchLimits = Object.freeze({
+  maxRoots: 16, maxNodes: 1 << 20, maxBytes: 1024 * 1024 * 1024, maxEdges: 1 << 22,
+})
+
 interface ContentResponse {
   readonly nodes: readonly { readonly hash: string; readonly encoded: Uint8Array; readonly partition: 'public' | 'private' }[]
   readonly absent: readonly string[]
@@ -26,6 +35,11 @@ const isArray = (value: unknown): boolean => Array.isArray(value)
  * before any of it is stored or followed. Earlier valid batches may remain cached on failure;
  * fetching does not create retention or application authority. Transport response allocation
  * is outside these limits and must have its own transport-level bound.
+ *
+ * With `closure: true` (a `tree` traversal whose `fetch` asks the host for closures) an answer
+ * may also carry what the requested nodes link, breadth first, so a cold tree arrives in about
+ * one answer per host byte budget instead of one per level. Each node it carries must be
+ * requested or linked from a node admitted before it, and counts against the same limits.
  */
 export async function fetchBoundedContent(
   cas: ContentAddressedStore,
@@ -33,7 +47,9 @@ export async function fetchBoundedContent(
   limits: ContentFetchLimits,
   fetch?: (hashes: readonly string[]) => Promise<ContentResponse>,
   traversal: 'tree' | 'nodes' = 'tree',
+  options: { readonly closure?: boolean } = {},
 ): Promise<number> {
+  const closure = options.closure === true && traversal === 'tree'
   // Capture limits and roots before the first await: a mutable caller cannot expand the budget.
   const { maxRoots, maxNodes, maxBytes, maxEdges } = limits
   if ([maxRoots, maxNodes, maxBytes, maxEdges].some(value => !Number.isSafeInteger(value) || value < 0)) {
@@ -86,16 +102,23 @@ export async function fetchBoundedContent(
     const response = await fetch(missing)
     const requested = new Set(missing)
     if (response === null || typeof response !== 'object' || !isArray(response.nodes) || !isArray(response.absent) ||
-        response.nodes.length > missing.length || response.absent.length > missing.length ||
+        (!closure && response.nodes.length > missing.length) || response.absent.length > missing.length ||
         response.absent.some(hash => !requested.has(hash))) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
     if (response.absent.length > 0) throw new Error(`CONTENT_MISSING:${response.absent[0]}`)
     if (response.nodes.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
     const answered = new Set<string>()
     const captured: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
     const children = new Set<string>()
+    // Closure answers: what the answer may still carry, the links of the nodes admitted from it.
+    const linked = new Set<string>()
+    let unasked = 0
     for (const item of response.nodes) {
-      if (item === null || typeof item !== 'object' || !requested.has(item.hash) || answered.has(item.hash) ||
+      if (item === null || typeof item !== 'object' || answered.has(item.hash) ||
+          !(requested.has(item.hash) || (closure && linked.has(item.hash))) ||
           item.partition !== 'public' || !(item.encoded instanceof Uint8Array)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+      // The host cannot know what this store holds: a carried node already traversed is skipped.
+      if (!requested.has(item.hash) && visited.has(item.hash)) continue
+      if (!requested.has(item.hash) && !discovered.has(item.hash)) unasked++
       // Check the budget before copying a response buffer. The private copy is also what CAS
       // verifies and stores, so a host cannot mutate bytes between inspection and persistence.
       // A compressed body is held to the budget by the plain length it declares, before inflating.
@@ -106,13 +129,23 @@ export async function fetchBoundedContent(
       }
       const links = admit(item.hash, encoded)
       answered.add(item.hash)
+      children.delete(item.hash)
       captured.push({ hash: item.hash, bytes: encoded, partition: 'public' })
-      for (const link of links) if (!discovered.has(link)) children.add(link)
-      if (children.size > maxNodes - discovered.size) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
+      for (const link of links) {
+        if (closure) linked.add(link)
+        if (!discovered.has(link) && !answered.has(link)) children.add(link)
+      }
+      if (children.size + unasked > maxNodes - discovered.size) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
     }
+    // Progress is an answered request: carried nodes alone could repeat forever.
+    if (!missing.some(hash => answered.has(hash))) throw new Error('CONTENT_FETCH_NO_PROGRESS')
     await cas.putManyVerified(captured)
     fetched += captured.length
-    for (const hash of answered) visited.add(hash)
+    for (const hash of answered) {
+      // A node the answer carried unasked is discovered here, and is not asked for again.
+      if (!discovered.has(hash)) discovered.add(hash)
+      visited.add(hash)
+    }
     for (const link of children) discover(link)
     // A real host may stop a response at its byte cap. Require progress, then retry only the
     // unanswered requested nodes; they remain within the original distinct-node budget.

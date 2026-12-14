@@ -17,7 +17,7 @@ import {
   type PortableExecutionPartition,
 } from './execution-state.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
-import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import type { ReplayStepProof, ReplayStepVerdict } from './replay-steps.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
 
@@ -78,7 +78,7 @@ export interface ReducerWorkerEndpoint {
 
 /** A serialized error crossing the worker boundary (kinds the kernel tests with `instanceof`). */
 export type WireError =
-  | { readonly kind: 'missing'; readonly hash: string; readonly dep: 'cas' | 'module' | 'sqlite' | 'op'; readonly parent?: string; readonly source?: string }
+  | { readonly kind: 'missing'; readonly hash: string; readonly dep: 'cas' | 'module' | 'sqlite' | 'op'; readonly parent?: string; readonly source?: string; readonly tree?: string }
   | { readonly kind: 'exec-missing'; readonly hash: string; readonly partition: CasPartition | 'any' }
   | { readonly kind: 'unsupported-runtime'; readonly reason: string; readonly required: RuntimeManifest; readonly supported: RuntimeManifest }
   | { readonly kind: 'stuck' }
@@ -86,6 +86,7 @@ export type WireError =
   | { readonly kind: 'error'; readonly name: string; readonly message: string; readonly code?: string }
 
 export function toWireError(error: unknown): WireError {
+  if (error instanceof MissingContentTreeError) return { kind: 'missing', hash: error.hash, dep: 'cas', tree: error.treeRoot }
   if (error instanceof MissingDependencyError) return { kind: 'missing', hash: error.hash, dep: error.kind, ...(error.parent === undefined ? {} : { parent: error.parent }), ...(error.source === undefined ? {} : { source: error.source }) }
   if (error instanceof CasMissingNodeError) return { kind: 'exec-missing', hash: error.hash, partition: error.partition }
   if (error instanceof UnsupportedReducerRuntimeError) return { kind: 'unsupported-runtime', reason: error.reason, required: error.required, supported: error.supported }
@@ -100,7 +101,7 @@ export function toWireError(error: unknown): WireError {
 
 export function fromWireError(wire: WireError): Error {
   switch (wire.kind) {
-    case 'missing': return new MissingDependencyError(wire.hash, wire.dep, wire.parent, wire.source)
+    case 'missing': return wire.tree !== undefined ? new MissingContentTreeError(wire.hash, wire.tree) : new MissingDependencyError(wire.hash, wire.dep, wire.parent, wire.source)
     case 'exec-missing': return new CasMissingNodeError(wire.hash, wire.partition)
     case 'unsupported-runtime': return new UnsupportedReducerRuntimeError(wire.reason, wire.required, wire.supported)
     case 'stuck': return new ReducerStuckError()

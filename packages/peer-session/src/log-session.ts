@@ -25,7 +25,7 @@ import type {
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
-import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import {
   type LogSessionBranchesAccess,
   openCandidate,
@@ -1199,23 +1199,32 @@ export class LogSession {
       for (let i = 0; i < todo.length; i += FETCH_SLICE_HASHES) slices.push(todo.slice(i, i + FETCH_SLICE_HASHES))
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
       let cursor = 0
+      // Following links: each answer also carries what its nodes link, breadth first, as far as its
+      // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
+      const closure = progress?.links !== false
       const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
         while (cursor < slices.length) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
-          results[index] = await host.getContent(this.logId, slices[index]!, { encodings: ['deflate-raw'] })
+          results[index] = await host.getContent(this.logId, slices[index]!, { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) })
         }
       })
       await Promise.all(workers)
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
-      for (const got of results) {
+      for (const [index, got] of results.entries()) {
         if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
         const inflate = { inflated: 0 }
+        // An answer carries only what it was asked for and what a node before it in the answer links.
+        const allowed = new Set(slices[index])
         for (const n of got.nodes) {
+          if (!allowed.has(n.hash)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+          const bytes = plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate)
+          if (closure) for (const link of decodeCasNode(bytes).links) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
-          nodes.push({ hash: n.hash, bytes: plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate), partition: 'public' as const })
+          seen.add(n.hash)
+          nodes.push({ hash: n.hash, bytes, partition: 'public' as const })
         }
       }
       if (nodes.length > 0) {
@@ -1621,6 +1630,17 @@ export class LogSession {
         done += folded.facts
         fuel = folded.statementFuelUsed
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
+        // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
+        // bytes allow, bounded and checked node by node, instead of one restart per node.
+        const trees = fresh.length > 0 && fetchMissing === undefined ? err.trees.filter(h => !tried.has(h)) : []
+        if (trees.length > 0) {
+          for (const h of trees) tried.add(h)
+          const cas = this.#modulePrograms?.options.cas
+          const host = this.host
+          if (cas && host && await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS,
+            hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', { closure: true },
+          ).then(() => true, () => false)) continue
+        }
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
           if (windows > 0 && fresh.length === 1) {
@@ -1641,6 +1661,7 @@ export class LogSession {
         throw new FoldInterruptedError({
           reason: err.reason,
           missing: err.missing,
+          trees: err.trees,
           ...(err.factId !== undefined ? { factId: err.factId } : {}),
           ...(err.detail !== undefined ? { detail: err.detail } : {}),
           folded: { facts: done, outcomes, statementFuelUsed: fuel },

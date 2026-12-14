@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
@@ -7,7 +8,7 @@ import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -193,8 +194,10 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
     ] }
     const getContent = host.getContent.bind(host)
-    const missing = vi.spyOn(host, 'getContent').mockImplementation((logId, hashes, options) =>
-      hashes.includes(programHash) ? Promise.resolve({ nodes: [], absent: [programHash] }) : getContent(logId, hashes, options))
+    // The host withholds the program, asked for or carried in a closure answer.
+    const missing = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) =>
+      hashes.includes(programHash) ? { nodes: [], absent: [programHash] }
+        : await getContent(logId, hashes, options).then(got => ({ ...got, nodes: got.nodes.filter(node => node.hash !== programHash) })))
     try {
       await expect(scratch.submit(submission)).rejects.toMatchObject({ reason: 'missing-content' })
       expect(missing.mock.calls.some(([, hashes]) => hashes.includes(programHash))).toBe(true)
@@ -251,5 +254,57 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await truster.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
     expect(await truster.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
     expect(await truster.cas.get(wasmRef.replace(/^cas:sha256-/u, ''), 'public')).toBeNull()
+  }, 30_000)
+
+  it('fetches a cold executing replica\'s program and package in a few closure answers, not one request per tree level', async context => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const genesis = await createLog(host, { settlement: quickFinality(host), creator: alice,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['tool'] }],
+    })
+    const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: false } })
+    context.onTestFinished(() => writer.close())
+    await writer.sync()
+    // The proof fixture's tool (`cat` of each path) over a package of 40 files.
+    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+    const files: Record<string, string> = {}
+    for (let i = 0; i < 40; i++) files[`lib/m${String(i).padStart(2, '0')}.py`] = `module ${i}\n`
+    const data = await putTreeDag(writer.cas, files, 'public')
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef((await putBlobDag(writer.cas, tool, 'public')).hash), packages: { data: data.ref },
+      maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 400_000_000,
+    })
+    const args = JSON.stringify(['tool', 'cat', ...Object.keys(files).map(path => `/pkg/data/${path}`)])
+    const reducer = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ${args} }, context: {} });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: { last: out.stdout, exitCode: out.exitCode } };
+  },
+  query(state) { return state; },
+};`
+    const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    const op = await writer.write('tool', 'run', {})
+    expect((await op.finalized()).outcome).toBe('accepted')
+    const expected = { last: Object.values(files).join(''), exitCode: 0 }
+    expect(await writer.query('tool', null)).toEqual(expected)
+
+    // A cold replica that executes fetches the descriptor's closure (program and package) when its
+    // run first faults: answers carry what the requested nodes link, so it takes a few requests,
+    // not one per level of the tree.
+    const requests = vi.spyOn(host, 'getContent')
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(),
+      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    expect(await reader.query('tool', null)).toEqual(expected)
+    // Level by level the same fetch takes 5 requests (descriptor, program and package, files...).
+    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, true])
   }, 30_000)
 })
