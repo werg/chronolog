@@ -334,6 +334,14 @@ export interface OpenLogParams {
   readonly retain?: readonly string[]
 }
 
+/** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
+export interface StartingEpochKey {
+  readonly group: string
+  readonly epoch: number
+  readonly key: Uint8Array
+  readonly pseudonymSeed?: Uint8Array
+}
+
 export type AuthorityFactResult =
   | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }

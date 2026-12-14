@@ -71,7 +71,7 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality, FactStatus } from './log-session-types.js'
+import type { DomainFinality, FactStatus, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
 
@@ -1964,7 +1964,7 @@ export class LogApplicationSession {
     const at = this.session.authority!.latest()
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
-    const started: { group: string; epoch: number; key: Uint8Array; pseudonymSeed?: Uint8Array }[] = []
+    const started: StartingEpochKey[] = []
     for (const group of groups) {
       const g = at.registers.groups.get(group)
       const epoch = g === undefined ? 1 : g.currentEpoch + 1
@@ -1988,8 +1988,10 @@ export class LogApplicationSession {
       }
       started.push({ group, epoch, key, ...(own !== null ? { pseudonymSeed: own.seed } : {}) })
     }
-    await this.#authority(assertions, lockboxes)
-    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
+    // The session holds each key from the fold that shows its epoch (never after: a reader would see
+    // this device's own epoch without its key), and not at all when the fact is refused or another
+    // device's epoch of that number comes first
+    await this.#authority(assertions, lockboxes, started)
     await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
   }
 
@@ -2199,8 +2201,9 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'decline_join', principalHex }])
   }
 
-  async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[]): Promise<void> {
-    const res = await this.session.submitAuthority(assertions, lockboxes !== undefined ? { lockboxes } : undefined)
+  async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[], epochKeys?: readonly StartingEpochKey[]): Promise<void> {
+    const options = { ...(lockboxes !== undefined ? { lockboxes } : {}), ...(epochKeys !== undefined && epochKeys.length > 0 ? { epochKeys } : {}) }
+    const res = await this.session.submitAuthority(assertions, Object.keys(options).length > 0 ? options : undefined)
     if (!res.ok) {
       const err = Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
       // Under a quorum the same change goes on as a proposal (key epochs follow once it applies)

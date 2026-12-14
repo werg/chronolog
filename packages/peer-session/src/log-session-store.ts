@@ -155,6 +155,10 @@ export class LogSessionStore {
     this.#put(`k/${seg(group)}/${pad(epoch)}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
   }
 
+  deleteGroupKey(group: string, epoch: number): void {
+    this.#del(`k/${seg(group)}/${pad(epoch)}`)
+  }
+
   async load(): Promise<LoadedSessionState | null> {
     await this.flush()
     const genesisBytes = await this.#store.get(this.#prefix + 'g')

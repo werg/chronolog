@@ -3,7 +3,8 @@ import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
-import { AUTHORITY_DOMAIN, keyFingerprint, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, keyFingerprint, type DelegationGrant } from './datalog-authority.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
@@ -706,6 +707,145 @@ it('delivers an epoch key as soon as the admission and wrap key are seen, before
   await app.admitMember({principalHex:member.publicKeyHex,role:'reader',wrapKeyHex:bytesToHex(member.wrapPublicKey)})
   expect(app.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(app.session.authority!.latest().timeMs)
   expect(await host.fetchLockbox(genesis.logId,group,1,member.publicKeyHex)).not.toBeNull()
+})
+
+describe('a key epoch this device starts', () => {
+  /**
+   * A page with a private domain whose group's epoch 1 the owner and an admin hold, and a reader,
+   * Carol, whose removal rotates the group. No device holds a lockbox of its own: each is given
+   * epoch 1's key, as its creator would hold it.
+   */
+  async function rotationPage() {
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), admin = createLogIdentity(), carol = createLogIdentity()
+    const group = '7'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.publicKeyHex, role: 'reader' })
+    const open = async (identity: ReturnType<typeof createLogIdentity>, options: { readonly host?: LogServiceApi; readonly store?: MemoryBytesStore } = {}) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host: options.host ?? host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0 })
+      app.session.setGroupKey(group, 1, key)
+      await app.sync()
+      return app
+    }
+    /** The commitment `app`'s fold names for the group's epoch `epoch`, and the commitment of the key it holds for it. */
+    const onLog = (app: LogApplicationSession, epoch: number) => app.session.authority!.latest().registers.groups.get(group)?.commitments.get(epoch) ?? null
+    const held = (app: LogApplicationSession, epoch: number) => {
+      const k = app.session.getGroupKey(group, epoch)
+      return k === null ? null : epochKeyCommitment(k.key)
+    }
+    /** A competing authority fact `author` signed at `authorTimeMs` that reaches `app` from a peer, not from the service. */
+    const fromPeer = async (app: LogApplicationSession, author: ReturnType<typeof createLogIdentity>, authorTimeMs: number, assertions: Parameters<typeof createAuthorityFact>[0]['assertions']) => {
+      const fact = createAuthorityFact({ logId: genesis.logId, author, authorTimeMs, assertions })
+      expect(await app.session.ingestPeerFacts(AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
+    }
+    return { host, genesis, owner, admin, carol, group, open, onLog, held, fromPeer }
+  }
+
+  /** Whether `app` waits for keys as a page's admission state reads it (Tendriller's `waitingForKeys`): stopped at a fact, or lacking a group's current key. */
+  const needsKeys = (app: LogApplicationSession): boolean => {
+    if (app.status.awaitingKeys) return true
+    for (const [group, g] of app.session.authority?.latest().registers.groups ?? []) if (app.session.getGroupKey(group, g.currentEpoch) === null) return true
+    return false
+  }
+
+  it('an observer subscribed during a rotation this device starts never sees it wait for the new key, and a reopen holds it', async () => {
+    const { host, genesis, owner, carol, group, open, onLog, held } = await rotationPage()
+    const store = new MemoryBytesStore()
+    const a = await open(owner, { store })
+    expect(needsKeys(a)).toBe(false)
+    const seen: string[] = []
+    const look = (where: string) => { if (needsKeys(a)) seen.push(`${where}: epoch ${a.session.authority!.latest().registers.groups.get(group)!.currentEpoch}`) }
+    a.onStatus(() => look('status'))
+    a.onChange(() => look('change'))
+    a.session.onChange(() => look('session change'))
+    await a.removeMember(carol.publicKeyHex)
+    expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(seen).toEqual([])
+    expect(held(a, 2)).toBe(onLog(a, 2))
+    expect(needsKeys(a)).toBe(false)
+    // The key was kept with the epoch: a reopen holds it without any lockbox
+    await a.close()
+    const again = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    await again.sync()
+    expect(held(again, 2)).toBe(onLog(again, 2))
+    expect(needsKeys(again)).toBe(false)
+    await again.close()
+  }, 60_000)
+
+  it('a rotation the log refuses leaves no key for its epoch: refused by the service, or refused in the fold after it', async () => {
+    const { owner, admin, carol, open, onLog, held } = await rotationPage()
+    // Refused by the service: the admin started epoch 2 first, so the owner's stale epoch 2 is refused
+    const a = await open(owner)
+    const b = await open(admin)
+    await b.removeMember(carol.publicKeyHex)
+    await expect(a.removeMember(carol.publicKeyHex)).rejects.toThrow(/AUTHORITY_/u)
+    expect(held(a, 2)).toBeNull()
+    // It then takes the admin's epoch 2 and its key (sealed to it), never its own key of it
+    await a.sync()
+    expect(onLog(a, 2)).toBe(held(b, 2))
+    expect(held(a, 2)).toBe(onLog(a, 2))
+    expect(needsKeys(a)).toBe(false)
+
+    // Refused in the fold after the service took it: the owner, offline, had made the admin a reader
+    // before the admin's rotation; that fact reaches the admin from a peer, and its epoch is gone
+    const p = await rotationPage()
+    const b2 = await p.open(p.admin)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await b2.removeMember(p.carol.publicKeyHex)
+    expect(p.held(b2, 2)).toBe(p.onLog(b2, 2))
+    const rotatedAt = b2.session.authority!.latest().timeMs
+    await p.fromPeer(b2, p.owner, rotatedAt - 1, [{ relation: 'admit', principalHex: p.admin.publicKeyHex, role: 'reader' }])
+    expect(p.onLog(b2, 2)).toBeNull()
+    expect(p.held(b2, 2)).toBeNull()
+    // Its writes go out under no epoch the log does not name
+    expect(b2.session.getGroupKey(p.group)?.epoch).toBe(1)
+    for (const s of [a, b, b2]) await s.close()
+  }, 60_000)
+
+  it('a concurrent rotation by another device whose epoch comes first leaves its key, not this device\'s', async () => {
+    const { sealGroupLockbox, generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const p = await rotationPage()
+    // The winner's lockbox for the owner reaches it when it asks (as the winner would deliver it)
+    let delivered: Awaited<ReturnType<typeof sealGroupLockbox>> | null = null
+    const ownerHost = new Proxy(p.host, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown
+        if (typeof value !== 'function') return value
+        const fn = (value as (...args: unknown[]) => unknown).bind(target)
+        if (key === 'fetchLockbox') return async (...args: unknown[]) => delivered !== null && args[1] === p.group && args[2] === 2 && args[3] === p.owner.publicKeyHex ? delivered : fn(...args)
+        return fn
+      },
+    }) as unknown as LogServiceApi
+    const store = new MemoryBytesStore()
+    const a = await p.open(p.owner, { host: ownerHost, store })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await a.removeMember(p.carol.publicKeyHex)
+    const mine = p.held(a, 2)
+    expect(mine).toBe(p.onLog(a, 2))
+    // The admin, offline, removed Carol and started its own epoch 2 just before; that fact reaches the owner from a peer
+    const theirs = generateEpochKey()
+    await p.fromPeer(a, p.admin, a.session.authority!.latest().timeMs - 1, [
+      { relation: 'revoke_device', principalHex: p.carol.publicKeyHex },
+      { relation: 'group_epoch', ...groupEpoch(p.group, theirs, 2) },
+    ])
+    expect(p.onLog(a, 2)).toBe(epochKeyCommitment(theirs))
+    expect(p.onLog(a, 2)).not.toBe(mine)
+    // Its own key of epoch 2 is no epoch's: dropped, and the owner says it waits for the winner's
+    expect(p.held(a, 2)).toBeNull()
+    expect(needsKeys(a)).toBe(true)
+    delivered = await sealGroupLockbox({ logId: a.logId, group: p.group, epoch: 2, epochKey: theirs, recipientPublicKeyHex: p.owner.publicKeyHex, recipientWrapPublicKey: p.owner.wrapPublicKey })
+    expect(await a.session.fetchGroupKeys()).toBe(1)
+    expect(p.held(a, 2)).toBe(epochKeyCommitment(theirs))
+    expect(needsKeys(a)).toBe(false)
+    // And a reopen holds the winner's key, not the dropped one
+    await a.close()
+    const again = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: ownerHost, store, syncIntervalMs: 0 })
+    expect(p.held(again, 2)).toBe(epochKeyCommitment(theirs))
+    await again.close()
+  }, 60_000)
 })
 
 describe('keys of earlier epochs', () => {

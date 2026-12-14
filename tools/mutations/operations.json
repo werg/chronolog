@@ -70,5 +70,21 @@
     "replace": "      materialized: async () => this.#outcomes(this.#current(operationId, first).record) ?? this.#settled(operationId, first),",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "materialized() answers with the local fold once it holds the write, and never waits for finality"
+  },
+  {
+    "id": "operations-own-epoch-key-after-fold",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      added = view.ingest(authorityFacts)\n      // In the same step: this device's own new epoch is never seen without its key\n      this.#settleStartedKeys()\n",
+    "replace": "      added = view.ingest(authorityFacts)\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "an observer subscribed during a rotation this device starts never sees it wait for the new key, and a reopen holds it"
+  },
+  {
+    "id": "operations-own-epoch-key-kept-when-displaced",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (groups.get(s.group)?.commitments.get(s.epoch) === s.commitment) continue\n",
+    "replace": "      if (groups.get(s.group) !== undefined) continue\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a concurrent rotation by another device whose epoch comes first leaves its key, not this device's"
   }
 ]
