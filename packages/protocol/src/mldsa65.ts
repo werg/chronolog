@@ -9,6 +9,7 @@
  *
  * Callers go through `primitives.ts`, which fixes the context and keeps the verification memo.
  */
+import { compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { MLDSA65_WASM_BASE64 } from './mldsa65-wasm.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SEED_BYTES, MLDSA65_SIGNATURE_BYTES } from './standard-constants.js'
 
@@ -53,8 +54,8 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
 
 function load(): Loaded {
   if (loaded !== null) return loaded
-  const module = installed ?? new WebAssembly.Module(decodeBase64(MLDSA65_WASM_BASE64))
-  const exports = new WebAssembly.Instance(module, {}).exports as unknown as MLDSA65Exports
+  const module = installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')
+  const exports = instantiateWasm(module).exports as unknown as MLDSA65Exports
   loaded = { exports, io: exports.io_ptr(), chunk: exports.chunk_ptr() }
   return loaded
 }

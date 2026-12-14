@@ -1,4 +1,4 @@
-import { bytesToHex, concatBytes, sha256Sync, utf8, compareEntryKeys } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -84,7 +84,7 @@ export async function compileInstrumentedWasiModule(
   options: { readonly maxMemoryBytes: number },
 ): Promise<WebAssembly.Module> {
   const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes })
-  const mod = await WebAssembly.compile(instrumented.bytes.slice())
+  const mod = await compileWasm(instrumented.bytes, 'wasi-cas')
   for (const imp of WebAssembly.Module.imports(mod)) {
     if (imp.module !== 'wasi_snapshot_preview1') {
       throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
@@ -403,7 +403,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       }
     }
 
-    const instance = await WebAssembly.instantiate(mod, { wasi_snapshot_preview1: wasiImports })
+    const instance = await instantiateWasmAsync(mod, { wasi_snapshot_preview1: wasiImports })
     const exp = instance.exports
     if (!(exp.memory instanceof WebAssembly.Memory)) throw new Error('WASI_MEMORY_EXPORT_REQUIRED')
     if (exp.memory.buffer.byteLength > drv.limits.maxMemoryBytes) {
@@ -635,7 +635,7 @@ export async function compileWasiProcessModule(
     throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_INVALID_MODULE')
   }
   checkProcessSignatures(compileBytes)
-  const mod = await WebAssembly.compile(compileBytes)
+  const mod = await compileWasm(compileBytes, 'wasi-process')
   checkProcessImports(mod)
   return mod
 }
@@ -1226,7 +1226,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   checkProcessImports(mod, imports)
   let instance: WebAssembly.Instance
   try {
-    instance = await WebAssembly.instantiate(mod, imports)
+    instance = await instantiateWasmAsync(mod, imports)
   } catch (err) {
     // Active segments can trap before _start. Linker and host errors remain retryable.
     if (err instanceof WebAssembly.RuntimeError) throw new WasiProcessRejectedError('wasi:trap', err.message, { cause: err })

@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -401,7 +401,7 @@ export async function runWasiProcessForProof(
         // after fetching a missing node or topic answer; the last root's fuel global is the meter.
         const root = captured.active === 0
         if (root) captured.violations.length = 0
-        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>), guardImports(imports, captured))
+        const instance = instantiateWasm(compileWasmSync(bytes, 'wasi-process-proof'), guardImports(imports, captured))
         if (root) {
           captured.bytes = bytes
           captured.fuel = instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global

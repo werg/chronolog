@@ -2,20 +2,7 @@ import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import {
-  assertCanonicalCbor,
-  base64ToBytes,
-  bytesToBase64,
-  bytesToHex,
-  concatBytes,
-  decodeUtf8,
-  DEFAULT_DECODE_LIMITS,
-  encodeCanonicalCbor,
-  equalBytes,
-  sha256Sync,
-  utf8,
-  type CborValue,
-} from '@chronolog/canonical'
+import { assertCanonicalCbor, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -706,7 +693,7 @@ function buildQuantumWasiHost(init: {
         // open descriptions, output streams and remaining continuation fuel.
         const parent = { memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
         const childExt = makeExt(child)
-        const { exports } = new WebAssembly.Instance(program.module, {
+        const { exports } = instantiateWasm(program.module, {
           wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
         })
         if (typeof exports._start !== 'function') throw new Error('WASM_CONTINUATION_CHILD_ENTRY')

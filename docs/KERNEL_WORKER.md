@@ -309,6 +309,30 @@ issues them. Worker state is cache only (modules, CAS nodes, topic mirrors keyed
 were sent); a cache miss can only cost a restart, never change a result. A test replays a large
 log through the in-process and the worker host and compares state roots and digests.
 
+## Compiling WebAssembly
+
+A synchronous compile holds its thread for the whole compile. On a session thread (a page, a Node
+process's main loop) a large module is a visible stall, and a browser's main thread refuses one
+past its own limit. Every compile and instantiation goes through `@chronolog/canonical`'s
+`wasm-compile.ts`, and the lint rule `no-restricted-syntax` refuses `new WebAssembly.Module`,
+`new WebAssembly.Instance`, `WebAssembly.compile` and `WebAssembly.instantiate` elsewhere (tests and
+a few named fixtures and prototypes excepted):
+
+- `compileWasm` compiles asynchronously, and `WasmModuleCache` shares one compile per key among
+  concurrent callers and serves synchronous readers once it is ready.
+- `compileWasmSync` remains for a caller that must answer synchronously (a host function of a
+  running guest). It is counted (`wasm.compile.sync`), and a module past
+  `WASM_SYNC_COMPILE_LIMIT` (64 KiB, the size past which a compile is a noticeable stall) counts
+  again as `wasm.compile.sync-large`: every path with an async boundary compiles there first, so
+  that counter stays at zero in normal operation.
+- `instantiateWasm` instantiates a compiled module: cheap, and a fresh instance per call stays
+  the contract for authority hooks, finality verifiers, receipt verifiers and `chronolog:wasm`
+  calls (their mutable globals are not all reachable from JavaScript, so a reused instance could
+  not be reset reliably). ML-DSA's one instance is reused by design (its key caches).
+
+The bytes decide the module's behaviour however it was compiled, so none of this changes an
+outcome, a fuel count or a receipt.
+
 ## Queries, writes, receiving and persistence during a long call
 
 - **Queries and writes in other domains** run on a free worker of the pool while the long call

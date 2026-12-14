@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -888,13 +888,13 @@ let trapHostInterrupt: (() => never) | undefined
 function trapInterruptedWasm(): never {
   // A Wasm trap crosses the import boundary without becoming a catchable JS exception.
   // (module (func (export "abort") unreachable))
-  trapHostInterrupt ??= new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.of(
+  trapHostInterrupt ??= instantiateWasm(compileWasmSync(Uint8Array.of(
     0, 97, 115, 109, 1, 0, 0, 0,
     1, 4, 1, 0x60, 0, 0,
     3, 2, 1, 0,
     7, 9, 1, 5, 97, 98, 111, 114, 116, 0, 0,
     10, 5, 1, 3, 0, 0x00, 0x0b,
-  ))).exports.abort as () => never
+  ), 'wasi-proc-v3.trap')).exports.abort as () => never
   return trapHostInterrupt()
 }
 
@@ -1798,7 +1798,7 @@ function runSingleWasmInstance(
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
   const inst = shared.instantiate === undefined
-    ? new WebAssembly.Instance(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), imports)
+    ? instantiateWasm(mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3'), imports)
     : shared.instantiate(mod.bytes.slice(), imports, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
   runtime.memory = exports.memory as WebAssembly.Memory
@@ -1876,7 +1876,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           throw new MissingDependencyError(hash, 'cas', parent)
         }, name)
         const mod = compileV3Module(exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, false)
-        return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {} }
+        return { module: mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3'), defaults: exec.toolEnv ?? {} }
       },
       quantum: inputs.quantum,
       context,

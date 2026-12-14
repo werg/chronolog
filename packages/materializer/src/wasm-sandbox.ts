@@ -11,7 +11,7 @@ export {
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 
-import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   isJetOutcome,
@@ -474,7 +474,7 @@ export class WasmSandbox {
     const instrumented = instrumentWasmModule(bytes, { forbidFloats })
     let mod: WebAssembly.Module
     try {
-      mod = new WebAssembly.Module(instrumented.bytes)
+      mod = compileWasmSync(instrumented.bytes, 'wasm-sandbox')
     } catch (err) {
       throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
     }
@@ -558,7 +558,7 @@ export class WasmSandbox {
       },
     }
 
-    const instance = new WebAssembly.Instance(compiled.module, imports)
+    const instance = instantiateWasm(compiled.module, imports)
     const exportedMem = instance.exports.memory
     if (exportedMem instanceof WebAssembly.Memory) mem = exportedMem
     const g = instance.exports[WASM_FUEL_GLOBAL_EXPORT]
