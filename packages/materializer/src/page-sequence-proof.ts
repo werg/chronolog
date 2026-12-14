@@ -4,7 +4,7 @@
  * page image by journal format; this module binds source, label, program, coverage and every
  * authentication batch.
  */
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, putBlobDag, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -181,19 +181,27 @@ export function readPageSequenceJournal(bytes: Uint8Array): PageSequenceProjecti
   return { ...p, program: normalizePageSequenceProgram(p.program) } as unknown as PageSequenceProjection
 }
 
+/** What a page-fact proof must prove, chosen by the verifier. */
+export interface PageSequenceRequirement {
+  readonly source: string
+  readonly label: string
+  readonly program: PageSequenceProgram
+}
+export interface VerifyPageSequenceProofOptions extends SequenceProofLimits {
+  readonly wasm?: Uint8Array
+  readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
+}
+const PAGE_SEQUENCE_REQUIREMENT = optionKeys<PageSequenceRequirement>()(['source', 'label', 'program'])
+const VERIFY_PAGE_SEQUENCE_PROOF_OPTIONS = optionKeys<VerifyPageSequenceProofOptions>()(['fuel', 'maxMemoryBytes', 'wasm', 'precompiledModules'])
+
 /**
  * Verify a page-fact proof against an independently chosen source, label and program: the
  * projection receipt and every authentication receipt it names, under one fuel meter. Returns the
  * statement (coverage and output). A projection receipt alone is never enough.
  */
-export async function verifyPageSequenceProof(bundle: PageSequenceProofBundle, requirement: {
-  readonly source: string
-  readonly label: string
-  readonly program: PageSequenceProgram
-}, options: SequenceProofLimits & {
-  readonly wasm?: Uint8Array
-  readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
-} = {}): Promise<PageSequenceProjection> {
+export async function verifyPageSequenceProof(bundle: PageSequenceProofBundle, requirement: PageSequenceRequirement, options: VerifyPageSequenceProofOptions = {}): Promise<PageSequenceProjection> {
+  assertKnownOptions(requirement, PAGE_SEQUENCE_REQUIREMENT, 'verifyPageSequenceProof requirement')
+  assertKnownOptions(options, VERIFY_PAGE_SEQUENCE_PROOF_OPTIONS, 'verifyPageSequenceProof')
   if (!HEX.test(requirement.source) || !LABEL(requirement.label)) throw new Error('PAGE_SEQUENCE_REQUIREMENT_INVALID')
   const program = normalizePageSequenceProgram(requirement.program)
   if (!Array.isArray(bundle.authentication) || bundle.authentication.length < 1 || bundle.authentication.length > 16) throw new Error('PAGE_SEQUENCE_BATCH_LIMIT')

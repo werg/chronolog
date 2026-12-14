@@ -86,5 +86,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/option-keys.test.ts",
     "test": "createLog and buildLogGenesis, their domains, privacy, finality and rate limit"
+  },
+  {
+    "id": "operations-proof-expectation-unchecked",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "  assertKnownOptions(options.expect, WASI_PROCESS_EXPECTATION, 'verifyWasiProcessProof expect')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/option-keys.test.ts",
+    "test": "derivations, the WASI runners, pinned programs and the proof verifiers"
   }
 ]

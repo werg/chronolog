@@ -1,7 +1,7 @@
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { ForeignImportCut, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   computeCleanForkDerivationHash,
   reconstructCleanForkDb,
@@ -192,12 +192,21 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
   }
 }
 
+export interface SessionOpenBranchOptions {
+  /** Scratch writes go to a disposable CAS overlay. */
+  readonly scratchpad?: boolean
+}
+const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad'])
+const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['scope', 'lifetime', 'baseCut', 'following', 'forkMode', 'domain', 'cleanForkSql'])
+const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
+
 /**
  * Open a stateful local in-memory branch over `domain`'s real `DomainFoldEngine`.
  * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
  * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
  */
-export async function openBranch(session: LogSessionBranchesAccess, domain: string, options: { readonly scratchpad?: boolean } = {}): Promise<SessionBranchEngine> {
+export async function openBranch(session: LogSessionBranchesAccess, domain: string, options: SessionOpenBranchOptions = {}): Promise<SessionBranchEngine> {
+  assertKnownOptions(options, OPEN_BRANCH_OPTIONS, 'LogSession.openBranch')
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   let scratchPrograms: ModulePrograms | null = null
@@ -541,6 +550,8 @@ export function forkStateDigest(state: unknown): string {
 
 // --- Unified Fork Primitive (§8.4): `local` in-memory cut AND `current` child logs (full-history / clean-fork) ---
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
+  assertKnownOptions(options, FORK_OPTIONS, 'LogSession.fork')
+  assertKnownOptions(options.cleanForkSql, CLEAN_FORK_SQL_OPTIONS, 'LogSession.fork cleanForkSql')
   const domainName = options.domain ?? [...session.domainSpecs.keys()][0]!
   const spec = session.domainSpecs.get(domainName)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)

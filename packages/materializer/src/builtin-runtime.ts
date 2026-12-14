@@ -13,9 +13,10 @@
  * interrupted (uncatchable by the program) and run again from the start once it is, so results,
  * fuel and state roots never depend on when, or whether, a builtin was prefetched.
  *
- * This module imports no runtime code: passive entrypoints may construct a `BuiltinRuntime`
- * without loading QuickJS or SQLite.
+ * This module imports no reducer runtime (only the option check of `@chronolog/canonical`):
+ * passive entrypoints may construct a `BuiltinRuntime` without loading QuickJS or SQLite.
  */
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { SqliteBuiltinDriver } from './quickjs-sandbox.js'
 
 /** Builtins that come from a provider (everything else is part of the sandbox). */
@@ -189,6 +190,8 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+const BUILTIN_RUNTIME_OPTIONS = optionKeys<BuiltinRuntimeOptions>()(['providers', 'prefetch', 'saveData', 'schedule'])
+
 /**
  * A device's heavy builtins: providers, load state and progress. One runtime can serve every
  * session on a device (a page's worker): content is deduplicated by root across logs.
@@ -208,6 +211,7 @@ export class BuiltinRuntime {
   #closed = false
 
   constructor(options: BuiltinRuntimeOptions = {}) {
+    assertKnownOptions(options, BUILTIN_RUNTIME_OPTIONS, 'BuiltinRuntime')
     for (const provider of options.providers ?? []) {
       if (this.#providers.has(provider.builtin)) throw new Error(`BUILTIN_PROVIDER_DUPLICATE:${provider.builtin}`)
       this.#providers.set(provider.builtin, provider)

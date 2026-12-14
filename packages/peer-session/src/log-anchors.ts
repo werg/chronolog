@@ -71,8 +71,13 @@ export const DEFAULT_SETTLEMENT = Object.freeze({
   maxFutureSkewMs: 60_000,
 }) satisfies SettlementPolicy
 
+/** The timing options of `notaryPolicy` and `committeePolicy`: the policy less its signers and quorum. */
+export type SettlementTimingOptions = Omit<SettlementPolicyBag, 'signers' | 'quorum'>
+const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])
+
 /** A policy where one key (typically a service's `anchorKeyHex`) anchors alone. */
-export function notaryPolicy(keyHex: string, options: Omit<Exclude<SettlementPolicy, 'none'>, 'signers' | 'quorum'> = {}): SettlementPolicy {
+export function notaryPolicy(keyHex: string, options: SettlementTimingOptions = {}): SettlementPolicy {
+  assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'notaryPolicy')
   return { ...options, signers: { keys: [keyHex] }, quorum: 1 }
 }
 
@@ -81,7 +86,8 @@ export function notaryPolicy(keyHex: string, options: Omit<Exclude<SettlementPol
  * members unless `options.equivocators` says otherwise (as a consensus engine's validators do;
  * capped at `q - 1` by `equivocatorsOf`).
  */
-export function committeePolicy(keys: readonly string[], quorum: SettlementQuorum, options: Omit<Exclude<SettlementPolicy, 'none'>, 'signers' | 'quorum'> = {}): SettlementPolicy {
+export function committeePolicy(keys: readonly string[], quorum: SettlementQuorum, options: SettlementTimingOptions = {}): SettlementPolicy {
+  assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'committeePolicy')
   return { equivocators: Math.floor((keys.length - 1) / 3), ...options, signers: { keys: [...keys] }, quorum }
 }
 

@@ -1,4 +1,5 @@
 import { EFFECTS_PROGRAM_REF, type JsonValue } from '@chronolog/protocol'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 export { EFFECTS_PROGRAM_REF }
 
 /**
@@ -87,6 +88,13 @@ function verifiedRelease(record: EffectReleaseRecord, settlement: EffectSettleme
  * answered at the final cut must be the one bound now. What a log administrator binds is what the
  * log runs: the seal pins the effects program from then on.
  */
+export interface SessionEffectsOptions {
+  /** The topic bound to the `chronolog/effects` program (default `effects`). */
+  readonly topic?: string
+}
+
+const SESSION_EFFECTS_OPTIONS = optionKeys<SessionEffectsOptions>()(['topic'])
+
 /**
  * Opt-in effects of a page log. A program names an effect by `ctx.effectId(slot, generation)` (the
  * request identity, so a retried request names the same effect), the sealed `chronolog/effects`
@@ -94,7 +102,8 @@ function verifiedRelease(record: EffectReleaseRecord, settlement: EffectSettleme
  * `VerifiedEffectRelease` only once that record is in the final prefix. Merely storing, replaying,
  * retaining or including a fact never creates a release handle.
  */
-export function createSessionEffects(app: LogApplicationSession, options: { readonly topic?: string } = {}): LogSessionEffects {
+export function createSessionEffects(app: LogApplicationSession, options: SessionEffectsOptions = {}): LogSessionEffects {
+  assertKnownOptions(options, SESSION_EFFECTS_OPTIONS, 'createSessionEffects')
   const topic = options.topic ?? 'effects'
   const owner = freeze(normalizeEffectOwner({ logId: app.logId, owner: 'application' }))
   const command = { ...RELEASE_COMMAND, topic }

@@ -6,6 +6,7 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
 import type {
@@ -588,7 +589,12 @@ function abortable<R>(signal: AbortSignal | undefined, start: () => Promise<R>):
   })
 }
 
-export async function connectLogApplication(port: LogOwnerPort, options: { readonly timeoutMs?: number } = {}): Promise<RemoteLogApplication> {
+export interface ConnectLogApplicationOptions { readonly timeoutMs?: number }
+
+const CONNECT_LOG_APPLICATION_OPTIONS = optionKeys<ConnectLogApplicationOptions>()(['timeoutMs'])
+
+export async function connectLogApplication(port: LogOwnerPort, options: ConnectLogApplicationOptions = {}): Promise<RemoteLogApplication> {
+  assertKnownOptions(options, CONNECT_LOG_APPLICATION_OPTIONS, 'connectLogApplication')
   let nextId = 1
   const lifetime = new AbortController()
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()

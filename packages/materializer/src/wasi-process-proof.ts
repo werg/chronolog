@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
+import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -602,6 +602,19 @@ export interface WasiProcessExpectation {
   readonly output?: JsonValue
 }
 
+export interface VerifyWasiProcessReceiptOptions extends WasiProcessVerifierSource {
+  readonly fuel?: FuelMeter
+}
+export interface VerifyWasiProcessProofOptions extends VerifyWasiProcessReceiptOptions {
+  readonly trustedJetImages?: ReadonlySet<string>
+  readonly expect?: WasiProcessExpectation
+  /** The salt of the expected invocation, to check disclosed reads (zero when public). */
+  readonly salt?: Uint8Array
+}
+const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['verifierWasm', 'precompiledModules', 'fuel'])
+const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()(['verifierWasm', 'precompiledModules', 'fuel', 'trustedJetImages', 'expect', 'salt'])
+const WASI_PROCESS_EXPECTATION = optionKeys<WasiProcessExpectation>()(['module', 'invocation', 'output'])
+
 export interface WasiProcessVerdict {
   readonly statement: WasiProcessStatement
   readonly output?: JsonValue
@@ -618,16 +631,10 @@ export interface WasiProcessVerdict {
 export async function verifyWasiProcessProof(
   cas: ContentAddressedStore,
   proof: WasiProcessProof,
-  options: {
-    readonly verifierWasm?: Uint8Array
-    readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
-    readonly trustedJetImages?: ReadonlySet<string>
-    readonly expect?: WasiProcessExpectation
-    /** The salt of the expected invocation, to check disclosed reads (zero when public). */
-    readonly salt?: Uint8Array
-    readonly fuel?: FuelMeter
-  } = {},
+  options: VerifyWasiProcessProofOptions = {},
 ): Promise<WasiProcessVerdict> {
+  assertKnownOptions(options, VERIFY_WASI_PROCESS_PROOF_OPTIONS, 'verifyWasiProcessProof')
+  assertKnownOptions(options.expect, WASI_PROCESS_EXPECTATION, 'verifyWasiProcessProof expect')
   if (proof.format !== WASI_PROCESS_PROOF_FORMAT || proof.proof?.profile !== 'risc0-wasi/v1' || proof.proof.verifierRef !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('WASI_PROCESS_PROOF_FORMAT')
   const fuel = options.fuel ?? new FuelMeter(8_000_000)
   const journalBytes = await readProofBlob(cas, proof.proof.journalRef, 32768, fuel)
@@ -668,7 +675,8 @@ export async function verifyWasiProcessProof(
     reads = JSON.parse(text) as WasiProcV3Reads
   }
   // Bindings first (cheap); the metered receipt check last.
-  await verifyWasiProcessReceipt({ receipt, journal: journalBytes, ...(image === undefined ? {} : { image }) }, { ...options, fuel })
+  const { trustedJetImages: _jets, expect: _expect, salt: _salt, ...verifier } = options
+  await verifyWasiProcessReceipt({ receipt, journal: journalBytes, ...(image === undefined ? {} : { image }) }, { ...verifier, fuel })
   return { statement, ...(output === undefined ? {} : { output }), ...(reads === undefined ? {} : { reads }) }
 }
 
@@ -678,8 +686,9 @@ export async function verifyWasiProcessProof(
  */
 export async function verifyWasiProcessReceipt(
   input: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array },
-  options: WasiProcessVerifierSource & { readonly fuel?: FuelMeter } = {},
+  options: VerifyWasiProcessReceiptOptions = {},
 ): Promise<void> {
+  assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
   const verifier = await wasiProcessReceiptVerifier(options)
   verifier.verify(input, { ...(options.fuel === undefined ? {} : { fuel: options.fuel }), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
 }

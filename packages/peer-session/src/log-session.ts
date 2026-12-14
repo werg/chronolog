@@ -33,12 +33,13 @@ import type {
   DerivationTable,
   DerivationAnswer,
 } from '@chronolog/materializer/derivation-table'
-import { captureLogDeriveOptions } from './log-derive-options.js'
+import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
 import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import {
   type LogSessionBranchesAccess,
+  type SessionOpenBranchOptions,
   openCandidate,
   openBranch,
   simulateCommand,
@@ -333,6 +334,7 @@ function assertLogSessionOptions(options: LogSessionOptions): void {
   assertKnownOptions(options, LOG_SESSION_OPTIONS, 'LogSession')
   assertKnownOptions(options.modules, SESSION_MODULES_OPTIONS, 'LogSession modules')
   assertKnownOptions(options.modules?.derive, SESSION_DERIVE_OPTIONS, 'LogSession modules.derive')
+  assertProcessProofOptions(options.modules?.derive?.processProofs, 'LogSession modules.derive.processProofs')
 }
 
 /** Whether two JSON values are the same (canonical CBOR; absent reads as `null`), as the authority compares initial states. */
@@ -2228,7 +2230,7 @@ export class LogSession {
    * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
    * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
    */
-  async openBranch(domain: string, options: { readonly scratchpad?: boolean } = {}): Promise<SessionBranchEngine> {
+  async openBranch(domain: string, options: SessionOpenBranchOptions = {}): Promise<SessionBranchEngine> {
     this.#assertOpen()
     const branch = await openBranch(this.#branchesAccess, domain, options)
     // The session closes it on `close` unless its holder did first

@@ -8,5 +8,6 @@ export { createNativePeerConnection, createNativeAudioTrack, type NativeRtcOptio
 export function connectNativeLogPeer(app: LogApplicationSession, options: Omit<ConnectLogPeerOptions, 'createPeerConnection'> & {
   readonly native?: NativeRtcOptions
 }): Promise<LogPeerConnection> {
-  return connectLogPeer(app, { ...options, createPeerConnection: configuration => createNativePeerConnection(configuration, options.native) })
+  const { native, ...rest } = options
+  return connectLogPeer(app, { ...rest, createPeerConnection: configuration => createNativePeerConnection(configuration, native) })
 }

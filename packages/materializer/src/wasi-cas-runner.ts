@@ -1,4 +1,4 @@
-import { bytesToHex, concatBytes, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -71,6 +71,7 @@ export interface WasiCasRunnerOptions {
    */
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
 }
+const WASI_CAS_RUNNER_OPTIONS = optionKeys<WasiCasRunnerOptions>()(['precompiledModules'])
 
 /**
  * Instrument a WASI (`wasi_snapshot_preview1`) WASM binary with Chronolog's deterministic fuel,
@@ -106,6 +107,7 @@ export async function compileInstrumentedWasiModule(
  *   and checks `drv.limits.maxMemoryBytes` against the module's exported memory.
  */
 export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): DerivationRunner {
+  assertKnownOptions(options, WASI_CAS_RUNNER_OPTIONS, 'createWasiCasRunner')
   const compiledCache = new Map<string, WebAssembly.Module>()
   const precompiledByHash = new Set<string>()
   if (options.precompiledModules !== undefined) {

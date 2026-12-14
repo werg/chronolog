@@ -1,6 +1,7 @@
 import type { BytesStore } from '@chronolog/records'
 import { bytesToHex, hexToBytes } from '@chronolog/protocol'
-import { exportDeviceCheckpointStream, restoreDeviceCheckpointStream, type CheckpointLimits } from './checkpoint-stream.js'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertCheckpointLimits, exportDeviceCheckpointStream, restoreDeviceCheckpointStream, type CheckpointLimits } from './checkpoint-stream.js'
 
 /** The one device checkpoint format: authenticated, chained AES-GCM frames (see checkpoint-stream.ts). */
 export const CHECKPOINT_FORMAT = 'chronolog-device-checkpoint-v2'
@@ -85,11 +86,20 @@ export async function assertDeviceNotRetired(store: BytesStore): Promise<void> {
   }
 }
 
+const EXPORT_CHECKPOINT_OPTIONS = optionKeys<ExportCheckpointOptions>()([
+  'limits', 'secret', 'applicationId', 'deviceId', 'sqlDatabaseBytes', 'outbox', 'retireSource', 'persist',
+])
+
+export interface RestoreCheckpointOptions { readonly secret: Uint8Array | string; readonly limits?: CheckpointLimits }
+const RESTORE_CHECKPOINT_OPTIONS = optionKeys<RestoreCheckpointOptions>()(['secret', 'limits'])
+
 /**
  * Export a quiesced store to an in-memory checkpoint (the streaming format, buffered) and
  * optionally retire the source store once `persist` has durably kept the bytes.
  */
 export async function exportDeviceCheckpoint(store: BytesStore, options: ExportCheckpointOptions): Promise<ExportedCheckpoint> {
+  assertKnownOptions(options, EXPORT_CHECKPOINT_OPTIONS, 'exportDeviceCheckpoint')
+  assertCheckpointLimits(options.limits, 'exportDeviceCheckpoint')
   if (options.retireSource !== false && typeof options.persist !== 'function') throw fail('CHECKPOINT_PERSISTENCE_REQUIRED', 'Durably persist the encrypted handoff before source retirement.')
   const chunks: Uint8Array[] = []
   let bytes: Uint8Array | undefined
@@ -125,8 +135,10 @@ export async function exportDeviceCheckpoint(store: BytesStore, options: ExportC
 export async function restoreDeviceCheckpoint(
   targetStore: BytesStore,
   encryptedBytes: Uint8Array,
-  options: { readonly secret: Uint8Array | string; readonly limits?: CheckpointLimits },
+  options: RestoreCheckpointOptions,
 ): Promise<RestoredCheckpoint> {
+  assertKnownOptions(options, RESTORE_CHECKPOINT_OPTIONS, 'restoreDeviceCheckpoint')
+  assertCheckpointLimits(options.limits, 'restoreDeviceCheckpoint')
   if (!(encryptedBytes instanceof Uint8Array)) throw fail('CHECKPOINT_CORRUPT', 'Encrypted checkpoint is truncated or invalid.')
   const copy = Uint8Array.from(encryptedBytes)
   const restored = await restoreDeviceCheckpointStream(targetStore, (async function* () { yield copy })(), {

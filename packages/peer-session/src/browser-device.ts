@@ -1,9 +1,15 @@
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { BrowserMetadataStore } from './browser-metadata.js'
 import { assertBrowserProfileId } from './browser-profile.js'
 import { openApplicationDevice, type ApplicationDevice } from './device.js'
 
+export interface OpenBrowserDeviceOptions { readonly name: string; readonly create?: true }
+
+const OPEN_BROWSER_DEVICE_OPTIONS = optionKeys<OpenBrowserDeviceOptions>()(['name', 'create'])
+
 /** Open the protocol identity in its Worker; uses multi-tab lock-free IndexedDB storage. */
-export async function openBrowserDevice(options: { readonly name: string; readonly create?: true }): Promise<ApplicationDevice> {
+export async function openBrowserDevice(options: OpenBrowserDeviceOptions): Promise<ApplicationDevice> {
+  assertKnownOptions(options, OPEN_BROWSER_DEVICE_OPTIONS, 'openBrowserDevice')
   if (typeof document !== 'undefined') throw new Error('BROWSER_PEER_WORKER_REQUIRED')
   assertBrowserProfileId(options.name)
   const metadata = await BrowserMetadataStore.open(options.name)

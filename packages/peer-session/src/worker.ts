@@ -1,4 +1,4 @@
-export { openBrowserDevice } from './browser-device.js'
+export { openBrowserDevice, type OpenBrowserDeviceOptions } from './browser-device.js'
 export { requestPersistentStorage, persistentStorageState, wipeBrowserProfile, browserProfileDatabases } from './browser-profile.js'
 export { openWorkerWebRtcConnection } from './worker-transport.js'
 import type { probeBrowserCapabilities as ProbeBrowserCapabilities } from './browser-capabilities.js'

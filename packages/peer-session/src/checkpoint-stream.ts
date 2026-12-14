@@ -1,5 +1,6 @@
 import { plainPrivateCasValue, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { bytesToHex } from '@chronolog/protocol'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { reserveCheckpointStore, retireDeviceStore } from './checkpoint-lifecycle.js'
 import { deriveAesKey, validateMetadata } from './checkpoint-codec.js'
 import { assertDeviceNotRetired, CHECKPOINT_FORMAT, DEVICE_RETIRED_KEY,
@@ -41,6 +42,15 @@ export interface RestoreCheckpointStreamOptions {
   /** Stage SQL outside memory. commit is called only after the complete input authenticates. */
   readonly sqlSink?: CheckpointSink
 }
+const CHECKPOINT_LIMITS = optionKeys<CheckpointLimits>()(['maxBytes', 'maxEntries', 'maxValueBytes'])
+const EXPORT_CHECKPOINT_STREAM_OPTIONS = optionKeys<ExportCheckpointStreamOptions>()(['secret', 'sink', 'applicationId', 'deviceId', 'outbox', 'retireSource', 'limits', 'sqlDatabase'])
+const CHECKPOINT_SQL_DATABASE = optionKeys<NonNullable<ExportCheckpointStreamOptions['sqlDatabase']>>()(['bytes', 'chunks'])
+const RESTORE_CHECKPOINT_STREAM_OPTIONS = optionKeys<RestoreCheckpointStreamOptions>()(['secret', 'limits', 'sqlSink'])
+
+/** Refuse checkpoint `limits` with a key they do not know (`OPTION_UNKNOWN:<key>`): a misspelt budget is no budget. */
+export function assertCheckpointLimits(limits: CheckpointLimits | undefined, where: string): void {
+  assertKnownOptions(limits, CHECKPOINT_LIMITS, `${where} limits`)
+}
 function budget(limits: CheckpointLimits | undefined, name: keyof CheckpointLimits): number {
   const value = limits?.[name] ?? Number.MAX_SAFE_INTEGER
   if (!Number.isSafeInteger(value) || value < 0) throw fail('CHECKPOINT_LIMIT_INVALID')
@@ -80,6 +90,9 @@ function metadata(options: ExportCheckpointStreamOptions, count: number, digest:
 
 /** Stream authenticated binary frames; durable sink commit precedes source retirement. */
 export async function exportDeviceCheckpointStream(store: BytesStore, options: ExportCheckpointStreamOptions): Promise<{ readonly metadata: CheckpointMetadata; readonly retiredSource: boolean }> {
+  assertKnownOptions(options, EXPORT_CHECKPOINT_STREAM_OPTIONS, 'exportDeviceCheckpointStream')
+  assertCheckpointLimits(options.limits, 'exportDeviceCheckpointStream')
+  assertKnownOptions(options.sqlDatabase, CHECKPOINT_SQL_DATABASE, 'exportDeviceCheckpointStream sqlDatabase')
   if (store.iterateEntries === undefined) throw fail('CHECKPOINT_ENUMERATION_UNSUPPORTED')
   const maxBytes = budget(options.limits, 'maxBytes'), maxEntries = budget(options.limits, 'maxEntries'), maxValue = budget(options.limits, 'maxValueBytes')
   const release = reserveCheckpointStore(store)
@@ -169,6 +182,8 @@ class StreamReader {
 export async function restoreDeviceCheckpointStream(target: BytesStore, source: AsyncIterable<Uint8Array>, options: RestoreCheckpointStreamOptions): Promise<{
   readonly metadata: CheckpointMetadata; readonly restoredEntries: number; readonly sqlDatabaseBytes: Uint8Array | null; readonly outbox: readonly CheckpointOutboxRecord[]
 }> {
+  assertKnownOptions(options, RESTORE_CHECKPOINT_STREAM_OPTIONS, 'restoreDeviceCheckpointStream')
+  assertCheckpointLimits(options.limits, 'restoreDeviceCheckpointStream')
   if (target.putStreamIfEmpty === undefined || target.iterateEntries === undefined) throw fail('CHECKPOINT_RESTORE_UNSUPPORTED')
   const maxBytes = budget(options.limits, 'maxBytes'), maxEntries = budget(options.limits, 'maxEntries'), maxValue = budget(options.limits, 'maxValueBytes')
   const release = reserveCheckpointStore(target), reader = new StreamReader(source)

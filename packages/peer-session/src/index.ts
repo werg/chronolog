@@ -141,6 +141,7 @@ export {
   type EffectSettlement,
   type EffectSource,
   type LogSessionEffects,
+  type SessionEffectsOptions,
   type VerifiedEffectRelease,
 } from './effect-release.js'
 export {

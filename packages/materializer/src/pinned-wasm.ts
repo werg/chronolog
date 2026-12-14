@@ -27,7 +27,7 @@
  * - `memory`: the host refused to grow memory below the module's maximum. That is a host fault, not
  *   the program's answer: a caller must not decide anything from it.
  */
-import { perfCount, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, perfCount, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import {
   instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
@@ -100,8 +100,14 @@ export type PinnedWasmOutcome =
 const COMPILED = new Map<string, PinnedWasm>()
 const MAX_COMPILED = 64
 
-const pinnedKey = (ref: string, options: PinnedWasmOptions): string =>
-  `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
+const PINNED_WASM_OPTIONS = optionKeys<PinnedWasmOptions>()(['memoryMaxBytes', 'exports', 'forbidFloats'])
+const PINNED_WASM_CALL_OPTIONS = optionKeys<PinnedWasmCallOptions>()(['kind', 'maxInstructions', 'result', 'maxOutputBytes'])
+
+/** The cache key of a compile: refuses an options key it does not know, which would key a default (`forbidFloat`). */
+const pinnedKey = (ref: string, options: PinnedWasmOptions, where: string): string => {
+  assertKnownOptions(options, PINNED_WASM_OPTIONS, where)
+  return `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
+}
 
 function instrumentPinned(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): Uint8Array<ArrayBuffer> {
   try {
@@ -136,7 +142,7 @@ function admitPinned(key: string, ref: string, module: WebAssembly.Module, optio
  * Synchronous: a browser's main thread refuses large modules this way (use `compilePinnedWasmAsync`).
  */
 export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): PinnedWasm {
-  const key = pinnedKey(ref, options)
+  const key = pinnedKey(ref, options, 'compilePinnedWasm')
   const cached = COMPILED.get(key)
   if (cached !== undefined) return cached
   let module: WebAssembly.Module
@@ -155,7 +161,7 @@ const COMPILING = new Map<string, Promise<PinnedWasm>>()
  * options per process (concurrent callers share it); the result lands in the same cache.
  */
 export function compilePinnedWasmAsync(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): Promise<PinnedWasm> {
-  const key = pinnedKey(ref, options)
+  const key = pinnedKey(ref, options, 'compilePinnedWasmAsync')
   const cached = COMPILED.get(key)
   if (cached !== undefined) return Promise.resolve(cached)
   let pending = COMPILING.get(key)
@@ -179,11 +185,12 @@ export function compilePinnedWasmAsync(ref: string, bytes: Uint8Array, options: 
 
 /** The compiled program for `ref` and `options`, if a compile finished (no compile started). */
 export function cachedPinnedWasm(ref: string, options: PinnedWasmOptions): PinnedWasm | undefined {
-  return COMPILED.get(pinnedKey(ref, options))
+  return COMPILED.get(pinnedKey(ref, options, 'cachedPinnedWasm'))
 }
 
 /** Call `entry` of `program` on `input` in a fresh instance (see the ABI above). */
 export function callPinnedWasm(program: PinnedWasm, entry: string, input: Uint8Array, options: PinnedWasmCallOptions): PinnedWasmOutcome {
+  assertKnownOptions(options, PINNED_WASM_CALL_OPTIONS, 'callPinnedWasm')
   if (!program.exports.includes(entry)) throw new Error(`PINNED_WASM_ENTRY_UNKNOWN: ${entry}`)
   const instance = instantiateWasm(program.module)
   const x = instance.exports

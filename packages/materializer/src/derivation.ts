@@ -1,4 +1,4 @@
-import { utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -91,7 +91,10 @@ export interface DerivationEvalResult {
 type VerifiedOutput = { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }
 const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, VerifiedOutput>>()
 
+const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])
+
 export async function evaluateDerivation(options: EvaluateDerivationOptions): Promise<DerivationEvalResult> {
+  assertKnownOptions(options, EVALUATE_DERIVATION_OPTIONS, 'evaluateDerivation')
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
   if (!/^[0-9a-f]{64}$/u.test(drvHash)) throw new Error(`DRV_HASH_INVALID:${options.drvRefOrHash}`)
   const partition: CasPartition = options.partition ?? 'public'
@@ -205,8 +208,9 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
 export async function verifyDerivationOutput(
   options: EvaluateDerivationOptions & { readonly expectedOutputRef: string },
 ): Promise<{ readonly valid: boolean; readonly expectedOutputRef: string; readonly actualOutputRef: string }> {
-  const expectedHash = tryParseCasRef(options.expectedOutputRef) ?? options.expectedOutputRef
-  const evaluated = await evaluateDerivation({ ...options, skipMemo: true })
+  const { expectedOutputRef, ...evaluate } = options
+  const expectedHash = tryParseCasRef(expectedOutputRef) ?? expectedOutputRef
+  const evaluated = await evaluateDerivation({ ...evaluate, skipMemo: true })
   return {
     valid: evaluated.outputHash === expectedHash,
     expectedOutputRef: casRef(expectedHash),

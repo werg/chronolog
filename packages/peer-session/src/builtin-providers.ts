@@ -3,7 +3,7 @@
  * device runtime a session uses when the caller gives none. Nothing here loads SQLite or QuickJS
  * until a provider's `load` runs, so passive entrypoints may import it.
  */
-import { compileWasm } from '@chronolog/canonical'
+import { assertKnownOptions, compileWasm, optionKeys } from '@chronolog/canonical'
 import { BuiltinRuntime, type BuiltinLoadContext, type BuiltinProvider, type BuiltinRuntimeOptions } from '@chronolog/materializer/builtin-runtime'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 
@@ -78,7 +78,10 @@ export interface CreateBuiltinRuntimeOptions extends Omit<BuiltinRuntimeOptions,
   readonly providers?: readonly BuiltinProvider[]
 }
 
+const CREATE_BUILTIN_RUNTIME_OPTIONS = optionKeys<CreateBuiltinRuntimeOptions>()(['providers', 'prefetch', 'saveData', 'schedule'])
+
 /** A device's heavy-builtin runtime (one per page worker or process is enough; sessions share it). */
 export function createBuiltinRuntime(options: CreateBuiltinRuntimeOptions = {}): BuiltinRuntime {
+  assertKnownOptions(options, CREATE_BUILTIN_RUNTIME_OPTIONS, 'createBuiltinRuntime')
   return new BuiltinRuntime({ ...options, providers: options.providers ?? [sqliteProvider()] })
 }
