@@ -5,8 +5,8 @@ import { decodeKernelCbor, encodeUnsignedFactPayload, signFact, type SignedFact 
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
 import { expect, it } from 'vitest'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
-import { replayPageSequence, type PageSequenceProgram } from '../../materializer/src/page-sequence-replay.js'
-import { readPageSequenceJournal, verifyPageSequenceProof } from '../../materializer/src/page-sequence-proof.js'
+import { replayPageSequence } from '../../materializer/src/page-sequence-replay.js'
+import { readPageSequenceJournal, verifyPageSequenceProof, type PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
 import { chunkPlan, normalizePageSignatureRows, pageSignatureRows, pageSignatureStatement, verifyPageSignatureRows, type PageSignatureRow } from '../../materializer/src/page-signature-rows.js'
 
 /**

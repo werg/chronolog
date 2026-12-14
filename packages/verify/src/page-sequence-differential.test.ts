@@ -4,7 +4,8 @@ import { mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
 import { sha256Sync } from '@chronolog/canonical'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { replayPageSequence, type PageSequenceProgram } from '../../materializer/src/page-sequence-replay.js'
+import type { PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
+import { replayPageSequence } from '../../materializer/src/page-sequence-replay.js'
 import { referencePageSequence, RefRefusal, type RefProgram, type RefValue } from './page-sequence-reference.js'
 
 /**
