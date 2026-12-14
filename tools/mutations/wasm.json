@@ -246,5 +246,37 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
     "test": "is not provable under posix/v1 when stdout goes by reference"
+  },
+  {
+    "id": "wasm-allow-float-opcodes",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "if (policy.forbidFloats) rejectFloatOpcode(op)",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-forbid-floats.test.ts",
+    "test": "rejects even dead loads, stores, comparisons, arithmetic, conversions, reinterpretations and SIMD"
+  },
+  {
+    "id": "wasm-allow-float-locals",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "if (policy.forbidFloats && (t === 0x7d || t === 0x7c || t === 0x7b)) throw new WasmModuleRejectedError('float_forbidden')",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-forbid-floats.test.ts",
+    "test": "never promotes a warm default cache entry to strict, or relaxes sandbox policy per call"
+  },
+  {
+    "id": "wasm-strict-shares-default-cache",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "${forbidFloats ? 'strict' : 'default'}",
+    "replace": "default",
+    "suite": "packages/materializer/src/wasm-forbid-floats.test.ts",
+    "test": "never promotes a warm default cache entry to strict, or relaxes sandbox policy per call"
+  },
+  {
+    "id": "wasm-call-relaxes-strict-sandbox",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "const forbidFloats = this.#forbidFloats || host.forbidFloats === true",
+    "replace": "const forbidFloats = host.forbidFloats ?? this.#forbidFloats",
+    "suite": "packages/materializer/src/wasm-forbid-floats.test.ts",
+    "test": "never promotes a warm default cache entry to strict, or relaxes sandbox policy per call"
   }
 ]

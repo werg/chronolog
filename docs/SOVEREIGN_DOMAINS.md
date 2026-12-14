@@ -163,8 +163,8 @@ on that evidence.
 ### Standard verifiers
 
 The built-in policies become standard verifier programs behind the same interface, compiled from one
-Rust crate (`rust/finality-verifiers`) with the pinned toolchain and recorded in a manifest, like
-`authority-jet`:
+Rust crate (`rust/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
+source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 
 | Program | Replaces | Evidence |
 | --- | --- | --- |
@@ -201,15 +201,22 @@ were not.
 
 ### Jets
 
-`decideDomain` stays as the TypeScript jet of `anchor-quorum`. The runtime calls the jet only when
-the binding's program hash equals the jet's qualified hash. Equivalence is shown the way
-`authority-jet` shows it:
+Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/contracts.ts`,
+`chronolog-jet-manifest/v1`). There is no second mechanism. A jet is registered under
+`(programHash, profileId)` of the standard verifier program it accelerates:
+- `decideDomain` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
+- weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
+
+The runtime asks the registry by the binding's program hash. An unregistered or quarantined
+program always runs in the sandbox. Equivalence is shown three ways:
 - a differential property test over random statement books, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
-- a mutation the differential must kill.
+- a mutation the differential must kill;
+- in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
+  pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
 
-The runtime dispatches by hash. An unqualified program always runs in the sandbox. The same goes
-for `bft-qc` if signature batches need it.
+The authority fold runs the incremental Datalog engine with no jet. A measured Rust jet lost to it
+on every incremental case (docs/PERFORMANCE.md) and is deleted.
 
 ### Malachite and Raft
 
@@ -259,7 +266,7 @@ Optional pinned hooks, each a metered wasm or QuickJS program from the interpret
 - `post(registersBefore, registersAfter) -> ok | refuse`: post-conditions on authority state.
 
 Hooks can only narrow what the rules allow. The fold of the authority domain itself stays in
-TypeScript Datalog, with the existing Rust authority jet as its jet.
+TypeScript Datalog on the incremental engine (§3 explains why it has no jet).
 
 The rule set's own rotation is governed by the rules in force at the rotating fact's position. A
 log can seal `authority_rules` to freeze its constitution.
@@ -357,6 +364,33 @@ application domain's signer sets come from the authority domain's final cut:
   producer. It checks that the segments come from authority facts it verifies itself and that the
   recomputed decision matches. This is the "Carol" path from the ledger specs, and it uses exactly
   the runtime's programs.
+
+  The format is `chronolog-finality-certificate/v1`, in kernel canonical CBOR with every program,
+  fact and evidence item a CAS ref in the packet closure:
+  - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
+    `{ lane: 'settled-sequence', height }`);
+  - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
+    `VerifierBinding` the authority facts fix (read `ref` and `profile`);
+  - `authority`: `null` for the authority domain itself, otherwise a nested certificate for the
+    authority domain. Every segment's authority facts must be in its accepted set, none in its
+    refused set, and this certificate's cut is at most the nested cut (the runtime's ceiling);
+  - `held`: a prolly map of the facts the decision ranges over (`{ shownTime | null, aliases? }`, or
+    `{ batchHeight, aliases? }`). The decided sets name canonical ids. A covered alias counts as
+    held for its fact, as in the runtime, and an id that is both a key and an alias fails;
+  - `evidence: [ref]`, in the order fed to `verifyFinality`. Before each item the verifier gets the
+    proposal (every held fact not yet decided) and, separately, all held facts. Decisions cover only
+    the proposal, and a decision once made is kept. Cut blocking uses all held facts, decided ones
+    included. The runtime uses the same rule;
+  - `start` (`null`, or a checkpoint/v3 decision record) and `end: { verifierStateRoot }`, so
+    certificates chain;
+  - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
+    inclusion or absence is provable on its own.
+
+  Carol replays the authority facts, checks each binding, runs the pinned verifiers from `start`, and
+  requires a cut at least `cut` with the same accepted and refused sets. One codec and
+  `verifyFinalityCertificate(cert, cas)` live in `packages/peer-session/src/finality-certificate.ts`.
+  Replay observations (docs/VERIFIABLE_SHARING.md, Tier R) carry this certificate to say "complete
+  through cut".
 - **Checkpoints (`chronolog-checkpoint/v3`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state
     roots;

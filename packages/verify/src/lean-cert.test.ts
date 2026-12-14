@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import process from 'node:process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   ContentAddressedStore,
@@ -30,26 +30,7 @@ import {
   runNanodaKernelWasi,
   verifyLeanCertificate,
 } from './lean.js'
-
-const closes: Array<() => Promise<void>> = []
-afterEach(async () => {
-  for (const c of closes.splice(0).reverse()) {
-    try { await c() } catch { /* ignore */ }
-  }
-})
-
-
-const VERIFIED_LEDGER_TS = `
-//@ requires Number.isSafeInteger(state) && state >= 0
-//@ ensures res.ok => res.state >= 0
-export const ledger = {
-  reduce(state, tx) {
-    const d = Number.isSafeInteger(tx.payload?.delta) ? tx.payload.delta : 0;
-    if (state + d < 0) return { ok: false, code: 'overdraft' };
-    return { ok: true, state: state + d };
-  }
-};
-`
+import { ledgerPolicy, VERIFIED_LEDGER_TS } from './lean.fixture.js'
 
 const VERIFIED_LEDGER_V2_TS = `
 //@ requires Number.isSafeInteger(state) && state >= 0
@@ -213,23 +194,25 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     }
   }, 60_000)
 
-  it('credits only the theorems actually checked before a missing ledger obligation', async () => {
+  it('withholds proof credit when a required proposition is missing', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const tree = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS })
-    const present = 'Chronolog.Verified.ledger.noOverdraft'
-    const absent = 'Chronolog.Verified.ledger.zzMissing'
+    const leanExportBytes = await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export'))
+    const policy = await ledgerPolicy(cas, leanExportBytes)
+    const present = policy.requiredTheorems[0]!
+    const absent = { ...present, name: 'Chronolog.Verified.ledger.zzMissing' }
     const { certRef, extracted } = await buildProofCertBundle({
       cas, srcRef: tree.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger',
-      leanExportBytes: await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export')),
-      theorems: [present],
+      leanExportBytes, theorems: [present], axioms: policy.axioms,
     })
     const { result } = await verifyLeanCertificate({
       cas, certRef, srcRef: tree.ref, entryPath: 'ledger.ts', exportName: 'ledger',
-      expectedContractHash: extracted.contractHash, requiredTheorems: [absent, present],
+      expectedContractHash: extracted.contractHash, expectedEnvHash: policy.expectedEnvHash,
+      requiredTheorems: [absent, present],
     })
     expect(result).toMatchObject({
-      verdict: 'refuted', reason: `missing_required_theorem:${absent}`,
-      obligations: [{ name: present, status: 'proved' }, { name: absent, status: 'failed' }],
+      verdict: 'refuted', reason: `missing_required_theorem:${absent.name}`,
+      obligations: [{ name: present.name, status: 'failed' }, { name: absent.name, status: 'failed' }],
     })
   })
 
@@ -238,20 +221,20 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const source = { 'ledger.ts': VERIFIED_LEDGER_TS }
     const original = await putTreeDag(cas, source, partition)
     const changed = await putTreeDag(cas, { ...source, 'extra.ts': 'export const x = 1' }, partition)
-    const requiredTheorems = ['Chronolog.Verified.ledger.noOverdraft']
+    const leanExportBytes = await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export'))
+    const { requiredTheorems, expectedEnvHash, axioms } = await ledgerPolicy(cas, leanExportBytes, undefined, partition)
     const { certRef, extracted } = await buildProofCertBundle({
       cas, partition, srcRef: original.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger',
-      leanExportBytes: await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export')),
-      theorems: requiredTheorems,
+      leanExportBytes, theorems: requiredTheorems, axioms,
     })
     const options = {
       cas, partition, certRef, srcRef: changed.ref, entryPath: 'ledger.ts', exportName: 'ledger',
-      expectedContractHash: extracted.contractHash, requiredTheorems,
+      expectedContractHash: extracted.contractHash, expectedEnvHash, requiredTheorems,
     }
     const { result } = await verifyLeanCertificate(options)
     expect(result).toMatchObject({
       verdict: 'refuted', reason: 'source_ref_mismatch', targetRef: changed.ref,
-      obligations: [{ name: requiredTheorems[0], status: 'failed' }],
+      obligations: [{ name: requiredTheorems[0]!.name, status: 'failed' }],
     })
     const empty = await verifyLeanCertificate({ ...options, srcRef: original.ref, requiredTheorems: [] })
     expect(empty.result).toMatchObject({ verdict: 'inconclusive', reason: 'no_required_theorems', obligations: [] })
@@ -265,10 +248,14 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const srcTree = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS })
     const check = async (leanExportBytes: Uint8Array, theorem: string) => {
-      const bundle = await buildProofCertBundle({ cas, srcRef: srcTree.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger', leanExportBytes, theorems: [theorem] })
+      const policy = await ledgerPolicy(cas, leanExportBytes, theorem)
+      const bundle = await buildProofCertBundle({
+        cas, srcRef: srcTree.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger',
+        leanExportBytes, theorems: policy.requiredTheorems, axioms: policy.axioms,
+      })
       const checked = await verifyLeanCertificate({
         cas, certRef: bundle.certRef, srcRef: srcTree.ref, entryPath: 'ledger.ts', exportName: 'ledger',
-        expectedContractHash: bundle.extracted.contractHash, requiredTheorems: [theorem], precompiledKernel: precompiled,
+        expectedContractHash: bundle.extracted.contractHash, ...policy, precompiledKernel: precompiled,
       })
       return checked.result
     }
@@ -278,7 +265,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const unrelated = await check(coreExport, 'Chronolog.Core.snapshot_safety_invariants')
     expect(unrelated.verdict).toBe('refuted')
     expect(unrelated.reason).toContain('theorem_namespace_mismatch')
-    // v2's export proves the same theorem about another body: the kernel refuses the bound body hash
+    // v2's export proves the same theorem about another body: the driver refuses the bound body hash
     const wrongBody = await check(ledgerExportV2, 'Chronolog.Verified.ledger.noOverdraft')
     expect(wrongBody.verdict).toBe('refuted')
     expect(wrongBody.reason).toBe('bound_const_mismatch:Chronolog.Verified.ledger.bodyHash')
@@ -302,26 +289,28 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     //    derivations for BOTH v1 and v2 -> `specRef` stays IDENTICAL across the v1->v2 upgrade
     //    while `scope.certRef` stays sanitized to `salted:sha256-...` and zero private bytes leak!
     const srcTreePriv1 = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS }, 'private')
+    const policy1 = await ledgerPolicy(cas, ledgerExportV1, undefined, 'private')
     const { extracted: ext1, certRef: certRefPriv1 } = await buildProofCertBundle({
       cas,
       srcRef: srcTreePriv1.ref,
       entrySource: VERIFIED_LEDGER_TS,
       exportName: 'ledger',
       leanExportBytes: ledgerExportV1,
-      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      theorems: policy1.requiredTheorems, axioms: policy1.axioms,
       partition: 'private',
     })
     const srcTreePriv2 = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_V2_TS }, 'private')
     const epochKey = new Uint8Array(32).fill(0x42)
     const saltedSrc2 = await saltDerivationInput('src', srcTreePriv2.ref, { group: 'default', epoch: 0, epochKey })
     // A private certificate can pin the opened tree (v1) or its authenticated commitment (v2).
+    const policy2 = await ledgerPolicy(cas, ledgerExportV2, undefined, 'private')
     const { extracted: ext2, certRef: certRefPriv2 } = await buildProofCertBundle({
       cas,
       srcRef: `salted:sha256-${saltedSrc2.salted}`,
       entrySource: VERIFIED_LEDGER_V2_TS,
       exportName: 'ledger',
       leanExportBytes: ledgerExportV2,
-      theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+      theorems: policy2.requiredTheorems, axioms: policy2.axioms,
       partition: 'private',
     })
     expect(ext2.contractRef).toBe(ext1.contractRef)
@@ -339,7 +328,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
         entryPath: 'ledger.ts',
         exportName: 'ledger',
         contractHash: ext1.contractHash,
-        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+        theorems: policy1.requiredTheorems, envHash: policy1.expectedEnvHash,
       },
       limits: { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES, maxFuel: DEFAULT_NANODA_MAX_FUEL },
       verifiable: true,
@@ -353,7 +342,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
         entryPath: 'ledger.ts',
         exportName: 'ledger',
         contractHash: ext2.contractHash,
-        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+        theorems: policy2.requiredTheorems, envHash: policy2.expectedEnvHash,
       },
       limits: { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES, maxFuel: DEFAULT_NANODA_MAX_FUEL },
       verifiable: true,

@@ -9,7 +9,7 @@ export {
   WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
   PAGES_IMPORT_MODULE, ALLOWED_PAGES_IMPORTS,
 } from './wasm-instrumentation.js'
-export type { InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
+export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 
 import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
@@ -275,7 +275,12 @@ interface CompiledWasmEntry {
   readonly maxMemoryBytes: number
 }
 
-export interface WasmCallHostContext {
+export interface WasmPolicy {
+  /** A call may tighten the sandbox policy, never relax it. */
+  readonly forbidFloats?: boolean
+}
+
+export interface WasmCallHostContext extends WasmPolicy {
   readonly cas: ContentAddressedStore
   readonly readPartition: CasPartition | 'any'
   readonly writePartition: CasPartition
@@ -418,7 +423,7 @@ export function chargeWasmJetOutcome(fuel: FuelMeter, outcome: JetOutcome): void
  * - Strictly rejects any non-'chronolog' host imports (zero WASI, clock, network, or host FS).
  * - Instantiates fresh linear memory per invocation with memory & mandatory fuel enforcement.
  */
-export interface WasmSandboxOptions {
+export interface WasmSandboxOptions extends WasmPolicy {
   readonly maxCachedModules?: number
   /** Optional conforming JetRegistry for accelerated execution (bypassed when `auditMode: true`). */
   readonly jetRegistry?: JetRegistry
@@ -433,11 +438,13 @@ export class WasmSandbox {
   readonly #maxCachedModules: number
   readonly #jetRegistry: JetRegistry | undefined
   readonly #auditMode: boolean
+  readonly #forbidFloats: boolean
   readonly hostCapabilities: HostCapabilityProfile | undefined
 
   constructor(options: WasmSandboxOptions = {}) {
     this.#maxCachedModules = options.maxCachedModules ?? 128
     this.#jetRegistry = options.jetRegistry
+    this.#forbidFloats = options.forbidFloats === true
     this.#auditMode = options.auditMode === true
     this.hostCapabilities = options.hostCapabilities
   }
@@ -451,17 +458,19 @@ export class WasmSandbox {
   }
 
   #compileOrGet(wasmHash: string, host: WasmCallHostContext): CompiledWasmEntry {
-    const existing = this.#moduleCache.get(wasmHash)
+    const forbidFloats = this.#forbidFloats || host.forbidFloats === true
+    const key = `wasm-meter/v1:${WASM_MAX_CALL_DEPTH}:${host.maxMemoryBytes}:${forbidFloats ? 'strict' : 'default'}:${wasmHash}`
+    const existing = this.#moduleCache.get(key)
     if (existing !== undefined) {
       if (host.readPartition === 'public' && !host.cas.hasSync(wasmHash, 'public')) {
         host.onMissingCas(wasmHash)
       }
-      this.#moduleCache.delete(wasmHash)
-      this.#moduleCache.set(wasmHash, existing)
+      this.#moduleCache.delete(key)
+      this.#moduleCache.set(key, existing)
       return existing
     }
     const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
-    const instrumented = instrumentWasmModule(bytes)
+    const instrumented = instrumentWasmModule(bytes, { forbidFloats })
     let mod: WebAssembly.Module
     try {
       mod = new WebAssembly.Module(instrumented.bytes)
@@ -469,7 +478,7 @@ export class WasmSandbox {
       throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
     }
     const entry: CompiledWasmEntry = { module: mod, byteLength: bytes.byteLength, maxMemoryBytes: instrumented.maxMemoryBytes }
-    this.#moduleCache.set(wasmHash, entry)
+    this.#moduleCache.set(key, entry)
     while (this.#moduleCache.size > this.#maxCachedModules) {
       const oldest = this.#moduleCache.keys().next().value
       if (oldest === undefined) break
@@ -589,7 +598,7 @@ export class WasmSandbox {
     args: readonly number[],
     host: WasmCallHostContext,
   ): number {
-    if (!this.#auditMode && this.#jetRegistry !== undefined) {
+    if (!this.#auditMode && !this.#forbidFloats && !host.forbidFloats && this.#jetRegistry !== undefined) {
       const jet = this.#jetRegistry.resolve(wasmHash, { profileId: 'wasm-pure' })
       if (jet !== null) {
         const outcome = jet.invoke({ exportName, args }, host)
