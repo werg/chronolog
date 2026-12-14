@@ -1342,10 +1342,10 @@ export class LogService {
    * A fact's guest standing (`guestStanding`) under the latest authority: every command part's
    * topic open to guests, and nothing else in it (no upgrade, no authority assertion but its credential).
    */
-  async #guestOf(log: HostLogState, domain: string, fact: SignedFact): Promise<{ readonly account: string | null } | undefined> {
+  async #guestOf(log: HostLogState, domain: string, fact: SignedFact): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
     if (!opensWrites(log.authority)) return undefined
     const genesis = authorityGenesisOf(log.genesis)
-    let standing: { readonly account: string | null } | undefined
+    let standing: { readonly account: string | null; readonly joins?: unknown } | undefined
     const claimIntentIds: (string | null)[] = []
     for (const part of fact.parts) {
       if (part.kind === 'assertion') {
@@ -1357,8 +1357,11 @@ export class LogService {
         continue
       }
       if (part.kind !== 'command') return undefined
-      standing = guestStanding(genesis, log.authority, fact, part.topic, this.#now())
-      if (standing === undefined) return undefined
+      const next = guestStanding(genesis, log.authority, fact, part.topic, this.#now())
+      if (next === undefined) return undefined
+      // One fact is a joining member's write or a guest's, never both
+      if (standing !== undefined && (standing.joins === undefined) !== (next.joins === undefined)) return undefined
+      standing = next
     }
     if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {
       return undefined
@@ -1522,15 +1525,18 @@ export class LogService {
 
     // Named senders need write at the fact's author time (the authored-order authority fold before
     // it); a hidden sender proved key-holding with the epoch mailbox tag. A key that has not joined
-    // writes only as a guest, even where `@anyone` holds `write`: replicas decide that from the fact
-    // itself, the service checks first and counts guests against the log's guest limits.
+    // is judged by the grants, as replicas judge it from the fact itself (`guestStanding`): on a page
+    // open to it its write joins the page (a member's write under its role, no guest budget); where
+    // only a topic is open it writes as a guest, counted against the log's guest limits. Either way
+    // its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
       const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
       if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {
-        guest = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
-        if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
+        const standing = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
+        if (standing === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
+        if (standing.joins === undefined) guest = standing
       }
     }
 

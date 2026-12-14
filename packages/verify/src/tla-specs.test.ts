@@ -136,8 +136,8 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a non-member advancing the cut', 'RelayAuthorized(d, t) == MemberIn(d, pageGrants, t)', 'RelayAuthorized(d, t) == TRUE', 'NoOutsiderAdvance'],
   ],
   DerivedCommands: [
-    ['allowing banned accounts on the derivation allowlist', 'CanDecide(s) == ~s.bannedAccount /\\ (s.roleOrPrincipal \\/', 'CanDecide(s) == (s.roleOrPrincipal \\/', 'NoBannedAccountClaim'],
-    ['allowlisting an unverified guest account', '(s.accountListed /\\ s.verifiedGuest)', 's.accountListed', 'AllowlistRequiresCredential'],
+    ['letting a banned key or account decide', 'CanDecide(s) == ~s.banned /\\ s.holdsDecide', 'CanDecide(s) == s.holdsDecide', 'NoBannedClaim'],
+    ['a sign-in deciding without a verified credential', ' /\\ (s.viaSignIn => s.verifiedCredential)', '', 'SignInRequiresCredential'],
     ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
     ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
     ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],

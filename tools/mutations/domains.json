@@ -2,8 +2,8 @@
   {
     "id": "domains-privacy-without-admin",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', \"changing a domain's privacy needs admin\")\n",
-    "replace": "",
+    "find": "          const refused = governs(\"changing a domain's privacy\")\n",
+    "replace": "          const refused = null\n",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "domain_privacy: an admin rotates it from the next author time; a writer, a sealed domain, an unknown domain and a malformed record are refused"
   },

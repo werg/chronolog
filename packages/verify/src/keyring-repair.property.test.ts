@@ -115,10 +115,10 @@ describe('keyring enrollment repair (Layer 3)', () => {
         for (const step of steps) {
           if (step.kind === 'interrupted') {
             io.failLockboxes = true
-            try { await a.enrollKeyring(keyring, 'keyring:account') } catch { /* stopped part way */ }
+            try { await a.enrollKeyring(keyring) } catch { /* stopped part way */ }
             io.failLockboxes = false
           } else if (step.kind === 'bare-admit') {
-            if (!isMember()) await a.admitMember({ principalHex: pk, role: 'reader', accountId: 'keyring:account' })
+            if (!isMember()) await a.admitMember({ principalHex: pk, role: 'reader' })
           } else if (step.kind === 'lose') {
             for (const { key: k } of await hostStore.entries()) if (/\/lbr?\//u.test(k) && k.includes(pk)) await hostStore.delete(k)
             kept.clear()
@@ -129,14 +129,14 @@ describe('keyring enrollment repair (Layer 3)', () => {
           } else {
             const wasMember = isMember()
             const lacking = !hasWrapKey() || (await boxes()).size < epochs()
-            const res = await a.enrollKeyring(keyring, 'keyring:account')
+            const res = await a.enrollKeyring(keyring)
             expect(res).toEqual({ created: !wasMember, repaired: wasMember && lacking })
           }
           await checkKept()
         }
 
         // Enrolling once more completes whatever is left
-        await a.enrollKeyring(keyring, 'keyring:account')
+        await a.enrollKeyring(keyring)
         await checkKept()
         expect(a.session.authority!.latest().registers.wrapKeys.get(pk)).toBe(bytesToHex(keyring.wrapPublicKey))
         const held = await boxes()
@@ -147,7 +147,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
         }
         // And then it is a no-op: no fact, no upload, nothing repaired
         const before = { ...io }
-        expect(await a.enrollKeyring(keyring, 'keyring:account')).toEqual({ created: false, repaired: false })
+        expect(await a.enrollKeyring(keyring)).toEqual({ created: false, repaired: false })
         expect(io).toEqual(before)
         await checkKept()
       } finally {

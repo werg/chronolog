@@ -4,7 +4,7 @@ import type { DomainLogGenesis } from './log-session-types.js'
 import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
 /** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
 import { bytesToHex } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
@@ -51,6 +51,17 @@ export function resourceTarget(logId: string, resource: string): string {
  * §5): each capability on the page as the action name `logCapabilitiesOf` maps to program words.
  */
 const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write: 'write', admit: 'admit', courier: 'deliver_keys', bind: 'bind', govern: 'admin' }
+
+/**
+ * A member's program words (`LOG_CAPABILITIES`): its capabilities on the page as actions, the words
+ * they grant (`logCapabilitiesOf`), and `agent` for a device signed in as an agent account (`agent:…`,
+ * issued by a trusted issuer): programs keep people's decisions from agents (`ctx.can('agent')`).
+ */
+function wordsOf(caps: readonly string[], account: string | undefined): string[] {
+  const words = logCapabilitiesOf(caps.flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : [])))
+  if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
+  return words
+}
 
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
@@ -213,11 +224,7 @@ export class LogAuthorityView {
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
-      const actions = capsOf(at.state, subject, PAGE, at.timeMs).flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : []))
-      const caps = logCapabilitiesOf(actions)
-      // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
-      // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)
-      if (caps.length > 0 && /^agent:./u.test(at.state.accountOf(subject) ?? '')) caps.push('agent')
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject))
       if (caps.length > 0) table[p] = caps
     }
     out = Object.freeze(table)
@@ -225,12 +232,18 @@ export class LogAuthorityView {
     return out
   }
 
-  /** A guest's standing for writing `topic` at `cutTimeMs` (`guestStanding`), from the fact itself. */
-  guest(fact: SignedFact, topic: string, cutTimeMs: number, timeMs: number): { readonly account: string | null } | undefined {
+  /**
+   * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
+   * the fact itself: a guest's, or, on a page open to it, a joining member's with its role's words.
+   */
+  guest(fact: SignedFact, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
     const at = this.atTime(cutTimeMs)
     // A joined device writes as itself: the common case answers from one lookup
     if (isJoined(at.registers, bytesToHex(fact.author))) return undefined
-    return guestStanding(authorityGenesisOf(this.#genesis), at.registers, fact, topic, timeMs)
+    const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, fact, topic, timeMs)
+    if (standing === undefined) return undefined
+    const { joins, ...guest } = standing
+    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its fact carries). */

@@ -106,8 +106,8 @@
   {
     "id": "finality-family-admission-authored-now",
     "source": "packages/peer-session/src/log-session-foreign.ts",
-    "find": "[{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })",
-    "replace": "[{ relation: 'admit', principalHex, role }], {})",
+    "find": "session.submitAuthority(admitAs(principalHex, role), { authorTimeMs: Math.max(0, t - 1) })",
+    "replace": "session.submitAuthority(admitAs(principalHex, role), {})",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
   },

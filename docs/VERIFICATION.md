@@ -118,7 +118,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 229 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite, cargo test file or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 232 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite, cargo test file or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
@@ -136,7 +136,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | [checkpoint](../tools/mutations/checkpoint.json) | 6 | A fold state whose author register is keyed by public key accepted, a head kept under the public key instead of the principal id, a missing prolly node folded as a host fault instead of missing content, a checkpoint refused with no host, a checkpoint claimer's role unchecked, and a topic bound only through a host |
 | [ecosystem](../tools/mutations/ecosystem.json) | 15 | VFS path/size bypasses, unchecked process paths, HTTP observations from non-owners, missing or unbounded historical snapshots, replenished fork fuel, parent CAS pollution, lost simulate-to-submit identity, and a VFS ref change from empty or with an unchecked size |
 | [hosts](../tools/mutations/hosts.json) | 14 | A session callback posted to a reducer worker, a pending host read the guest can catch, host reads refused at once, a session refusal answered as a value, a derivation answer forgotten, a session error rebuilt instead of rethrown, a busy pool running calls in process, a page log ignoring its reducer host, a WASI derivation run on the session thread, a job's durable writes left out of the session CAS, a worker loading `chronolog:machine` without the session's runtime, and (interim, until workers take jets) a jetted WASI job or a jetted sandbox's calls sent to a worker, or a quarantined jet keeping a job here |
-| [authority](../tools/mutations/authority.json) | 26 | Unbounded recursion, a grant without dominance or without admit, an anchor capability made unbounded, a read under the public cut, expiry or the cut ignored, a cut applied to reads, a revoked principal keeping grants, an undominated subject and an expiring govern that bricks the log; a private cut passing reads or a public cut limiting them; authority hooks ignored at authorize or post, any nonzero answer allowing, run before the rules or bound uncompiled; unjoined keys made members, skipping the guest check at ingress or escaping a ban; a delegated device not a member or voting; a held join naming a member; a gated grant bypassing the quorum; and a proposal without its proposer |
+| [authority](../tools/mutations/authority.json) | 29 | Unbounded recursion, a grant without dominance or without admit, an anchor capability made unbounded, a read under the public cut, expiry or the cut ignored, a cut applied to reads, a revoked principal keeping grants, an undominated subject and an expiring govern that bricks the log; a private cut passing reads or a public cut limiting them; authority hooks ignored at authorize or post, any nonzero answer allowing, run before the rules or bound uncompiled; an open page's first write folded or counted as a guest's or joining nothing, a topic-only guest write joining the page, an unjoined key skipping the guest check at ingress or escaping a ban; a delegated device not a member or voting; a held join naming a member; a gated grant bypassing the quorum; and a proposal without its proposer |
 | [operations](../tools/mutations/operations.json) | 8 | An observer writing, a write losing its author time, history listing only final commands, an authored write folded on top, keys waiting for final admission, a refused admission not rotated, provisional keys not followed and a remote subscribe missing its abort |
 | [signatures](../tools/mutations/signatures.json) | 5 | The ML-DSA wasm accepting an altered signature or any `mu`, dropping the signing context or hashing only the first message chunk, and a destroyed key kept expanded |
 
@@ -159,8 +159,9 @@ For each affected row, describe the invariant, an accepting case, a case that mu
 
 ### Guest commands, process snapshots and local branches
 
-- **Authority and claim reuse:** `DerivedCommands.tla` checks the current authority cut, including
-  signed-in account listing and ban precedence. The cached result is not a grant. Layer 3 bans
+- **Authority and claim reuse:** `DerivedCommands.tla` checks the current authority cut: only a
+  holder of `decide` claims, a grant that reaches a key only through its sign-in needs a verified
+  credential, and a ban wins over every grant. The cached result is not a grant. Layer 3 bans
   a claimant before a repeated invocation and compares a warm claims-only reader with a reader
   restored from a trusted checkpoint. Previously settled results stay intact; both readers wait
   for eligible evidence for the next invocation. `log-application-derive.test.ts` counts the real

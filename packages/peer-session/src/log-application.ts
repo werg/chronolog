@@ -29,7 +29,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, type GuestLimits, type HistoryRetention, admitAs, deviceSubjectOf, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, type GuestLimits, type HistoryRetention, admitAs, deviceSubjectOf, pageOpensTo, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -1281,6 +1281,7 @@ export class LogApplicationSession {
     if (group !== null && this.session.authority !== null && this.isMember() && !this.holdsGroup(group)) {
       throw Object.assign(new Error(`GROUP_NOT_HELD:${first.topic}`), { code: 'GROUP_NOT_HELD' })
     }
+    this.#joinOpenPage()
     // A group a removed device still reads is rekeyed before new writes go to it, when this device
     // may (offline, or not allowed: the write goes ahead, and is rewrapped once the group rotates)
     if (group !== null && this.session.online && this.session.authority?.latest().registers.staleGroups.has(group)) {
@@ -2033,6 +2034,34 @@ export class LogApplicationSession {
       throw Object.assign(new Error('DISPLAY_NAME_INVALID'), { code: 'DISPLAY_NAME_INVALID' })
     }
     this.session.setGuestCredential(credential)
+    this.#guestCredential = credential
+  }
+
+  #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
+  #joiningOpen: Promise<void> | undefined
+
+  /**
+   * On a page open to this device (a grant to `@anyone`, or to `@signed-in` with the sign-in it
+   * writes under, gives it `write` on the page), its first write joins the page: the write is a
+   * member's at once (replicas judge it so from the grants), and the join goes out beside it, never
+   * ahead of it, so the device is listed with its keys from then on. No approval, no wait.
+   */
+  #joinOpenPage(): void {
+    const at = this.session.authority?.latest()
+    if (this.#joiningOpen !== undefined || at === undefined) return
+    const cred = this.#guestCredential
+    if (!pageOpensTo(this.#authorityGenesis, at.registers, this.publicKeyHex, cred?.accountId ?? null)) return
+    const name = cred?.displayName !== undefined ? { displayName: cred.displayName } : {}
+    this.#joiningOpen = this.join(cred !== null && !pageOpensTo(this.#authorityGenesis, at.registers, this.publicKeyHex, null)
+      ? { accountId: cred.accountId, attestation: cred.attestation, ...name }
+      : { open: true, ...name })
+      .catch(() => undefined)
+      .finally(() => { this.#joiningOpen = undefined })
+  }
+
+  /** The join a first write on an open page started, if one is under way (tests and shutdown await it). */
+  get joining(): Promise<void> | undefined {
+    return this.#joiningOpen
   }
 
   /** Banned guest keys and accounts (`account:<id>`). */
@@ -2463,10 +2492,11 @@ export class LogApplicationSession {
 
   /**
    * Enroll a keyring: a member whose keys this device derived (from a passkey's secret, say) and
-   * holds only now. It is admitted as `role` (reader by default) with `accountId` naming it
-   * (`keyring:<scope>`) and its wrap key in the same fact, and sealed every epoch's key; later
-   * rotations seal to it like to any member. A device that can derive the same keys later takes
-   * them with `unlockWith`.
+   * holds only now. A keyring is a backup holder, not one of an account's devices: it is admitted
+   * as its own key, signed in as no account (so it holds nothing an account or `@signed-in` is
+   * granted), as `role` (reader by default: it only holds keys), with its wrap key in the same
+   * fact, and sealed every epoch's key; later rotations seal to it like to any member. A device that
+   * can derive the same keys later takes them with `unlockWith`.
    *
    * Enrolling again is safe, and repairs an enrollment that stopped part way (a closed tab, a host
    * that lost its copy): the call returns only once the host holds the keyring's wrap key and a
@@ -2476,7 +2506,7 @@ export class LogApplicationSession {
    * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`). A delivery the host did not take, or
    * keys it still lacks after one, throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry).
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, accountId: string, options: { readonly role?: string } = {}): Promise<KeyringEnrollment> {
+  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly role?: string } = {}): Promise<KeyringEnrollment> {
     const principalHex = keyring.publicKeyHex
     const mine = bytesToHex(keyring.wrapPublicKey)
     const existing = this.members().find(m => m.principalHex === principalHex)
@@ -2484,11 +2514,11 @@ export class LogApplicationSession {
     let repaired = false
     if (existing === undefined) {
       await this.#authority([
-        ...admitAs(principalHex, options.role ?? 'reader', accountId),
+        ...admitAs(principalHex, options.role ?? 'reader'),
         { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine },
       ])
-    } else if (existing.accountId !== accountId) {
-      throw keyringError('KEYRING_ACCOUNT_CONFLICT', `the keyring is a member as ${existing.accountId ?? 'no account'}, not ${accountId}`)
+    } else if (existing.accountId !== undefined) {
+      throw keyringError('KEYRING_ACCOUNT_CONFLICT', `the keyring's key is a member as ${existing.accountId}, not a keyring`)
     }
     const onLog = this.session.authority?.latest().registers.wrapKeys.get(principalHex)
     if (onLog === undefined) {

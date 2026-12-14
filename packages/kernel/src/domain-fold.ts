@@ -213,10 +213,11 @@ export interface AuthorityOracle {
   /** Each principal's capabilities at `position`, as data for sandboxed programs (`ctx.can`). */
   grants?(position: number): Readonly<Record<string, readonly string[]>>
   /**
-   * Whether `fact`'s author, a key that has not joined, may write a command to `topic` as a guest at
-   * `position` (a grant to `@anyone`, `@signed-in` or its key gives `write` there): its sign-in
-   * account when its fact carries a valid credential, `null` without one. `undefined`: no guest
-   * write, and always for a joined device.
+   * The standing of `fact`'s author, a key that has not joined, writing a command to `topic` at
+   * `position`: its sign-in account when its fact carries a valid credential (`null` without one),
+   * and `joins` where the page is open to it (its write joins the page: a member's write). Without
+   * `joins` it is a guest: a grant to `@anyone`, `@signed-in` or its key gives `write` on the topic.
+   * `undefined`: neither, and always for a joined device.
    */
   guest?(fact: SignedFact, topic: string, position: number, timeMs: number): GuestStanding | undefined
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
@@ -230,6 +231,12 @@ export interface GuestStanding {
   readonly account: string | null
   /** The name a signed-in guest writes under (`guest_name`); absent when it stays anonymous. */
   readonly displayName?: string
+  /**
+   * Present where the page is open to this key (a grant to `@anyone` or `@signed-in` on the page
+   * gives it `write` there): its write joins the page, so it writes as a member under its role,
+   * never as a guest, and programs see the words that role gives it (`ctx.can`).
+   */
+  readonly joins?: { readonly words: readonly string[] }
 }
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
@@ -844,12 +851,15 @@ export class DomainFoldEngine {
 
           // Every replica checks the writer against the log's authority at the fact's position: a
           // sequencer (which cannot read an encrypted fact's inner author) is never what decides. A
-          // key that has not joined writes only as a guest (the oracle's `guest`, which answers
-          // nothing for a joined device), even where `@anyone` holds `write`; a guest writes commands
+          // key that has not joined (the oracle's `guest` answers nothing for a joined device) writes
+          // as a member only where the page is open to it (`joins`: its write joins the page), else
+          // only as a guest, even where `@anyone` holds `write` on the topic; a guest writes commands
           // only: never an upgrade, never a binding
-          const guest = part.kind === 'command' ? params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs) : undefined
-          const writer = guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition))
-          const account = guest !== undefined ? (guest.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
+          const standing = part.kind === 'command' ? params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs) : undefined
+          const joins = standing?.joins
+          const guest = joins !== undefined ? undefined : standing
+          const writer = joins !== undefined || (guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)))
+          const account = standing !== undefined ? (standing.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -912,7 +922,11 @@ export class DomainFoldEngine {
             topic: part.topic,
             settled: params.isSettled,
             meter,
-            authorityGrants: () => params.authority.grants?.(params.authorityPosition),
+            authorityGrants: () => {
+              const table = params.authority.grants?.(params.authorityPosition)
+              // A key whose write joins an open page holds its role's words from this write on
+              return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
+            },
             foldHeads: () => this.foldHeads(),
             topicPrograms: () => {
               if (stagedBindings.size === 0) return this.#bindings

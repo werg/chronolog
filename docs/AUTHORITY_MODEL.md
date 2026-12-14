@@ -234,15 +234,16 @@ These stop naming roles in their own fields and become grants:
 | `account_role(A, R)` | `grant(acct:A, R, page)` |
 | `owner_grant` | the creator account's `owner` grant (genesis) |
 | `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none |
-| open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone, reader\|writer, page)`. A device still makes itself known with `join` (key plus wrap key) so it can receive keys. |
+| open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone\|@signed-in, <role>, page)`. A visitor's first write lands at once and joins the page: replicas and the service judge it a member's write under the role (no guest budget) because a grant on the page itself gives it `write`, and the visitor's session sends its `join` beside that write (never ahead of it) so it is listed and sealed keys. No approval step and no wait. |
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
 | `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
 | `branch_policy` read lists | `read` grants on `branch:<b>`, in a private domain (§2.2). `hidden` stays a branch display flag. |
-| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, writer, topic:<t>)`. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. |
+| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
 | `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
+| keyring `accountId` (`keyring:<scope>`) | Deleted. A keyring (`enrollKeyring`: keys derived from a passkey's secret, held for a later device) is a backup holder, not an account's device: it is admitted as its own key with no account, as `reader` unless told otherwise, so it never holds what an account or `@signed-in` is granted. |
 
 The admission settings `mode` (`attested`/`approval`) and `approvalScope` remain: they decide how
 keys bind to accounts. They no longer decide what anyone may do.

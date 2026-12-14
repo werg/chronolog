@@ -367,10 +367,14 @@ function guestState(state: AuthorityState, device: string, account: string | nul
 }
 
 /**
- * Whether `fact` lets a key that has not joined write `topic` at authority time `timeMs` (a joined
- * device gets `undefined`: it writes as itself): its key,
- * the account its credential part signs it in as (`@signed-in`), or `@anyone` holds `write` on the
- * topic. Returns `{ account, displayName? }` (`account: null` without a credential) or `undefined`.
+ * How a key that has not joined may write `topic` at authority time `timeMs` (a joined device gets
+ * `undefined`: it writes as itself), judged from the grants: by its key, the account its credential
+ * part signs it in as (`@signed-in`), or `@anyone`.
+ * - Where the page is open to it (one of those holds `write` on the page itself: an open page), its
+ *   write joins the page: `joins` lists the capabilities its role gives it there, and it writes as
+ *   a member under them, with no guest budget.
+ * - Where only `write` on the topic is granted (guest writes), it writes as a guest.
+ * Returns `{ account, displayName?, joins? }` (`account: null` without a credential) or `undefined`.
  */
 export function guestStanding(
   genesis: AuthorityGenesis,
@@ -378,14 +382,16 @@ export function guestStanding(
   fact: Pick<SignedFact, 'author' | 'parts' | 'target'>,
   topic: string,
   timeMs: number,
-): { readonly account: string | null; readonly displayName?: string } | undefined {
+): { readonly account: string | null; readonly displayName?: string; readonly joins?: { readonly caps: readonly string[] } } | undefined {
   if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId) return undefined
   const authorHex = bytesToHex(fact.author)
   // A joined device writes as itself, never as a guest
   if (isJoined(regs, authorHex)) return undefined
   const account = guestCredential(genesis, authorHex, credentialOf(fact), timeMs)
   const device = deviceSubjectOf(authorHex)
-  if (!canOn(guestState(authorityStateOf(genesis, regs), device, account), device, 'write', `topic:${topic}`, timeMs)) return undefined
+  const state = guestState(authorityStateOf(genesis, regs), device, account)
+  if (!canOn(state, device, 'write', `topic:${topic}`, timeMs)) return undefined
+  if (canOn(state, device, 'write', PAGE, timeMs)) return { account, joins: { caps: capsOn(state, device, PAGE, timeMs) } }
   if (account === null) return { account: null }
   // A signed-in guest may write under a name it chose (or stay anonymous: none)
   const name = guestNameOf(fact)
@@ -2503,6 +2509,16 @@ export function authorityPrincipals(regs: Pick<AuthorityRegistersRecord, 'device
  */
 export function isJoined(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs'>, principalHex: string): boolean {
   return !regs.revoked.has(principalHex) && (regs.devices.has(deviceSubjectOf(principalHex)) || delegatedDevices(regs).has(principalHex))
+}
+
+/**
+ * Whether the page is open to key `principalHex` that has not joined, signed in as `account` (`null`:
+ * anonymous): a grant gives it `write` on the page itself, so its first write joins the page.
+ */
+export function pageOpensTo(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, account: string | null, at: number = regs.timeMs): boolean {
+  if (isJoined(regs, principalHex)) return false
+  const device = deviceSubjectOf(principalHex)
+  return canOn(guestState(authorityStateOf(genesis, regs), device, account), device, 'write', PAGE, at)
 }
 
 /** Whether device `principalHex` is a member: joined (`isJoined`) and holding `read` on the page. */

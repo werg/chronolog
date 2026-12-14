@@ -50,16 +50,16 @@
   {
     "id": "authority-cut-ignored",
     "source": "packages/authority/src/evaluator.ts",
-    "find": "    if (aboveCut && cap !== 'read') {",
-    "replace": "    if (aboveCut && cap === '') {",
+    "find": "const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => (cap === 'read' ? aboveReadCut : aboveCut)",
+    "replace": "const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => false",
     "suite": "packages/authority/src/evaluator.test.ts",
     "test": "an inheritance cut keeps non-read capabilities from above to govern holders, and leaves read alone"
   },
   {
     "id": "authority-cut-applied-to-read",
     "source": "packages/authority/src/evaluator.ts",
-    "find": "    if (aboveCut && cap !== 'read') {",
-    "replace": "    if (aboveCut) {",
+    "find": "const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => (cap === 'read' ? aboveReadCut : aboveCut)",
+    "replace": "const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => aboveCut",
     "suite": "packages/authority/src/evaluator.test.ts",
     "test": "an inheritance cut keeps non-read capabilities from above to govern holders, and leaves read alone"
   },
@@ -144,14 +144,6 @@
     "test": "the post hook judges the registers a fact leaves; a hook that does not compile is refused when bound"
   },
   {
-    "id": "authority-unjoined-anyone-writer-is-member",
-    "source": "packages/kernel/src/domain-fold.ts",
-    "find": "          const writer = guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition))",
-    "replace": "          const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)",
-    "suite": "packages/peer-session/src/log-tx-account.test.ts",
-    "test": "every device of one account writes as it; a device without one, and anyone's write, as none; a signed-in guest as its own"
-  },
-  {
     "id": "authority-ingress-unjoined-skips-guest",
     "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "      if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {",
@@ -206,5 +198,37 @@
     "replace": "",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "casts no vote for a device key a source lists: it holds the grant, not a vote"
+  },
+  {
+    "id": "authority-open-page-write-folds-as-guest",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "          const guest = joins !== undefined ? undefined : standing",
+    "replace": "          const guest = standing",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "on a page open to anyone lands at once as a member's, joins the page under its role, and draws no guest budget"
+  },
+  {
+    "id": "authority-open-page-write-does-not-join",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if (canOn(state, device, 'write', PAGE, timeMs)) return { account, joins: { caps: capsOn(state, device, PAGE, timeMs) } }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "on a page open to anyone lands at once as a member's, joins the page under its role, and draws no guest budget"
+  },
+  {
+    "id": "authority-topic-guest-write-joins",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if (canOn(state, device, 'write', PAGE, timeMs)) return { account, joins: { caps: capsOn(state, device, PAGE, timeMs) } }",
+    "replace": "  if (true) return { account, joins: { caps: capsOn(state, device, PAGE, timeMs) } }",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "on a page open to anyone on some topics lands at once as a guest's, under the guest limits, and joins nothing"
+  },
+  {
+    "id": "authority-ingress-open-page-guest-budget",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (standing.joins === undefined) guest = standing",
+    "replace": "        guest = standing",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "on a page open to anyone lands at once as a member's, joins the page under its role, and draws no guest budget"
   }
 ]

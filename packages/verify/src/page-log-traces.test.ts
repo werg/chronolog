@@ -334,7 +334,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
         challenged: overturned, closed: overturned,
         released: { paranoid: replicas.paranoid.released, truster: replicas.truster.released },
         reads: false, seen: 0, at: 0, honest: false,
-        standing: { roleOrPrincipal: true, accountListed: false, verifiedGuest: false, bannedAccount: false, guestWrites: false, openDeciders: false },
+        standing: { holdsDecide: true, viaSignIn: false, verifiedCredential: false, banned: false },
       }
     }
     const trace = new DstCluster(4).createTrace('DerivedCommands/page-log/v1', state())
