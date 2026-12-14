@@ -2045,6 +2045,28 @@ export class LogService {
     })
   }
 
+  /**
+   * End a subscription; only its subscriber may. No later notice is queued for it, and it no longer
+   * counts toward the subscriber's limit. Notices queued before stay until delivered. An id the log
+   * does not hold (never registered, or already ended) is no change: `removed: false`, so a retried
+   * request answers alike.
+   */
+  unregisterSubscription(request: SignedHostRequest<{ readonly subscriptionId: string }>): Promise<{ readonly removed: boolean }> {
+    return this.#run(async () => {
+      const log = await this.#getLog(request.logId)
+      const checked = await this.#checkRequest(log, request, 'unsubscribe', null)
+      if (!checked.ok) throw new Error(checked.reason)
+      const subscriptionId = (request.body as { subscriptionId?: unknown } | null)?.subscriptionId
+      if (typeof subscriptionId !== 'string') throw new Error('REQUEST_MISMATCH')
+      const existing = log.subscriptions.get(subscriptionId)
+      if (!existing) return { removed: false }
+      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')
+      log.subscriptions.delete(subscriptionId)
+      this.#del(LogStoreKeys.subscription(request.logId, subscriptionId))
+      return { removed: true }
+    })
+  }
+
   async #enqueueNotice(subscriberHex: string, notice: DeliveredNotice): Promise<void> {
     this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq()), notice)
   }
@@ -2843,6 +2865,7 @@ export const LOG_SERVICE_METHODS = [
   'getEntriesByFactIds',
   'registerSubscription',
   'updateSubscriptionTags',
+  'unregisterSubscription',
   'deliverNotices',
   'ackNotices',
   'canNotify',

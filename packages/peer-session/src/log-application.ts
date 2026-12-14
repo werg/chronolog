@@ -1616,13 +1616,14 @@ export class LogApplicationSession {
     if (now !== null) return Promise.resolve(now)
     return new Promise((resolve, reject) => {
       const check = () => {
-        const got = read()
+        // A closed log session answers no read: a waiter its abort wakes after `close` ends here
+        const got = this.session.closed ? null : read()
         if (got !== null) {
           this.#settleWaiters.delete(check)
           resolve(got)
-        } else if (this.#closed || signal?.aborted === true) {
+        } else if (this.#closed || this.session.closed || signal?.aborted === true) {
           this.#settleWaiters.delete(check)
-          reject(new Error(this.#closed ? 'SESSION_CLOSED' : 'ABORTED'))
+          reject(new Error(this.#closed || this.session.closed ? 'SESSION_CLOSED' : 'ABORTED'))
         }
       }
       this.#settleWaiters.add(check)
@@ -3897,7 +3898,9 @@ export class LogApplicationSession {
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()
-    await this.session.flush()
+    // The log session ends with the page: its writes made durable, its foreign subscriptions ended
+    // at their services, and every later call on it refused (`LogSession.close`)
+    await this.session.close()
     await this.#contentStore.close()
     this.#sandbox.dispose()
     this.#emitStatus()

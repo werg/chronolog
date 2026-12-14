@@ -3,7 +3,7 @@ import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
-import { AUTHORITY_DOMAIN, keyFingerprint, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, keyFingerprint, signHostRequest, type DelegationGrant } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
@@ -1447,6 +1447,61 @@ describe('delegation from a Home log', () => {
     expect(onPage.isReader()).toBe(true)
     expect(onPage.isWriter()).toBe(false)
     for (const s of [home, page, onPage]) await s.close()
+  }, 120_000)
+  it('close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again', async () => {
+    const serviceStore = new MemoryBytesStore()
+    const host = new LogService({ identity: createLogIdentity(), store: serviceStore })
+    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const pageStore = new MemoryBytesStore()
+    const open = (genesis: typeof homeGenesis, store = new MemoryBytesStore()) =>
+      LogApplicationSession.open({ genesis, identity: person, host, store, syncIntervalMs: 0 })
+    const home = await open(homeGenesis)
+    const page = await open(pageGenesis, pageStore)
+    await home.sync()
+    await page.sync()
+    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
+    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 1 })
+    await page.setDelegation('home', 'admin')
+
+    // What the service holds and sends for the Home log's export
+    const held = async () => {
+      let n = 0
+      for await (const _ of serviceStore.iteratePrefix(`log/${homeGenesis.logId}/sub/`)) n++
+      return n
+    }
+    const signed = <B>(signer: typeof person, action: 'unsubscribe' | 'deliver_notices', body: B) =>
+      signHostRequest({ action, logId: homeGenesis.logId, body, issuedAtMs: Date.now(), signer })
+    const exportNotices = async () => (await host.deliverNotices(signed(person, 'deliver_notices', { consume: true }))).filter(n => n.group === 'export:delegation').length
+    const before = await held()
+    const sub = await page.session.subscribeToForeignExport({ sourceHost: host, sourceLogId: homeGenesis.logId, sourceDomain: 'notes', viewName: 'delegation', localAlias: 'home' })
+    expect(await held()).toBe(before + 1)
+    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }, { accountId: 'acct:bob', role: 'reader' }])
+    expect(await exportNotices()).toBe(1)
+    // Only its subscriber ends a subscription; an alias or id with none is no change
+    await expect(host.unregisterSubscription(signed(createLogIdentity(), 'unsubscribe', { subscriptionId: sub.subscriptionId }))).rejects.toThrow('SUBSCRIPTION_NOT_YOURS')
+    expect(await page.session.unsubscribeForeignExport('nobody')).toBe(false)
+    expect(await held()).toBe(before + 1)
+
+    const state = page.delegations()
+    await page.close()
+    expect(page.session.closed).toBe(true)
+    expect(() => page.session.getEngine('notes')).toThrow('SESSION_CLOSED')
+    await expect(page.session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 1 })).rejects.toThrow('SESSION_CLOSED')
+    await expect(page.session.unsubscribeForeignExport('home')).rejects.toThrow('SESSION_CLOSED')
+    // The service no longer holds the subscription nor queues for it, and a retried end is no change
+    expect(await held()).toBe(before)
+    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
+    expect(await exportNotices()).toBe(0)
+    expect(await host.unregisterSubscription(signed(person, 'unsubscribe', { subscriptionId: sub.subscriptionId }))).toEqual({ removed: false })
+
+    const reopened = await open(pageGenesis, pageStore)
+    expect(reopened.delegations()).toEqual(state)
+    await reopened.setDelegation('home', 'writer')
+    expect(reopened.delegations()).toMatchObject([{ alias: 'home', maxRole: 'writer' }])
+    for (const s of [home, reopened]) await s.close()
   }, 120_000)
   it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })

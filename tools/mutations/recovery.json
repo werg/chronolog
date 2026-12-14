@@ -94,5 +94,37 @@
     "replace": "",
     "suite": "packages/verify/src/dst-byzantine.test.ts",
     "test": "closes a crashed peer's session, reopens it from its store with the same state, and converges"
+  },
+  {
+    "id": "recovery-page-close-keeps-log-session",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    await this.session.close()\n    await this.#contentStore.close()",
+    "replace": "    await this.session.flush()\n    await this.#contentStore.close()",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-unsubscribe-keeps-subscription",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      log.subscriptions.delete(subscriptionId)\n      this.#del(LogStoreKeys.subscription(request.logId, subscriptionId))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-unsubscribe-anyones",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')\n      log.subscriptions.delete(subscriptionId)",
+    "replace": "      log.subscriptions.delete(subscriptionId)",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-close-keeps-foreign-subscriptions",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.#online && this.#foreignSubscriptions.size > 0) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
   }
 ]

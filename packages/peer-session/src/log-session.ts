@@ -51,6 +51,7 @@ import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log
 import {
   type LogSessionForeignAccess,
   subscribeToForeignExport,
+  unsubscribeForeignExport,
   processForeignExportPush,
   publishDelegationView,
   importExportedView,
@@ -291,6 +292,8 @@ export {
 export type { ContentFetchLimits } from './content-fetch.js'
 
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
+/** How long `LogSession.close` waits for source services to end its foreign export subscriptions. */
+const CLOSE_UNSUBSCRIBE_MS = 2_000
 /** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
 /** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
@@ -828,15 +831,23 @@ export class LogSession {
 
   /**
    * Release what the session holds. It takes no new calls (each then throws `SESSION_CLOSED`), lets
-   * the operations already running on a domain finish, closes the branches it opened, drops its
-   * listeners, foreign subscriptions, derivation tables and engines, then flushes its device store
-   * and closes it (the store's bytes stay for `LogSession.open`). It holds no timer. Calling it
-   * again answers the first call's promise.
+   * the operations already running on a domain finish, ends its foreign export subscriptions at
+   * their source services (when online; a source that does not answer within
+   * `CLOSE_UNSUBSCRIBE_MS` keeps its own), closes the branches it opened, drops its listeners,
+   * derivation tables and engines, then flushes its device store and closes it (the store's bytes
+   * stay for `LogSession.open`). It leaves no timer. Calling it again answers the first call's promise.
    */
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing
     this.#closing = (async () => {
       await Promise.all([...this.#domainLocks.values()])
+      if (this.#online && this.#foreignSubscriptions.size > 0) {
+        const access = this.#foreignAccess
+        const ending = Promise.allSettled([...this.#foreignSubscriptions.keys()].map(alias => unsubscribeForeignExport(access, alias)))
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([ending, new Promise<void>(resolve => { timer = setTimeout(resolve, CLOSE_UNSUBSCRIBE_MS) })])
+        clearTimeout(timer)
+      }
       for (const branch of [...this.#openBranches]) branch.close()
       this.#openBranches.clear()
       this.#changeListeners.clear()
@@ -3221,6 +3232,14 @@ export class LogSession {
     readonly trustedClaimers?: ReadonlySet<string>
   }): Promise<ForeignExportSubscription> {
     return this.#whileOpen(() => subscribeToForeignExport(this.#foreignAccess, params))
+  }
+
+  /**
+   * End the foreign export subscription under `localAlias`, at the source's service too (`close`
+   * ends every one). An alias with no subscription is no change (`false`).
+   */
+  unsubscribeForeignExport(localAlias: string): Promise<boolean> {
+    return this.#whileOpen(() => unsubscribeForeignExport(this.#foreignAccess, localAlias))
   }
 
   /**

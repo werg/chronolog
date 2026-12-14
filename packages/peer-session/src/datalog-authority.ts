@@ -4019,6 +4019,7 @@ export type HostRequestAction =
   | 'pull'
   | 'subscribe'
   | 'update_subscription'
+  | 'unsubscribe'
   | 'deliver_notices'
   | 'publish_export'
   | 'delete_log'

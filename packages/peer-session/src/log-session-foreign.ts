@@ -71,6 +71,18 @@ export async function subscribeToForeignExport(session: LogSessionForeignAccess,
 }
 
 /**
+ * End the subscription `subscribeToForeignExport` made under `localAlias`, at the source's service
+ * (`unregisterSubscription`) and here. An alias with no subscription is no change (`false`).
+ */
+export async function unsubscribeForeignExport(session: LogSessionForeignAccess, localAlias: string): Promise<boolean> {
+  const sub = session.foreignSubscriptions.get(localAlias)
+  if (sub === undefined) return false
+  const { removed } = await sub.sourceHost.unregisterSubscription(session.request('unsubscribe', sub.sourceLogId, { subscriptionId: sub.subscriptionId }))
+  if (session.foreignSubscriptions.get(localAlias) === sub) session.foreignSubscriptions.delete(localAlias)
+  return removed
+}
+
+/**
  * Process a push wakeup from a subscribed source log export:
  *  - Consumes push wakeup from `sourceHost` (or reads latest settled cut),
  *  - Fetches selective-disclosure `ProllyProof` for `lookupKey`,
