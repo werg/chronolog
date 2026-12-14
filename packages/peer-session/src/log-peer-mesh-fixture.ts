@@ -97,6 +97,11 @@ export interface Page {
   /** Times each device's ICE provider was asked (`iceProvider`). */
   readonly iceCalls: readonly number[]
   open(i: number, peers?: boolean): Promise<LogApplicationSession>
+  /**
+   * Another session of device `i` (a second tab or process: the device's key, its own store, gate
+   * and connections), named `name` on the network. Closed with the page.
+   */
+  openSession(i: number, name: string): Promise<LogApplicationSession>
   close(): Promise<void>
 }
 
@@ -150,6 +155,7 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
     ? { iceServers: [{ urls: 'stun:stun.example.test' }] }
     : () => Promise.resolve({ iceServers: [{ urls: 'turn:turn.example.test', username: `device-${i}`, credential: `call-${++iceCalls[i]!}` }], iceTransportPolicy: 'relay' as const })
   const cleanups: (() => Promise<void> | void)[] = []
+  const sessions: LogApplicationSession[] = []
   /** How device `i` opens links: natively, or (`workers`) from a Worker through the page that holds the connections. */
   const connector = (i: number) => {
     if (options.workers?.includes(i) !== true) return { createPeerConnection: network.createPeerConnection(String(i)) }
@@ -176,8 +182,20 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
       apps[i] = app
       return app
     },
+    async openSession(i, name) {
+      const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 } }
+      const app = await LogApplicationSession.open({
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: 0,
+        ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
+        peers: { createPeerConnection: network.createPeerConnection(name), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 },
+      })
+      if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
+      await app.sync()
+      sessions.push(app)
+      return app
+    },
     async close() {
-      await Promise.all(apps.map(app => app?.close().catch(() => undefined)))
+      await Promise.all([...apps, ...sessions.splice(0)].map(app => app?.close().catch(() => undefined)))
       for (const cleanup of cleanups.splice(0)) await cleanup()
     },
   }

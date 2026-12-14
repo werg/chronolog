@@ -16,6 +16,12 @@
  * `chronolog:presence`: online, an optional user-defined JSON value (at most 1 KiB), the topics
  * joined, and the links held. A newly linked neighbour gets the current set when the link opens.
  * The mesh discovers online readers from it; there is no other heartbeat.
+ *
+ * A device can run several sessions at once (browser tabs, CLI processes), each with its own
+ * signal session and links but the device's one key. The fabric's members are sessions
+ * (`signalMember`): links, routes, reach and the link digests presence publishes are per session,
+ * so every session of a device is linked and reached on its own. Presence still lists one entry
+ * per device (`entries`), merged over its sessions; `members` lists the sessions.
  */
 import { bytesToHex } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -51,13 +57,15 @@ export interface LogSignal {
   readonly payload: unknown
   /** The sending device's key: the frame's verified signer. */
   readonly authorId: string
+  /** The sending session of that device (signed with the frame). */
+  readonly session: string
   readonly sentAtMs: number
   /** How the frame reached this device: a link (`peer`) or the service relay. */
   readonly via: 'peer' | 'relay'
 }
 
 export interface LogSignalSendOptions {
-  /** One recipient's device key: the frame goes to it alone (over a link to it, else the relay). */
+  /** One recipient's device key: the frame goes to it alone (over links to its sessions, else the relay, which hands it to each). */
   readonly to?: string | null
   readonly stream?: { readonly target?: string }
   readonly signal?: AbortSignal
@@ -95,10 +103,15 @@ export interface LogPresenceEntry {
   readonly state: unknown
   /** Signal topics the device joined (`*`: every topic). */
   readonly topics: readonly string[]
-  /** First 16 hex characters of the SHA-256 of each linked peer's key. */
+  /** First 16 hex characters of the SHA-256 of each linked member's key and session (`linkDigestOf`). */
   readonly links: readonly string[]
   readonly issuedAtMs: number
   readonly expiresAtMs: number
+}
+
+/** One session's presence (`LogPresence.members`): a device's entry is these merged. */
+export interface LogPresenceMember extends LogPresenceEntry {
+  readonly session: string
 }
 
 /** What the fabric needs from its session. */
@@ -120,10 +133,30 @@ export interface LogSignalsHost {
   wakeRelay(): void
 }
 
-/** A link's live lane as signals see it. */
+/** A link's live lane as signals see it: to one session of the peer's device. */
 export interface LogSignalRoute {
   readonly peer: string
+  readonly session: string
   trySend(frame: Uint8Array): Promise<boolean>
+}
+
+/**
+ * The fabric's name for one session of a device: links, routes and reach are per session, since
+ * every session (a tab, a process) runs its own connections under the device's one key.
+ */
+export function signalMember(device: string, session: string): string {
+  return `${device}:${session}`
+}
+
+/** The device of a member (`signalMember`). */
+export function signalMemberDevice(member: string): string {
+  const at = member.indexOf(':')
+  return at < 0 ? member : member.slice(0, at)
+}
+
+/** The session of a member (`signalMember`). */
+function memberSession(member: string): string {
+  return member.slice(member.indexOf(':') + 1)
 }
 
 interface Subscriber {
@@ -199,20 +232,22 @@ export class LogSignals {
     else { this.#joins.delete(topic); this.presence.changed() }
   }
 
-  /** The mesh attaches a link's live lane; returns the detach. */
+  /** The mesh attaches a link's live lane (to one session of the peer); returns the detach. */
   attachRoute(route: LogSignalRoute): () => void {
-    this.#routes.set(route.peer, route)
-    this.#routeDigests.set(linkDigest(route.peer), route.peer)
+    const member = signalMember(route.peer, route.session)
+    const digest = memberDigest(route.peer, route.session)
+    this.#routes.set(member, route)
+    this.#routeDigests.set(digest, member)
     this.presence.linksChanged()
     return () => {
-      if (this.#routes.get(route.peer) !== route) return
-      this.#routes.delete(route.peer)
-      this.#routeDigests.delete(linkDigest(route.peer))
+      if (this.#routes.get(member) !== route) return
+      this.#routes.delete(member)
+      this.#routeDigests.delete(digest)
       this.presence.linksChanged()
     }
   }
 
-  /** Digests of the linked peers, as presence publishes them. */
+  /** Digests of the linked members (key and session), as presence publishes them. */
   linkDigests(): string[] {
     return [...this.#routeDigests.keys()].sort()
   }
@@ -254,8 +289,8 @@ export class LogSignals {
   }
 
   /**
-   * Route a frame: this device's own (`from` null) or one a link gave it (`from`: that peer).
-   * `toKey` is the recipient's full key when this device sends an addressed frame.
+   * Route a frame: this device's own (`from` null) or one a link gave it (`from`: that link's
+   * member). `toKey` is the recipient's full key when this device sends an addressed frame.
    */
   async #route(frame: LogSignalFrame, from: string | null, toKey: string | null, announce = false): Promise<void> {
     // The rendezvous bootstraps links: always the relay, always addressed
@@ -264,22 +299,27 @@ export class LogSignals {
       return
     }
     if (frame.to !== null) {
-      // Addressed frames are not forwarded: over a link to the recipient, else the relay
+      // Addressed frames are not forwarded: over the links to the recipient's sessions, else the
+      // relay, which hands it to every session of the device (each drops a second copy)
       if (from !== null || toKey === null) return
-      const route = this.#routes.get(toKey)
-      if (route !== undefined && await route.trySend(frame.bytes).catch(() => false)) return
+      const sent = new Set<string>()
+      await Promise.all([...this.#routes].filter(([, route]) => route.peer === toKey).map(async ([member, route]) => {
+        if (await route.trySend(frame.bytes).catch(() => false)) sent.add(member)
+      }))
+      if (sent.size > 0 && this.presence.members().every(e => e.device !== toKey || !e.online || sent.has(signalMember(e.device, e.session)))) return
       await this.#relay(frame, toKey)
       return
     }
     const recipients = this.#recipients(frame.topic)
     const presence = frame.topic === LOG_PRESENCE_TOPIC
-    // A frame from a link skips a neighbour linked to its author or to the link it came over (per
-    // that neighbour's presence): the author sends its own frame to every link, and a forwarder to
-    // every link this rule leaves it, so the neighbour hears it from them instead
-    const covered = from === null ? null : new Set([linkDigest(frame.author), linkDigest(from)])
-    for (const [peer, route] of this.#routes) {
-      if (peer === from || peer === frame.author || (!presence && !recipients.has(peer))) continue
-      if (covered !== null && (this.presence.get(peer)?.links ?? []).some(d => covered.has(d))) continue
+    // A frame from a link skips a neighbour linked to its author's session or to the link it came
+    // over (per that neighbour's presence): the author sends its own frame to every link, and a
+    // forwarder to every link this rule leaves it, so the neighbour hears it from them instead.
+    // Never to the author's own device: its sessions do not take each other's frames
+    const covered = from === null ? null : new Set([memberDigest(frame.author, frame.session), ...memberDigests(from)])
+    for (const [member, route] of this.#routes) {
+      if (member === from || route.peer === frame.author || (!presence && !recipients.has(member))) continue
+      if (covered !== null && (this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))) continue
       if (from !== null) this.#diag.forwarded += 1
       void route.trySend(frame.bytes).catch(() => false)
     }
@@ -296,13 +336,14 @@ export class LogSignals {
       await this.#relay(frame, null)
       return
     }
-    const unreachable = this.#unreachable(recipients)
+    // One relay copy per device: the relay hands an addressed frame to each of its sessions
+    const unreachable = [...new Set(this.#unreachable(recipients).map(signalMemberDevice))]
     if (unreachable.length === 0) return
     if (unreachable.length > MAX_ADDRESSED_RELAY_COPIES) {
       await this.#relay(frame, null)
       return
     }
-    await Promise.all(unreachable.map(peer => this.#relay(frame, peer)))
+    await Promise.all(unreachable.map(device => this.#relay(frame, device)))
   }
 
   async #relay(frame: LogSignalFrame, to: string | null): Promise<void> {
@@ -310,13 +351,13 @@ export class LogSignals {
     await this.#host.relay(frame.topic, frame.bytes, to)
   }
 
-  /** Online readers (per presence) in a topic's group, other than this device. */
+  /** Online sessions (per presence) in a topic's group, other than this device's (`signalMember`s). */
   #recipients(topic: string): Set<string> {
     const out = new Set<string>()
     const all = topic === LOG_PRESENCE_TOPIC
-    for (const entry of this.presence.entries()) {
+    for (const entry of this.presence.members()) {
       if (entry.device === this.#host.publicKeyHex || !entry.online) continue
-      if (all || entry.topics.includes(topic) || entry.topics.includes(LOG_ALL_TOPICS)) out.add(entry.device)
+      if (all || entry.topics.includes(topic) || entry.topics.includes(LOG_ALL_TOPICS)) out.add(signalMember(entry.device, entry.session))
     }
     return out
   }
@@ -324,29 +365,39 @@ export class LogSignals {
   /**
    * Recipients no chain of links among the group reaches from this device: each member forwards a
    * frame from a link to its own links in the group, so the reach is a walk over the links each
-   * member's presence declares (this device's own links as they are now).
+   * member's presence declares (this device's own links as they are now). A session is reached
+   * only by a link to it: another session of its device being linked does not count.
    */
   #unreachable(recipients: ReadonlySet<string>): string[] {
-    const byDigest = new Map<string, string>()
-    for (const device of recipients) byDigest.set(linkDigest(device), device)
+    const byDigest = new Map<string, string[]>()
+    const add = (digest: string, member: string) => {
+      const list = byDigest.get(digest)
+      if (list === undefined) byDigest.set(digest, [member])
+      else list.push(member)
+    }
+    for (const member of recipients) {
+      const device = signalMemberDevice(member)
+      add(memberDigest(device, memberSession(member)), member)
+      // A member running an earlier release declares a link by the device key alone
+      add(linkDigest(device), member)
+    }
     const reached = new Set<string>()
     const queue: string[] = []
-    for (const peer of this.#routes.keys()) if (recipients.has(peer)) { reached.add(peer); queue.push(peer) }
+    for (const member of this.#routes.keys()) if (recipients.has(member)) { reached.add(member); queue.push(member) }
     while (queue.length > 0) {
-      const device = queue.shift()!
-      for (const digest of this.presence.get(device)?.links ?? []) {
-        const next = byDigest.get(digest)
-        if (next !== undefined && !reached.has(next)) { reached.add(next); queue.push(next) }
+      const member = queue.shift()!
+      for (const digest of this.presence.member(signalMemberDevice(member), memberSession(member))?.links ?? []) {
+        for (const next of byDigest.get(digest) ?? []) if (!reached.has(next)) { reached.add(next); queue.push(next) }
       }
     }
-    return [...recipients].filter(device => !reached.has(device))
+    return [...recipients].filter(member => !reached.has(member))
   }
 
   // ── receiving ──
 
-  /** A frame from a link's live lane (or a presence snapshot): `peer` is the link's. */
-  receiveFromLink(bytes: Uint8Array, peer: string): Promise<boolean> {
-    return this.#receive(bytes, peer)
+  /** A frame from a link's live lane (or a presence snapshot): the link goes to `peer`'s `session`. */
+  receiveFromLink(bytes: Uint8Array, peer: string, session: string): Promise<boolean> {
+    return this.#receive(bytes, signalMember(peer, session))
   }
 
   /** A signal the service relayed: its payload must carry a frame; who relayed it is ignored. */
@@ -441,7 +492,7 @@ export class LogSignals {
     if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
     let payload: unknown
     try { payload = decodeLogWire(text) } catch { this.#diag.dropped.invalid += 1; return false }
-    const signal: LogSignal = { topic: frame.topic, payload, authorId: frame.author, sentAtMs: frame.issuedAtMs, via: peer === null ? 'relay' : 'peer' }
+    const signal: LogSignal = { topic: frame.topic, payload, authorId: frame.author, session: frame.session, sentAtMs: frame.issuedAtMs, via: peer === null ? 'relay' : 'peer' }
     // Rendezvous messages are the mesh's own business: counted apart from application signals
     if (frame.topic === LOG_RTC_SIGNAL_TOPIC) this.#diag.rendezvous += 1
     else {
@@ -498,19 +549,42 @@ function linkDigest(publicKeyHex: string): string {
   return signalRecipientDigest(publicKeyHex).slice(0, LINK_DIGEST_CHARS)
 }
 
-/** Whether a link digest names `publicKeyHex`. */
-export function linkDigestOf(publicKeyHex: string): string {
-  return linkDigest(publicKeyHex)
+const memberDigestCache = new Map<string, string>()
+
+/** A link digest names one session of a device: the first 16 hex characters of SHA-256(key ‖ session). */
+function memberDigest(device: string, session: string): string {
+  const member = signalMember(device, session)
+  let digest = memberDigestCache.get(member)
+  if (digest !== undefined) return digest
+  digest = signalRecipientDigest(`${device}${session}`).slice(0, LINK_DIGEST_CHARS)
+  if (memberDigestCache.size >= 4096) memberDigestCache.clear()
+  memberDigestCache.set(member, digest)
+  return digest
+}
+
+/** The digests a member's links may be declared under: its own, and (an earlier release's) its device's. */
+function memberDigests(member: string): string[] {
+  const device = signalMemberDevice(member)
+  return [memberDigest(device, memberSession(member)), linkDigest(device)]
+}
+
+/** The link digest presence publishes for a link to `session` of `publicKeyHex`. */
+export function linkDigestOf(publicKeyHex: string, session: string): string {
+  return memberDigest(publicKeyHex, session)
 }
 
 interface HeldPresence {
-  readonly entry: LogPresenceEntry
+  readonly entry: LogPresenceMember
   readonly frame: LogSignalFrame
 }
 
+/** Sessions of one device whose presence is held at once (the oldest gives way). */
+const MAX_PRESENCE_SESSIONS = 16
+
 /**
  * One presence for the log (`app.presence`): this device's signed state, republished before its TTL
- * runs out and when it changes, and the latest unexpired state of every other device.
+ * runs out and when it changes, and the latest unexpired state of every other device (of each of
+ * its sessions, merged into one entry per device).
  */
 export class LogPresence {
   readonly #signals: LogSignals
@@ -640,14 +714,24 @@ export class LogPresence {
     try { value = decodeLogWire(text) } catch { return false }
     const entry = presenceEntry(frame, value)
     if (entry === null) return false
-    const held = this.#held.get(frame.author)
-    if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq && held.frame.session === frame.session))) return false
-    const fresh = held === undefined || held.frame.session !== frame.session || (!held.entry.online && entry.online) || held.entry.expiresAtMs <= this.#host.now()
-    this.#held.set(frame.author, { entry, frame })
+    const member = signalMember(frame.author, frame.session)
+    const held = this.#held.get(member)
+    if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq))) return false
+    const fresh = held === undefined || (!held.entry.online && entry.online) || held.entry.expiresAtMs <= this.#host.now()
+    this.#held.set(member, { entry, frame })
+    if (held === undefined) this.#bound(frame.author)
     this.#scheduleExpiry()
     this.#emit()
     if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) this.changed()
     return true
+  }
+
+  /** At most `MAX_PRESENCE_SESSIONS` held for one device: the least recently published go. */
+  #bound(device: string): void {
+    const sessions = [...this.#held].filter(([, { entry }]) => entry.device === device)
+    if (sessions.length <= MAX_PRESENCE_SESSIONS) return
+    sessions.sort((a, b) => a[1].entry.issuedAtMs - b[1].entry.issuedAtMs)
+    for (const [member] of sessions.slice(0, sessions.length - MAX_PRESENCE_SESSIONS)) this.#held.delete(member)
   }
 
   #scheduleExpiry(): void {
@@ -660,7 +744,7 @@ export class LogPresence {
       this.#expiry = null
       const now = this.#host.now()
       let removed = false
-      for (const [device, { entry }] of this.#held) if (entry.expiresAtMs <= now) { this.#held.delete(device); removed = true }
+      for (const [member, { entry }] of this.#held) if (entry.expiresAtMs <= now) { this.#held.delete(member); removed = true }
       this.#scheduleExpiry()
       if (removed) this.#emit()
     }, Math.max(0, next - this.#host.now()) + 1)
@@ -674,12 +758,26 @@ export class LogPresence {
     }
   }
 
-  /** The latest unexpired presence of every other device (offline ones included until they expire), and this device's own once published. */
+  /**
+   * The latest unexpired presence of every other device (offline ones included until they expire),
+   * and this device's own once published: one entry per device, its sessions merged (`members`).
+   */
   entries(): LogPresenceEntry[] {
+    const byDevice = new Map<string, LogPresenceMember[]>()
+    for (const entry of this.members()) {
+      const list = byDevice.get(entry.device)
+      if (list === undefined) byDevice.set(entry.device, [entry])
+      else list.push(entry)
+    }
+    return [...byDevice.values()].map(mergePresence)
+  }
+
+  /** The latest unexpired presence of each session of every device, ordered by device. */
+  members(): LogPresenceMember[] {
     const now = this.#host.now()
-    const out: LogPresenceEntry[] = []
+    const out: LogPresenceMember[] = []
     for (const { entry } of this.#held.values()) if (entry.expiresAtMs > now && this.#host.mayUseSignals(entry.device)) out.push(entry)
-    return out.sort((a, b) => (a.device < b.device ? -1 : a.device > b.device ? 1 : 0))
+    return out.sort((a, b) => (a.device < b.device ? -1 : a.device > b.device ? 1 : a.session < b.session ? -1 : a.session > b.session ? 1 : 0))
   }
 
   /** Online devices other than this one. */
@@ -687,8 +785,16 @@ export class LogPresence {
     return this.entries().filter(e => e.online && e.device !== this.#host.publicKeyHex)
   }
 
+  /** A device's presence, its sessions merged. */
   get(device: string): LogPresenceEntry | undefined {
-    const held = this.#held.get(device)
+    const now = this.#host.now()
+    const sessions = [...this.#held.values()].filter(({ entry }) => entry.device === device && entry.expiresAtMs > now).map(({ entry }) => entry)
+    return sessions.length === 0 ? undefined : mergePresence(sessions)
+  }
+
+  /** One session's presence. */
+  member(device: string, session: string): LogPresenceMember | undefined {
+    const held = this.#held.get(signalMember(device, session))
     return held !== undefined && held.entry.expiresAtMs > this.#host.now() ? held.entry : undefined
   }
 
@@ -707,14 +813,31 @@ export class LogPresence {
   }
 }
 
-function presenceEntry(frame: LogSignalFrame, value: unknown): LogPresenceEntry | null {
+/**
+ * A device's entry from its sessions': online while any is, the state of its latest online session
+ * (of its latest session when none is), and the topics and links of its online sessions together.
+ */
+function mergePresence(sessions: readonly LogPresenceMember[]): LogPresenceEntry {
+  const online = sessions.filter(e => e.online)
+  const pool = online.length > 0 ? online : sessions
+  const latest = pool.reduce((a, b) => (b.issuedAtMs > a.issuedAtMs ? b : a))
+  return {
+    device: latest.device, online: online.length > 0, state: latest.state,
+    topics: [...new Set(pool.flatMap(e => e.topics))].sort(),
+    links: [...new Set(pool.flatMap(e => e.links))].sort(),
+    issuedAtMs: latest.issuedAtMs,
+    expiresAtMs: Math.max(...pool.map(e => e.expiresAtMs)),
+  }
+}
+
+function presenceEntry(frame: LogSignalFrame, value: unknown): LogPresenceMember | null {
   const v = value as { v?: unknown; online?: unknown; state?: unknown; topics?: unknown; links?: unknown } | null
   if (v === null || typeof v !== 'object' || v.v !== 1 || typeof v.online !== 'boolean') return null
   if (!Array.isArray(v.topics) || v.topics.length > MAX_PRESENCE_TOPICS || !v.topics.every(t => typeof t === 'string' && t.length <= 160)) return null
   if (!Array.isArray(v.links) || v.links.length > MAX_PRESENCE_LINKS || !v.links.every(l => typeof l === 'string' && /^[0-9a-f]{16}$/u.test(l))) return null
   if (new TextEncoder().encode(encodeLogWire(v.state ?? null)).byteLength > MAX_PRESENCE_STATE_BYTES) return null
   return {
-    device: frame.author, online: v.online, state: v.state ?? null, topics: v.topics as string[], links: v.links as string[],
+    device: frame.author, session: frame.session, online: v.online, state: v.state ?? null, topics: v.topics as string[], links: v.links as string[],
     issuedAtMs: frame.issuedAtMs, expiresAtMs: frame.expiresAtMs,
   }
 }

@@ -12,7 +12,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
+import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
@@ -414,7 +414,7 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
-export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry } from './log-signals.js'
+export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember } from './log-signals.js'
 export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
 
 /**
@@ -429,6 +429,8 @@ export interface LogSignalsApi {
   readonly available: true
   /** `peers` while the session runs the peer mesh (`peers` option), else `relay`. */
   readonly delivery: 'peers' | 'relay'
+  /** This session's id among the device's sessions (each tab or process has its own): signed into its frames. */
+  readonly session: string
   /** Sign and send; resolves once handed to links and the relay (no receipt). */
   send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
   /** Signals of `topics` (every application topic when omitted) until `signal` aborts; joins their groups meanwhile. */
@@ -456,6 +458,8 @@ export interface LogPresenceApi {
   /** Other devices online now. */
   online(): readonly LogPresenceEntry[]
   get(device: string): LogPresenceEntry | undefined
+  /** Each session's presence (a device's tabs and processes each publish their own; `list` merges them per device). */
+  members(): readonly LogPresenceMember[]
   onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void
   readonly ttlMs: number
 }
@@ -466,8 +470,12 @@ export interface LogPeersApi {
   /** Linked peers now. */
   list(): readonly LogPeerInfo[]
   onChange(listener: (peers: readonly LogPeerInfo[]) => void): () => void
-  /** The open link to `peer`: a `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection`. */
-  connection(peer: string): LogPeerLinkConnection | undefined
+  /**
+   * The open link to `peer` (to its `session`, else to the one of its sessions linked longest): a
+   * `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a
+   * `WorkerLogPeerConnection`.
+   */
+  connection(peer: string, session?: string): LogPeerLinkConnection | undefined
   /** Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have room); resolves once open. */
   connect(peer: string, options?: { readonly signal?: AbortSignal }): Promise<LogPeerLinkConnection>
   /** Resolves once every link's fact exchange is idle. */
@@ -1028,11 +1036,11 @@ export class LogApplicationSession {
         const spec = app.session.peerDomain(domain)
         return spec !== undefined && (spec.label === 'public' || app.session.getGroupKey(spec.label) !== null)
       },
-      connect: async (peer, signal) => {
+      connect: async (peer, peerSession, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
         const common = {
-          peer, signal,
+          peer, peerSession, signal,
           ...(configuration !== undefined ? { configuration } : {}),
           ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         }
@@ -1082,7 +1090,7 @@ export class LogApplicationSession {
       get enabled() { return app.#mesh !== null },
       list: () => app.#mesh?.list() ?? [],
       onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
-      connection: peer => app.#mesh?.connection(peer),
+      connection: (peer, session) => app.#mesh?.connection(peer, session),
       connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
       settled: () => app.#mesh?.settled() ?? Promise.resolve(),
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
@@ -3463,6 +3471,7 @@ export class LogApplicationSession {
     return this.#signalsApi = {
       available: true,
       get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
+      get session() { return app.#signalsEngine.session },
       send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
       subscribe: (options = {}) => app.#signalsEngine.subscribe(options),
       join: topic => {
@@ -3492,6 +3501,7 @@ export class LogApplicationSession {
       list: () => app.#signalsEngine.presence.entries(),
       online: () => app.#signalsEngine.presence.online(),
       get: device => app.#signalsEngine.presence.get(device),
+      members: () => app.#signalsEngine.presence.members(),
       onChange: listener => app.#signalsEngine.presence.onChange(listener),
       get ttlMs() { return app.#signalsEngine.presence.ttlMs },
     }

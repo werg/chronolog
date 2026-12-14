@@ -12,12 +12,18 @@
  * is symmetric, so both ends dial each other (`connectLogPeer` needs both). Dials are queued, three
  * at once, with jittered exponential backoff after a failure; a closed link is redialled while it
  * is still wanted; a link to a peer that stops being a reader is closed.
+ *
+ * The mesh's members are sessions, not devices (`signalMember`): every tab or process of a device
+ * runs its own session under the device's one key, so each is linked on its own and presence's
+ * sessions are what the ring orders. A rendezvous names the session it dials (`log-rtc.ts`). A
+ * device's own sessions stay in the ring but never link each other: the relay never hands a
+ * device's frames to the device, so they could not meet.
  */
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'
 import { PeerFactLink, type PeerFactStats } from './log-peer-facts.js'
-import { LOG_ALL_TOPICS, LOG_RTC_SIGNAL_TOPIC, type LogPresenceEntry, type LogSignal, type LogSignals } from './log-signals.js'
+import { LOG_ALL_TOPICS, LOG_RTC_SIGNAL_TOPIC, signalMember, signalMemberDevice, type LogPresenceMember, type LogSignal, type LogSignals } from './log-signals.js'
 import type { LogSession } from './log-session.js'
 import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 
@@ -79,9 +85,11 @@ export interface LogPeerLinkConnection {
   close(): Promise<void>
 }
 
-/** A linked peer (`app.peers.list()`). */
+/** A linked peer (`app.peers.list()`): one session of its device. */
 export interface LogPeerInfo {
   readonly peer: string
+  /** The peer's session (a device's tabs and processes are linked each on its own). */
+  readonly session: string
   readonly since: number
   /** Why this device links it: `neighbour`, `group:<topic>`, `requested`, or `accepted` (the peer dialed). */
   readonly reasons: readonly string[]
@@ -99,8 +107,8 @@ export interface LogPeerMeshHost {
   peerMayRead(device: string, domain: string): boolean
   /** Whether this device reads `domain`. */
   selfReads(domain: string): boolean
-  /** Open a link (both ends call it with each other's key). */
-  connect(peer: string, signal: AbortSignal): Promise<LogPeerLinkConnection>
+  /** Open a link to one session of `peer` (both ends call it with each other's key and session). */
+  connect(peer: string, session: string, signal: AbortSignal): Promise<LogPeerLinkConnection>
   now(): number
 }
 
@@ -140,6 +148,8 @@ export function wantedNeighbours(self: string, devices: Iterable<string>, max = 
 }
 
 interface Link {
+  readonly peer: string
+  readonly session: string
   readonly connection: LogPeerLinkConnection
   readonly facts: PeerFactLink
   readonly since: number
@@ -150,7 +160,7 @@ interface Link {
   unwantedSince: number | null
 }
 
-/** The mesh behind `app.peers`. */
+/** The mesh behind `app.peers`. Its maps are keyed by member (`signalMember`: device and session). */
 export class LogPeerMesh {
   readonly #host: LogPeerMeshHost
   readonly #maxNeighbours: number
@@ -165,8 +175,9 @@ export class LogPeerMesh {
   readonly #queue: string[] = []
   readonly #failures = new Map<string, number>()
   readonly #holds = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Devices asked for with `connect` (each of their online sessions is wanted). */
   readonly #requested = new Map<string, number>()
-  /** Peers that dialed this device and were answered (kept while there is room). */
+  /** Members that dialed this session and were answered (kept while there is room). */
   readonly #accepted = new Set<string>()
   readonly #listeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
   readonly #waiters = new Map<string, Set<{ resolve(link: LogPeerLinkConnection): void }>>()
@@ -206,21 +217,34 @@ export class LogPeerMesh {
     this.#reconcileSoon()
   }
 
-  /** Linked peers now. */
-  list(): LogPeerInfo[] {
-    return [...this.#links].map(([peer, link]) => ({ peer, since: link.since, reasons: this.#reasons(peer, link), facts: link.facts.stats }))
-      .sort((a, b) => (a.peer < b.peer ? -1 : 1))
+  /** This session as a member of the mesh. */
+  get #self(): string {
+    return signalMember(this.#host.publicKeyHex, this.#host.signals.session)
   }
 
-  #reasons(peer: string, link: Link): string[] {
-    const reasons = [...(this.#wanted.get(peer) ?? [])]
+  /** Linked peers now (one entry per linked session). */
+  list(): LogPeerInfo[] {
+    return [...this.#links].map(([member, link]) => ({ peer: link.peer, session: link.session, since: link.since, reasons: this.#reasons(member, link), facts: link.facts.stats }))
+      .sort((a, b) => (a.peer < b.peer ? -1 : a.peer > b.peer ? 1 : a.session < b.session ? -1 : 1))
+  }
+
+  #reasons(member: string, link: Link): string[] {
+    const reasons = [...(this.#wanted.get(member) ?? [])]
     if (link.accepted && reasons.length === 0) reasons.push('accepted')
     return reasons
   }
 
-  /** The link to `peer`, if one is open. */
-  connection(peer: string): LogPeerLinkConnection | undefined {
-    return this.#links.get(peer)?.connection
+  /** The link to `peer` (to its `session`, or to the session linked longest), if one is open. */
+  connection(peer: string, session?: string): LogPeerLinkConnection | undefined {
+    if (session !== undefined) return this.#links.get(signalMember(peer, session))?.connection
+    return this.#linkTo(peer)?.connection
+  }
+
+  /** The longest-held link to a session of `device`. */
+  #linkTo(device: string): Link | undefined {
+    let found: Link | undefined
+    for (const link of this.#links.values()) if (link.peer === device && (found === undefined || link.since < found.since)) found = link
+    return found
   }
 
   /**
@@ -238,9 +262,9 @@ export class LogPeerMesh {
       this.#reconcileSoon()
     }
     options.signal?.addEventListener('abort', release, { once: true })
-    this.#failures.delete(peer)
+    for (const member of [...this.#failures.keys()]) if (signalMemberDevice(member) === peer) this.#failures.delete(member)
     this.#reconcileSoon()
-    const open = this.#links.get(peer)
+    const open = this.#linkTo(peer)
     if (open !== undefined) return Promise.resolve(open.connection)
     return new Promise((resolve, reject) => {
       const waiter = { resolve }
@@ -277,21 +301,30 @@ export class LogPeerMesh {
   // ── who to link ──
 
   #computeWanted(): Map<string, string[]> {
-    const me = this.#host.publicKeyHex
-    const online = this.#host.signals.presence.online().filter(e => this.#host.isReader(e.device))
+    const device = this.#host.publicKeyHex
+    const me = this.#self
+    // Online sessions of readers, this device's other sessions included: they hold their places in
+    // the ring (every member orders the same set), though this session never links them
+    const online = this.#host.signals.presence.members()
+      .filter(e => e.online && this.#host.isReader(e.device) && signalMember(e.device, e.session) !== me)
     const wanted = new Map<string, string[]>()
-    const add = (peer: string, reason: string) => {
-      const reasons = wanted.get(peer)
-      if (reasons === undefined) wanted.set(peer, [reason])
+    const add = (member: string, reason: string) => {
+      if (signalMemberDevice(member) === device) return
+      const reasons = wanted.get(member)
+      if (reasons === undefined) wanted.set(member, [reason])
       else if (!reasons.includes(reason)) reasons.push(reason)
     }
-    for (const peer of this.#requested.keys()) if (this.#host.isReader(peer)) add(peer, 'requested')
-    for (const peer of wantedNeighbours(me, online.map(e => e.device), this.#maxNeighbours)) add(peer, 'neighbour')
+    const id = (e: LogPresenceMember) => signalMember(e.device, e.session)
+    for (const peer of this.#requested.keys()) {
+      if (!this.#host.isReader(peer)) continue
+      for (const e of online) if (e.device === peer) add(id(e), 'requested')
+    }
+    for (const member of wantedNeighbours(me, online.map(id), this.#maxNeighbours)) add(member, 'neighbour')
     for (const topic of this.#host.signals.joined()) {
       if (topic === LOG_ALL_TOPICS) continue
-      const members = online.filter((e: LogPresenceEntry) => e.topics.includes(topic)).map(e => e.device)
+      const members = online.filter(e => e.topics.includes(topic)).map(id)
       if (members.length === 0) continue
-      for (const peer of wantedNeighbours(me, members, this.#maxGroupNeighbours)) add(peer, `group:${topic}`)
+      for (const member of wantedNeighbours(me, members, this.#maxGroupNeighbours)) add(member, `group:${topic}`)
     }
     // At most maxLinks: requested first, then neighbours, then groups
     const rank = (reasons: string[]) => reasons.includes('requested') ? 0 : reasons.includes('neighbour') ? 1 : 2
@@ -314,7 +347,7 @@ export class LogPeerMesh {
     let recheck = Infinity
     for (const [peer, link] of [...this.#links]) {
       // The log no longer lets it read: drop the link at once
-      if (!this.#host.isReader(peer)) { this.#retire(peer, link); continue }
+      if (!this.#host.isReader(link.peer)) { this.#retire(peer, link); continue }
       if (this.#wanted.has(peer)) { link.unwantedSince = null; continue }
       // A link this device no longer wants (the ring moved as members came and went): close it once
       // it stayed unwanted a while. A link the peer dialed is the peer's to close first: it waits
@@ -343,7 +376,7 @@ export class LogPeerMesh {
    * dialing the same lowest keys first).
    */
   #dialOrder(): string[] {
-    const me = this.#host.publicKeyHex
+    const me = this.#self
     const ring = [...new Set([...this.#wanted.keys(), me])].sort()
     const at = ring.indexOf(me)
     const n = ring.length
@@ -388,10 +421,13 @@ export class LogPeerMesh {
   }
 
   #heardDial(s: LogSignal): void {
-    const body = (s.payload as { body?: { kind?: unknown }; peerNonce?: unknown } | null)
+    const body = (s.payload as { body?: { kind?: unknown }; peerNonce?: unknown; peerSession?: unknown } | null)
     if (body?.body?.kind !== 'hello' || body.peerNonce !== null) return
-    const peer = s.authorId
-    if (peer === this.#host.publicKeyHex || this.#links.has(peer) || this.#dialing.has(peer) || !this.#host.isReader(peer)) return
+    // The hello dials another session of this device (the relay hands each of them the frame)
+    if (body.peerSession !== undefined && body.peerSession !== this.#host.signals.session) return
+    if (s.authorId === this.#host.publicKeyHex || !this.#host.isReader(s.authorId)) return
+    const peer = signalMember(s.authorId, s.session)
+    if (this.#links.has(peer) || this.#dialing.has(peer)) return
     if (!this.#wanted.has(peer) && this.#links.size + this.#dialing.size >= this.#maxLinks) return
     // Negotiations in flight are bounded too (the peer's hellos keep coming: it is answered later)
     if (this.#dialing.size >= this.#concurrency * 2) return
@@ -407,6 +443,8 @@ export class LogPeerMesh {
   }
 
   async #dial(peer: string, answering = false): Promise<void> {
+    const device = signalMemberDevice(peer)
+    const session = peer.slice(device.length + 1)
     if (answering) this.#diag.answered += 1
     else this.#diag.dials += 1
     this.#dialing.add(peer)
@@ -414,10 +452,10 @@ export class LogPeerMesh {
     const stop = new AbortController()
     const signal = AbortSignal.any([stop.signal, this.#stop.signal])
     try {
-      const connection = await this.#host.connect(peer, signal)
+      const connection = await this.#host.connect(device, session, signal)
       if (this.#stop.signal.aborted || this.#links.has(peer)) { await connection.close(); return }
       this.#failures.delete(peer)
-      this.#open(peer, connection, answering)
+      this.#open(device, session, connection, answering)
     } catch (error) {
       if (this.#stop.signal.aborted) return
       this.#diag.failed += 1
@@ -445,18 +483,19 @@ export class LogPeerMesh {
     this.#holds.set(peer, timer)
   }
 
-  #open(peer: string, connection: LogPeerLinkConnection, accepted: boolean): void {
+  #open(device: string, session: string, connection: LogPeerLinkConnection, accepted: boolean): void {
     const host = this.#host
+    const peer = signalMember(device, session)
     const stop = new AbortController()
     const signal = AbortSignal.any([stop.signal, connection.signal, this.#stop.signal])
     const facts = new PeerFactLink({
       session: host.session,
       lane: connection.facts,
-      peerMayRead: domain => host.peerMayRead(peer, domain),
+      peerMayRead: domain => host.peerMayRead(device, domain),
       selfReads: domain => host.selfReads(domain),
-      initiator: host.publicKeyHex < peer,
+      initiator: host.publicKeyHex < device,
       signal,
-      onPresence: frames => { for (const frame of frames) void host.signals.receiveFromLink(frame, peer) },
+      onPresence: frames => { for (const frame of frames) void host.signals.receiveFromLink(frame, device, session) },
       // A peer that sends invalid facts or breaks the protocol loses its link for a while
       onViolation: () => {
         const held = this.#links.get(peer)
@@ -465,22 +504,23 @@ export class LogPeerMesh {
       },
     })
     const detach = host.signals.attachRoute({
-      peer,
+      peer: device,
+      session,
       trySend: async frame => frame.byteLength <= PEER_LIVE_MESSAGE_LIMITS.frameBytes && !signal.aborted && await connection.live.trySend(frame, { signal }),
     })
-    const link: Link = { connection, facts, since: host.now(), stop, detach, accepted, unwantedSince: null }
+    const link: Link = { peer: device, session, connection, facts, since: host.now(), stop, detach, accepted, unwantedSince: null }
     this.#links.set(peer, link)
     signal.addEventListener('abort', () => this.#closed(peer, link), { once: true })
     void (async () => {
       try {
-        for await (const frame of connection.live.frames(signal)) void host.signals.receiveFromLink(frame, peer)
+        for await (const frame of connection.live.frames(signal)) void host.signals.receiveFromLink(frame, device, session)
       } catch { /* The link closed */ }
       stop.abort()
     })()
     facts.start()
     facts.sendPresence(host.signals.presence.frames())
-    for (const waiter of this.#waiters.get(peer) ?? []) waiter.resolve(connection)
-    this.#waiters.delete(peer)
+    for (const waiter of this.#waiters.get(device) ?? []) waiter.resolve(connection)
+    this.#waiters.delete(device)
     this.#emit()
   }
 
