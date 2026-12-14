@@ -14,6 +14,7 @@ import {
   evaluateAuthority,
   guestNamePart,
   guestStanding,
+  isJoined,
   replayAuthority,
   signJoinAttestation,
   type AuthorityAssertion,
@@ -138,7 +139,8 @@ describe('join-carried display names (Layer 3)', () => {
         if (!res.ok || !unnamed.ok) continue
         expect(withoutNames(regs)).toBe(withoutNames(unnamed.registers))
         const key = displayNameKey(device.publicKeyHex, regs.accounts.get(device.publicKeyHex))
-        if (reads(regs, device)) {
+        // A member now (on an open page every key reads, but one held for approval is no member yet)
+        if (isJoined(regs, device.publicKeyHex) && reads(regs, device)) {
           expect(regs.displayNames.get(key)).toBe(a.name)
         } else {
           expect(regs.joinRequests.get(device.publicKeyHex)?.displayName).toBe(a.name)
@@ -149,7 +151,12 @@ describe('join-carried display names (Layer 3)', () => {
         for (const k of regs.displayNames.keys()) if (k !== key) expect(before.displayNames.has(k)).toBe(true)
       }
       expect(replayAuthority(genesis, history).registers.displayNames).toEqual(regs.displayNames)
-    }), { numRuns: 40 })
+    }), {
+      numRuns: 40,
+      // seed 102724640, path 25:2:4:3:3:4: an open page that requires approval holds a named open
+      // join as a request, and the request, not the member list, takes the name
+      examples: [[true, [{ kind: 'approval', on: true }, { kind: 'join', device: 0, account: null, wrap: false, name: 'Ada' }]]],
+    })
   }, 300_000)
 })
 
