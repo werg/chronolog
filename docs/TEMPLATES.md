@@ -50,7 +50,12 @@ already runs changes nothing, so two devices racing the same upgrade converge. A
 `from` the topic no longer runs is refused (`AUTHORITY_REBIND_STALE`), so a stale device cannot
 flip a topic back. An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`; create it with
 `bindTopic`), as are a sealed binding (`AUTHORITY_SEALED`) and an author without `bind`
-(`AUTHORITY_UNAUTHORIZED`).
+(`AUTHORITY_UNAUTHORIZED`). A rebind may also record a new `initialState` for the binding; the
+topic's live state is kept all the same, since a binding change never re-seeds a topic.
+
+A `bind` fact only creates a topic: the log accepts the same binding again as a no-op and refuses
+a different one (`AUTHORITY_BIND_EXISTS`). `bindTopic` on a topic that is already bound therefore
+goes through `rebindTopic`, so existing callers get the guarded upgrade without a change.
 
 `chronolog plan-upgrade --current bindings.json` compares a log's pins (an exported
 `session.bindings()` array, or one binding's import map) with the template's packed bundle or

@@ -119,3 +119,85 @@ describe('rebinding a topic to another pinned program through the authority', ()
     expect(boundHash(a.session)).toBe(before)
   }, 120_000)
 })
+
+describe('bind on a bound topic', () => {
+  async function log() {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const [owner, admin] = [createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+    return { host, genesis, owner, admin }
+  }
+  const hashOf = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {} })
+  const rawBind = (module: string, initialState: unknown) =>
+    ({ relation: 'bind' as const, topic: 'board', domain: 'board', module, exportName: 'default', imports: {}, builtins: {}, initialState })
+
+  it('accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS', async () => {
+    const { host, genesis, owner } = await log()
+    const a = await device(host, genesis, owner)
+    const [v1, v2] = [await put(a.cas, 1), await put(a.cas, 2)]
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
+    await post(a.session, 'one')
+    // Raw facts from here on (bindTopic would send a rebind), with their content on the host
+    await a.session.publishContent([v2.slice('cas:sha256-'.length)])
+    expect((await a.session.submitAuthority([rawBind(v1, [])])).ok).toBe(true)
+    expect(await a.session.submitAuthority([rawBind(v2, [])])).toMatchObject({ ok: false, code: 'AUTHORITY_BIND_EXISTS' })
+    expect(await a.session.submitAuthority([rawBind(v1, { other: true })])).toMatchObject({ ok: false, code: 'AUTHORITY_BIND_EXISTS' })
+    await a.session.syncWithHost()
+    expect([boundHash(a.session), a.session.bindings().find(b => b.topic === 'board')?.initialState]).toEqual([hashOf(v1), []])
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
+  }, 120_000)
+
+  it('bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again', async () => {
+    const { host, genesis, owner, admin } = await log()
+    const a = await device(host, genesis, owner)
+    const [v1, v2, v3] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3)]
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
+    await post(a.session, 'one')
+    await a.session.syncWithHost()
+    const b = await device(host, genesis, admin)
+    await put(b.cas, 3)
+    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
+    expect(a.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual([])
+    // b still sees v1: its upgrade is a rebind from v1, which the log refuses instead of flipping the topic
+    expect(await b.session.bindTopic({ domain: 'board', topic: 'board', module: v3 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
+    // The same program with the bound initial state: nothing to submit
+    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2, initialState: [] })).toMatchObject({ ok: true, submitted: false })
+    for (const s of [a, b]) await s.session.syncWithHost()
+    expect(boundHash(b.session)).toBe(boundHash(a.session))
+    expect(boundHash(a.session)).toBe(hashOf(v2))
+  }, 120_000)
+
+  it('folds a fork copy as before: seed bind, write, the parent program, then its initial state, all keeping the seeded state', async () => {
+    const { host, genesis, owner, admin } = await log()
+    const a = await device(host, genesis, owner)
+    const [seed, parent, program, other] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3), await put(a.cas, 4)]
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: seed })).ok).toBe(true)
+    await post(a.session, 'seed')
+    await a.session.syncWithHost()
+    const twin = await device(host, genesis, admin)
+    await put(twin.cas, 4)
+    // The parent's public binding, no initial state: a rebind
+    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: parent })).toMatchObject({ ok: true, submitted: true })
+    // The parent's program with its initial state: a rebind that records the initial state, nothing re-seeded
+    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: program, initialState: { reset: true } })).toMatchObject({ ok: true, submitted: true })
+    const binding = a.session.bindings().find(x => x.topic === 'board')
+    expect([binding?.programHash, binding?.initialState]).toEqual([hashOf(program), { reset: true }])
+    // A stale twin's initial-state rebind is refused like any other
+    expect(await twin.session.bindTopic({ domain: 'board', topic: 'board', module: other, initialState: { stale: true } })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
+    await post(a.session, 'after')
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'seed' }, { v: 3, text: 'after' }])
+    await a.session.syncWithHost()
+    const cold = await device(host, genesis, owner)
+    expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(cold.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual({ reset: true })
+  }, 120_000)
+
+  it('refuses to open a session on a genesis that is not v2, GENESIS_INVALID', async () => {
+    const { genesis, owner } = await log()
+    const old = { ...genesis, v: 1 } as unknown as DomainLogGenesis
+    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis: old })).toThrow(/GENESIS_INVALID/u)
+    expect(() => new LogSession({ logId: genesis.logId, identity: owner, domains: genesis.domains, genesis })).not.toThrow()
+  })
+})

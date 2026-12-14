@@ -2183,8 +2183,11 @@ export class LogApplicationSession {
   }
 
   /**
-   * Bind `topic` to a pinned module on-log (needs `bind`): a topic of the log gets another program
-   * (keeping its state), a new topic joins `domain` and starts from `initialState`. `domain`
+   * Bind `topic` to a pinned module on-log (needs `bind`): a new topic joins `domain` and starts from
+   * `initialState`. A bound topic given no `initialState` (or its own) is upgraded through
+   * `rebindTopic`: it keeps its state, nothing is submitted when it already runs the program, and a
+   * rebind that lost a race is refused (`AUTHORITY_REBIND_STALE`). A bound topic given a different
+   * `initialState` is replaced and reset by a raw `bind`. `domain`
    * defaults to the topic's own, else to the log's only domain. Every device folds the binding
    * from its receipt time: the topic then shows in read views and takes writes.
    */

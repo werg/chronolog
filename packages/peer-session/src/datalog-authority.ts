@@ -106,6 +106,11 @@ export interface BindRegister {
 export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>): string {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
   const config = b.config ?? null
+/** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
+function sameInitialState(a: unknown, b: unknown): boolean {
+  return bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
+}
+
   return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v1', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), ...(config === null ? [] : [config])])))
 }
 
@@ -628,7 +633,10 @@ export type AuthorityAssertion =
   /**
    * Bind `topic` in `domain` to a pinned program (needs `bind`; refused once `bind` on the topic is
    * sealed). `module` is a content address (`cas:sha256-<hex>`) resolved against `imports`;
-   * `initialState` is the topic's state before its first command.
+   * `initialState` is the topic's state before its first command. `bind` only creates a topic: on a
+   * bound topic it is accepted and changes nothing when it names the same program (`programHash`)
+   * and initial state, and is refused otherwise (`AUTHORITY_BIND_EXISTS`); `rebind` changes a
+   * bound topic's program.
    */
   | {
       readonly relation: 'bind'
@@ -653,6 +661,9 @@ export type AuthorityAssertion =
    */
   | {
       readonly relation: 'rebind'
+   * `initialState`, when given, replaces the binding's recorded initial state; the topic's live state
+   * is kept all the same (a rebind never re-seeds a topic). A rebind is a no-op only when the program
+   * and the given initial state are both the current ones.
       readonly topic: string
       readonly module: string
       readonly exportName: string
@@ -662,6 +673,7 @@ export type AuthorityAssertion =
       readonly from: string
     }
   /**
+      readonly initialState?: unknown
    * Seal a capability on a resource for good (needs `seal` on its target, and dominance over the role
    * or grants it freezes): `bind` on a topic freezes its program, so no later `bind` or `rebind` of
    * it is accepted. Seals are never lifted (`SealableAction`).
@@ -1296,7 +1308,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'rebind',
-        tuple: [a.topic, a.module, a.exportName, a.from, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, ...(a.config === undefined || a.config === null ? {} : { config: a.config }) }))],
+        tuple: [a.topic, a.module, a.exportName, a.from, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins,
+          ...(a.config === undefined || a.config === null ? {} : { config: a.config }), ...(a.initialState === undefined ? {} : { initialState: a.initialState }) }))],
       }
     case 'seal':
       return { kind: 'assertion', relation: 'seal', tuple: [a.action, a.resource] }
@@ -1597,7 +1610,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'rebind': {
       if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !MODULE_REF.test(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !HEX32.test(t[3]) || !isStr(t[4])) return null
       try {
-        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; config?: unknown }
+        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; config?: unknown; initialState?: unknown }
         if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
         if (rest.config !== undefined && (rest.config === null || !isBindConfig(rest.config))) return null
         return {
@@ -1629,6 +1642,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 1 || typeof t[0] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[0])) return null
       return { relation: 'wrap_key', wrapKeyHex: t[0] }
     case 'member_wrap_key':
+          ...(Object.hasOwn(rest, 'initialState') ? { initialState: rest.initialState } : {}),
       if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[1])) return null
       return { relation: 'member_wrap_key', principalHex: t[0], wrapKeyHex: t[1] }
     case 'seal':
@@ -3121,6 +3135,7 @@ export type AuthorityApplyResult =
 
 type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
 const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
+  | 'AUTHORITY_BIND_EXISTS'
 
 /** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
 function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
@@ -3737,7 +3752,7 @@ export function applyAuthorityFact(
           if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topic} is not bound`)
           const programHash = bindingProgramHash(a)
           // Already running it: a repeat or a raced twin changes nothing
-          if (bound.programHash === programHash) break
+          if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
           if (bound.programHash !== a.from) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)
           next.bindings.set(a.topic, {
             topic: a.topic,
@@ -3746,7 +3761,7 @@ export function applyAuthorityFact(
             exportName: a.exportName,
             imports: a.imports,
             builtins: a.builtins,
-            initialState: bound.initialState,
+            initialState: a.initialState === undefined ? bound.initialState : a.initialState,
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
             programHash,
           })
@@ -3773,6 +3788,11 @@ export function applyAuthorityFact(
           const target = sealTarget(a.action, a.resource)
           let refused = need('seal', target, `sealing ${a.action}`)
           // Sealing freezes what it names: the sealer holds all of it
+          if (bound !== undefined) {
+            // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
+            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break
+            return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)
+          }
           const frozen = a.action === 'grants'
             ? [...next.grants.values()].filter(g => g.target === a.resource).flatMap(g => next.roleDefs.get(g.role)?.caps ?? [])
             : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern'] : []

@@ -82,7 +82,7 @@ import {
   type NotificationViewSpec,
   decryptFactFromGroup,
 } from './log-session-identity.js'
-import { familyRootOf, targetMatchesLog, computeGenesisLogId } from './log-session-genesis.js'
+import { familyRootOf, targetMatchesLog, computeGenesisLogId, assertGenesisV2 } from './log-session-genesis.js'
 import type {
   DomainRecord,
   DomainPrivacy,
@@ -96,6 +96,7 @@ import type {
   RelayedSignal,
   AuthorityFactResult,
   RebindTopicResult,
+  BindTopicResult,
   LogSessionSnapshot,
   FoldedCut,
   CandidateProgram,
@@ -163,6 +164,7 @@ export {
   type OpenLogParams,
   type AuthorityFactResult,
   type RebindTopicResult,
+  type BindTopicResult,
   type LogSessionSnapshot,
   type FoldedCut,
   type CandidateState,
@@ -299,6 +301,8 @@ const CLOSE_UNSUBSCRIBE_MS = 2_000
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
 /** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
+/** Whether two JSON values are the same (canonical CBOR; absent reads as `null`), as the authority compares initial states. */
+const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
 
 export class LogSession {
   readonly logId: string
@@ -410,6 +414,7 @@ export class LogSession {
     this.identity = options.identity
     this.#host = options.host ?? null
     if (options.genesis !== undefined) {
+      assertGenesisV2(options.genesis)
       if (options.genesis.logId !== options.logId || computeGenesisLogId(options.genesis) !== options.logId) throw new Error('SESSION_GENESIS_MISMATCH')
       this.#genesis = options.genesis
     }
@@ -1340,6 +1345,13 @@ export class LogSession {
    * Bind a topic to a pinned module on-log: puts the module and its imports on the host, then
    * settles a `bind` authority fact (needs `bind`). With no service the fact is authored here and
    * passed to peers, who fetch the content it declares from this device's store.
+   *
+   * A topic already bound in `domain` goes through `rebindTopic` (the log refuses a `bind` that
+   * would change a bound topic, `AUTHORITY_BIND_EXISTS`): nothing is submitted when it already runs
+   * the program with that initial state (`submitted: false`); otherwise a `rebind` fact switches the
+   * program and records a different `initialState` if one is given, and is refused
+   * (`AUTHORITY_REBIND_STALE`) if another rebind settled first. The topic's live state is kept
+   * either way: a binding change never re-seeds a topic.
    */
   async bindTopic(params: {
     readonly domain: string
@@ -1351,10 +1363,15 @@ export class LogSession {
     readonly initialState?: unknown
     /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
     readonly config?: unknown
-  }): Promise<AuthorityFactResult> {
+  }): Promise<BindTopicResult> {
     this.#assertOpen()
     if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
       throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
+    }
+    const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
+    if (bound !== undefined && bound.domain === params.domain) {
+      const { domain: _domain, ...rebind } = params
+      return this.rebindTopic(rebind)
     }
     const imports = params.imports ?? {}
     // The binding declares what it names: the service settles it only once it holds all of it
@@ -1380,7 +1397,8 @@ export class LogSession {
    * the topic runs now as `from`, so a concurrent rebind that settled first makes it a no-op (same
    * program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of flipping the topic back. Refusals:
    * `AUTHORITY_REBIND_UNBOUND` (no such binding: use `bindTopic`), `AUTHORITY_SEALED`,
-   * `AUTHORITY_UNAUTHORIZED`.
+   * `AUTHORITY_UNAUTHORIZED`. `initialState`, when given and different, replaces the binding's
+   * recorded initial state; the topic's live state is kept (a rebind never re-seeds a topic).
    */
   async rebindTopic(params: {
     readonly topic: string
@@ -1390,6 +1408,8 @@ export class LogSession {
     readonly builtins?: Readonly<Record<string, string>>
     /** The program's `ctx.config`; part of its program hash. */
     readonly config?: unknown
+    /** A new recorded initial state for the binding (the live state is kept). */
+    readonly initialState?: unknown
   }): Promise<RebindTopicResult> {
     this.#assertOpen()
     if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
@@ -1405,9 +1425,10 @@ export class LogSession {
     const programHash = bindingProgramHash(program)
     const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
     if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
-    if (bound.programHash === programHash) return { ok: true, submitted: false, programHash }
+    const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
+    if (bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
     if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
-    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, from: bound.programHash }])
+    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: bound.programHash }])
     return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res as Extract<AuthorityFactResult, { readonly ok: false }>
   }
 
@@ -1864,6 +1885,7 @@ export class LogSession {
   async #logGenesis(): Promise<DomainLogGenesis> {
     if (this.#genesis !== null) return this.#genesis
     const genesis = this.#lastBootResponse?.genesis ?? (await this.host!.genesisOf(this.logId))
+    assertGenesisV2(genesis)
     if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('SESSION_GENESIS_MISMATCH')
     this.#genesis = genesis
     this.#store?.putGenesis(genesis)

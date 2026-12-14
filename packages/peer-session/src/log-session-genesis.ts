@@ -62,6 +62,16 @@ export function assertCreatorKey(hex: unknown): void {
   if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw new Error('GENESIS_CREATOR_KEY_INVALID: the creator key must be an ML-DSA-65 public key')
 }
 
+/**
+ * Refuse a genesis of any version but 2 (`GENESIS_INVALID`), as the service does at `openLog` and
+ * `beginRestore`: a session never folds an older log's records as if they were v2.
+ */
+export function assertGenesisV2(genesis: unknown): void {
+  if (genesis === null || typeof genesis !== 'object' || (genesis as { readonly v?: unknown }).v !== 2) {
+    throw Object.assign(new Error('GENESIS_INVALID: only a v2 genesis opens a session'), { code: 'GENESIS_INVALID' })
+  }
+}
+
 export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | DomainLogGenesis): string {
   return genesisLogId(genesis as unknown as { readonly [field: string]: unknown })
 }

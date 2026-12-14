@@ -322,7 +322,7 @@
   {
     "id": "authority-rebind-repeat-not-noop",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "          if (bound.programHash === programHash) break\n",
+    "find": "          if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
@@ -330,8 +330,8 @@
   {
     "id": "authority-rebind-drops-initial-state",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "            initialState: bound.initialState,\n",
-    "replace": "            initialState: null,\n",
+    "find": "            initialState: a.initialState === undefined ? bound.initialState : a.initialState,\n",
+    "replace": "            initialState: a.initialState === undefined ? null : a.initialState,\n",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "keeps the state and initial state, runs the new program from its position, and is a no-op the second time"
   },
@@ -350,5 +350,37 @@
     "replace": "          const refused = need('read', `topic:${a.topic}`, `rebinding ${a.topic}`)",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "refuses a writer, an unbound topic and a sealed binding"
+  },
+  {
+    "id": "authority-bind-replaces-bound",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS"
+  },
+  {
+    "id": "authority-bind-identical-refused",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS"
+  },
+  {
+    "id": "authority-rebind-ignores-initial-state",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            initialState: a.initialState === undefined ? bound.initialState : a.initialState,\n",
+    "replace": "            initialState: bound.initialState,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "folds a fork copy as before: seed bind, write, the parent program, then its initial state, all keeping the seeded state"
+  },
+  {
+    "id": "authority-bind-topic-sends-raw-bind",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (bound !== undefined && bound.domain === params.domain) {\n      const { domain: _domain, ...rebind } = params\n",
+    "replace": "    if (bound !== undefined && bound.domain === params.domain && bound.topic === '') {\n      const { domain: _domain, ...rebind } = params\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again"
   }
 ]

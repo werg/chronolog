@@ -5,7 +5,7 @@ import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
-import { computeGenesisLogId } from './log-session-genesis.js'
+import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionPersistenceAccess {
@@ -47,6 +47,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
   const genesis = loaded.genesis as DomainLogGenesis
+  assertGenesisV2(genesis)
   if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.genesis = genesis
   for (const k of loaded.groupKeys) {

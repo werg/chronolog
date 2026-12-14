@@ -379,6 +379,12 @@ export type RebindTopicResult =
 export interface LogSessionSnapshot {
   readonly pinId: number
   readonly stateRoot: string
+/**
+ * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
+ * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
+ */
+export type BindTopicResult = AuthorityFactResult | RebindTopicResult
+
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly importedViewRoots: Readonly<Record<string, string>>
