@@ -301,7 +301,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
-  GuestSignals: { maxStates: 100_000, maxDepth: 48, minStates: 200 },
+  GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
