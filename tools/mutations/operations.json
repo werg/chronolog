@@ -24,6 +24,38 @@
     "test": "writes at the author time asked for, and history lists provisional commands before they are final"
   },
   {
+    "id": "operations-abort-ignored-before-store",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.\n    options.signal?.throwIfAborted()\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-interrupt.test.ts",
+    "test": "aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged"
+  },
+  {
+    "id": "operations-abort-preview-answers",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    submission.signal?.throwIfAborted()\n    return {\n      outcomes: outcomes.map((o, i) => ({",
+    "replace": "    return {\n      outcomes: outcomes.map((o, i) => ({",
+    "suite": "packages/verify/src/proc-tree-interrupt.test.ts",
+    "test": "aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged"
+  },
+  {
+    "id": "operations-abort-not-sent-to-owner",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "      aborts.get(token)?.abort(new DOMException('The operation was aborted.', 'AbortError'))\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-interrupt.test.ts",
+    "test": "aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged"
+  },
+  {
+    "id": "operations-abort-signal-not-passed",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-interrupt.test.ts",
+    "test": "aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged"
+  },
+  {
     "id": "operations-history-final-only",
     "source": "packages/peer-session/src/log-application.ts",
     "find": "      if (finalOnly || full) continue",

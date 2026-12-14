@@ -5,6 +5,7 @@ import {
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
+import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
 import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
@@ -74,10 +75,11 @@ async function fixture(context: TestContext) {
     await app.sync()
     return op.materialized()
   }
-  const spawn = (pid: string, raise: 'none' | 'ignore') => send('spawn', {
+  const spawnArgs = (pid: string, raise: 'none' | 'ignore'): Record<string, JsonValue> => ({
     pid, descriptorRef: descriptors[raise]!, argv: [pid],
     halt: { mode: 'quantum', fuelPolicy: 'per-transition', maxFuel: 1_000_000_000, quantumFuel: QUANTUM },
   })
+  const spawn = (pid: string, raise: 'none' | 'ignore') => send('spawn', spawnArgs(pid, raise))
   async function reopen(mode: 'execute' | 'trust') {
     const replica = await LogApplicationSession.open({
       genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -88,7 +90,7 @@ async function fixture(context: TestContext) {
     expect(replica.session.interruptedFolds.size).toBe(0)
     return replica
   }
-  return { app, tree, row, send, spawn, reopen }
+  return { app, tree, row, send, spawn, spawnArgs, reopen }
 }
 
 describe('stopping a runaway job', () => {
@@ -116,5 +118,50 @@ describe('stopping a runaway job', () => {
     expect(await row('deaf')).toMatchObject({ pid: 'deaf', status: 'killed', exitCode: 137 })
     // A replica that executes every step and one that trusts the signed claims, both from their own stores.
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  })
+
+  it('aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged', async context => {
+    const { app, tree, row, spawnArgs, reopen } = await fixture(context)
+    const updates = (pid: string) => [{ topic: 'procs', input: { command: 'spawn', arguments: spawnArgs(pid, 'none') } }]
+    // Aborted while its first slice runs here (attested before signing): it rejects with the reason.
+    const controller = new AbortController()
+    const write = app.submit({ updates: updates('gone'), attest: true, signal: controller.signal })
+    controller.abort()
+    await expect(write).rejects.toMatchObject({ name: 'AbortError' })
+    // A preview aborted while it runs.
+    const preview = new AbortController()
+    const previewing = app.simulate({ updates: updates('gone'), signal: preview.signal })
+    preview.abort()
+    await expect(previewing).rejects.toMatchObject({ name: 'AbortError' })
+    // Through a page's owner port, as a notebook or terminal in another context calls it. The owner
+    // here gets to the write a task later, as a busy owner does, so the abort reaches it first.
+    const channel = new MessageChannel()
+    const later = new Proxy(app, {
+      get(target, key) {
+        if (key === 'submit') return async (submission: Parameters<typeof app.submit>[0]) => { await new Promise(resolve => setTimeout(resolve, 0)); return target.submit(submission) }
+        const value: unknown = Reflect.get(target, key, target)
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    })
+    context.onTestFinished(serveLogApplication(later, channel.port1, { access: 'write' }))
+    context.onTestFinished(() => { channel.port1.close(); channel.port2.close() })
+    const client = await connectLogApplication(channel.port2)
+    const remote = new AbortController()
+    const remoteWrite = client.submit({ updates: updates('gone'), attest: true, signal: remote.signal })
+    remote.abort()
+    await expect(remoteWrite).rejects.toMatchObject({ name: 'AbortError' })
+    await app.sync()
+    expect(await tree()).toEqual([])
+    // A signal that never aborts changes nothing: the same run as without one.
+    const kept = new AbortController()
+    expect(await (await app.submit({ updates: updates('kept'), attest: true, signal: kept.signal })).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await client.submit({ updates: updates('plain'), attest: true })).materialized()).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const [withSignal, without] = [await row('kept'), await row('plain')]
+    expect(withSignal).toMatchObject({ status: 'yielded', step: 1 })
+    expect([withSignal!.fuelUsed, withSignal!.stdout]).toEqual([without!.fuelUsed, without!.stdout])
+    kept.abort()
+    // No other replica ever saw the aborted write.
+    expect((await tree(await reopen('execute'))).map(p => p.pid).sort()).toEqual(['kept', 'plain'])
   })
 })
