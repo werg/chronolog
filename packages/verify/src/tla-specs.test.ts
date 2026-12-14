@@ -213,6 +213,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
     ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
   ],
+  PendingFold: [
+    // A late claim that folds the domain again from its start (every fact before it runs again)
+    ['a late claim folding from the start', "  /\\ UNCHANGED <<basis, pos, folds, ran, claimAtRun, act, grace, attested, released>>", "  /\\ pos' = 0 /\\ UNCHANGED <<basis, folds, ran, claimAtRun, act, grace, attested, released>>", 'FoldsOnce'],
+    ['folding on past a pending step', "        /\\ act \\/ grace\n        /\\ basis' = [basis EXCEPT ![f] = \"executed\"]", "        /\\ basis' = IF act \\/ grace THEN [basis EXCEPT ![f] = \"executed\"] ELSE basis", 'FoldedPrefixAnswered'],
+    ['running a step a claim answers', "     \\/ /\\ basis[f] = \"none\" /\\ ~claimed[f]", "     \\/ /\\ basis[f] = \"none\"", 'UnclaimedRunsOnNeed'],
+    ['a write claiming what it computed on a pending fold', "  /\\ pos = N\n  /\\ attested' = TRUE", "  /\\ attested' = TRUE", 'AttestOnWholeFold'],
+    ['releasing a result that rests on a pending step', "  /\\ pos = N\n  /\\ released' = TRUE", "  /\\ released' = TRUE", 'ReleaseWhole'],
+  ],
   PeerFactDelivery: [
     // Peers carrying finality: a member final past the statements it holds, through the facts it holds
     ['a member final past the cut of the statements it holds', 'FinalCut(m) == CHOOSE c \\in 0..CutAt(seen[m]) : ~Blocked(m, c) /\\ \\A d \\in c + 1..CutAt(seen[m]) : Blocked(m, d)', 'FinalCut(m) == CHOOSE c \\in 0..N : ~Blocked(m, c) /\\ \\A d \\in c + 1..N : Blocked(m, d)', 'FinalFromStatements'],
@@ -304,6 +312,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
+  PendingFold: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },

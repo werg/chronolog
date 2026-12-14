@@ -9,8 +9,9 @@ import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '
 /** The settlement window; the test moves the service's clock past it by hand. */
 const SLACK_MS = 1_000
 
-// The first writer answer disagrees with independent execution. The verifier
-// stops on the second answer, after the table has already corrected the first.
+// The first writer answer disagrees with independent execution. A reader that verifies every claim
+// before a release (`verify: 'always'`; unset, a checkpoint would take them as claimed) stops on the
+// second answer, after the table has already corrected the first.
 it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted claim verification before releasing a %s', async gate => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const writer = new QuickJsSandbox(), verifier = new QuickJsSandbox()
@@ -63,7 +64,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
       return verify(input)
     })
     const reader = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
-      modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 } } } })
+      modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 }, verify: 'always' } } })
     await reader.bootFromHost()
     expect(await reader.query('d', 'calc', null)).toEqual([99, 2])
     expect(attempts).toBe(0)

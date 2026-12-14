@@ -230,8 +230,11 @@ export class ProgramRejectedError extends Error {
  * - `host-fault`: anything else that depends on this device rather than on the log (a sandbox or
  *   runtime crash, a failed fetch, a local inconsistency, an unexpected exception); the fold is
  *   tried again on the next sync or open.
+ * - `derivation-pending`: the fact's program asked for a derivation (`derivation` names it) that
+ *   nobody has claimed yet and that this replica leaves unexecuted until a claim arrives or its
+ *   user needs it; the fold goes on from this fact when either happens.
  */
-export type FoldInterruptionReason = 'missing-content' | 'host-fault'
+export type FoldInterruptionReason = 'missing-content' | 'host-fault' | 'derivation-pending'
 
 /** What stopped a domain's fold before a fact (as `LogSession.interruptedFolds` reports it). */
 export interface FoldInterruption {
@@ -240,6 +243,8 @@ export interface FoldInterruption {
   readonly missing: readonly string[]
   /** The fact the fold stopped before: it has no outcome and changed no state. Absent until the fold names it. */
   readonly factId?: string
+  /** The derivation hash the fold waits for (`derivation-pending`). */
+  readonly derivation?: string
   /** What went wrong, for people: never part of any state or outcome. */
   readonly message: string
 }
@@ -272,6 +277,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   readonly reason: FoldInterruptionReason
   readonly missing: readonly string[]
   readonly factId?: string
+  readonly derivation?: string
   /** The fault, as the error that raised it described it. */
   readonly detail?: string
   /**
@@ -284,6 +290,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     readonly reason: FoldInterruptionReason
     readonly missing?: readonly string[]
     readonly factId?: string
+    readonly derivation?: string
     readonly folded?: FoldedPrefix
     /** A description of the fault (defaults to one from `reason` and `missing`). */
     readonly detail?: string
@@ -291,14 +298,18 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   }) {
     const missing = [...new Set(init.missing ?? [])].sort()
     for (const h of missing) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
+    if (init.derivation !== undefined && !HEX64.test(init.derivation)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${init.derivation}`)
+    if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
     const what = init.reason === 'missing-content'
       ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
+      : init.reason === 'derivation-pending' ? `waiting for a claim of derivation ${init.derivation}`
       : `host fault${init.detail !== undefined ? `: ${init.detail}` : ''}`
     super(`FOLD_INTERRUPTED: ${what}${init.factId !== undefined ? ` (before fact ${init.factId})` : ''}`, init.cause === undefined ? undefined : { cause: init.cause })
     this.name = 'FoldInterruptedError'
     this.reason = init.reason
     this.missing = missing
     if (init.factId !== undefined) this.factId = init.factId
+    if (init.derivation !== undefined) this.derivation = init.derivation
     if (init.detail !== undefined) this.detail = init.detail
     if (init.folded !== undefined) this.folded = init.folded
   }
@@ -320,7 +331,7 @@ function isDeterministicOutcome(err: unknown): boolean {
 function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
   const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
   if (err instanceof FoldInterruptedError) {
-    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
+    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
   }
   const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown } : {}
   if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {

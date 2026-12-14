@@ -470,5 +470,141 @@
     "replace": "    if (regs.guestWrites !== null) return true",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-unclaimed-deferred-forever",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs",
+    "replace": "    return true",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs a step still unclaimed when its grace passes, or before a final read"
+  },
+  {
+    "id": "peers-unclaimed-deferred-without-grace",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs",
+    "replace": "    return since === undefined ? true : defer.now() - since < defer.forMs",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs a step still unclaimed when its grace passes, or before a final read"
+  },
+  {
+    "id": "peers-own-step-deferred",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),",
+    "replace": "            applies: (factId: string | undefined) => factId !== undefined,",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-pending-step-unresolved",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        throw new FoldInterruptedError({ reason: 'derivation-pending', derivation: keys.drvHash })",
+    "replace": "        return",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-late-claim-folds-from-start",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          void this.#rebuildDomainEngine(domain).then(() => this.#notifyChange([domain]), () => {})",
+    "replace": "          this.#settledEngines.delete(domain)\n          this.#liveFolds.delete(domain)\n          void this.#rebuildDomainEngine(domain).then(() => this.#notifyChange([domain]), () => {})",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-write-over-pending-step",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-claims-act-on-pending-step",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)",
+    "replace": "    await session.actOnPending(domain)",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-simulation-over-pending-step",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await this.#withDomainLock(params.domain, () => this.#actOnPending(params.domain))",
+    "replace": "      void params",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-release-over-pending-step",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "    await session.actOnPending(domain)\n    for (const table of session.derivationTables.get(domain) ?? []) {",
+    "replace": "    for (const table of session.derivationTables.get(domain) ?? []) {",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs a step still unclaimed when its grace passes, or before a final read"
+  },
+  {
+    "id": "peers-final-read-unverified-by-default",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  const fallback = release === 'final' ? 'always' : 'never'",
+    "replace": "  const fallback = 'never'",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic"
+  },
+  {
+    "id": "peers-checkpoint-verified-by-default",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  const fallback = release === 'final' ? 'always' : 'never'",
+    "replace": "  const fallback = 'always'",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic"
+  },
+  {
+    "id": "peers-domain-policy-over-topic",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  return own(setting.topics, topic) ?? own(setting.domains, domain) ?? setting.default ?? fallback",
+    "replace": "  return own(setting.domains, domain) ?? own(setting.topics, topic) ?? setting.default ?? fallback",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic"
+  },
+  {
+    "id": "peers-shared-table-loosest-policy",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  return policies.reduce((a, b) => rank(b) > rank(a) ? b : a, 'never')",
+    "replace": "  return policies.reduce((a, b) => rank(b) < rank(a) ? b : a, 'never')",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "takes the most specific verification policy, and checks its shape"
+  },
+  {
+    "id": "peers-pending-interruption-unnamed",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "    if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "names the derivation a pending fold waits for, and only for that reason"
+  },
+  {
+    "id": "peers-content-requests-unshared",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const inFlight = this.#contentInFlight.get(h)",
+    "replace": "      const inFlight = undefined as Promise<ContentAnswer> | undefined",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "fetches a node once for concurrent readers"
+  },
+  {
+    "id": "peers-query-without-fault-in",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (hash === null || tried.has(hash) || cas === undefined || host === null || tried.size >= 4096) throw err",
+    "replace": "        throw err",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "fetches content a read reaches for when it reads it, and nothing else"
+  },
+  {
+    "id": "peers-public-checkpoint-inlines-content",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "  if (isPublic) return { nodes: [], externalPublicRoots: [...roots].sort() }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
   }
 ]

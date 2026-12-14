@@ -25,7 +25,7 @@ export interface LogSessionCheckpointsAccess {
   authorityView: LogAuthorityView | null
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
-  verifyForRelease(domain: string): Promise<boolean>
+  verifyForRelease(domain: string, release: 'final' | 'checkpoint'): Promise<boolean>
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   readonly staleCheckpoints: Set<string>
   readonly logId: LogSession['logId']
@@ -43,7 +43,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   if (session.authorityView === null) return null
   await session.rebuildDomainEngine(domain)
   return session.withDomainLock(domain, async () => {
-    if (!await session.verifyForRelease(domain)) return null
+    if (!await session.verifyForRelease(domain, 'checkpoint')) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
       const throughMs = session.finality(domain).finalThroughMs
@@ -62,19 +62,17 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   })
 }
 
-// A broad layer of binary chunks must not crowd out the many small pages
-// below an index. Keep the original payload allowance for large leaves and
-// allow a further 2 MiB only for pages and indexes.
-const PAGE_BYTES = 16 * 1024
-const MAX_PUBLIC_CHECKPOINT_NODE_BYTES = 64 * 1024
-const PAYLOAD_BUDGET = 2 * 1024 * 1024
-const MAX_PUBLIC_CHECKPOINT_INLINE_BYTES = 4 * 1024 * 1024
-
-/** Every content node the state references (`cas:sha256-…` values) and everything they link. */
+/**
+ * The content a checkpoint carries besides its state. A public checkpoint carries none: its state
+ * names content by reference (`cas:sha256-…`), and a reader fetches what it reads when it reads it
+ * (a fold or a query faults the node in), so a visitor pays for what it looks at and never for a
+ * process image, memory page or program it does not touch. Its publisher puts those roots on the
+ * log before the checkpoint (`externalPublicRoots`). A private checkpoint carries everything its
+ * state references, sealed with it: its content is readable only through the bundle.
+ */
 async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
-  const externalPublicRoots: string[] = []
-  if (cas === undefined) return { nodes: [], externalPublicRoots }
+  if (cas === undefined) return { nodes: [], externalPublicRoots: [] }
   const roots = new Set<string>()
   const scan = (v: unknown): void => {
     if (typeof v === 'string') {
@@ -84,56 +82,26 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
     else if (v !== null && typeof v === 'object') for (const x of Object.values(v as Record<string, unknown>)) scan(x)
   }
   for (const [, , value] of state.topics) scan(value)
+  if (isPublic) return { nodes: [], externalPublicRoots: [...roots].sort() }
   const out: TransferredCasNode[] = []
   const seen = new Set<string>()
   const queue = [...roots]
-  let cursor = 0
-  const deferred: TransferredCasNode[] = []
-  let deferredBytes = 0
-  let inlineBytes = 0
-  while (cursor < queue.length) {
-    const hash = queue[cursor++]!
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const hash = queue[cursor]!
     if (seen.has(hash)) continue
     seen.add(hash)
     let partition: 'public' | 'private' = 'public'
     let encoded = await cas.getRaw(hash, 'public')
-    if (encoded === null && isPublic) {
-      // A publisher may itself have booted from a sparse checkpoint.
-      // Keep lazy nodes external and check availability before publication.
-      externalPublicRoots.push(hash)
-      continue
-    }
     if (encoded === null) {
       encoded = await cas.getRaw(hash, 'private')
       partition = 'private'
     }
     if (encoded === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`)
-    if (isPublic && (encoded.length > MAX_PUBLIC_CHECKPOINT_NODE_BYTES ||
-      inlineBytes + encoded.length > MAX_PUBLIC_CHECKPOINT_INLINE_BYTES)) {
-      externalPublicRoots.push(hash)
-      continue
-    }
-    const { links } = decodeCasNode(encoded)
-    if (isPublic && links.length === 0 && encoded.length > PAGE_BYTES) {
-      if (deferredBytes + encoded.length <= PAYLOAD_BUDGET) {
-        deferred.push({ hash, encoded, partition })
-        deferredBytes += encoded.length
-      } else externalPublicRoots.push(hash)
-      continue
-    }
-    inlineBytes += encoded.length
     out.push({ hash, encoded, partition })
-    for (const link of links) if (!seen.has(link)) queue.push(link)
-  }
-  for (const node of deferred) {
-    if (inlineBytes + node.encoded.length > PAYLOAD_BUDGET) externalPublicRoots.push(node.hash)
-    else {
-      inlineBytes += node.encoded.length
-      out.push(node)
-    }
+    for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) queue.push(link)
   }
   out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
-  return { nodes: out, externalPublicRoots }
+  return { nodes: out, externalPublicRoots: [] }
 }
 
 /**

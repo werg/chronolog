@@ -1,11 +1,12 @@
-import type { LogSessionOptions } from './log-session.js'
+import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log-session.js'
 
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 
 /** Capture local policy before open() awaits any imports or a later log binding creates its table. */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, continuationRunners, maxContinuationReplaySteps, attest, processProofs } = options
+  const { policy, continuationRunners, maxContinuationReplaySteps, attest, processProofs, verify, deferUnclaimedMs } = options
+  if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   const captured = policy.mode === 'execute' ? { mode: 'execute' as const } :
     { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' as const : new Set(policy.trustedSigners) }
   // Preserve own data slots without invoking accessors. The table validates exact keys.
@@ -18,7 +19,35 @@ export function captureLogDeriveOptions(options: Options): Options {
     ...(processProofs.trustedJetImages === undefined ? {} : { trustedJetImages: new Set(processProofs.trustedJetImages) }),
   }
   return { policy: captured, ...(attest === undefined ? {} : { attest }),
+    ...(verify === undefined ? {} : { verify: captureVerify(verify) }),
+    ...(deferUnclaimedMs === undefined ? {} : { deferUnclaimedMs }),
     ...(proofs === undefined ? {} : { processProofs: proofs }),
     ...(maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps }),
     ...(runners === undefined ? {} : { continuationRunners: runners }) }
+}
+
+/** A copy of one verification policy, or DERIVE_VERIFY_INVALID. */
+function capturePolicy(p: unknown): VerificationPolicy {
+  if (p === 'never' || p === 'always') return p
+  if (typeof p !== 'object' || p === null || Array.isArray(p)) throw new Error('DERIVE_VERIFY_INVALID')
+  const { sample, seed, ...rest } = p as { sample?: unknown; seed?: unknown }
+  if (Object.keys(rest).length > 0 || typeof sample !== 'number' || !Number.isSafeInteger(sample) || sample < 1) throw new Error('DERIVE_VERIFY_INVALID')
+  if (seed !== undefined && typeof seed !== 'string') throw new Error('DERIVE_VERIFY_INVALID')
+  return seed === undefined ? { sample } : { sample, seed }
+}
+
+/** A copy of `modules.derive.verify`: one policy, or one per topic and per domain. */
+function captureVerify(v: unknown): VerifySetting {
+  if (typeof v !== 'object' || v === null || Array.isArray(v) || 'sample' in v) return capturePolicy(v)
+  const { default: fallback, domains, topics, ...rest } = v as { default?: unknown; domains?: unknown; topics?: unknown }
+  if (Object.keys(rest).length > 0) throw new Error('DERIVE_VERIFY_INVALID')
+  const map = (m: unknown): Record<string, VerificationPolicy> => {
+    if (typeof m !== 'object' || m === null || Array.isArray(m)) throw new Error('DERIVE_VERIFY_INVALID')
+    return Object.fromEntries(Object.entries(m).map(([k, p]) => [k, capturePolicy(p)]))
+  }
+  return {
+    ...(fallback === undefined ? {} : { default: capturePolicy(fallback) }),
+    ...(domains === undefined ? {} : { domains: map(domains) }),
+    ...(topics === undefined ? {} : { topics: map(topics) }),
+  }
 }
