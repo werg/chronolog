@@ -23,7 +23,6 @@ beforeAll(async () => { driver = await createSqliteCasDriver() })
 describe('SQLite runtime availability is not application meaning', () => {
   it.each([
     "ctx.query('db', null)",
-    "ctx.can('writer')",
     "ctx.mountQuery('remote', 'db', null)",
   ])('cannot catch missing SQLite through %s, including a reused VM image', async expression => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -36,9 +35,9 @@ describe('SQLite runtime availability is not application meaning', () => {
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'app', exportName: 'default', method: 'reduce',
       logId: 'ab'.repeat(32), state: null, payload: false,
       tx: { opId: 'cd'.repeat(32), author: 'ef'.repeat(1952), authorTimestampMs: 1, operationId: 'nested' },
-      topics: { db: null, $admission: null, $mounts: { mounts: { remote: { logId: '12'.repeat(32), privateLog: false,
+      topics: { db: null, $mounts: { mounts: { remote: { logId: '12'.repeat(32), privateLog: false,
         stateRoot: '34'.repeat(32), executionState: {}, topics: mountedTopics } } } },
-      topicBindings: { db: { module: 'db' }, $admission: { module: 'db' } },
+      topicBindings: { db: { module: 'db' } },
       executionState: null, publicOnly: false, cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200000,
     }

@@ -344,13 +344,12 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
 
     const actor = bytesToHex(nonAdmin.publicKeyBytes)
     const vm = await standardSandbox({
-      $admission: { members: { [actor]: { publicKey: actor, reader: true, writer: true, administrator: false, publisher: false } }, admission: null },
       $builders: {
         builders: [bytesToHex(b1.publicKeyBytes), bytesToHex(b2.publicKeyBytes)].sort(),
         auditors: [bytesToHex(auditor.publicKeyBytes)], threshold: 2, requireAudit: true, requireMountApproval: null,
       },
       $reducers: { runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue, imports: {}, topics: {} },
-    })
+    }, { [actor]: ['writer', 'reader', 'member'] })
 
     const att1 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b1.publicKeyBytes), b1.privateKey)
     const att2 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b2.publicKeyBytes), b2.privateKey)

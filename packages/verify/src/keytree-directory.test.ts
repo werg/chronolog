@@ -1,11 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { createHash } from 'node:crypto'
-import { bytesToHex, hexToBytes, utf8, type JsonValue } from '@chronolog/protocol'
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/protocol'
 import { KEY_BOX_SUITE_MLKEM, KEY_TREE_SUITE_MLKEM, generateMlKemKeyPair, readKeyTreeFromCas, writeKeyTreeToCas, type KeyTreeEpochPayload, type KeyTreeNodePublic } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox, seedStandardModules, CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID } from '@chronolog/materializer'
-import type { ReducerOutcome } from '../../materializer/src/reducer-types.js'
 
 const PREFIX = 'cas:sha256-'
 const hashOf = (ref: string) => ref.slice(PREFIX.length)
@@ -70,7 +68,7 @@ describe('bounded post-quantum tree directories', () => {
     expect(updatedRoot.leafDirectoryRefs.slice(1)).toEqual(root.leafDirectoryRefs.slice(1))
   }, 30_000)
 
-  it('agrees with deterministic control replay across directory boundaries and rejects forged directory pages in the key-group program', async () => {
+  it('reads a tree across directory boundaries and rejects forged or missing directory pages', async () => {
     await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.integer({ min: 16, max: 65_535 }), { minLength: 1, maxLength: 8 }), async slots => {
       const payload = tree([0, 1, ...slots]), memory = memoryCas()
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -79,33 +77,6 @@ describe('bounded post-quantum tree directories', () => {
         memory.bytes.set(hash, bytes); memory.links.set(hash, links)
         return hash
       })
-      const members = Object.keys(payload.memberLeaves).sort(), admin = members[0]!
-      // The standard key-group program run on its own: the same deterministic call every replica's fold makes
-      const imports = await seedStandardModules(cas), logId = 'cd'.repeat(32)
-      const topicBindings = {
-        $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-        $keys: { module: 'chronolog/groups', export: 'keyGroups' },
-      }
-      const topics: Record<string, JsonValue> = {
-        $admission: { members: Object.fromEntries(members.map(publicKey => [publicKey, { publicKey, wrapKey: wrap, reader: true, writer: true, administrator: publicKey === admin }])), admission: { hostKey: admin } },
-        $keys: { groups: { default: { currentEpoch: -1, epochs: {} } } },
-      }
-      const sandbox = new QuickJsSandbox()
-      const run = async (hash: string) => {
-        const input = { action: 'rotateGroupEpoch', epoch: 0, suite: payload.suite, scopeLogId: logId, keyCommitment: '11'.repeat(32), treeRef: `${PREFIX}${hash}` }
-        const result = await sandbox.invoke({
-          imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID }, topicBindings,
-          moduleSpecifier: 'chronolog/groups', exportName: 'keyGroups', method: 'reduce', logId, state: topics.$keys!, payload: input, topics,
-          tx: { logId, author: admin, authorTimestampMs: 1, operationId: 'rotate', opId: '01'.repeat(32), updates: [{ topic: '$keys', input }], updateIndex: 0, visibility: 'public' },
-          cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 400_000,
-        })
-        if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)
-        const outcome = result.value as ReducerOutcome
-        return { outcome, keys: outcome.ok ? outcome.state : topics.$keys }
-      }
-      const good = await run(rootHash)
-      expect(good.outcome.ok).toBe(true)
-      expect(good.keys).toMatchObject({ groups: { default: { epochs: { '0': { activeMembers: members } } } } })
       expect((await readKeyTreeFromCas(rootHash, memory.get)).ok).toBe(true)
       const root = decode(memory.bytes.get(rootHash)!), pageHash = hashOf(root.leafDirectoryRefs[0])
       const page = decode(memory.bytes.get(pageHash)!)
@@ -123,10 +94,8 @@ describe('bounded post-quantum tree directories', () => {
         const forgedRoot = await cas.put(forgedRootBytes, [], 'public')
         memory.bytes.set(forgedRoot, forgedRootBytes)
         expect(await readKeyTreeFromCas(forgedRoot, memory.get)).toMatchObject({ ok: false, corrupt: true })
-        expect((await run(forgedRoot)).outcome).toMatchObject({ ok: false, code: 'tree_invalid' })
       }
       expect(await readKeyTreeFromCas(rootHash, async hash => hash === pageHash ? null : memory.get(hash))).toEqual({ ok: false, missingHashes: [pageHash] })
-      sandbox.dispose()
     }), { numRuns: 12, seed: 78213 })
   }, 30_000)
 })

@@ -4,29 +4,29 @@ import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QuickJsSandbox, type ReducerInvocati
 import type { ReducerOutcome } from '../reducer-types.js'
 import { seedStandardModules } from '../std-modules.js'
 
-/** Invoke individual standard programs, carrying forward only successful reductions. */
-export async function standardSandbox(initial: Record<string, JsonValue>, admission = 'attestedAdmission') {
+/**
+ * Invoke individual standard programs, carrying forward only successful reductions. `grants` is the
+ * log's authority as data (principal -> capability words), which `ctx.can` answers from.
+ */
+export async function standardSandbox(initial: Record<string, JsonValue>, grants: Readonly<Record<string, readonly string[]>> = {}) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const imports = await seedStandardModules(cas)
   const sandbox = new QuickJsSandbox()
   const logId = 'ab'.repeat(32)
   const topicBindings = {
-    $admission: { module: 'chronolog/admission', export: admission },
     $keys: { module: 'chronolog/groups', export: 'keyGroups' },
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
-    $reducers: initial.$builders === undefined
-      ? { module: 'chronolog/admission', export: 'adminOnlyReducers' }
-      : { module: 'chronolog/builders', export: 'attestedReducers' },
+    $reducers: { module: 'chronolog/builders', export: 'attestedReducers' },
   }
   type Topic = keyof typeof topicBindings
   let topics = initial
   let seq = 0
-  const invoke = async (topic: Topic, method: 'reduce' | 'query' | 'authorize', payload: JsonValue, tx?: ReducerInvocationInput['tx']) => {
+  const invoke = async (topic: Topic, method: 'reduce' | 'query', payload: JsonValue, tx?: ReducerInvocationInput['tx']) => {
     const binding = topicBindings[topic]
     const result = await sandbox.invoke({
       imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
       topicBindings, moduleSpecifier: binding.module, exportName: binding.export, method, logId,
-      state: topics[topic] ?? null, payload, topics, ...(tx === undefined ? {} : { tx }),
+      state: topics[topic] ?? null, payload, topics, authorityGrants: grants, ...(tx === undefined ? {} : { tx }),
       cas, casPartition: 'public', readOnly: method !== 'reduce', publicOnly: true, executionState: null,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
@@ -38,7 +38,6 @@ export async function standardSandbox(initial: Record<string, JsonValue>, admiss
     dispose: () => sandbox.dispose(),
     topic: (topic: Topic) => topics[topic],
     query: (topic: Topic, payload: JsonValue) => invoke(topic, 'query', payload),
-    authorize: (tx: NonNullable<ReducerInvocationInput['tx']>) => invoke('$admission', 'authorize', null, tx),
     async reduce(topic: Topic, author: string, input: JsonValue, time?: number) {
       seq++
       const result = await invoke(topic, 'reduce', input, {

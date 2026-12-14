@@ -90,13 +90,10 @@ describe('Tier 0 Pack DX and the monotonic seals core', () => {
 
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sealsHash = await cas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/seals']!), [], 'public')
-    const stubAdmHash = await cas.put(utf8(`export default { query(state, input) { return input && input.kind === 'can' && input.capability === 'administrator' ? Boolean(state && state.isAdmin) : false; } };`), [], 'public')
     const imports = {
       'chronolog/seals': `cas:sha256-${sealsHash}`,
-      'test/adm': `cas:sha256-${stubAdmHash}`,
     }
     const topicBindings = {
-      $admission: { module: 'test/adm' },
       $seals: { module: 'chronolog/seals', export: 'monotonicSeals' },
     }
     const sandbox = new QuickJsSandbox()
@@ -130,8 +127,8 @@ describe('Tier 0 Pack DX and the monotonic seals core', () => {
                 },
                 executionState: null,
                 publicOnly: true,
+                authorityGrants: step.isAdmin ? { [key1]: ['administrator'] } : {},
                 topics: {
-                  $admission: { isAdmin: step.isAdmin },
                   $builders: builders,
                   $seals: state,
                 },

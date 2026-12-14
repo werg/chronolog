@@ -38,9 +38,7 @@ describe('ML-DSA-65 branch identities', () => {
   it('accepts complete publication owner, writer, reader and route keys and rejects malformed substitutions', async () => {
     const admin = await generateSigningKeyPair(), member = await generateSigningKeyPair()
     const adminId = bytesToHex(admin.publicKeyBytes), memberId = bytesToHex(member.publicKeyBytes)
-    const vm = await standardSandbox({
-      $admission: { members: { [adminId]: { publicKey: adminId, reader: true, writer: true, administrator: true }, [memberId]: { publicKey: memberId, reader: true, writer: true } }, admission: null },
-    })
+    const vm = await standardSandbox({}, { [adminId]: ['administrator', 'publisher', 'writer', 'reader', 'member'], [memberId]: ['writer', 'reader', 'member'] })
     const run = (input: JsonValue) => vm.reduce('$publications', adminId, input)
     const policy = { kind: 'personal', owner: { publicKey: memberId }, write: { mode: 'restricted', keys: [memberId] }, read: { mode: 'restricted', keys: [memberId] } }
     try {

@@ -36,7 +36,7 @@ describe('fuel policy schema (v1)', () => {
     expect(() => ok({}, { fuelPolicy: 2 })).toThrow(/fuelPolicy/)
     expect(() => ok({}, { unmetered: [r2, r1] })).toThrow(/ascending/)
     expect(() => ok({}, { unmetered: [r1, r1] })).toThrow(/ascending/)
-    expect(() => ok({}, { unmetered: ['chronolog/admission'] })).toThrow(/unmetered/)
+    expect(() => ok({}, { unmetered: ['chronolog/seals'] })).toThrow(/unmetered/)
     expect(() => ok({}, { quarantined: ['A'.repeat(64)] })).toThrow(/quarantined/)
     // Logs written before the schema keep validating to the same three fields.
     expect(Object.keys(ok({ t: { module: 'a' } }))).toEqual(['runtime', 'imports', 'topics'])
@@ -44,48 +44,44 @@ describe('fuel policy schema (v1)', () => {
 
   it('resolves inherit, metered and unmetered against the allowlist', () => {
     const app = `cas:sha256-${'3'.repeat(64)}`
-    const std = STANDARD_MODULE_IMPORTS['chronolog/admission']!
-    const cfg = assertValidReducersConfig({ runtime: RUNTIME, imports: { 'chronolog/admission': std, app }, topics: {}, unmetered: [app] })
+    const std = STANDARD_MODULE_IMPORTS['chronolog/seals']!
+    const cfg = assertValidReducersConfig({ runtime: RUNTIME, imports: { 'chronolog/seals': std, app }, topics: {}, unmetered: [app] })
     expect(resolveFuel(cfg, { module: 'app' }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
     expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'metered', max: 5 } }, 77, 't')).toEqual({ mode: 'metered', max: 5 })
     expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'unmetered' })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
+    expect(resolveFuel(cfg, { module: 'chronolog/seals', fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
     const other = `cas:sha256-${'4'.repeat(64)}`
     expect(resolveFuel(cfg, { module: other, fuel: { mode: 'unmetered' } }, 77, 't')).toEqual({ mode: 'metered', max: 77 })
   })
 
   it('caps an inheriting control topic below a large application budget', () => {
     const app = `cas:sha256-${'3'.repeat(64)}`
-    const std = STANDARD_MODULE_IMPORTS['chronolog/admission']!
-    const cfg = assertValidReducersConfig({ runtime: RUNTIME, imports: { 'chronolog/admission': std, app }, topics: {} })
+    const std = STANDARD_MODULE_IMPORTS['chronolog/seals']!
+    const cfg = assertValidReducersConfig({ runtime: RUNTIME, imports: { 'chronolog/seals': std, app }, topics: {} })
     expect(DEFAULT_GENESIS_LIMITS.maxFuel).toBeLessThanOrEqual(CONTROL_INHERITED_MAX_FUEL)
     const big = 50 * CONTROL_INHERITED_MAX_FUEL
     expect(resolveFuel(cfg, { module: 'app' }, big, 'notes')).toEqual({ mode: 'metered', max: big })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission' }, big, '$admission')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
+    expect(resolveFuel(cfg, { module: 'chronolog/seals' }, big, '$seals')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
     // A smaller genesis budget still applies; an explicit policy is the binding's own.
-    expect(resolveFuel(cfg, { module: 'chronolog/admission' }, 77, '$admission')).toEqual({ mode: 'metered', max: 77 })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'metered', max: big } }, big, '$admission')).toEqual({ mode: 'metered', max: big })
-    expect(resolveFuel(cfg, { module: 'chronolog/admission', fuel: { mode: 'unmetered' } }, big, '$admission')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
+    expect(resolveFuel(cfg, { module: 'chronolog/seals' }, 77, '$seals')).toEqual({ mode: 'metered', max: 77 })
+    expect(resolveFuel(cfg, { module: 'chronolog/seals', fuel: { mode: 'metered', max: big } }, big, '$seals')).toEqual({ mode: 'metered', max: big })
+    expect(resolveFuel(cfg, { module: 'chronolog/seals', fuel: { mode: 'unmetered' } }, big, '$seals')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
     // Unmetered refused (not allowlisted) falls back to the capped inherited budget.
     expect(resolveFuel(cfg, { module: 'app', fuel: { mode: 'unmetered' } }, big, '$builders')).toEqual({ mode: 'metered', max: CONTROL_INHERITED_MAX_FUEL })
   })
 })
 
 describe('standard reducer fuel policy', () => {
-  it.each(['adminOnlyReducers', 'attestedReducers'])('%s reserves allowlist and quarantine edits for administrators', async preset => {
+  it('attestedReducers reserves allowlist and quarantine edits for administrators', async () => {
     const admin = 'a'.repeat(3904)
     const writer = 'b'.repeat(3904)
     const loop = `cas:sha256-${'3'.repeat(64)}`
     const other = `cas:sha256-${'5'.repeat(64)}`
     const quarantine = 'c'.repeat(64)
     const vm = await standardSandbox({
-      $admission: { members: {
-        [admin]: { publicKey: admin, reader: true, writer: true, administrator: true },
-        [writer]: { publicKey: writer, reader: true, writer: true },
-      } },
       $reducers: { runtime: RUNTIME, imports: { loop }, topics: { loop: { module: 'loop' } } },
-      ...(preset === 'attestedReducers' ? { $builders: { builders: [writer], auditors: [], threshold: 1, requireAudit: false } } : {}),
-    })
+      $builders: { builders: [writer], auditors: [], threshold: 1, requireAudit: false },
+    }, { [admin]: ['administrator', 'publisher', 'writer', 'reader', 'member'], [writer]: ['writer', 'reader', 'member'] })
     try {
       const allow = { unmetered: { add: [other, loop] } }
       const free = { topics: { loop: { module: 'loop', fuel: { mode: 'unmetered' } } } }
