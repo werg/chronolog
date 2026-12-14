@@ -1,4 +1,4 @@
-import { ExtDescriptors, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
+import { ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
@@ -1177,7 +1177,7 @@ function buildQuantumWasiHost(init: {
           ? init.processes(name) : undefined
         // Its pipe ends at fds 0 to 2 become pipes between processes; a socket keeps it in the step.
         const stdio = command !== undefined && init.pipeScope !== undefined ? ext.shareStdio(child, init.pipeScope)
-          : command !== undefined && [0, 1, 2].every(fd => !child.handles.has(fd)) ? [] : null
+          : command !== undefined && [0, 1, 2].every(fd => !child.handles.has(fd)) && child.passed.size === 0 ? [] : null
         if (command !== undefined && stdio !== null) {
           if (spawned.length >= MAX_SPAWNS_PER_QUANTUM) return 6
           spawned.push({
@@ -2223,9 +2223,10 @@ async function sharedPipeInputs(quantum: Record<string, unknown>, first: boolean
     pipes.push({ id: p.id, data, readersElsewhere: p.readersElsewhere === true, writersElsewhere: p.writersElsewhere === true })
   }
   const stdio: SharedStdio[] = []
-  for (const raw of first && Array.isArray(quantum.stdio) ? quantum.stdio.slice(0, 3) as unknown[] : []) {
+  for (const raw of first && Array.isArray(quantum.stdio) ? quantum.stdio.slice(0, 3 + MAX_PASSED_FDS) as unknown[] : []) {
     const s = raw as Record<string, unknown> | null
-    if (s === null || typeof s !== 'object' || (s.fd !== 0 && s.fd !== 1 && s.fd !== 2) || typeof s.pipe !== 'string' || !PIPE_ID_RE.test(s.pipe) ||
+    if (s === null || typeof s !== 'object' || typeof s.fd !== 'number' || !Number.isSafeInteger(s.fd) ||
+        (!(s.fd >= 0 && s.fd <= 2) && !(s.fd >= FIRST_PASSED_FD && s.fd < 1024)) || typeof s.pipe !== 'string' || !PIPE_ID_RE.test(s.pipe) ||
         (s.end !== 'read' && s.end !== 'write') || stdio.some(o => o.fd === s.fd)) continue
     stdio.push({ fd: s.fd, pipe: s.pipe, end: s.end })
   }

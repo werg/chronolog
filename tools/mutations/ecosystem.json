@@ -224,6 +224,14 @@
     "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
   },
   {
+    "id": "ecosystem-passed-fd-refused",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "((s.fd >= 0 && s.fd <= 2) || (s.fd >= 4 && s.fd < 1024))",
+    "replace": "(s.fd >= 0 && s.fd <= 2)",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",

@@ -566,7 +566,9 @@ fact where the job spawned it.
   writes shows in the job's `stdoutDelta` in the same fact and joins the job's streams when the
   job next runs.
 - **Pipes.** A child's descriptors 0 to 2 may be pipe ends, as `subprocess.run(capture_output=True)`,
-  `Popen` and a shell pipeline give them. Such a pipe becomes a pipe between processes, kept by
+  `Popen` and a shell pipeline give them, and so may descriptors from 4 on that its spawn passes
+  it explicitly: a file action `dup2(old, fd)` with `fd` above 2, `dup2(fd, fd)` included, keeps
+  `fd` open in the child, as `pass_fds` does (at most 16). Such a pipe becomes a pipe between processes, kept by
   the process tree (`pipes` query): it holds up to 64 KiB, stored as content between steps, and
   knows which processes hold its read and write ends. A blocking read of an empty pipe, a write
   to a full one and a `poll` on such ends wait (`waitReason: 'pipe'`) while another process holds
@@ -587,9 +589,10 @@ fact where the job spawned it.
   pipe, a write that filled an empty one), answers `EAGAIN` as before: such a child gets no more
   than one pipe's 64 KiB from another process.
 - **What stays inside the step.** A command without a stoppable build, a program file, a child
-  whose descriptor 0 to 2 is a socket, the children of a child inside the step (it cannot wait
-  for them), and every child of a one-shot run.
-  A child process gets only descriptors 0 to 2: its other descriptors close, as if close-on-exec.
+  whose descriptor 0 to 2 is a socket, one passed a socket, a file or descriptor 3 (its
+  preopened root), the children of a child inside the step (it cannot wait for them), and every
+  child of a one-shot run. A child process gets its descriptors 0 to 2 and those passed to it:
+  its other descriptors close, as if close-on-exec.
 - **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
   trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
 

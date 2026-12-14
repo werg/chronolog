@@ -115,6 +115,45 @@ function relay(wait: boolean): Uint8Array {
       (call $exit (i32.add (i32.shr_u (i32.load (i32.const 24)) (i32.const 8)) (i32.shr_u (i32.load (i32.const 28)) (i32.const 8))))))`)
 }
 
+// Gives `/pkg/fd5` the pipe's write end (fd 5) as itself, passed explicitly with dup2(w, w) when
+// `keep`, and reads the pipe to end of file: writes `got:` and what it read, exits with the child's code.
+function pass(keep: boolean): Uint8Array {
+  return wasm(`(module ${IMPORTS}
+    (memory (export "memory") 2)
+    (data (i32.const 90) "got:")
+    (data (i32.const 100) "/pkg/fd5")
+    (func (export "_start") (local $rc i32) (local $n i32) (local $len i32)
+      (drop (call $pipe (i32.const 0)))
+      (if (i32.ne (i32.load (i32.const 4)) (i32.const 5)) (then (call $exit (i32.const 250))))
+      ;; In the child: close(r)${keep ? ', dup2(w, w)' : ''}
+      (i32.store (i32.const 32) (i32.const 2)) (i32.store (i32.const 36) (i32.load (i32.const 0))) (i32.store (i32.const 40) (i32.const 0))
+      (i32.store (i32.const 44) (i32.const 1)) (i32.store (i32.const 48) (i32.load (i32.const 4))) (i32.store (i32.const 52) (i32.load (i32.const 4)))
+      (local.set $rc (call $spawn (i32.const 100) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const ${keep ? 2 : 1}) (i32.const 16)))
+      (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
+      (drop (call $close (i32.load (i32.const 4))))
+      (block $done (loop $l
+        (i32.store (i32.const 200) (i32.add (i32.const 256) (local.get $len))) (i32.store (i32.const 204) (i32.const 1024))
+        (local.set $rc (call $read (i32.load (i32.const 0)) (i32.const 200) (i32.const 1) (i32.const 208)))
+        (if (local.get $rc) (then (call $exit (i32.add (i32.const 150) (local.get $rc)))))
+        (local.set $n (i32.load (i32.const 208)))
+        (br_if $done (i32.eqz (local.get $n)))
+        (local.set $len (i32.add (local.get $len) (local.get $n)))
+        (br $l)))
+      (if (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)) (then (call $exit (i32.const 220))))
+      (i32.store (i32.const 200) (i32.const 90)) (i32.store (i32.const 204) (i32.const 4))
+      (i32.store (i32.const 208) (i32.const 256)) (i32.store (i32.const 212) (local.get $len))
+      (drop (call $write (i32.const 1) (i32.const 200) (i32.const 2) (i32.const 216)))
+      (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
+}
+
+// Writes a line to fd 5 and exits with the write's error (0, or 8 when fd 5 is not open).
+const FD5 = wasm(`(module ${IMPORTS}
+  (memory (export "memory") 1)
+  (data (i32.const 64) "kept\\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 5))
+    (call $exit (call $write (i32.const 5) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+
 // Reads its stdin to end of file and writes `got:` and what it read; exits 5, or 100 + a read's error.
 const READ = wasm(`(module ${IMPORTS}
   (memory (export "memory") 1)
@@ -195,11 +234,13 @@ async function fixture(context: TestContext) {
   const packages: Record<string, string> = {
     hello: await pkg('hello', HELLO), inline: await pkg('inline', HELLO, false), slow: await pkg('slow', SLOW),
     flood: await pkg('flood', FLOOD), loop: await pkg('loop', LOOP), rd: await pkg('rd', READ, false),
+    fd5: await pkg('fd5', FD5),
   }
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries({
     hello: capture('hello', 'print'), inline: capture('inline', 'print'), slow: capture('slow', 'print'),
     flood: capture('flood', 'count'), loop: capture('loop', 'print'), relay: relay(true), early: relay(false),
+    pass: pass(true), closed: pass(false),
   })) {
     descriptors[name] = await putWasiProcV3Descriptor(app.cas, {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
@@ -313,6 +354,22 @@ describe('pipes between processes', () => {
     expect(await spawn('early', 'early')).toMatchObject({ outcome: 'accepted' })
     await stepWhileBusy('early.2')
     expect(await row('early')).toMatchObject({ status: 'exited', exitCode: 106 })
+    const final = await tree()
+    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  })
+
+  it('passes a child process a pipe end above its standard streams that its spawn names, and closes the others', async context => {
+    const { tree, row, get, spawn, reopen } = await fixture(context)
+    // dup2(w, w) in its file actions: the child process holds the write end at fd 5 and writes there.
+    expect(await spawn('pass', 'pass')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('pass.2')).toMatchObject({ command: 'fd5', status: 'exited', exitCode: 0 })
+    expect(await row('pass')).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(await get('pass')).toMatchObject({ stdout: 'got:kept\r\n' })
+    // The nearest refusal: not named, fd 5 closes in the child as if close-on-exec (EBADF), and the reader reads end of file.
+    expect(await spawn('closed', 'closed')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('closed.2')).toMatchObject({ command: 'fd5', status: 'exited', exitCode: 8 })
+    expect(await row('closed')).toMatchObject({ status: 'exited', exitCode: 8 })
+    expect(await get('closed')).toMatchObject({ stdout: 'got:' })
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })

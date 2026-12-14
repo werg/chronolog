@@ -39,6 +39,8 @@ const MAX_REMEMBERED = 128;
 const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
 /** The PID past the last one a job's tree gives (Linux's `PID_MAX_LIMIT`). */
 const PID_MAX = 4194304;
+/** Descriptors beyond its standard streams a process child can be passed. */
+const MAX_PASSED_FDS = 16;
 // Quanta one fact may run beyond its first: children started and parents woken by a child's end.
 const MAX_CHAINED_QUANTA = 8;
 const MAX_PIPES = 64;
@@ -542,10 +544,10 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
       (spawn.maxFuel !== undefined && !(Number.isSafeInteger(spawn.maxFuel) && spawn.maxFuel > 0))) {
     return { ok: false, code: 'proc:invalid_spawn' };
   }
-  // Its pipe streams: ends of pipes its parent holds.
+  // Its descriptors that are pipe ends (standard streams, or passed from 4 on): ends of pipes its parent holds.
   const stdio = spawn.stdio === undefined ? [] : spawn.stdio;
-  if (!Array.isArray(stdio) || stdio.length > 3 || !stdio.every((s, i) => s && typeof s === 'object' &&
-      (s.fd === 0 || s.fd === 1 || s.fd === 2) && stdio.findIndex(o => o.fd === s.fd) === i &&
+  if (!Array.isArray(stdio) || stdio.length > 3 + MAX_PASSED_FDS || !stdio.every((s, i) => s && typeof s === 'object' &&
+      Number.isSafeInteger(s.fd) && ((s.fd >= 0 && s.fd <= 2) || (s.fd >= 4 && s.fd < 1024)) && stdio.findIndex(o => o.fd === s.fd) === i &&
       (s.end === 'read' || s.end === 'write') && typeof s.pipe === 'string' && cur.pipes?.[s.pipe] !== undefined &&
       (cur.pipes[s.pipe].readers.includes(parent.pid) || cur.pipes[s.pipe].writers.includes(parent.pid) || s.pipe.startsWith(parent.pid + ':')))) {
     return { ok: false, code: 'proc:invalid_spawn' };
