@@ -56,7 +56,7 @@ interface DomainRecord {
   readonly lane: OrderingLane                // §2
   readonly finality: VerifierBinding         // §3
   readonly privacy: DomainPrivacy            // §6
-  readonly uses?: readonly string[]          // §4: the registry names the domain uses
+  readonly uses: readonly string[]           // §4: the registry names the domain uses (default: every standard name)
 }
 ```
 
@@ -238,8 +238,18 @@ framework's "finality" source is a claim *about that record*. It is not re-deriv
 
 Two registries live in the authority domain as `registry_entry` facts: `name -> { ref, profile }`.
 - **Interpreter registry.** Program runtimes a binding may name: QuickJS (the default), `crl-interpreter.wasm`
-  (from `crates/crl-interpreter`) and any later one. A topic's `bind` names an interpreter by
-  registry name, and the runtime resolves it at the bind's position. This replaces the deleted v2
+  (from `crates/crl-interpreter`) and any later one. A topic's `bind` or `rebind` names an
+  interpreter by registry name (default `quickjs`), which its domain must list. The fold resolves
+  the name at the fact's position and pins the binding to that ref (`BindRegister.interpreter`,
+  `interpreterRef`), so a later rotation of the entry moves no binding. The ref is part of the
+  program hash (`bindingProgramHash`, `chronolog/bind/v2`): changing only the interpreter is a
+  program change, which takes a `rebind` and moves the revision. The identical-`bind` and no-op
+  `rebind` checks compare the hash under the resolved ref. A bind of a bound topic is refused as
+  existing (`AUTHORITY_BIND_EXISTS`), and a stale rebind as stale (`AUTHORITY_REBIND_STALE`), before
+  the interpreter name is checked. This client runs only the QuickJS build it embeds
+  (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
+  `reducer-sandbox/v1`). A binding pinned to any other ref has its writes and reads refused as
+  `vm:module_rejected`, on every replica of this build. This replaces the deleted v2
   `interpretation-program.ts` and `interpretation-host.ts`.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
   (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
@@ -247,16 +257,22 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   evidence framework call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
-`finality`, `rules`, `hook`) for the log's whole life. Every log starts with the standard entries
-(`program-registry.ts`): `anchor-quorum` (finality), `risc0-sequence` (proof,
-`SEQUENCE_VERIFIER_CAS_REF`) and `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`).
-They are implicit, so they do not change the registers or their roots. A `registry_entry` fact
-rotates an entry for the facts authored after it, and `registryAt(registers, name, position)`
-answers the entry at a position.
+`finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
+the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`), at the genesis position and in
+the committed registers like any other entry:
+- `anchor-quorum` (finality);
+- `risc0-sequence` (proof, `SEQUENCE_VERIFIER_CAS_REF`);
+- `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
+- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`).
 
-A domain lists the names it uses (`uses`, seeded by the genesis and rotated by `domain_uses`), so a
-replica loads only those programs. A domain that lists none uses what its bindings name. The fold
-refuses three kinds of name:
+There is no implicit fallback: `registryAt(registers, name, position)` answers only what the
+registry holds at that position. A `registry_entry` fact rotates an entry for the facts authored
+after it.
+
+Every domain lists the names it uses (`uses`, seeded by the genesis and rotated by
+`domain_uses`), so a replica loads only those programs. `createLog` defaults the list to every
+standard name, ascending (`STANDARD_USES`), and the authority domain uses that list. A new entry is
+unlisted until a `domain_uses` fact lists it. The fold refuses three kinds of name:
 - a name the registry lacks, or one of another kind (`REGISTRY_NAME_UNKNOWN`);
 - a name the domain does not list (`REGISTRY_NAME_UNLISTED`);
 - a `uses` list that drops the domain's finality verifier (`REGISTRY_NAME_UNLISTED`).

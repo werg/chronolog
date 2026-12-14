@@ -11,6 +11,7 @@ import {
   applyAuthorityFact,
   AuthorityRegisters,
   admitAs,
+  bindingProgramHash,
   createAuthorityFact,
   domainUsesAt,
   evaluationOf,
@@ -26,7 +27,7 @@ import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, 
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
-import { ANCHOR_QUORUM_PROFILE, STANDARD_REGISTRY } from './program-registry.js'
+import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 
 /**
  * Domain records and the authority relations that rotate them (docs/SOVEREIGN_DOMAINS.md §1, §5,
@@ -175,7 +176,9 @@ describe('domain relations', () => {
     expect(base.domainPrivacy.get('team')).toEqual([{ from: GENESIS_POSITION, privacy: genesis.domains[1]!.privacy }])
     expect(base.domainFinality.get('authority')).toEqual([{ from: GENESIS_POSITION, verifier: genesis.authorityFinality }])
     expect(base.authorityRules).toEqual([{ from: GENESIS_POSITION, rules: STANDARD_AUTHORITY_RULES_REF }])
-    expect(base.registry.size).toBe(0)
+    // The standard registry entries, and every domain's list of the names it uses (default: all of them)
+    expect([...base.registry]).toEqual([...STANDARD_REGISTRY].map(([name, entry]) => [name, [{ from: GENESIS_POSITION, ...entry }]]))
+    for (const d of ['authority', 'notes', 'team']) expect(base.domainUses.get(d)).toEqual([{ from: GENESIS_POSITION, uses: STANDARD_USES }])
     // The new registers survive a store's record round trip
     const back = AuthorityRegisters.fromRecord(decodeLogWire(encodeLogWire(base.toRecord())) as ReturnType<AuthorityRegisters['toRecord']>)
     expect(back.toRecord()).toEqual(base.toRecord())
@@ -246,10 +249,13 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'no-such', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
     // An entry keeps its kind
     expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'aq-2', ref: other, profile: 'x' }], regs))).toBe('AUTHORITY_MALFORMED')
+    // A domain lists every standard name until it lists its own: a new entry is unlisted
+    expect(domainUsesAt(regs, 'notes', t + 1)).toEqual(STANDARD_USES)
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNLISTED')
     // Once the domain lists its names, a binding names only a listed one
     const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'risc0-sequence'] }], regs))
     expect(domainUsesAt(listed, 'notes', t + 2)).toEqual(['anchor-quorum', 'risc0-sequence'])
-    expect(domainUsesAt(listed, 'notes', t + 1)).toBeUndefined()
+    expect(domainUsesAt(listed, 'notes', t + 1)).toEqual(STANDARD_USES)
     expect(refused(apply(owner, t + 2, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], listed))).toBe('REGISTRY_NAME_UNLISTED')
     // A list must name entries that exist, and keep the verifier in force
     expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'no-such'] }], listed))).toBe('REGISTRY_NAME_UNKNOWN')
@@ -273,6 +279,48 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 12, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2', 'risc0-sequence'] }], sealed))).toBe('AUTHORITY_SEALED')
     // The nearest accepted change: an unsealed entry still rotates
     ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'risc0-sequence', ref: other, profile: 'risc0/v1' }], sealed))
+  })
+
+  it('interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash', () => {
+    const { apply, applyParts } = authority()
+    const t = T0 + 850
+    const module = programRef(utf8('export default {}'))
+    const other = programRef(utf8('another reducer runtime build'))
+    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topic: 'list', domain: 'notes', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
+      ...(interpreter !== undefined ? { interpreter } : {}) })
+    const hashUnder = (interpreterRef: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef })
+    // The default interpreter is the standard QuickJS entry
+    const bound = ok(apply(owner, t, [bind()]))
+    expect(bound.bindings.get('list')).toMatchObject({ interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, programHash: hashUnder(QUICKJS_INTERPRETER_REF), revision: 0 })
+    // A name that is no entry, or an entry of another kind, is no interpreter; a new entry is unlisted until the domain lists it
+    expect(refused(apply(owner, t, [bind('no-such')]))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t, [bind('anchor-quorum')]))).toBe('REGISTRY_NAME_UNKNOWN')
+    const entry = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE }]))
+    expect(refused(apply(owner, t + 1, [bind('other-js')], entry))).toBe('REGISTRY_NAME_UNLISTED')
+    const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'other-js'].sort() }], entry))
+    expect(ok(apply(owner, t + 2, [bind('other-js')], listed)).bindings.get('list')).toMatchObject({ interpreter: 'other-js', interpreterRef: other, programHash: hashUnder(other) })
+    // On a bound topic the resolved hash decides: the same bind again is a no-op; once the entry
+    // rotates, the same fact names another program (AUTHORITY_BIND_EXISTS) and the binding keeps its ref
+    const both = ok(apply(owner, t + 2, [bind()], listed))
+    expect(ok(apply(owner, t + 3, [bind()], both)).bindings.get('list')).toBe(both.bindings.get('list'))
+    const rotated = ok(apply(owner, t + 3, [{ relation: 'registry_entry', registry: 'interpreter', name: DEFAULT_INTERPRETER, ref: other, profile: REDUCER_SANDBOX_PROFILE }], both))
+    expect(refused(apply(owner, t + 4, [bind()], rotated))).toBe('AUTHORITY_BIND_EXISTS')
+    expect(rotated.bindings.get('list')?.interpreterRef).toBe(QUICKJS_INTERPRETER_REF)
+    // A bound topic's bind is refused as existing before its interpreter is looked at
+    expect(refused(apply(owner, t + 3, [bind('no-such')], both))).toBe('AUTHORITY_BIND_EXISTS')
+    // A rebind that only changes the interpreter is a program change: the revision moves
+    const from = { programHash: hashUnder(QUICKJS_INTERPRETER_REF), revision: 0 }
+    const rebind = (interpreter: string, f = from) => ({ relation: 'rebind' as const, topic: 'list', module, exportName: 'default', imports: {}, builtins: {}, interpreter, from: f })
+    const moved = ok(apply(owner, t + 3, [rebind('other-js')], both))
+    expect(moved.bindings.get('list')).toMatchObject({ interpreter: 'other-js', interpreterRef: other, programHash: hashUnder(other), revision: 1 })
+    // Under the name it already resolves to, a rebind is a no-op; a stale rebind is refused as stale before its interpreter is looked at
+    expect(ok(apply(owner, t + 4, [rebind('other-js', { programHash: 'ab'.repeat(32), revision: 9 })], moved)).bindings.get('list')).toBe(moved.bindings.get('list'))
+    expect(refused(apply(owner, t + 4, [rebind('no-such', from)], moved))).toBe('AUTHORITY_REBIND_STALE')
+    expect(refused(apply(owner, t + 4, [rebind('no-such', { programHash: hashUnder(other), revision: 1 })], moved))).toBe('REGISTRY_NAME_UNKNOWN')
+    // A decoded bind always names its interpreter: a fact without one is malformed
+    const rest = (r: object) => bytesToHex(encodeKernelCbor({ imports: {}, builtins: {}, initialState: null, ...r }))
+    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({})] }]))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({ interpreter: DEFAULT_INTERPRETER })] }]))).toBe('ok')
   })
 
   it('seals only accumulate: the fold adds them and nothing removes one', () => {

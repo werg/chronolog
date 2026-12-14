@@ -149,6 +149,7 @@ export {
   type EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
+export * from './program-registry.js'
 export * from './delegation-import.js'
 export * from './notification-rules.js'
 export * from './negentropy-index.js'

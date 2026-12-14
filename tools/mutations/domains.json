@@ -166,5 +166,61 @@
     "replace": "    if (false) return 'uses is ascending and distinct'",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-interpreter-unlisted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(domainUsesAt(regs, domain, position), name, domain)\n",
+    "replace": "  return registryNameRefusal(regs, name, 'interpreter', position)\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-interpreter-kind-unchecked",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(",
+    "replace": "  return null ?? usesRefusal(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-interpreter-ref-not-hashed",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "sorted(b.imports), sorted(b.builtins), b.interpreterRef, ...(config",
+    "replace": "sorted(b.imports), sorted(b.builtins), ...(config",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-bind-compares-unresolved",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''\n          const programHash = bindingProgramHash({ ...a, interpreterRef })\n          if (bound !== undefined) {",
+    "replace": "          const interpreterRef = bound?.interpreterRef ?? registryAt(next, interpreter, nowMs + 1)?.ref ?? ''\n          const programHash = bindingProgramHash({ ...a, interpreterRef })\n          if (bound !== undefined) {",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-registry-not-seeded",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "seeds each register at the genesis position"
+  },
+  {
+    "id": "domains-uses-default-empty",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "    uses: [...(options.uses ?? STANDARD_USES)],",
+    "replace": "    uses: [...(options.uses ?? [])],",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "seeds each register at the genesis position"
+  },
+  {
+    "id": "domains-interpreter-unrunnable-runs",
+    "source": "packages/peer-session/src/log-programs.ts",
+    "find": "  const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null",
+    "replace": "  const unrunnable = true ? null",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "a topic rebound to another interpreter build has its writes refused as vm:module_rejected; rebound to QuickJS it runs again, and a rotated entry leaves the binding on its ref"
   }
 ]

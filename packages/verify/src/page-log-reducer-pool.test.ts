@@ -18,6 +18,7 @@ import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
+import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { LogApplicationSession } from '../../peer-session/src/log-application.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
@@ -255,7 +256,7 @@ describe('reducer pool overhead and workers on demand', () => {
   it('an ordinary reduce on a worker costs one round trip more than in process, and sequential calls never start a second worker', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
-    const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }
+    const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
     const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {

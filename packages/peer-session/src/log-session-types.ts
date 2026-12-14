@@ -70,9 +70,9 @@ export interface DomainRecord {
   readonly factFuel?: number
   /**
    * The registry names the domain uses (§4; rotated by `domain_uses`): a replica loads only these
-   * programs and a binding names only these. Absent: what the domain's bindings name.
+   * programs, and a finality binding or a topic binding's interpreter names only these.
    */
-  readonly uses?: readonly string[]
+  readonly uses: readonly string[]
 }
 
 /** A domain as `createLog` takes it: everything but its name and topics has a default. */
@@ -88,7 +88,7 @@ export interface DomainOptions {
   readonly privacy?: Partial<DomainPrivacy>
   /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
   readonly factFuel?: number
-  /** The registry names the domain uses; default none declared (what its bindings name). */
+  /** The registry names the domain uses; default every standard entry (`STANDARD_USES`). */
   readonly uses?: readonly string[]
 }
 

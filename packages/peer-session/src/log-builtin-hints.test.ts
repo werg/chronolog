@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { BuiltinRuntime, seedStandardModules, type BuiltinProvider } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { bindingProgramHash, type BindRegister } from './datalog-authority.js'
+import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import { LogBuiltinHints, RECENT_USE_MS } from './log-builtin-hints.js'
 import type { BootResponse, LogSession } from './log-session.js'
 import { machineProvider } from './machine-provider.js'
@@ -15,8 +16,8 @@ const descriptorCas = new ContentAddressedStore({ store: new MemoryBytesStore() 
 const DESCRIPTOR = descriptorCas.putSync(MACHINE_DESCRIPTOR, [], 'public')
 const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4), HOT = hex(5)
 
-function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision'> & Partial<BindRegister>): BindRegister {
-  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, ...b }
+function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
+  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b }
   return { ...full, programHash: bindingProgramHash(full) }
 }
 

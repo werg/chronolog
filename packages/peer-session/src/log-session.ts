@@ -1,14 +1,14 @@
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
-import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
+import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorSignatureCheck, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
-import { STANDARD_REGISTRY } from './program-registry.js'
+import { DEFAULT_INTERPRETER } from './program-registry.js'
 import { programRef } from './program-bodies.js'
 
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
@@ -1412,6 +1412,8 @@ export class LogSession {
     readonly initialState?: unknown
     /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
     readonly config?: unknown
+    /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
+    readonly interpreter?: string
   }): Promise<BindTopicResult> {
     this.#assertOpen()
     if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
@@ -1435,6 +1437,7 @@ export class LogSession {
       builtins: params.builtins ?? {},
       initialState: params.initialState ?? null,
       ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
+      interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
     }])
   }
 
@@ -1460,6 +1463,8 @@ export class LogSession {
     readonly config?: unknown
     /** A new recorded initial state for the binding (the live state is kept). */
     readonly initialState?: unknown
+    /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
+    readonly interpreter?: string
   }): Promise<RebindTopicResult> {
     this.#assertOpen()
     if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
@@ -1471,8 +1476,11 @@ export class LogSession {
       imports: params.imports ?? {},
       builtins: params.builtins ?? {},
       ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
+      interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
     }
-    const programHash = bindingProgramHash(program)
+    // The interpreter as the registry names it now (the fold resolves it again where the fact lands)
+    const interpreterRef = this.#resolveRegistry(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
+    const programHash = bindingProgramHash({ ...program, interpreterRef })
     const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
     if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
@@ -2397,8 +2405,7 @@ export class LogSession {
    */
   async peerProgramBody(ref: string): Promise<Uint8Array | null> {
     const registry = this.#authorityView?.latest().registers.registry
-    const named = [...STANDARD_REGISTRY.values()].some(e => e.ref === ref) ||
-      [...(registry?.values() ?? [])].some(segments => segments.some(s => s.ref === ref))
+    const named = [...(registry?.values() ?? [])].some(segments => segments.some(s => s.ref === ref))
     return named ? this.#heldProgramBody(ref) : null
   }
 
@@ -2451,7 +2458,9 @@ export class LogSession {
 
   /** The registry entry `name` has at `position`, as this replica's authority view folds it. */
   #resolveRegistry(name: string, position: number) {
-    return registryAt(this.#authorityView?.latest().registers ?? {}, name, position)
+    const view = this.#authorityView
+    // A genesis segment starts before any position: the genesis seeds the registry at its own
+    return view === null ? undefined : registryAt(view.latest().registers, name, Math.max(position, GENESIS_POSITION))
   }
 
   /** The binding segments of `domain` (`domain_finality`; the genesis seeds the first). */

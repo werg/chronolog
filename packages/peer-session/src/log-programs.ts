@@ -11,6 +11,7 @@ import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chrono
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 /** Default memory ceiling for one reducer call. */
 export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
@@ -190,6 +191,10 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
 /** A fold program for one on-log binding. */
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
+  // Only the reducer runtime this client embeds runs a binding: another interpreter's programs are
+  // refused, the same way on every replica of this build (the fold commits it as a refusal)
+  const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null
+    : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
   const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
   const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
   const topicBindings = (programs: ReadonlyMap<string, string>) => {
@@ -240,6 +245,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     hash: binding.programHash,
     binding,
     async reduce(state, command, input, ctx) {
+      if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
@@ -299,6 +305,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       return { state: rec['state'] === undefined ? null : rec['state'] }
     },
     async query(state, input, queryOptions) {
+      if (unrunnable !== null) throw unrunnable
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         method: 'query',

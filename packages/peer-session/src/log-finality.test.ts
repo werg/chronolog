@@ -16,7 +16,7 @@ import { anchorBinding } from './domain-records.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { verifierProgramsSettled } from './finality-runtime.js'
 import { programRef } from './program-bodies.js'
-import { ANCHOR_QUORUM_PROFILE } from './program-registry.js'
+import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -407,6 +407,9 @@ describe('finality verifiers named through the registry', () => {
     expect(await a.submitAuthority([
       { relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref, profile: ANCHOR_QUORUM_PROFILE, body: variant },
       { relation: 'registry_entry', registry: 'finality', name: 'aq-absent', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
+      // A domain binds only a verifier it lists
+      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'aq-2'].sort() },
+      { relation: 'domain_uses', domain: 'other', uses: [...STANDARD_USES, 'aq-absent'].sort() },
     ])).toMatchObject({ ok: true })
     clock.t += 10
     expect(await a.submitAuthority([
@@ -452,6 +455,8 @@ describe('finality program bodies from peers', () => {
     expect(await o.submitAuthority([
       { relation: 'registry_entry', registry: 'finality', name: 'aq-peer', ref, profile: ANCHOR_QUORUM_PROFILE },
       { relation: 'registry_entry', registry: 'finality', name: 'aq-none', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
+      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'aq-peer'].sort() },
+      { relation: 'domain_uses', domain: 'other', uses: [...STANDARD_USES, 'aq-none'].sort() },
     ])).toMatchObject({ ok: true })
     // The peer holds the body in its own store and knows the registry, but not the bindings (it never runs the build itself)
     const peerModules = modules()
