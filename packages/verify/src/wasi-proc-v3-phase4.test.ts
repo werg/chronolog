@@ -714,7 +714,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const second = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => second.close())
     expect(second.jetDiagnostics().registry).toMatchObject(shared)
-    expect(second.finalityJetDiagnostics()).toBeNull()
+    // Opening over the synced log already decided its domain (no wait for finality): the second
+    // session's finality jets are its own, and the shared registry lists none of them
+    expect(second.finalityJetDiagnostics()).toMatchObject({ auditSampleRate: 0.25, registered: [expect.objectContaining({ jetId: 'chronolog/finality/anchor-quorum:decideDomain' })] })
+    expect(second.jetDiagnostics().registry?.registered.map(j => j.jetId)).toEqual(['test-native-jet'])
     await second.sync()
     expect(second.jetDiagnostics().registry).toMatchObject(shared)
     expect(app.jetDiagnostics().registry).toMatchObject(shared)
