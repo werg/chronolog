@@ -17,7 +17,7 @@
 import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { SignedFact } from '@chronolog/kernel'
-import { callPinnedWasm, compilePinnedWasm, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
+import { callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import { PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 
@@ -94,9 +94,19 @@ const factView = (fact: SignedFact): unknown => [
   fact.parts.map(p => (p.kind === 'assertion' ? [p.relation, tupleValue([...p.tuple])] : [p.kind, null])),
 ]
 
-/** Compile a hook body (named by its checked `ref`), or throw `PinnedWasmRejectedError`. */
+const hookOptions = (kind: AuthorityHookKind) => ({ memoryMaxBytes: AUTHORITY_HOOK_MEMORY_BYTES, exports: [kind], forbidFloats: true })
+
+/**
+ * Compile a hook body (named by its checked `ref`), or throw `PinnedWasmRejectedError`. A body
+ * `compileAuthorityHookAsync` compiled is taken from the cache (no compile here).
+ */
 export function compileAuthorityHook(kind: AuthorityHookKind, ref: string, bytes: Uint8Array): PinnedWasm {
-  return compilePinnedWasm(ref, bytes, { memoryMaxBytes: AUTHORITY_HOOK_MEMORY_BYTES, exports: [kind], forbidFloats: true })
+  return compilePinnedWasm(ref, bytes, hookOptions(kind))
+}
+
+/** `compileAuthorityHook` off this thread's critical path: the fold's later compile is a cache hit. */
+export function compileAuthorityHookAsync(kind: AuthorityHookKind, ref: string, bytes: Uint8Array): Promise<PinnedWasm> {
+  return compilePinnedWasmAsync(ref, bytes, hookOptions(kind))
 }
 
 function allows(program: PinnedWasm, kind: AuthorityHookKind, input: unknown): boolean {

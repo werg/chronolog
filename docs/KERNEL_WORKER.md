@@ -341,7 +341,11 @@ process, so later runs of those programs restart for none (`wasi-proc-v3.compile
 the restarts). An aborted attempt leaves nothing behind
 but content-addressed nodes its `cas_put` calls wrote (as after a missing node): its staged writes,
 reads, output and observer reports are dropped with it. ML-DSA's module compiles at session open
-and worker start (`preloadMLDSA65`).
+and worker start (`preloadMLDSA65`). Authority hook bodies (inline in `authority_rules` facts, up to
+256 KiB) compile asynchronously before the authority fold takes the facts that bind them
+(`prepareAuthorityHooks`: a session's ingest and local authoring, the service's submit and stored
+facts, recovery, page observations); only a body that stands for its ref is compiled, since the
+cache is keyed by ref.
 
 The bytes decide the module's behaviour however it was compiled, so none of this changes an
 outcome, a fuel count or a receipt: `setSyncWasmCompiles(true)` puts every compile back on the

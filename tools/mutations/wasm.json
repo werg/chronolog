@@ -326,5 +326,21 @@
     "replace": "    if (err instanceof MissingDependencyError) throw err\n",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path"
+  },
+  {
+    "id": "wasm-hook-prepared-without-ref-check",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": " || inlineBodyRefusal(body.ref, body.wasm, PROGRAM_INLINE_MAX_BYTES) !== null) return",
+    "replace": ") return",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a body that does not stand for its ref is never compiled under that ref: the fold still runs the real hook"
+  },
+  {
+    "id": "wasm-hook-compiled-in-fold",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    try { await compileAuthorityHookAsync(kind, body.ref, body.wasm) } catch { /* refused at the fold */ }\n",
+    "replace": "    void compileAuthorityHookAsync\n",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a large hook body bound by the facts compiles before the fold, which compiles nothing; outcomes match the sync-only path"
   }
 ]

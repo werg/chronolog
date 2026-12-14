@@ -24,7 +24,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -1644,6 +1644,7 @@ export class LogSession {
     const rules = authorityGenesisOf(genesis)
     const t = fact.authorTime ?? 0
     const before = view.atTime(t - 1).registers
+    await prepareAuthorityHooks({ facts: [fact], registers: before })
     const applied = applyAuthorityFact(rules, before, view.atTime(t - 1).evaluation, fact, t)
     if (!applied.ok) return { ok: false, code: applied.code, reason: applied.reason }
     const factId = computeFactId(fact)
@@ -2586,6 +2587,8 @@ export class LogSession {
       const view = this.#ensureAuthorityView(genesis)
       const oldest = authorityFacts.reduce((t, f) => view.has(computeFactId(f)) ? t : Math.min(t, f.authorTime ?? 0), Infinity)
       const finalThrough = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
+      // Their hooks compile here, asynchronously, not in the fold
+      await prepareAuthorityHooks({ facts: authorityFacts })
       added = view.ingest(authorityFacts)
       for (const f of authorityFacts) ingested.push(computeFactId(f))
       // A fact sorting inside what the settled folds used: they are folded again

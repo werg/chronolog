@@ -51,7 +51,7 @@ import {
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
-import { compileAuthorityHook, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
+import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -4388,8 +4388,42 @@ export function applyAuthorityFact(
   return { ok: true, registers: next, evaluation }
 }
 
+/**
+ * Compile, asynchronously, the hook bodies `facts` bind (`authority_rules`) and `registers` hold, so
+ * the fold (synchronous) finds each compiled instead of compiling it there (docs/KERNEL_WORKER.md,
+ * "Compiling WebAssembly"). Only a body that stands for its ref is compiled (the cache is keyed by
+ * ref); one the fold would refuse is left to it. Never fails: the fold decides every outcome.
+ */
+export async function prepareAuthorityHooks(source: {
+  readonly facts?: readonly SignedFact[]
+  readonly registers?: Pick<AuthorityRegistersRecord, 'authorityRules'>
+}): Promise<void> {
+  const bodies: [AuthorityHookKind, AuthorityHookBody][] = []
+  const take = (hooks: { readonly authorize?: AuthorityHookBody; readonly post?: AuthorityHookBody } | undefined) => {
+    if (hooks?.authorize !== undefined) bodies.push(['authorize', hooks.authorize])
+    if (hooks?.post !== undefined) bodies.push(['post', hooks.post])
+  }
+  for (const segment of source.registers?.authorityRules ?? []) take(segment.hooks)
+  for (const fact of source.facts ?? []) {
+    for (const part of fact.parts) {
+      if (part.kind !== 'assertion' || part.relation !== 'authority_rules') continue
+      const a = partToAssertion(part)
+      if (a?.relation === 'authority_rules') take(a.hooks)
+    }
+  }
+  await Promise.all(bodies.map(async ([kind, body]) => {
+    if (AUTHORITY_HOOKS.has(`${kind}:${body.ref}`) || inlineBodyRefusal(body.ref, body.wasm, PROGRAM_INLINE_MAX_BYTES) !== null) return
+    try { await compileAuthorityHookAsync(kind, body.ref, body.wasm) } catch { /* refused at the fold */ }
+  }))
+}
+
 /** Compiled hook programs by kind and body ref: a page that binds hooks compiles each body once. */
 const AUTHORITY_HOOKS = new Map<string, PinnedWasm>()
+
+/** Tests: forget the compiled hooks (with `clearPinnedWasmCache`, the next fold compiles again). */
+export function clearAuthorityHooks(): void {
+  AUTHORITY_HOOKS.clear()
+}
 function authorityHook(kind: AuthorityHookKind, body: AuthorityHookBody): PinnedWasm {
   const key = `${kind}:${body.ref}`
   let program = AUTHORITY_HOOKS.get(key)

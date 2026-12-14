@@ -1,15 +1,17 @@
 import binaryen from 'binaryen'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import { pinnedWasmCounters, resetPinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
+import { clearPinnedWasmCache, pinnedWasmCounters, resetPinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import {
   admitAs,
   applyAuthorityFact,
   AuthorityRegisters,
+  clearAuthorityHooks,
   createAuthorityFact,
   evaluationOf,
+  prepareAuthorityHooks,
   replayAuthority,
   type AuthorityApplyResult,
   type AuthorityAssertion,
@@ -158,5 +160,74 @@ describe('pinned authority hooks', () => {
     const restored = AuthorityRegisters.fromRecord(a.registers.toRecord())
     const late = fact(owner, T0 + 50, admitAs(createLogIdentity({ accountId: 'y' }).publicKeyHex, 'reader', 'deny-2'))
     expect(code(applyAuthorityFact(rules, restored, evaluationOf(rules, restored), late.fact, late.timeMs))).toBe('AUTHORITY_HOOK_REFUSED')
+  })
+})
+
+describe('pinned authority hooks compile asynchronously before the fold', () => {
+  /** `DENY` (or allow-all) with 70 KB of data: a large module that answers the same. */
+  const large = (body: string): AuthorityHookBody => {
+    const wasm = wat(`(module
+  (memory (export "memory") 2 4)
+  (data (i32.const 2048) "${'x'.repeat(70_000)}")
+  (func (export "alloc") (param $n i32) (result i32) (i32.const 1024))
+  (func (export "authorize") (param $p i32) (param $n i32) (result i32)
+    (local $i i32)
+    ${body}))`)
+    return { ref: programRef(wasm), wasm }
+  }
+
+  it('a large hook body bound by the facts compiles before the fold, which compiles nothing; outcomes match the sync-only path', async () => {
+    const { genesis, rules } = setup()
+    const big = large(DENY)
+    expect(big.wasm.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+    const fact = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]) =>
+      ({ fact: createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
+    const facts = [
+      fact(owner, T0, admitAs(writer.publicKeyHex, 'writer')),
+      fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),
+      fact(owner, T0 + 20, denied()),
+      fact(owner, T0 + 30, allowed()),
+    ]
+    const run = async (prepare: boolean) => {
+      clearPinnedWasmCache()
+      clearAuthorityHooks()
+      resetWasmCompileCounters()
+      if (prepare) await prepareAuthorityHooks({ facts: facts.map(f => f.fact) })
+      const replayed = replayAuthority(rules, facts)
+      return { rejected: replayed.rejected, record: encodeKernelCbor(replayed.registers.toRecord() as never), counters: { ...wasmCompileCounters } }
+    }
+    const prepared = await run(true)
+    expect(prepared.rejected).toBe(1)
+    expect(prepared.counters).toMatchObject({ async: 1, sync: 0, syncLarge: 0 })
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run(false) } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.counters).toMatchObject({ async: 0, sync: 1, syncLarge: 1 })
+    expect(syncOnly.rejected).toBe(prepared.rejected)
+    expect(syncOnly.record).toEqual(prepared.record)
+  })
+
+  it('a body that does not stand for its ref is never compiled under that ref: the fold still runs the real hook', async () => {
+    const { genesis, rules } = setup()
+    const big = large(DENY)
+    const impostor = large('(i32.const 1)')
+    clearPinnedWasmCache()
+    clearAuthorityHooks()
+    resetWasmCompileCounters()
+    // A fact naming the real ref with another body (which its fold refuses) prepares nothing
+    const forged = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: T0 + 5, assertions: [
+      { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: { ref: big.ref, wasm: impostor.wasm } } },
+    ] })
+    await prepareAuthorityHooks({ facts: [forged] })
+    expect(wasmCompileCounters.async).toBe(0)
+    const fact = (t: number, assertions: readonly AuthorityAssertion[]) =>
+      ({ fact: createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions }), timeMs: t })
+    const replayed = replayAuthority(rules, [
+      fact(T0, admitAs(writer.publicKeyHex, 'writer')),
+      fact(T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),
+      fact(T0 + 20, denied()),
+    ])
+    // The real hook refused the denied fact; an allow-all module cached under its ref would not
+    expect(replayed.rejected).toBe(1)
   })
 })

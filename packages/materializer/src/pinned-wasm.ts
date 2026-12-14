@@ -50,6 +50,11 @@ export const pinnedWasmCounters = {
   jetHits: 0,
 }
 
+/** Tests: forget every compiled pinned program (the next use compiles again). */
+export function clearPinnedWasmCache(): void {
+  COMPILED.clear()
+}
+
 export function resetPinnedWasmCounters(): void {
   for (const key of Object.keys(pinnedWasmCounters) as (keyof typeof pinnedWasmCounters)[]) pinnedWasmCounters[key] = 0
 }
