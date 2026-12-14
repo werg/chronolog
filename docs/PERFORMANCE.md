@@ -634,6 +634,32 @@ linear with a small constant (≈ 40 µs per op): decoding the O(N) cache and `f
 and indexing O(N) keys, and building the held-fact and kernel-input maps. An O(1) open would need
 the cache's outcomes and the key index to be paged as well.
 
+## Page-log reducer pool (`page-log-reducer-pool.test.ts`)
+
+Page logs run reducer calls on a `WorkerReducerHost` pool (docs/KERNEL_WORKER.md). Measured
+2026-12-14 on the shared 16-thread machine (Node, workers loaded from source through tsx, load
+high; wall times are indicative, the test pins counters only):
+
+| What | In process | Worker pool |
+| --- | ---: | ---: |
+| Ordinary reduce (counter, one 256 B readable topic), per call, 300 warm calls | 0.28 ms | 0.91 ms (+0.63 ms round trip, structured clone both ways) |
+| Same through the in-process endpoint (no worker: the same protocol on the calling thread) | 0.29 ms | – |
+| Write to visible (`authorCommand` to its provisional outcome), idle | 3–13 ms | 7–17 ms |
+| Write to visible in another domain while a 6.6 s derivation runs | blocked until it ends | 8–19 ms |
+| Peer fact ingested and query answered while that derivation runs | after it ends | 0.52 s (waits for the spare's module load), query 5 ms |
+| Memory | – | ≈ 43 MiB RSS for the first worker |
+
+- The added cost of a worker call is one message each way plus cloning the invocation (the
+  readable topics are resent each call: `ctx.readableTopics()` clones state) and the result; it
+  stays under 1 ms for ordinary reduces.
+- Workers start on demand: the first when a page log opens its sandbox (calls run in process until
+  it listens), more only while every worker is busy (one per waiting call, one spare after 100 ms
+  of all-busy), and a worker beyond the first stops after 30 s idle. Sequential warm calls never
+  start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
+- A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
+  the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
+  load (≈ 0.5 s from source in Node).
+
 ## QuickJS reducer invocation fixed cost
 
 Every `reduce`/`query`/`describe`/`onConflict`/`derive` call still runs in a fresh

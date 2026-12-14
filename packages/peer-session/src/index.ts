@@ -45,6 +45,7 @@ export type {
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
 export { createWorkerReducerHost, WorkerReducerHost, HOST_READS, type HostRead, type HostReadKind, type HostReadPayloads, type HostReadReply, type ReducerHost, type ReducerPoolStats, type ReducerSandbox, type ReducerWorkerEndpoint, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
+export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-default.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
 export * from './view-store.js'

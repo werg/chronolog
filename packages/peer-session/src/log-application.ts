@@ -8,6 +8,8 @@ import { observeOperation } from './operation-observer.js'
  * and folded provisionally; `finalized()` resolves when the log service has settled it.
  */
 import type { ReducerSandbox } from '@chronolog/materializer'
+import type { ReducerHost } from '@chronolog/materializer/reducer-host'
+import { defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
@@ -599,10 +601,17 @@ export interface OpenLogApplicationOptions {
   /** Content store (defaults to one over `store`). */
   readonly cas?: ContentAddressedStore
   /**
-   * Reducer sandbox (default: an in-process QuickJS sandbox over `builtins`). A sandbox given here
-   * loads heavy builtins through the runtime it was made with (`new QuickJsSandbox({ builtins })`).
+   * Reducer sandbox (default: one from `reducerHost`). A sandbox given here loads heavy builtins
+   * through the runtime it was made with (`new QuickJsSandbox({ builtins })`).
    */
   readonly sandbox?: ReducerSandbox
+  /**
+   * Where reducer calls run when no `sandbox` is given (docs/KERNEL_WORKER.md). Default:
+   * `defaultReducerHost()`, the tab owner's reducer worker pool in a browser page Worker
+   * (`serveTabWorkerOwner`), else the same host on its in-process endpoint. Pass
+   * `createNodeReducerHostAt(...)` for worker threads in Node.
+   */
+  readonly reducerHost?: ReducerHost
   /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. Pass `null` to opt out of any process-wide default registry. */
   readonly jetRegistry?: JetRegistry | null
   /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
@@ -948,7 +957,7 @@ export class LogApplicationSession {
     const derive = captureLogDeriveOptions(options.derive)
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
-    const [{ QuickJsSandbox }, { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
+    const [, { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer'),
       import('./content.js'),
       import('./content-mirror.js'),
@@ -957,7 +966,8 @@ export class LogApplicationSession {
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
     const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
-    const sandbox = options.sandbox ?? new QuickJsSandbox({
+    // The materializer (loaded above) registers the in-process endpoint a worker host falls back to
+    const sandbox = options.sandbox ?? (options.reducerHost ?? defaultReducerHost()).sandbox({
       builtins,
       ...(resolvedJetRegistry !== undefined ? { jetRegistry: resolvedJetRegistry } : {}),
       ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),

@@ -1,4 +1,6 @@
-import { isReducerWorkerScope } from './reducer-host-browser.js'
+import type { ReducerHost, WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createBrowserReducerHost, isReducerWorkerScope } from './reducer-host-browser.js'
+import { setDefaultReducerHost } from './reducer-host-default.js'
 import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { LogApplicationSession, LogChange } from './log-application.js'
 import { serveLogApplication, type LogOwnerAccess, type LogOwnerExtensions } from './log-owner.js'
@@ -27,8 +29,23 @@ export interface TabWorkerScope {
   removeEventListener(type: 'message', listener: (event: Event) => void): void
 }
 
-/** Context passed to `openSession`: owner basics plus whatever `services` contributed. */
-export type TabWorkerOpenContext<C extends object = object> = C & { readonly signal: AbortSignal }
+/**
+ * Context passed to `openSession`: owner basics plus whatever `services` contributed.
+ * `reducerHost` is the owner's reducer worker pool (absent where nested Workers cannot start); page
+ * logs opened without a `sandbox` or `reducerHost` use it by default (`defaultReducerHost`).
+ */
+export type TabWorkerOpenContext<C extends object = object> = C & { readonly signal: AbortSignal; readonly reducerHost?: ReducerHost }
+
+/**
+ * The owner's reducer worker pool (docs/KERNEL_WORKER.md): nested dedicated Workers started from
+ * this script. Deferred: no worker starts before the session is open, so their module loads never
+ * compete with its boot (calls run in process until one listens).
+ */
+function ownerReducerHost(scope: unknown): WorkerReducerHost | undefined {
+  const href = (scope as { readonly location?: { readonly href?: unknown } } | null)?.location?.href
+  if (typeof (globalThis as { readonly Worker?: unknown }).Worker !== 'function' || typeof href !== 'string') return undefined
+  try { return createBrowserReducerHost({ url: href, deferStart: true }) } catch { return undefined }
+}
 
 /**
  * Worker-scope services started before the session opens (for example a WebRTC opener that
@@ -129,6 +146,9 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   }
 
   const services = options.services?.({ scope, signal: lifetime.signal, wake })
+  // Page logs this Worker opens run their reducer calls on its reducer workers by default
+  const reducerHost = ownerReducerHost(scope)
+  if (reducerHost !== undefined) setDefaultReducerHost(reducerHost)
 
   // A change this Worker took from the shared store is already visible to siblings; anything
   // else (local writes, network deliveries) is announced.
@@ -169,8 +189,10 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
         owned = await config.openSession({
           ...(services?.context ?? {} as C),
           signal: lifetime.signal,
+          ...(reducerHost !== undefined ? { reducerHost } : {}),
         })
         lifetime.signal.throwIfAborted()
+        reducerHost?.start()
         let stopServing: () => void = () => {}
         if (transferredPort !== null) {
           appPort = transferredPort
@@ -249,6 +271,10 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
       try { owner?.close() } catch { /* ignore */ }
       try { await owned?.close?.() } catch { /* ignore */ }
       try { await owned?.session.close() } catch { /* ignore */ }
+      if (reducerHost !== undefined) {
+        setDefaultReducerHost(null)
+        try { await reducerHost.close() } catch { /* ignore */ }
+      }
       owner = undefined; owned = undefined; syncChannel = undefined; appPort = undefined
     })()
     return closing

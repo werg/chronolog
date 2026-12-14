@@ -14,5 +14,6 @@ export {
   type TabWorkerServices,
 } from './worker-tab-owner.js'
 export { createBrowserReducerHost, browserReducerEndpoint, isReducerWorkerScope, REDUCER_WORKER_NAME_PREFIX, type BrowserReducerHostOptions } from './reducer-host-browser.js'
+export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-default.js'
 
 export * from './index.js'

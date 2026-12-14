@@ -1,0 +1,66 @@
+[
+  {
+    "id": "hosts-session-callback-posted",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader,",
+    "replace": "const { cas: _cas, onCasRead: _onCasRead, localViewReader: _localViewReader,",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+  },
+  {
+    "id": "hosts-pending-read-catchable",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError) interruption ??= error",
+    "replace": "error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError) interruption ??= error",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+  },
+  {
+    "id": "hosts-read-limit-off-by-all",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "if (++hostReads > MAX_HOST_READS_PER_INVOCATION)",
+    "replace": "if (++hostReads > 0)",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+  },
+  {
+    "id": "hosts-session-refusal-swallowed",
+    "source": "packages/materializer/src/reducer-worker.ts",
+    "find": "    if ('error' in reply) throw fromWireError(reply.error)\n    return reply.value",
+    "replace": "    if ('error' in reply) return undefined\n    return reply.value",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+  },
+  {
+    "id": "hosts-derive-answer-forgotten",
+    "source": "packages/materializer/src/reducer-worker.ts",
+    "find": "return reply !== undefined && 'value' in reply ? reply.value as ReturnType<DeriveHost['answer']> : undefined",
+    "replace": "return reply !== undefined && 'error' in reply ? reply.value as ReturnType<DeriveHost['answer']> : undefined",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+  },
+  {
+    "id": "hosts-session-error-rewrapped",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "if (hostFailure !== undefined && hostFailure.error instanceof Error && sameWireError(hostFailure.wire, reply.error)) throw hostFailure.error",
+    "replace": "if (hostFailure !== undefined && hostFailure.error instanceof Error && !sameWireError(hostFailure.wire, reply.error)) throw hostFailure.error",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+  },
+  {
+    "id": "hosts-busy-pool-runs-in-process",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (this.#degraded) return this.#take(this.#loopbackWorker())\n    return new Promise(",
+    "replace": "    return this.#take(this.#loopbackWorker())\n    return new Promise(",
+    "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
+    "test": "on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it"
+  },
+  {
+    "id": "hosts-page-log-host-ignored",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "options.sandbox ?? (options.reducerHost ?? defaultReducerHost()).sandbox({",
+    "replace": "options.sandbox ?? defaultReducerHost().sandbox({",
+    "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
+    "test": "on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it"
+  }
+]
