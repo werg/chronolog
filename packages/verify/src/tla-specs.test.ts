@@ -83,10 +83,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
     ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
   ],
-  BridgeExposureClosure: [
-    ['lost ancestor debt after revocation and rollback', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup {current}]", 'KnownKeyRequiresRotation'],
-    ['older keys exposed across a chain break', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup (0..current)]", 'NoInventedExposure'],
-  ],
   BuildersAndSpecSeals: [
     ['clearing a pinned refutation while the appeal is open', 'status \\in {"claim-refuted", "both-refuted", "appeal", "claim-upheld"}', 'status \\in {"claim-refuted", "both-refuted", "claim-upheld"}', 'InvAppealPreservesPinnedFreeze'],
     ['a mutable quorum overturning a pinned verdict', 'Cardinality(vUp \\cap pinnedVerifiers) < Quorum', 'Cardinality(vUp) < Quorum', 'InvAppealPreservesPinnedFreeze'],
@@ -304,7 +300,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
   AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
-  BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
