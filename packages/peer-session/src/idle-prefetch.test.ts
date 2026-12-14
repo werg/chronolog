@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { IdlePrefetcher, contentRefsIn, type IdleJob, type IdlePrefetcherOptions } from './idle-prefetch.js'
+import { describe, expect, it, vi } from 'vitest'
+import { IdlePrefetcher, contentRefsIn, deviceSavesData, type IdleJob, type IdlePrefetcherOptions } from './idle-prefetch.js'
 
 /** An idle prefetcher on a manual clock and scheduler, over a fetch that records what it was asked. */
 function harness(options: Partial<IdlePrefetcherOptions> & { bytesPerRequest?: number } = {}) {
@@ -20,7 +20,7 @@ function harness(options: Partial<IdlePrefetcherOptions> & { bytesPerRequest?: n
     saveData: () => state.saveData,
     schedule: work => { tasks.push(work) },
     later: (work, ms) => { timers.push({ at: now + ms, work }) },
-    now: () => now,
+    storageFree: () => Promise.resolve(undefined),
     onBytes: bytes => { state.bytes += bytes },
     onPreempt: () => { state.preempted++ },
     ...options,
@@ -43,7 +43,7 @@ function harness(options: Partial<IdlePrefetcherOptions> & { bytesPerRequest?: n
   const job = (key: string, priority: IdleJob['priority'], steps = 1): IdleJob => ({
     key, priority, run: async fetch => { for (let i = 0; i < steps; i++) await fetch([`${key}:${i}`]) },
   })
-  return { prefetcher, requests, state, settle, job, advance: (ms: number) => { now += ms } }
+  return { prefetcher, requests, state, settle, job }
 }
 
 describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
@@ -78,35 +78,66 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(h.prefetcher.queued).toEqual([])
   })
 
-  it('keeps to its budget: bytes a minute, then nothing past the total', async () => {
-    const h = harness({ budget: { bytesPerMinute: 1000, totalBytes: 2500 }, bytesPerRequest: 600 })
-    h.prefetcher.enqueue(h.job('a', 'advice', 10))
+  it('fills a resumed image at full speed: 64 MiB in 64 requests, with no wait between them, and stops at its size', async () => {
+    const MiB = 1024 * 1024
+    const h = harness({ bytesPerRequest: MiB })
+    h.prefetcher.enqueue({ ...h.job('image', 'image', 80), allowance: 64 * MiB })
+    h.prefetcher.enqueue(h.job('c', 'content', 4))
+    // No timer runs: nothing waits for a rate
     await h.settle()
-    // Two requests use up the minute's bytes (the second overshoots by at most one request)
-    expect(h.requests).toHaveLength(2)
-    expect(h.prefetcher.spent).toBe(1200)
-    // The bucket refills: the job runs again from the start, until the total is spent
-    await h.settle(10 * 60_000)
-    expect(h.prefetcher.spent).toBeGreaterThanOrEqual(2500)
-    expect(h.prefetcher.spent).toBeLessThan(2500 + 600)
+    expect(h.requests.filter(r => r[0]!.startsWith('image:'))).toHaveLength(64)
+    expect(h.requests.filter(r => r[0]!.startsWith('c:'))).toHaveLength(4)
+    expect(h.prefetcher.spent).toBe(68 * MiB)
     expect(h.prefetcher.queued).toEqual([])
-    const asked = h.requests.length
-    h.prefetcher.enqueue(h.job('b', 'explicit'))
-    await h.settle(20 * 60_000)
-    expect(h.requests).toHaveLength(asked)
   })
 
-  it('fetches nothing while the user saves data, and stops at the next request once they turn it on', async () => {
+  it('holds to its ceiling: the session total, lowered to the store\'s free space, at most one request over', async () => {
+    const h = harness({ budget: { totalBytes: 2500 }, bytesPerRequest: 600 })
+    h.prefetcher.enqueue(h.job('a', 'advice', 10))
+    await h.settle(10 * 60_000)
+    expect(h.requests).toHaveLength(5)
+    expect(h.prefetcher.spent).toBe(3000)
+    expect(h.prefetcher.queued).toEqual([])
+    h.prefetcher.enqueue(h.job('b', 'explicit'))
+    h.prefetcher.enqueue({ ...h.job('image', 'image'), allowance: 1_000_000 })
+    await h.settle(20 * 60_000)
+    expect(h.requests).toHaveLength(5)
+
+    const small = harness({ storageFree: () => Promise.resolve(1000), bytesPerRequest: 600 })
+    small.prefetcher.enqueue(small.job('a', 'advice', 10))
+    await small.settle(60_000)
+    expect(small.requests).toHaveLength(2)
+  })
+
+  it('runs no speculative work while the user saves data, and stops it at the next request once they turn it on; a resumed image still fills', async () => {
     const h = harness()
     h.state.saveData = true
     h.prefetcher.enqueue(h.job('a', 'explicit', 2))
+    h.prefetcher.enqueue({ ...h.job('image', 'image', 2), allowance: 1_000_000 })
     await h.settle(60_000)
-    expect(h.requests).toEqual([])
+    expect(h.requests).toEqual([['image:0'], ['image:1']])
+    // Kept, not dropped: once data saver is off the job runs
+    expect(h.prefetcher.queued).toEqual(['a'])
     h.state.saveData = false
     h.state.onRequest = () => { h.state.onRequest = null; h.state.saveData = true }
     h.prefetcher.poke()
     await h.settle(120_000)
-    expect(h.requests).toEqual([['a:0']])
+    expect(h.requests.slice(2)).toEqual([['a:0']])
+  })
+
+  it('takes data saver from the user\'s explicit signal only, never from the link\'s type or speed', () => {
+    const cases: [unknown, boolean][] = [
+      [{ saveData: true }, true],
+      [{ saveData: false, effectiveType: '2g' }, false],
+      [{ effectiveType: 'slow-2g' }, false],
+      [{ type: 'cellular' }, false],
+      [undefined, false],
+    ]
+    for (const [connection, saves] of cases) {
+      vi.stubGlobal('navigator', { connection })
+      expect(deviceSavesData()).toBe(saves)
+    }
+    vi.unstubAllGlobals()
   })
 
   it('a cancelled job never runs, and one cancelled while it runs stops', async () => {

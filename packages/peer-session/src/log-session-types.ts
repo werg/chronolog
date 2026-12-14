@@ -666,23 +666,26 @@ export interface LogSessionOptions {
    */
   readonly store?: BytesStore
   /**
-   * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while nothing else runs, fetch at the lowest
-   * priority what this replica will likely need (the working sets of processes and machines it
-   * follows, their programs, the content recent facts name, and what `prefetch` asks for), within
-   * a budget. Changes only what the store holds. `false` turns it off. Default on.
+   * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while nothing else runs, fetch at full speed
+   * what this replica will likely need (the rest of an image it resumed, the working sets of
+   * processes and machines it follows, their programs, the content recent facts name, and what
+   * `prefetch` asks for). Any demand read or fold preempts it at once. Changes only what the store
+   * holds. `false` turns it off. Default on.
    */
   readonly idlePrefetch?: false | IdlePrefetchOptions
 }
 
 /** How a session prefetches while idle (`LogSessionOptions.idlePrefetch`). */
 export interface IdlePrefetchOptions {
-  /** Default `DEFAULT_IDLE_PREFETCH_BUDGET`: 4 MiB a minute, 32 MiB in all. */
+  /** The storage ceiling (default `DEFAULT_IDLE_PREFETCH_BUDGET`: 1 GiB, or the store's free space if less). */
   readonly budget?: Partial<IdlePrefetchBudget>
   /**
-   * The user asks to save data: no idle prefetch. Default: `navigator.connection.saveData`, or an
-   * `effectiveType` of `2g` or `slow-2g`, read before every request.
+   * The user asks to save data: no speculative prefetch (an image this session resumed still
+   * fills). Default: `navigator.connection.saveData`, read before every request.
    */
   readonly saveData?: boolean | (() => boolean)
+  /** The store's free bytes (default: `navigator.storage.estimate()`), read once. */
+  readonly storageFree?: () => Promise<number | undefined>
   /** Whether the page is visible (default: `document.visibilityState`, visible without a document). */
   readonly visible?: () => boolean
   /** Runs low-priority work (default: `requestIdleCallback`, else a macrotask). */

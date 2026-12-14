@@ -211,11 +211,12 @@ export interface DerivationTableOptions {
    */
   readonly onResumeAdvice?: (hotPages: string) => void
   /**
-   * A resident process resumed lazily from the memory `root` with no advice for it: its run fetched
-   * each page block it missed. A session may fetch the rest of the image while idle, which the next
-   * steps share all but their written pages with.
+   * A resident process resumed lazily on this device from the memory `root` (an image of
+   * `memoryBytes`) with no advice for it: its run fetched each page block it missed. A session may
+   * fetch the rest of the image while idle, which the next steps share all but their written pages
+   * with.
    */
-  readonly onBlindResume?: (root: string) => void
+  readonly onBlindResume?: (root: string, memoryBytes: number) => void
   /**
    * Fetch the nodes a descriptor (`cas:sha256-…`) names, with what they link, once before the first
    * run of a descriptor this table fetched by itself. A replica that only takes claims never calls it.
@@ -1178,7 +1179,7 @@ export class DerivationTable implements DeriveHost {
   }
 
   /** The memory root a quantum resumes from: its checkpoint's (fetched if this replica lacks it), or none. */
-  async #quantumMemoryRoot(inputs: JsonValue): Promise<string[]> {
+  async #quantumMemoryRoot(inputs: JsonValue): Promise<{ readonly root: string; readonly bytes: number }[]> {
     const fetch = this.#options.fetchClaimNodes
     const checkpoint = isWasiQuantum(inputs) ? (inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot : undefined
     const hash = typeof checkpoint === 'string' ? CAS_REF.exec(checkpoint)?.[1] : undefined
@@ -1191,9 +1192,10 @@ export class DerivationTable implements DeriveHost {
     }
     if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
     try {
-      const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown }
+      const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown; readonly memoryBytes?: unknown }
       const root = parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
-      return root === undefined ? [] : [root]
+      const bytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0 ? parsed.memoryBytes : 0
+      return root === undefined ? [] : [{ root, bytes }]
     } catch {
       return []
     }
@@ -1315,7 +1317,7 @@ export class DerivationTable implements DeriveHost {
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
       const resume = await this.#quantumMemoryRoot(request.inputs)
-      const advised = await this.#prefetchPages(keys, resume)
+      const advised = await this.#prefetchPages(keys, resume.map(r => r.root))
       // A one-shot run this device may have to stop runs where an abort can end it. A job's step
       // stops at its fuel slices instead.
       const lane = signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined
@@ -1341,7 +1343,7 @@ export class DerivationTable implements DeriveHost {
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
       // A resident process that resumed with no advice: the rest of its image may come while idle
       if ('workingSet' in res && res.workingSet !== undefined) {
-        for (const root of resume) if (!advised.has(root)) this.#options.onBlindResume?.(root)
+        for (const r of resume) if (!advised.has(r.root)) this.#options.onBlindResume?.(r.root, r.bytes)
       }
       return { output: res.output, reads: reads as JsonValue, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }

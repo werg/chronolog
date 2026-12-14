@@ -45,7 +45,7 @@ export interface SessionCosts {
   readonly fuel: number
   /** Plain bytes idle prefetch stored (docs/LAZY_MEMORY.md#idle-prefetch); also in `fetches`, `nodes` and `bytes`. */
   readonly idleFetchedBytes: number
-  /** Idle prefetch jobs stopped because a read or a fold needed the session. */
+  /** Idle prefetch jobs stopped because a read or a fold needed the session (`idlePrefetch`). */
   readonly idlePreempted: number
 }
 

@@ -1,23 +1,29 @@
 /**
  * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while a session has nothing else to do, fetch
- * content it will likely need, at the lowest priority and within a declared budget. Prefetching
- * changes only what the device's store holds, never what any fold, run, key or claim computes.
+ * the content it will likely need, at full speed. Prefetching changes only what the device's store
+ * holds, never what any fold, run, key or claim computes.
  *
- * Anything else comes first: a demand read or a fold preempts the job in flight at once (it stops
- * before its next request and goes back in its queue), and no job starts while the session is busy,
- * the page is hidden, the user saves data or prefetching is off.
+ * What makes it safe is that anything else comes first: a demand read or a fold preempts the job in
+ * flight at once (it stops before its next request and goes back in its queue), and no job starts
+ * while the session is busy or the page is hidden. The only other limits are a storage ceiling and
+ * the user's data-saver signal, which turns off everything but the fill of an image this session
+ * resumed.
  */
 
 /** What one session may fetch in the background. */
 export interface IdlePrefetchBudget {
-  /** Bytes per minute, refilled continuously (a token bucket of one minute's bytes). */
-  readonly bytesPerMinute: number
-  /** Bytes in all since the session opened; past this the session prefetches nothing more. */
+  /**
+   * Bytes in all since the session opened (a storage-safety ceiling), lowered to the store's free
+   * space where the device reports it (`navigator.storage.estimate()`). Past it nothing more comes.
+   */
   readonly totalBytes: number
 }
 
-/** Conservative: 4 MiB a minute, 32 MiB in all. */
-export const DEFAULT_IDLE_PREFETCH_BUDGET: IdlePrefetchBudget = Object.freeze({ bytesPerMinute: 4 * 1024 * 1024, totalBytes: 32 * 1024 * 1024 })
+/** The most one image fill (`IdleJob.allowance`) fetches: 256 MiB. */
+export const MAX_IDLE_ALLOWANCE = 256 * 1024 * 1024
+
+/** 1 GiB per session; no rate: idle prefetch runs at whatever the link gives while nothing else needs it. */
+export const DEFAULT_IDLE_PREFETCH_BUDGET: IdlePrefetchBudget = Object.freeze({ totalBytes: 1024 * 1024 * 1024 })
 
 /**
  * Who goes first, highest first: what a page asked for (`prefetch`), the recorded working sets of
@@ -37,6 +43,12 @@ export interface IdleJob {
   readonly priority: IdlePriority
   /** Fetch through `fetch` only. Run again from the start after a preemption: held nodes cost nothing. */
   readonly run: (fetch: IdleFetch) => Promise<void>
+  /**
+   * The fill of an image this session resumed, whose next steps read it: at most this many bytes
+   * (and `MAX_IDLE_ALLOWANCE`). Not speculative, so it runs with data saver on too. Every other job
+   * is speculative.
+   */
+  readonly allowance?: number
 }
 
 export interface IdleHandle {
@@ -49,14 +61,15 @@ export interface IdlePrefetcherOptions {
   readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
   /** Whether anything else is going on (a demand read, a fold, a hidden page): no job starts then. */
   readonly busy: () => boolean
-  /** Whether the user asks to save data (read at every step). */
+  /** Whether the user asks to save data (read at every step and request): no speculative job runs then. */
   readonly saveData: () => boolean
   readonly budget?: Partial<IdlePrefetchBudget>
+  /** The store's free bytes, read once before the first job (default: `navigator.storage.estimate()`). */
+  readonly storageFree?: () => Promise<number | undefined>
   /** Runs `work` when the device is idle (default: `requestIdleCallback`, else a macrotask). */
   readonly schedule?: (work: () => void) => void
   /** Runs `work` after `ms` (default `setTimeout`). */
   readonly later?: (work: () => void, ms: number) => void
-  readonly now?: () => number
   /** Plain bytes each request brought. */
   readonly onBytes?: (bytes: number) => void
   /** A job stopped because the session needed the network or the fold. */
@@ -65,7 +78,7 @@ export interface IdlePrefetcherOptions {
 
 /** Thrown into a job's fetch: it stops and goes back in its queue. */
 class IdleStop extends Error {
-  constructor(readonly reason: 'preempted' | 'budget' | 'closed' | 'cancelled') {
+  constructor(readonly reason: 'preempted' | 'limit' | 'closed' | 'cancelled') {
     super(`IDLE_PREFETCH_${reason.toUpperCase()}`)
   }
 }
@@ -87,15 +100,16 @@ const BUSY_RETRY_MS = 1000
 
 export class IdlePrefetcher {
   readonly #options: IdlePrefetcherOptions
-  readonly #budget: IdlePrefetchBudget
   readonly #schedule: (work: () => void) => void
   readonly #later: (work: () => void, ms: number) => void
-  readonly #now: () => number
   readonly #queue = new Map<string, Queued>()
   #order = 0
-  #tokens: number
-  #refilledAt: number
+  /** The ceiling: `totalBytes`, or the store's free space if less (known before the first job). */
+  #ceiling: number
+  #ceilingRead = false
   #spent = 0
+  /** Bytes each image fill fetched, by key. */
+  readonly #ownSpent = new Map<string, number>()
   #current: { readonly key: string; readonly controller: AbortController } | null = null
   #pending = false
   #closed = false
@@ -103,13 +117,10 @@ export class IdlePrefetcher {
   constructor(options: IdlePrefetcherOptions) {
     this.#options = options
     const budget = { ...DEFAULT_IDLE_PREFETCH_BUDGET, ...options.budget }
-    if (!(budget.bytesPerMinute >= 0) || !(budget.totalBytes >= 0)) throw new Error('IDLE_PREFETCH_BUDGET_INVALID')
-    this.#budget = budget
+    if (!(budget.totalBytes >= 0)) throw new Error('IDLE_PREFETCH_BUDGET_INVALID')
+    this.#ceiling = budget.totalBytes
     this.#schedule = options.schedule ?? defaultSchedule
     this.#later = options.later ?? ((work, ms) => { setTimeout(work, ms) })
-    this.#now = options.now ?? Date.now
-    this.#tokens = budget.bytesPerMinute
-    this.#refilledAt = this.#now()
   }
 
   /** Bytes fetched in the background since the session opened. */
@@ -160,55 +171,57 @@ export class IdlePrefetcher {
     this.#current?.controller.abort(new IdleStop('closed'))
   }
 
-  #refill(): void {
-    const now = this.#now()
-    const elapsed = Math.max(0, now - this.#refilledAt)
-    this.#refilledAt = now
-    this.#tokens = Math.min(this.#budget.bytesPerMinute, this.#tokens + elapsed * this.#budget.bytesPerMinute / 60_000)
+  /** Whether `job` may ever fetch more: under the ceiling, and an image fill within its allowance. */
+  #within(job: IdleJob): boolean {
+    if (this.#spent >= this.#ceiling) return false
+    return job.allowance === undefined || (this.#ownSpent.get(job.key) ?? 0) < Math.min(job.allowance, MAX_IDLE_ALLOWANCE)
   }
 
-  /** Milliseconds until the bucket holds a byte again, or null once the total is spent. */
-  #wait(): number | null {
-    if (this.#spent >= this.#budget.totalBytes) return null
-    this.#refill()
-    if (this.#tokens > 0) return 0
-    return this.#budget.bytesPerMinute > 0 ? Math.ceil((1 - this.#tokens) * 60_000 / this.#budget.bytesPerMinute) : null
+  /** Whether `job` may fetch now: within its limits, and speculative work only without data saver. */
+  #allowed(job: IdleJob): boolean {
+    return this.#within(job) && (job.allowance !== undefined || !this.#options.saveData())
   }
 
   async #step(): Promise<void> {
     if (this.#closed || this.#current !== null) return
-    // Data saver is read at each step: turning it on stops prefetch at once
-    if (this.#options.saveData()) return
-    const wait = this.#wait()
-    if (wait === null) { this.#queue.clear(); return }
-    if (wait > 0) { this.#later(() => this.poke(), wait); return }
-    if (this.#options.busy()) { this.#later(() => this.poke(), BUSY_RETRY_MS); return }
+    if (!this.#ceilingRead) {
+      this.#ceilingRead = true
+      const free = await (this.#options.storageFree ?? storageFree)().catch(() => undefined)
+      if (free !== undefined) this.#ceiling = Math.min(this.#ceiling, free)
+      if (this.#closed || this.#current !== null) return
+    }
+    // Past a limit for good: dropped. Held back by data saver: kept for when it is off
+    for (const [key, q] of this.#queue) if (!this.#within(q.job)) this.#queue.delete(key)
+    if (this.#options.busy()) { if (this.#queue.size > 0) this.#later(() => this.poke(), BUSY_RETRY_MS); return }
     let next: Queued | undefined
-    for (const q of this.#queue.values()) if (next === undefined || q.rank < next.rank || (q.rank === next.rank && q.order < next.order)) next = q
+    for (const q of this.#queue.values()) {
+      if (!this.#allowed(q.job)) continue
+      if (next === undefined || q.rank < next.rank || (q.rank === next.rank && q.order < next.order)) next = q
+    }
     if (next === undefined) return
+    const job = next.job
     const controller = new AbortController()
-    this.#current = { key: next.job.key, controller }
+    this.#current = { key: job.key, controller }
     const signal = controller.signal
     const fetch: IdleFetch = async (hashes, options = {}) => {
       if (signal.aborted) throw signal.reason
-      if (this.#options.saveData()) { controller.abort(new IdleStop('budget')); throw signal.reason }
-      // Before each request: the session is still idle (the budget stops a job as its bytes come)
+      // Before each request: the session is still idle (limits stop a job as its bytes come)
       if (this.#options.busy()) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
       await this.#options.fetch(hashes, {
         ...(options.links === false ? { links: false } : {}),
         signal,
         onBytes: bytes => {
           this.#spent += bytes
-          this.#tokens -= bytes
+          if (job.allowance !== undefined) this.#ownSpent.set(job.key, (this.#ownSpent.get(job.key) ?? 0) + bytes)
           this.#options.onBytes?.(bytes)
-          // Past the budget: stop at the next request, not after the whole job
-          if (this.#tokens <= 0 || this.#spent >= this.#budget.totalBytes) controller.abort(new IdleStop('budget'))
+          // Past a limit, or data saver turned on: stop at the next request, not after the whole job
+          if (!this.#allowed(job)) controller.abort(new IdleStop('limit'))
         },
       })
       if (signal.aborted) throw signal.reason
     }
     try {
-      await next.job.run(fetch)
+      await job.run(fetch)
     } catch {
       // Failed (dropped: content nobody holds is not retried) or stopped, as the signal says
     } finally {
@@ -216,13 +229,7 @@ export class IdlePrefetcher {
     }
     // Stopped, even by a job that swallowed the stop: it runs again later, from the start
     const stop = signal.aborted && signal.reason instanceof IdleStop ? signal.reason.reason : null
-    if (stop !== 'preempted' && stop !== 'budget' && this.#queue.get(next.job.key)?.job === next.job) this.#queue.delete(next.job.key)
-    if (stop === 'budget' && !this.#options.saveData()) {
-      const wait = this.#wait()
-      if (wait === null) this.#queue.clear()
-      else this.#later(() => this.poke(), Math.max(wait, 1))
-      return
-    }
+    if (stop !== 'preempted' && stop !== 'limit' && this.#queue.get(job.key)?.job === job) this.#queue.delete(job.key)
     if (stop === 'preempted') {
       this.#later(() => this.poke(), BUSY_RETRY_MS)
       return
@@ -251,10 +258,18 @@ export function contentRefsIn(value: unknown, limit: number): string[] {
   return [...out]
 }
 
-/** Whether the device asks to save data: its setting, or a 2G connection (as `defaultSaveData` of the builtin runtime). */
+/** Whether the user asks to save data (`navigator.connection.saveData`): their explicit signal only, never the link's type or speed. */
 export function deviceSavesData(): boolean {
-  const connection = (globalThis as { navigator?: { connection?: { saveData?: unknown; effectiveType?: unknown } } }).navigator?.connection
-  return connection?.saveData === true || connection?.effectiveType === '2g' || connection?.effectiveType === 'slow-2g'
+  const connection = (globalThis as { navigator?: { connection?: { saveData?: unknown } } }).navigator?.connection
+  return connection?.saveData === true
+}
+
+/** The bytes the device's storage has free (`navigator.storage.estimate()`), or undefined where it does not say. */
+export async function storageFree(): Promise<number | undefined> {
+  const storage = (globalThis as { navigator?: { storage?: { estimate?: () => Promise<{ quota?: number; usage?: number }> } } }).navigator?.storage
+  if (typeof storage?.estimate !== 'function') return undefined
+  const { quota, usage } = await storage.estimate().catch(() => ({ quota: undefined, usage: undefined }))
+  return typeof quota === 'number' ? Math.max(0, quota - (usage ?? 0)) : undefined
 }
 
 /** Whether the page is visible: hidden pages are throttled, and their prefetch waits. Visible without a document (a worker). */

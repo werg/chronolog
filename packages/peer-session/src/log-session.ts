@@ -1088,7 +1088,7 @@ export class LogSession {
           onVerify: () => this.#costs.add('verifiedSteps'),
           onPending: () => this.#costs.add('pendingSteps'),
           onResumeAdvice: hotPages => this.#idleAdvice(binding.topic, table, hotPages),
-          onBlindResume: root => this.#idleImage(root),
+          onBlindResume: (root, memoryBytes) => this.#idleImage(root, memoryBytes),
           onAnswer: a => {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             // A process this replica follows by claims: its program may come while idle
@@ -1969,18 +1969,18 @@ export class LogSession {
       saveData: typeof saveData === 'function' ? saveData : saveData !== undefined ? () => saveData : deviceSavesData,
       ...(idle?.budget !== undefined ? { budget: idle.budget } : {}),
       ...(schedule !== undefined ? { schedule } : {}),
-      now: this.#now,
+      ...(idle?.storageFree !== undefined ? { storageFree: idle.storageFree } : {}),
       onBytes: bytes => this.#costs.add('idleFetchedBytes', bytes),
       onPreempt: () => this.#costs.add('idlePreempted'),
     })
   }
 
   /**
-   * Fetch `target` while the session is idle, at the lowest priority and within its budget
+   * Fetch `target` while the session is idle, at the lowest priority, preempted by any demand read
    * (docs/LAZY_MEMORY.md#idle-prefetch): content references (`cas:sha256-…` or hex), each with all
    * it links, or a topic's likely next reads (the pages its processes and machines resume from
    * next, by their claimers' advice, and the content its latest facts name). Only what the store
-   * holds changes. A no-op when idle prefetch is off or the user saves data.
+   * holds changes. A no-op when idle prefetch is off; held back while the user saves data.
    */
   prefetch(target: readonly string[] | { readonly topic: string }, options: { readonly priority?: 'idle' } = {}): IdleHandle {
     this.#assertOpen()
@@ -2019,9 +2019,14 @@ export class LogSession {
     this.#idleEnqueue({ key: `advice:${hotPages}`, priority: 'advice', run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) })
   }
 
-  /** A resident process resumed from `root` without advice: the rest of its image, in closure answers. */
-  #idleImage(root: string): void {
-    this.#idleEnqueue({ key: `image:${root}`, priority: 'image', run: fetch => fetch([root]) })
+  /**
+   * A resident process resumed on this device from `root` without advice: the rest of its image, in
+   * closure answers. Its next steps read it, so it is not speculative (it runs with data saver on
+   * too), and it stops at the image's size (at most `MAX_IDLE_ALLOWANCE`).
+   */
+  #idleImage(root: string, memoryBytes: number): void {
+    // With its tree's interior nodes: 32 bytes per page and level, under 1/64 of the pages' bytes
+    this.#idleEnqueue({ key: `image:${root}`, priority: 'image', allowance: memoryBytes + Math.ceil(memoryBytes / 64), run: fetch => fetch([root]) })
   }
 
   /** A process this replica follows: its descriptor, then its program and packages in closure answers (never node by node). */

@@ -466,7 +466,7 @@
   {
     "id": "lazy-wasi-hot-pages-unprefetched",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      const advised = await this.#prefetchPages(keys, resume)\n",
+    "find": "      const advised = await this.#prefetchPages(keys, resume.map(r => r.root))\n",
     "replace": "      const advised = new Set<string>()\n",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
@@ -530,10 +530,66 @@
   {
     "id": "lazy-idle-starts-while-busy",
     "source": "packages/peer-session/src/idle-prefetch.ts",
-    "find": "    if (this.#options.busy()) { this.#later(() => this.poke(), BUSY_RETRY_MS); return }\n",
+    "find": "    if (this.#options.busy()) { if (this.#queue.size > 0) this.#later(() => this.poke(), BUSY_RETRY_MS); return }\n",
     "replace": "",
     "suite": "packages/peer-session/src/idle-prefetch.test.ts",
     "test": "starts nothing while the session is busy, and a demand read stops the job in flight before its next request"
+  },
+  {
+    "id": "lazy-idle-limit-unchecked",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "          if (!this.#allowed(job)) controller.abort(new IdleStop('limit'))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "holds to its ceiling: the session total, lowered to the store's free space, at most one request over"
+  },
+  {
+    "id": "lazy-idle-ceiling-unbounded",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    if (this.#spent >= this.#ceiling) return false\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "holds to its ceiling: the session total, lowered to the store's free space, at most one request over"
+  },
+  {
+    "id": "lazy-idle-storage-free-ignored",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "      if (free !== undefined) this.#ceiling = Math.min(this.#ceiling, free)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "holds to its ceiling: the session total, lowered to the store's free space, at most one request over"
+  },
+  {
+    "id": "lazy-idle-image-uncapped",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    return job.allowance === undefined || (this.#ownSpent.get(job.key) ?? 0) < Math.min(job.allowance, MAX_IDLE_ALLOWANCE)\n",
+    "replace": "    return true\n",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "fills a resumed image at full speed: 64 MiB in 64 requests, with no wait between them, and stops at its size"
+  },
+  {
+    "id": "lazy-idle-save-data-speculative",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    return this.#within(job) && (job.allowance !== undefined || !this.#options.saveData())\n",
+    "replace": "    return this.#within(job)\n",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "runs no speculative work while the user saves data, and stops it at the next request once they turn it on; a resumed image still fills"
+  },
+  {
+    "id": "lazy-idle-save-data-stops-image",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    return this.#within(job) && (job.allowance !== undefined || !this.#options.saveData())\n",
+    "replace": "    return this.#within(job) && !this.#options.saveData()\n",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "runs no speculative work while the user saves data, and stops it at the next request once they turn it on; a resumed image still fills"
+  },
+  {
+    "id": "lazy-idle-save-data-keys-on-link",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "  return connection?.saveData === true\n",
+    "replace": "  return connection?.saveData === true || connection?.effectiveType === '2g' || (connection as { type?: unknown } | undefined)?.type === 'cellular'\n",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "takes data saver from the user's explicit signal only, never from the link's type or speed"
   },
   {
     "id": "lazy-idle-preempt-ignored",
@@ -542,30 +598,6 @@
     "replace": "",
     "suite": "packages/peer-session/src/idle-prefetch.test.ts",
     "test": "starts nothing while the session is busy, and a demand read stops the job in flight before its next request"
-  },
-  {
-    "id": "lazy-idle-budget-unchecked",
-    "source": "packages/peer-session/src/idle-prefetch.ts",
-    "find": "          if (this.#tokens <= 0 || this.#spent >= this.#budget.totalBytes) controller.abort(new IdleStop('budget'))\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
-    "test": "keeps to its budget: bytes a minute, then nothing past the total"
-  },
-  {
-    "id": "lazy-idle-total-unbounded",
-    "source": "packages/peer-session/src/idle-prefetch.ts",
-    "find": "    if (this.#spent >= this.#budget.totalBytes) return null\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
-    "test": "keeps to its budget: bytes a minute, then nothing past the total"
-  },
-  {
-    "id": "lazy-idle-save-data-midway",
-    "source": "packages/peer-session/src/idle-prefetch.ts",
-    "find": "      if (this.#options.saveData()) { controller.abort(new IdleStop('budget')); throw signal.reason }\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
-    "test": "fetches nothing while the user saves data, and stops at the next request once they turn it on"
   },
   {
     "id": "lazy-idle-cancel-running",
@@ -626,8 +658,8 @@
   {
     "id": "lazy-idle-blind-when-advised",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "        for (const root of resume) if (!advised.has(root)) this.#options.onBlindResume?.(root)\n",
-    "replace": "        for (const root of resume) this.#options.onBlindResume?.(root)\n",
+    "find": "        for (const r of resume) if (!advised.has(r.root)) this.#options.onBlindResume?.(r.root, r.bytes)\n",
+    "replace": "        for (const r of resume) this.#options.onBlindResume?.(r.root, r.bytes)\n",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "a lazy resume with no advice is reported, so the rest of its image can come while idle; one with advice is not"
   }

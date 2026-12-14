@@ -530,11 +530,16 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const request = second.request as ReturnType<Origin['step']>
     const memoryRoot = await checkpointMemoryRoot(o.cas, (o.answers[0]!.output as { checkpointRoot: string }).checkpointRoot)
     const reported: Record<string, string[]> = { blind: [], advised: [] }
-    const blind = replica(o, { mode: 'execute' }, () => [], { onBlindResume: root => { reported.blind!.push(root) } })
+    const sizes: number[] = []
+    const blind = replica(o, { mode: 'execute' }, () => [], { onBlindResume: (root, bytes) => { reported.blind!.push(root); sizes.push(bytes) } })
     await blind.resolve(request)
     const advised = replica(o, { mode: 'execute' }, drv => drv === second.keys.drvHash ? [claimOf(second)] : [], { onBlindResume: root => { reported.advised!.push(root) } })
     await advised.resolve(request)
     expect(reported.blind!.map(root => `cas:sha256-${root}`)).toContain(memoryRoot)
+    // With the image's size: the fill's allowance
+    const checkpoint = (await o.cas.get((o.answers[0]!.output as { checkpointRoot: string }).checkpointRoot.slice('cas:sha256-'.length), 'public'))!
+    expect(sizes).toEqual([(JSON.parse(new TextDecoder().decode(checkpoint.bytes)) as { memoryBytes: number }).memoryBytes])
+    expect(sizes[0]).toBeGreaterThanOrEqual(at(IMAGE_PAGES))
     expect(reported.advised).toEqual([])
   })
 })

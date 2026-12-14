@@ -202,25 +202,30 @@ measured.
 
 ## Idle prefetch
 
-What a replica will likely read next can come before anyone asks for it, while the session has
+What a replica will likely read next comes before anyone asks for it, while the session has
 nothing else to do (`idle-prefetch.ts`, `LogSessionOptions.idlePrefetch`). Prefetching changes only
 what the device's store holds. Content is addressed by hash, so no fold, run, key, claim or charge
 depends on whether a node came early, late or on demand: `pageReads` charges the whole image either
 way, and an executing replica runs the same steps with the same fuel.
 
+It is aggressive by default. While idle it fetches at whatever the link gives: several requests in
+flight, closure answers (never node by node), no per-minute rate and no throughput share. What makes
+that safe is preemption:
+
 - **When.** A job starts only when the platform reports idle time (`requestIdleCallback`; in a
   page's worker, a short timer), no content read anyone waits on is in flight, no domain is
-  folding, and the page is visible. A demand read or a fold stops the job in flight before its next
-  request (`idlePreempted`); its fetched nodes stay, and it runs again from its start later, so the
-  nodes it already holds cost nothing. A server process has no idle signal and prefetches only when
-  given a `schedule`.
-- **How much.** A token bucket of `bytesPerMinute` (default 4 MiB) and a session total of
-  `totalBytes` (default 32 MiB). A job stops once its bytes pass either, at the next request (at
-  most one round of requests over). Bytes are counted as `idleFetchedBytes`, and in `fetches`,
+  folding, and the page is visible. A demand read or a fold stops the job in flight at once, before
+  its next request (`idlePreempted`); its fetched nodes stay, and it runs again from its start
+  later, so the nodes it already holds cost nothing. A server process has no idle signal and
+  prefetches only when given a `schedule`.
+- **Limits.** A storage-safety ceiling of 1 GiB a session (`budget.totalBytes`), lowered to the
+  store's free space where the device reports it (`navigator.storage.estimate()`); a job stops at
+  most one round of requests past it. Bytes are counted as `idleFetchedBytes`, and in `fetches`,
   `nodes` and `bytes` too.
-- **Never.** With data saver on (`navigator.connection.saveData`, or an `effectiveType` of `2g` or
-  `slow-2g`, read before every request), with `idlePrefetch: false`, or with the application's
-  `prefetch: false`.
+- **Data saver.** The user's explicit signal (`navigator.connection.saveData`, read before every
+  request) turns all speculative work off; only the fill of an image this session resumed goes on.
+  The link's type or speed (2G, cellular) is not a signal. `idlePrefetch: false` or the
+  application's `prefetch: false` turn idle prefetch off for anyone who wants less.
 - **What, highest first.**
   1. What the page asks for: `app.prefetch(refs | { topic }, { priority: 'idle' })`, which returns
      a handle whose `cancel()` drops the job. A topic means the pages its processes and machines
@@ -229,17 +234,18 @@ way, and an executing replica runs the same steps with the same fuel.
      the session (`onResumeAdvice`). `DerivationTable.prefetchAdvised` fetches those pages under
      each root the next step resumes from, one request per tree level. A notebook kernel's next
      cell then resumes warm. A root counts as held only once all its pages came.
-  3. The rest of an image: a resident program that resumed lazily without advice reports it
-     (`onBlindResume`). Its whole image then comes in closure answers, which later steps share all
-     but their written pages with.
+  3. The rest of an image: a resident program that resumed lazily on this device without advice
+     reports it with the image's size (`onBlindResume`). The whole image then comes in closure
+     answers, up to its size (at most 256 MiB), which later steps share all but their written
+     pages with. This fill is not speculative.
   4. Programs: the descriptor of a process this replica follows by claims, then its program and
-     packages in closure answers, never node by node.
+     packages in closure answers.
   5. Content that the last facts of each fold batch of a public topic name (`cas:sha256-…` in a
      command's input, and the fact's declared content), at most 8 references a fact and 16 a
      topic.
 
 On the gate cell at 16 MiB, the fill after a blind resume (`fuel+fill`) takes 8 requests for the
-remaining 7.5 MiB, after which a later cell fetches nothing.
+remaining 7.5 MiB, after which a later cell fetches nothing. A 64 MiB image fills whole.
 
 The TLA+ model's state space is unchanged. Idle prefetch adds no transition to the log, the fold
 or the derivation state: it moves content into a store that the model already treats as able to

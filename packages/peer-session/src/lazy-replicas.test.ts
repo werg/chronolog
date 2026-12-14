@@ -80,6 +80,7 @@ async function pageLog(context: TestContext, reducer: string, descriptorOf: (app
 /** A host whose next content request waits for `release` once `arm` was called (an idle fetch caught in flight). */
 function gatedHost(host: LogService) {
   let armed = false
+  let held = false
   let release: () => void = () => {}
   const gated = new Proxy(host, {
     get(target, key) {
@@ -88,13 +89,14 @@ function gatedHost(host: LogService) {
       return async (...args: Parameters<LogService['getContent']>) => {
         if (armed) {
           armed = false
+          held = true
           await new Promise<void>(resolve => { release = resolve })
         }
         return target.getContent(...args)
       }
     },
   })
-  return { host: gated, arm: () => { armed = true }, release: () => release() }
+  return { host: gated, arm: () => { armed = true }, get held() { return held }, release: () => release() }
 }
 
 describe('lazy against eager replicas', () => {
@@ -534,7 +536,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     // The first idle request goes out and waits; a read the page needs comes meanwhile
     gate.arm()
     for (const task of tasks.splice(0)) task()
-    await vi.waitFor(() => expect(replica.costs().fetches).toBeGreaterThan(0))
+    await vi.waitFor(() => expect(gate.held).toBe(true))
     const before = replica.costs()
     const read = replica.session.fetchContent([attachmentHash])
     await vi.waitFor(() => expect(replica.costs().since(before).idlePreempted).toBe(1))
