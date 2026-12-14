@@ -223,7 +223,15 @@ Seals stay, and gain these resources:
 - `govern` on `page` freezes the whole authority (a "sealed set").
 
 The existing ones stay: `bind`, `release`, `lane`, `finality`, `privacy`, `authority_rules`,
-`registry:<name>`. Sealing needs `seal` on the target plus dominance over what it freezes.
+`registry:<name>`, plus `uses` (a domain's registry names). Sealing needs `seal` on the target plus
+dominance over what it freezes.
+
+Seals only accumulate: nothing lifts one. A sealed binding never changes. A rebind is refused even
+when it would be a no-op, because the seal check comes first. A sealed registry entry never
+rotates. A rebind must name the topic's current program as its `from`, so a stale or replayed
+rebind cannot flip a binding back. `SealRatchet.tla` models these rules over bind, rebind,
+registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
+any fact sequence.
 
 ### 2.8 Admission, invites, delegation, quorum and recovery as data
 

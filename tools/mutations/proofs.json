@@ -30,5 +30,37 @@
     "replace": "else Outcome.ok (next - 1)",
     "test": "noOverdraft",
     "diagnostic": "Application type mismatch: The argument"
+  },
+  {
+    "id": "proofs-seal-lifted",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "fun x => if x = target then true else sealed x",
+    "replace": "fun x => if x = target then true else (sealed x && decide (x = target))",
+    "test": "ratchetStep_keeps_seal",
+    "diagnostic": "unsolved goals"
+  },
+  {
+    "id": "proofs-rebind-past-seal",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "if s.sealed (.bind t) then s else updateBinding s t (rebindNext",
+    "replace": "if s.sealed (.bind t) && false then s else updateBinding s t (rebindNext",
+    "test": "ratchetStep_sealed_binding",
+    "diagnostic": "unsolved goals"
+  },
+  {
+    "id": "proofs-registry-entry-past-seal",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "if s.sealed (.registry name) then s else",
+    "replace": "if s.sealed (.registry name) && false then s else",
+    "test": "ratchetStep_sealed_entry",
+    "diagnostic": "unsolved goals"
+  },
+  {
+    "id": "proofs-stale-rebind-applied",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "else if b.program = fromProgram then some",
+    "replace": "else if b.program = fromProgram ∨ True then some",
+    "test": "ratchetStep_stale_rebind",
+    "diagnostic": "unsolved goals"
   }
 ]

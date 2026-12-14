@@ -83,15 +83,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
     ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
   ],
-  BuildersAndSpecSeals: [
-    ['clearing a pinned refutation while the appeal is open', 'status \\in {"claim-refuted", "both-refuted", "appeal", "claim-upheld"}', 'status \\in {"claim-refuted", "both-refuted", "claim-upheld"}', 'InvAppealPreservesPinnedFreeze'],
-    ['a mutable quorum overturning a pinned verdict', 'Cardinality(vUp \\cap pinnedVerifiers) < Quorum', 'Cardinality(vUp) < Quorum', 'InvAppealPreservesPinnedFreeze'],
-    ['a fault permitting sealed engine migration', 'MigrateEngine ==\n  /\\ sealGovernance = "builders"', 'MigrateEngine ==\n  /\\ sealGovernance = "sealed"', 'InvConstitutionalEngineImmutable'],
-    ['migration without a fault', '/\\ claimStatus = "faulted"', '/\\ TRUE', 'InvMigrationRequiresFault'],
-    ['downgrading sealed governance', '(sealGovernance = "sealed" => gov = "sealed")', 'TRUE', 'InvConstitutionalEngineImmutable'],
-    ['weakening the freeze policy', '(sealOnRefuted = "freeze" => onRef = "freeze")', 'TRUE', 'InvFreezeMonotonic'],
-    ['unqualified refutation quorum', 'Cardinality(vRef \\cap pinnedVerifiers) >= Quorum', 'Cardinality(vRef) >= Quorum', 'InvFreezeRequiresPinnedQuorum'],
-  ],
   ContinuationConsent: [
     ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],
     ['a missing installation', 'granted /\\ installed /\\ public /\\ mayRun', 'granted /\\ public /\\ mayRun', 'LocalConsent'],
@@ -257,6 +248,13 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],
     ['reuse after a change of interpretation context', 'ReuseCachedPrefix == /\\ version = 0 /\\ context = 0', 'ReuseCachedPrefix == /\\ version = 0', 'NoStaleContextPermission'],
   ],
+  SealRatchet: [
+    ['a stale rebind applied', '  /\\ binding[t].prog = f\n', '', 'FromFresh'],
+    ['a changed bind replacing a bound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB\n  /\\ binding[t] = NoBind', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'FromFresh'],
+    ['a rebind past the seal', 'Rebind(t, f, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a bind past the seal of an unbound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'Bind(t, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a registry entry rotated past its seal', 'Entry(n, r) ==\n  /\\ n \\notin sealedR', 'Entry(n, r) ==\n  /\\ TRUE', 'SealedEntryFrozen'],
+  ],
   SequenceProofComposition: [
     ['keeping approval after learning an uncovered fact', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'NoForgottenEvidence'],
     ['using unauthenticated inputs', 'm /\\ c \\subseteq a /\\ known', 'm /\\ known', 'NoUnauthenticatedComputation'],
@@ -308,6 +306,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 700 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
   // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's
   VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },

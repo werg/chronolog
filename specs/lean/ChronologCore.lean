@@ -9,9 +9,9 @@
   2. Partition projection idempotence & foreign-group isolation (CRDT_CONTRACT.md §4):
      inserting/interleaving operations from any foreign key group `q ≠ p, q ≠ pub` leaves
      `projectPartition p` and the materialized partition fold byte-identical.
-  3. Monotonic `$seals.specs` ratchet irreversibility over arbitrary finite transition chains
-     (`SpecSealStar`): once `governance = sealed` or `onRefuted = freeze`, no legal transition
-     sequence can ever weaken back to `builders` or `advisory`.
+  3. The seal ratchet over arbitrary finite fact sequences (`ratchetRun`): seals only accumulate,
+     a sealed topic binding and a sealed registry entry never change, and a rebind whose `from`
+     is not the current program changes nothing (no flip-back).
   4. Backward key-chain (`chronolog-key-chain/v1`): both backward completeness (every older
      epoch `k <= start` is reachable without history) and strict non-forward-reachability
      (no removed member holding `start <= cut` can ever reach any `target > cut`).
@@ -130,54 +130,173 @@ theorem partition_projection_parity {S : Type}
     foldOps step init (projectPartition p opsA) = foldOps step init (projectPartition p opsB) := by
   rw [hProj]
 
-/-! ## 3. Monotonic `$seals.specs` Ratchet Irreversibility -/
+/-! ## 3. Seal ratchet: sealed bindings and registry entries never change (`SealRatchet.tla`)
 
-inductive SealGovernance where
-  | builders
-  | sealed
+The authority fold over seals, topic bindings and registry entries, as `datalog-authority.ts`
+applies them (docs/AUTHORITY_MODEL.md §2.7); a refused fact leaves the state as it was. A seal is
+only ever added; a sealed binding (`bind` on its topic) and a sealed registry entry
+(`registry:<name>`) never change again over any sequence of facts; and a rebind that does not name
+the topic's current program as its `from` changes nothing, so a stale rebind cannot flip a binding
+back to a program a later rebind replaced. Bind and rebind never reset live state (the engine
+seeds only a topic without one), so the model keeps only the recorded initial state.
+-/
+
+/-- What a seal freezes: a topic's binding or a registry entry. -/
+inductive SealTarget where
+  | bind (topic : Nat)
+  | registry (name : Nat)
   deriving DecidableEq, Repr
 
-inductive RefutationPolicy where
-  | advisory
-  | freeze
+/-- A topic's binding: its program and the initial state it records. -/
+structure Binding where
+  program : Nat
+  init : Nat
   deriving DecidableEq, Repr
 
-structure SpecSealState where
-  governance : SealGovernance
-  onRefuted : RefutationPolicy
-  requireVerifiable : Bool
-  deriving DecidableEq, Repr
+structure RatchetState where
+  sealed : SealTarget -> Bool
+  binding : Nat -> Option Binding
+  registry : Nat -> Option Nat
 
-def SpecSealLe (a b : SpecSealState) : Prop :=
-  (a.governance = SealGovernance.sealed -> b.governance = SealGovernance.sealed) /\
-  (a.onRefuted = RefutationPolicy.freeze -> b.onRefuted = RefutationPolicy.freeze) /\
-  (a.requireVerifiable = true -> b.requireVerifiable = true)
+inductive RatchetFact where
+  | seal (target : SealTarget)
+  | bind (topic program init : Nat)
+  | rebind (topic fromProgram toProgram : Nat) (init : Option Nat)
+  | entry (name ref : Nat)
 
-theorem specSealLe_refl (a : SpecSealState) : SpecSealLe a a :=
-  ⟨id, id, id⟩
+def addSeal (sealed : SealTarget -> Bool) (target : SealTarget) : SealTarget -> Bool :=
+  fun x => if x = target then true else sealed x
 
-theorem specSealLe_trans {a b c : SpecSealState}
-    (hab : SpecSealLe a b) (hbc : SpecSealLe b c) : SpecSealLe a c :=
-  ⟨fun h => hbc.1 (hab.1 h), fun h => hbc.2.1 (hab.2.1 h), fun h => hbc.2.2 (hab.2.2 h)⟩
+def updateBinding (s : RatchetState) (topic : Nat) (v : Option Binding) : RatchetState :=
+  { s with binding := fun x => if x = topic then v else s.binding x }
 
-inductive SpecSealStar : SpecSealState -> SpecSealState -> Prop where
-  | refl (s : SpecSealState) : SpecSealStar s s
-  | step {a b c : SpecSealState} : SpecSealLe a b -> SpecSealStar b c -> SpecSealStar a c
+/-- `bind`: an unbound topic takes the binding; a bound one keeps its own (an identical bind is a
+no-op, any other is refused with `AUTHORITY_BIND_EXISTS`). -/
+def bindNext : Option Binding -> Nat -> Nat -> Option Binding
+  | none, program, init => some ⟨program, init⟩
+  | some b, _, _ => some b
 
-theorem specSealStar_le {a b : SpecSealState} (h : SpecSealStar a b) : SpecSealLe a b := by
-  induction h with
-  | refl s => exact specSealLe_refl s
-  | step hab _ ih => exact specSealLe_trans hab ih
+/-- `rebind`: refused on an unbound topic; a no-op when the topic runs `to` already (with that
+initial state, or none given); refused (`AUTHORITY_REBIND_STALE`) unless `from` is the current
+program; else the program moves to `to` and the recorded initial state to the given one, if any. -/
+def rebindNext : Option Binding -> Nat -> Nat -> Option Nat -> Option Binding
+  | none, _, _, _ => none
+  | some b, fromProgram, toProgram, init =>
+    if b.program = toProgram ∧ (init = none ∨ init = some b.init) then some b
+    else if b.program = fromProgram then some ⟨toProgram, init.getD b.init⟩
+    else some b
 
-theorem sealed_governance_irreversible {a b : SpecSealState}
-    (hChain : SpecSealStar a b) (hSealed : a.governance = SealGovernance.sealed) :
-    b.governance = SealGovernance.sealed :=
-  (specSealStar_le hChain).1 hSealed
+/-- One authority fact folded: the seal check comes first for bind, rebind and registry entries. -/
+def ratchetStep (s : RatchetState) : RatchetFact -> RatchetState
+  | .seal target => { s with sealed := addSeal s.sealed target }
+  | .bind t program init =>
+    if s.sealed (.bind t) then s else updateBinding s t (bindNext (s.binding t) program init)
+  | .rebind t fromProgram toProgram init =>
+    if s.sealed (.bind t) then s else updateBinding s t (rebindNext (s.binding t) fromProgram toProgram init)
+  | .entry name ref =>
+    if s.sealed (.registry name) then s else { s with registry := fun x => if x = name then some ref else s.registry x }
 
-theorem freeze_onRefuted_irreversible {a b : SpecSealState}
-    (hChain : SpecSealStar a b) (hFreeze : a.onRefuted = RefutationPolicy.freeze) :
-    b.onRefuted = RefutationPolicy.freeze :=
-  (specSealStar_le hChain).2.1 hFreeze
+def ratchetRun (s : RatchetState) (facts : List RatchetFact) : RatchetState :=
+  facts.foldl ratchetStep s
+
+theorem ratchetStep_keeps_seal (s : RatchetState) (f : RatchetFact) (t : SealTarget)
+    (h : s.sealed t = true) : (ratchetStep s f).sealed t = true := by
+  cases f with
+  | seal target =>
+    by_cases ht : t = target
+    · simp [ratchetStep, addSeal, ht]
+    · simp [ratchetStep, addSeal, ht, h]
+  | bind _ _ _ =>
+    simp only [ratchetStep]
+    split
+    · exact h
+    · exact h
+  | rebind _ _ _ _ =>
+    simp only [ratchetStep]
+    split
+    · exact h
+    · exact h
+  | entry _ _ =>
+    simp only [ratchetStep]
+    split
+    · exact h
+    · exact h
+
+theorem ratchetRun_keeps_seal (facts : List RatchetFact) : ∀ (s : RatchetState) (t : SealTarget),
+    s.sealed t = true -> (ratchetRun s facts).sealed t = true := by
+  induction facts with
+  | nil => intro s t h; exact h
+  | cons f rest ih => intro s t h; exact ih (ratchetStep s f) t (ratchetStep_keeps_seal s f t h)
+
+theorem ratchetStep_sealed_binding (s : RatchetState) (f : RatchetFact) (t : Nat)
+    (h : s.sealed (.bind t) = true) : (ratchetStep s f).binding t = s.binding t := by
+  cases f with
+  | seal _ => rfl
+  | bind topic _ _ =>
+    by_cases hs : s.sealed (.bind topic) = true
+    · simp [ratchetStep, hs]
+    · have ht : t ≠ topic := fun e => hs (by subst e; exact h)
+      simp [ratchetStep, hs, updateBinding, ht]
+  | rebind topic _ _ _ =>
+    by_cases hs : s.sealed (.bind topic) = true
+    · simp [ratchetStep, hs]
+    · have ht : t ≠ topic := fun e => hs (by subst e; exact h)
+      simp [ratchetStep, hs, updateBinding, ht]
+  | entry _ _ =>
+    simp only [ratchetStep]
+    split
+    · rfl
+    · rfl
+
+theorem ratchetRun_sealed_binding (facts : List RatchetFact) : ∀ (s : RatchetState) (t : Nat),
+    s.sealed (.bind t) = true -> (ratchetRun s facts).binding t = s.binding t := by
+  induction facts with
+  | nil => intro s t _; rfl
+  | cons f rest ih =>
+    intro s t h
+    show (ratchetRun (ratchetStep s f) rest).binding t = s.binding t
+    rw [ih (ratchetStep s f) t (ratchetStep_keeps_seal s f _ h)]
+    exact ratchetStep_sealed_binding s f t h
+
+theorem ratchetStep_sealed_entry (s : RatchetState) (f : RatchetFact) (n : Nat)
+    (h : s.sealed (.registry n) = true) : (ratchetStep s f).registry n = s.registry n := by
+  cases f with
+  | seal _ => rfl
+  | bind _ _ _ =>
+    simp only [ratchetStep]
+    split
+    · rfl
+    · rfl
+  | rebind _ _ _ _ =>
+    simp only [ratchetStep]
+    split
+    · rfl
+    · rfl
+  | entry name _ =>
+    by_cases hs : s.sealed (.registry name) = true
+    · simp [ratchetStep, hs]
+    · have hn : n ≠ name := fun e => hs (by subst e; exact h)
+      simp [ratchetStep, hs, hn]
+
+theorem ratchetRun_sealed_entry (facts : List RatchetFact) : ∀ (s : RatchetState) (n : Nat),
+    s.sealed (.registry n) = true -> (ratchetRun s facts).registry n = s.registry n := by
+  induction facts with
+  | nil => intro s n _; rfl
+  | cons f rest ih =>
+    intro s n h
+    show (ratchetRun (ratchetStep s f) rest).registry n = s.registry n
+    rw [ih (ratchetStep s f) n (ratchetStep_keeps_seal s f _ h)]
+    exact ratchetStep_sealed_entry s f n h
+
+/-- A rebind whose `from` is not the topic's current program changes nothing: a stale rebind
+cannot move a binding back to a program a later rebind replaced. -/
+theorem ratchetStep_stale_rebind (s : RatchetState) (t fromProgram toProgram : Nat)
+    (init : Option Nat) (b : Binding) (hb : s.binding t = some b) (hStale : b.program ≠ fromProgram) :
+    (ratchetStep s (.rebind t fromProgram toProgram init)).binding t = s.binding t := by
+  simp only [ratchetStep]
+  split
+  · rfl
+  · simp [updateBinding, rebindNext, hb, hStale]
 
 /-! ## 4. Backward Key-Chain (`chronolog-key-chain/v1`) -/
 
