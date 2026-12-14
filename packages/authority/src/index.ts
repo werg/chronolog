@@ -8,15 +8,3 @@ export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_S
 
 export * from './interpretation.js'
 
-// Unified Prolly tree, Datalog authority, and kernel codecs/fuel/settlement/crypto-suite exports.
-export * from '@chronolog/prolly'
-export * from '@chronolog/datalog'
-export * from '@chronolog/kernel'
-
-// Explicitly disambiguate shared fuel & crypto-size symbols across @chronolog/protocol, @chronolog/kernel, and @chronolog/datalog.
-export { DEFAULT_COST_SCHEDULE, computeTotalFuel } from '@chronolog/kernel'
-export type { CostSchedule, UsageVector } from '@chronolog/kernel'
-export {
-  DEFAULT_COST_SCHEDULE as DATALOG_DEFAULT_COST_SCHEDULE,
-  computeTotalFuel as computeDatalogFuel,
-} from '@chronolog/datalog'

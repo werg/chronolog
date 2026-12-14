@@ -78,6 +78,18 @@ export * from './sealed-boxes.js'
 export * from './definition.js'
 export * from './device.js'
 export * from '@chronolog/authority'
+// The fact kernel, Prolly trees and Datalog, from this one entry (the portable authority codec carries none of them).
+export * from '@chronolog/prolly'
+export * from '@chronolog/datalog'
+export * from '@chronolog/kernel'
+
+// Explicitly disambiguate shared fuel & crypto-size symbols across @chronolog/protocol, @chronolog/kernel, and @chronolog/datalog.
+export { DEFAULT_COST_SCHEDULE, computeTotalFuel } from '@chronolog/kernel'
+export type { CostSchedule, UsageVector } from '@chronolog/kernel'
+export {
+  DEFAULT_COST_SCHEDULE as DATALOG_DEFAULT_COST_SCHEDULE,
+  computeTotalFuel as computeDatalogFuel,
+} from '@chronolog/datalog'
 /**
  * Process-wide Chronolog performance counters (`vm.*` invocations and verify memo hits,
  * `session.open.*`, `kernel.*` timings, `envelope.decrypt`, ...) for diagnostics and benches.

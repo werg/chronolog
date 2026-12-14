@@ -12,9 +12,6 @@
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
-    "@chronolog/datalog": "workspace:*",
-    "@chronolog/kernel": "workspace:*",
-    "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*"
   }
