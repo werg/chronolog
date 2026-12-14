@@ -33,8 +33,15 @@ jobs:
       - name: Install pinned native proof checkers from official releases
         id: provers
         run: bash tools/install-crypto-provers.sh "$RUNNER_TEMP/crypto-provers"
-      - name: Detect implementation and Lean definition mutations
-        if: ${{ !cancelled() && steps.lean.outcome == 'success' }}
+      - name: Install pinned Rust toolchain and fetch protocol crates
+        id: rust
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
+      - name: Detect implementation, Rust engine and Lean definition mutations
+        if: ${{ !cancelled() && steps.lean.outcome == 'success' && steps.rust.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
