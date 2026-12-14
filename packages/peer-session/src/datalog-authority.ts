@@ -103,14 +103,14 @@ export interface BindRegister {
 }
 
 /** The program hash a binding names: equal bindings run the same program with the same `ctx.config`. */
-export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>): string {
-  const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
-  const config = b.config ?? null
 /** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
 function sameInitialState(a: unknown, b: unknown): boolean {
   return bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
 }
 
+export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>): string {
+  const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
+  const config = b.config ?? null
   return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v1', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), ...(config === null ? [] : [config])])))
 }
 
@@ -658,22 +658,22 @@ export type AuthorityAssertion =
    * is accepted and changes nothing (a repeat, or the twin of a raced rebind); otherwise the topic
    * must still run `from` (`AUTHORITY_REBIND_STALE`), so concurrent rebinds never flip a topic back
    * and forth. An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`): `bind` creates topics.
-   */
-  | {
-      readonly relation: 'rebind'
    * `initialState`, when given, replaces the binding's recorded initial state; the topic's live state
    * is kept all the same (a rebind never re-seeds a topic). A rebind is a no-op only when the program
    * and the given initial state are both the current ones.
+   */
+  | {
+      readonly relation: 'rebind'
       readonly topic: string
       readonly module: string
       readonly exportName: string
       readonly imports: Readonly<Record<string, string>>
       readonly builtins: Readonly<Record<string, string>>
       readonly config?: unknown
+      readonly initialState?: unknown
       readonly from: string
     }
   /**
-      readonly initialState?: unknown
    * Seal a capability on a resource for good (needs `seal` on its target, and dominance over the role
    * or grants it freezes): `bind` on a topic freezes its program, so no later `bind` or `rebind` of
    * it is accepted. Seals are never lifted (`SealableAction`).
@@ -1615,6 +1615,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         if (rest.config !== undefined && (rest.config === null || !isBindConfig(rest.config))) return null
         return {
           relation: 'rebind',
+          ...(Object.hasOwn(rest, 'initialState') ? { initialState: rest.initialState } : {}),
           topic: t[0],
           module: t[1],
           exportName: t[2],
@@ -1642,7 +1643,6 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 1 || typeof t[0] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[0])) return null
       return { relation: 'wrap_key', wrapKeyHex: t[0] }
     case 'member_wrap_key':
-          ...(Object.hasOwn(rest, 'initialState') ? { initialState: rest.initialState } : {}),
       if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[1])) return null
       return { relation: 'member_wrap_key', principalHex: t[0], wrapKeyHex: t[1] }
     case 'seal':
@@ -3091,6 +3091,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_REBIND_UNBOUND'
   /** A `rebind` whose `from` is not the program the topic runs (another rebind came first). */
   | 'AUTHORITY_REBIND_STALE'
+  | 'AUTHORITY_BIND_EXISTS'
   | 'AUTHORITY_INVITE_INVALID'
   | 'AUTHORITY_INVITE_EXPIRED'
   | 'AUTHORITY_INVITE_EXHAUSTED'
@@ -3135,7 +3136,6 @@ export type AuthorityApplyResult =
 
 type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
 const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
-  | 'AUTHORITY_BIND_EXISTS'
 
 /** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
 function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
@@ -3731,6 +3731,11 @@ export function applyAuthorityFact(
           if (bound !== undefined && bound.domain !== a.domain) {
             return reject('AUTHORITY_MALFORMED', `${a.topic} is bound in domain ${bound.domain}`)
           }
+          if (bound !== undefined) {
+            // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
+            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break
+            return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)
+          }
           next.bindings.set(a.topic, {
             topic: a.topic,
             domain: a.domain,
@@ -3788,11 +3793,6 @@ export function applyAuthorityFact(
           const target = sealTarget(a.action, a.resource)
           let refused = need('seal', target, `sealing ${a.action}`)
           // Sealing freezes what it names: the sealer holds all of it
-          if (bound !== undefined) {
-            // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
-            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break
-            return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)
-          }
           const frozen = a.action === 'grants'
             ? [...next.grants.values()].filter(g => g.target === a.resource).flatMap(g => next.roleDefs.get(g.role)?.caps ?? [])
             : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern'] : []
