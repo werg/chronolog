@@ -755,6 +755,43 @@ describe('guest limits in the fold', () => {
     await Promise.all([guest.close(), owned.close(), fresh.close()])
   }, 60_000)
 
+  it('a ban judges a fact at its own date: the service refuses a banned key\'s fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it', async () => {
+    const { clock, host, owned, genesis, open } = await limitedPage('owners', { perKey: 10, perAccount: 10, perLog: 100, windowMs: WINDOW })
+    const visitor = createLogIdentity()
+    const guest = await open(visitor, 'acct:visitor')
+    clock.t += 10
+    await guest.write('book', 'sign', 'old')
+    clock.t += 600
+    await guest.write('book', 'sign', 'a')
+    await guest.sync()
+    clock.t += 10
+    const banAt = clock.t
+    await owned.ban(visitor.publicKeyHex)
+    // Signed after the ban, dated before it (within the slack)
+    clock.t += 10
+    const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: banAt - 200 })
+    const early = signFact({ v: 1, author: visitor.publicKey, authorTime: banAt - 100, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 'early' }, credentialPart('acct:visitor', attestation)],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+    // The service judges by the ban it holds now: refused
+    expect(await host.submitEntry(genesis.logId, { domain: 'app', publicFact: early })).toMatchObject({ ok: false })
+    // A peer link delivers it: by its date it was before the ban, so it folds
+    await owned.sync()
+    await owned.session.ingestPeerFacts('app', [early])
+    expect(await texts(owned)).toEqual(['old', 'early', 'a'])
+    // Nothing is final yet: a sweep of final facts alone withdraws nothing (the nearest refusal)
+    const sinceMs = banAt - 500
+    expect(await owned.withdrawBy(visitor.publicKeyHex, { sinceMs })).toEqual([])
+    // With provisional facts: those dated since sinceMs go, the older one stays
+    const a = owned.session.provisionalCommands('app').find(c => c.parts[0]?.input === 'a')!.factId
+    expect(await owned.withdrawBy(visitor.publicKeyHex, { sinceMs, provisional: true })).toEqual([computeFactId(early), a].sort())
+    expect(await texts(owned)).toEqual(['old'])
+    // Withdrawn for good: delivered again, it does not fold
+    await owned.session.ingestPeerFacts('app', [early])
+    expect(await texts(owned)).toEqual(['old'])
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
+
   it('a checkpoint carries the facts that say a key is no longer new, past their window: a device booted from it keeps an established key at perKey', async () => {
     const { clock, host, owned, genesis, open } = await limitedPage('service', { perKey: 3, perAccount: 100, perLog: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
     const signed = (who: ReturnType<typeof createLogIdentity>, account: string, text: string) => signFact({ v: 1, author: who.publicKey, authorTime: (clock.t += 10), target: { kind: 'log', logId: genesis.logId }, label: 'public',

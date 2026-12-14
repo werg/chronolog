@@ -292,6 +292,19 @@ back and signs it then, once, under the same operation and command id (it reuses
 sign-in credential if the device has not signed in again). A fold refusal needs no record: the
 refused fact stays in the store.
 
+### Bans and withdrawal
+
+A ban (`app.ban(subject)`, a key or `account:<id>`) judges a guest fact at the fact's own date, like
+every authority rule: a fact dated before the ban is decided as if the ban did not exist, and one
+dated at or after it is refused. The service judges by the ban it holds when a fact arrives, so it
+refuses a banned key's fact whatever its date. A peer link can still deliver a fact the key signed
+after its ban but dated before it, while that date is within the slack (`slackMs`); every replica
+then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs, provisional: true })`
+withdraws the subject's facts dated from `sinceMs`, final and provisional, at once (no finality
+wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
+fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
+happened: it does not fold when delivered again, and the service never sequences it.
+
 ## Policies
 
 The genesis carries the policy. `settlement` applies to every domain, including the authority

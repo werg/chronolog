@@ -2103,27 +2103,37 @@ export class LogApplicationSession {
   }
 
   /**
-   * Withdraw every settled fact this device holds by `subject`: a key (hex) or `account:<id>` (the
-   * account a guest's credential names). Returns the ids withdrawn. Pair with `ban` to stop more.
+   * Withdraw the facts this device holds by `subject`: a key (hex) or `account:<id>` (the account a
+   * guest's credential names). Final facts always; with `provisional`, also those not final yet
+   * (its current fold's), so an administrator undoes a vandal at once instead of after finality.
+   * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). Returns
+   * the ids withdrawn. Pair with `ban` to stop more: a ban judges a fact at its own date, so a key
+   * may still deliver facts dated before its ban over a peer link while they are within the slack;
+   * a sweep from `banTime - slackMs` with `provisional` catches them, and once the slack has passed
+   * no fact dated before the ban is taken any more (docs/FINALITY.md#bans-and-withdrawal).
    */
-  async withdrawBy(subject: string): Promise<readonly string[]> {
+  async withdrawBy(subject: string, options: { readonly sinceMs?: number; readonly provisional?: boolean } = {}): Promise<readonly string[]> {
     const account = subject.startsWith('account:') ? subject.slice('account:'.length) : null
     if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
-    const ids: string[] = []
+    const since = options.sinceMs ?? Number.NEGATIVE_INFINITY
+    const ids = new Set<string>()
+    const take = (c: SettledCommand) => {
+      if (c.withdrawn === true || (c.authorTimeMs ?? 0) < since) return
+      if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.add(c.factId)
+    }
     for (const { domain } of this.genesis.domains) {
       let after: { authorTimeMs: number; factId: string } | undefined
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
-        for (const c of page) {
-          if (c.withdrawn === true) continue
-          if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.push(c.factId)
-        }
+        for (const c of page) take(c)
         if (page.length < 256) break
         after = { authorTimeMs: page[page.length - 1]!.authorTimeMs ?? 0, factId: page[page.length - 1]!.factId }
       }
+      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)
     }
-    if (ids.length > 0) await this.withdraw(ids)
-    return ids
+    const out = [...ids].sort()
+    if (out.length > 0) await this.withdraw(out)
+    return out
   }
 
   /** The log's organization group rules: the role devices of a group's members get when they sign in. */

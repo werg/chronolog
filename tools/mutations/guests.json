@@ -286,5 +286,29 @@
     "replace": "    const perKey = limits.perKey\n",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a key new to the log uploads at the newcomer rate (perNewKey) too; with no newcomer limit, at perKey"
+  },
+  {
+    "id": "guests-withdraw-by-provisional-ignored",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
+  },
+  {
+    "id": "guests-withdraw-by-since-ignored",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (c.withdrawn === true || (c.authorTimeMs ?? 0) < since) return\n",
+    "replace": "      if (c.withdrawn === true) return\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
+  },
+  {
+    "id": "guests-withdraw-by-provisional-always",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)\n",
+    "replace": "      for (const c of this.session.provisionalCommands(domain)) take(c)\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
   }
 ]
