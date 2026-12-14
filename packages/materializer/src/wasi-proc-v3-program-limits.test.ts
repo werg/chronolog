@@ -5,7 +5,9 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackage
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import {
+  executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+} from './wasi-proc-v3.js'
 import { adoptWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from './wasi-process-proof.js'
 
 // Per-program limits: a package's `tool.limits` bound each run of its commands, at any spawn
@@ -173,6 +175,32 @@ describe('per-program limits', () => {
     } as unknown as WasiProcessProof
     await expect(adoptWasiProcessProof(cas, 'public', limited, { args: ['hello'] }, proof))
       .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:program_limits')
+  })
+})
+
+describe('admitting a resident program', () => {
+  it('admits a continuation program within the descriptor\'s memory cap and refuses one compiled for more', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(grow, {
+      allowWasi: true, maxMemoryBytes: MEMORY, stackMemoryBytes: 64 * 1024,
+    }), 'public')
+    const descriptor = (maxMemoryBytes: number) => ({
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes, maxFuel: RUN_FUEL,
+    }) as WasiProcV3Descriptor
+    const run = (d: WasiProcV3Descriptor) =>
+      executeWasiProcV3({ cas, descriptor: d, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
+    // At the cap and above it: admitted, and the process runs with its compiled maximum.
+    for (const cap of [MEMORY, 2 * MEMORY]) {
+      await expect(putWasiProcV3Descriptor(cas, descriptor(cap))).resolves.toMatch(/^cas:sha256-/u)
+      expect((await run(descriptor(cap))).output).toMatchObject({ status: 'exited', stdout: 'ok ok no ' })
+    }
+    // Below it: binding refuses the descriptor, and an executor refuses to start the process
+    // without recording an outcome.
+    await expect(putWasiProcV3Descriptor(cas, descriptor(MEMORY / 2))).rejects.toThrow('WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR')
+    await expect(run(descriptor(MEMORY / 2))).rejects.toThrow('WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR')
+    // A one-shot program (a Wasm blob) has no compiled maximum to admit.
+    const blob = casRef((await putBlobDag(cas, grow, 'public')).hash)
+    await expect(putWasiProcV3Descriptor(cas, { ...descriptor(PAGE), program: blob })).resolves.toMatch(/^cas:sha256-/u)
   })
 })
 

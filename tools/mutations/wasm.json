@@ -814,5 +814,29 @@
     "replace": "",
     "suite": "packages/records/src/cas-objects.test.ts",
     "test": "pins per-program limits in the package and refuses limits a run could not apply"
+  },
+  {
+    "id": "wasm-limits-resident-root-unadmitted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-limits-binding-admits-oversized",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (memory !== undefined) assertContinuationProgramAdmitted(memory, d.maxMemoryBytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-limits-admission-refuses-cap",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  if (programMaxMemoryBytes > descriptorMaxMemoryBytes) throw",
+    "replace": "  if (programMaxMemoryBytes >= descriptorMaxMemoryBytes) throw",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
   }
 ]

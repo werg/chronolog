@@ -397,7 +397,15 @@ They apply wherever the command starts: as a run's program, and when any process
 spawns it as `/pkg/<name>` (the path `posix_spawnp`, `exec` and `system()` resolve a command to)
 or through `chronolog_proc.spawn`. `make` calling `cc` and `pip` calling a compiler give the
 compiler its own limits. A program file run by its path (a drive file, or a file inside a
-package), a raw Wasm blob and a resident continuation program have no limits of their own.
+package) and a raw Wasm blob have no limits of their own.
+
+A resident process's program carries its memory maximum from compilation
+(`compileWasmContinuation`'s `maxMemoryBytes`), so it cannot be clamped. A descriptor admits it
+only when that maximum is at most the descriptor's `maxMemoryBytes`: `putWasiProcV3Descriptor`
+refuses a larger one when it binds (`WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR`), and an
+executor checks again before the process's first step and refuses to run it. It is a
+configuration error, so no replica records an outcome for it. Compile the program for the memory
+the descriptor gives it.
 
 The descriptor's `maxMemoryBytes` and `maxFuel` stay the tree's caps; a package cannot exceed
 them:

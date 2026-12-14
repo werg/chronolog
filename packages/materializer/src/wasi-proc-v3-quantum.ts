@@ -294,6 +294,32 @@ async function readStoredContinuationProgram(
   return continuationProgram(parsed, modBytes)
 }
 
+/**
+ * The memory maximum compiled into the stored continuation program `bytes`, or undefined when the
+ * node is not one (a Wasm blob a one-shot run starts).
+ */
+export function continuationProgramMemory(bytes: Uint8Array): number | undefined {
+  if (bytes[0] !== 0x7b) return undefined
+  let parsed: Partial<StoredContinuationManifest>
+  try {
+    parsed = JSON.parse(decodeUtf8(bytes)) as Partial<StoredContinuationManifest>
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || parsed.format !== WASM_CONTINUATION_CAS_FORMAT) return undefined
+  if (!Number.isSafeInteger(parsed.maxMemoryBytes)) throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
+  return parsed.maxMemoryBytes
+}
+
+/**
+ * Admit a resident process's program under a descriptor: its compiled memory maximum must fit the
+ * descriptor's cap. The maximum is compiled in, so it cannot be clamped as a package's can; a
+ * descriptor that names a larger program is a configuration error, never a process outcome.
+ */
+export function assertContinuationProgramAdmitted(programMaxMemoryBytes: number, descriptorMaxMemoryBytes: number): void {
+  if (programMaxMemoryBytes > descriptorMaxMemoryBytes) throw new Error('WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR')
+}
+
 function continuationManifest(bytes: Uint8Array): Partial<StoredContinuationManifest> {
   const parsed = JSON.parse(decodeUtf8(bytes)) as Partial<StoredContinuationManifest>
   if (parsed.format !== WASM_CONTINUATION_CAS_FORMAT || typeof parsed.moduleRef !== 'string' || !CAS_REF_RE.test(parsed.moduleRef)) {
@@ -1841,6 +1867,8 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
+  /** The descriptor's memory cap, which the program's compiled maximum must fit. */
+  readonly descriptorMaxMemoryBytes: number
   readonly quantum: Record<string, unknown>
   /** Packages mounted read-only at `/pkg/<name>`: the descriptor's, with the run's input packages over them. */
   readonly packages?: Readonly<Record<string, string>>
@@ -1890,6 +1918,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   const timeMs = options.timeMs ?? 0
   const intentId = options.intentId ?? '0'.repeat(64)
   const program = await readContinuationProgram(cas, programRef, partition)
+  // Before any step: a program over the descriptor's cap is never run, nor its refusal recorded.
+  assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)
   const entryName = typeof quantum.entry === 'string' && quantum.entry.length > 0 ? quantum.entry : 'run'
   const entryDef = program.entries.find(e => e.name === entryName)
   if (entryDef === undefined) {

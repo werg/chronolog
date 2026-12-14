@@ -27,7 +27,7 @@ import {
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
-import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
+import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
@@ -240,6 +240,11 @@ export async function putWasiProcV3Descriptor(
   partition: CasPartition = 'public',
 ): Promise<string> {
   const d = validateWasiProcV3Descriptor(descriptor)
+  // Binding admits a resident program only within the descriptor's memory cap (its executor checks
+  // again before the first step, for a descriptor stored without this check).
+  const program = await cas.get(parseCasRef(d.program), partition)
+  const memory = program === null ? undefined : continuationProgramMemory(program.bytes)
+  if (memory !== undefined) assertContinuationProgramAdmitted(memory, d.maxMemoryBytes)
   return casRef(await cas.put(utf8(canonicalJson(d as unknown as JsonValue)), descriptorLinks(d), partition))
 }
 
@@ -1927,6 +1932,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       cas,
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,
+      descriptorMaxMemoryBytes: descriptor.maxMemoryBytes,
       resolveChild(name) {
         if (!Object.hasOwn(effectivePackages, name)) return undefined
         const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, name)
