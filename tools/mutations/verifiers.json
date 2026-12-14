@@ -62,5 +62,21 @@
     "replace": "maxInstructions: verifierFuelBudget(input.length), result: 'bytes'",
     "suite": "packages/peer-session/src/finality-runtime.test.ts",
     "test": "reports no decision and keeps the record when the budget runs out; the default budget decides"
+  },
+  {
+    "id": "verifiers-jet-differs-from-program",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "      if (input.floor !== undefined && t <= input.floor) continue\n",
+    "replace": "      if (input.floor !== undefined && t < input.floor) continue\n",
+    "suite": "packages/verify/src/finality-differential.test.ts",
+    "test": "agree decision for decision and byte for byte on the verifier state"
+  },
+  {
+    "id": "verifiers-divergent-jet-trusted",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "            value.undo?.()\n            result = { ...canonical, undo: null }\n",
+    "replace": "",
+    "suite": "packages/verify/src/finality-differential.test.ts",
+    "test": "the registry's audit sampling runs the program beside the jet and quarantines a divergent jet"
   }
 ]
