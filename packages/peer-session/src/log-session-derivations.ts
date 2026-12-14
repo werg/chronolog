@@ -1,6 +1,6 @@
-import type { ForeignImportCut } from './log-session-types.js'
-import { bytesToHex } from '@chronolog/canonical'
-import type { DomainFoldEngine } from '@chronolog/kernel'
+import type { ForeignImportCut, VerificationPolicy, VerifySetting } from './log-session-types.js'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import type { DomainFoldEngine, FoldInterruption } from '@chronolog/kernel'
 import {
   computeFactId,
   type ApplyBatchParams,
@@ -75,6 +75,14 @@ export interface LogSessionDerivationsAccess {
   readonly derivationTables: Map<string, Set<DerivationTable>>
   readonly overturnedDomains: Set<string>
   rebuildDomainEngineNow(domain: string): Promise<void>
+  /** Run the steps left pending that the domain's fold waits on, folding on, under the caller's lock. */
+  actOnPending(domain: string): Promise<void>
+  /** Domains whose fold stopped before a fact (`LogSession.interruptedFolds`). */
+  readonly interrupted: ReadonlyMap<string, FoldInterruption>
+  /** Which claimed answers this replica runs itself (`modules.derive.verify`). */
+  readonly verifyPolicy: VerifySetting | undefined
+  /** The topics of `domain` a derivation table answers for (topics bound to one program share a table). */
+  topicsOf(table: DerivationTable, domain: string): readonly string[]
 }
 
 /** Index a fact's execution claims (kept until the derivation module loads). */
@@ -122,6 +130,9 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
  */
 export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number): Promise<Map<string, DerivationAnswer>> {
   const used = new Map<string, DerivationAnswer>()
+  // A fold that waits on a step left pending here is not the state the fact folds on everywhere:
+  // what it would compute on top of it is not this device's to claim
+  if (session.interrupted.get(domain)?.reason === 'derivation-pending') return used
   const live = session.engines.get(domain)!
   await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
   const engine = live.clone()
@@ -143,6 +154,9 @@ export async function attestDerivations(session: LogSessionDerivationsAccess, do
   for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
   return used
 }
+
+/** Steps left pending that one write of this device runs in a row before it folds (each pass folds the domain on). */
+export const MAX_PENDING_PASSES = 64
 
 /**
  * Sign and queue an execution claim for each derivation this device executed while folding and
@@ -192,17 +206,54 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
   return queued
 }
 
-/** Under the domain lock, independently execute every claim before releasing a result.
- * A corrected prefix can reach new requests, so check the rebuilt fold as well. */
-export async function verifyForRelease(session: LogSessionDerivationsAccess, domain: string): Promise<boolean> {
+/**
+ * Under the domain lock, before a final read (`release`: `queryFinal`, the effects released from it)
+ * or a checkpoint leaves the replica: resolve what this replica left pending (`deferUnclaimedMs`: a
+ * claim that arrived meanwhile, else a run here), and run the claimed answers its verification
+ * policy picks (`policyFor`). A contradicted answer folds the domain again, and a corrected prefix
+ * can reach new requests, so the rebuilt fold is checked as well. False when a claims-only replica
+ * would have to run something.
+ */
+export async function verifyForRelease(session: LogSessionDerivationsAccess, domain: string, release: 'final' | 'checkpoint' = 'final'): Promise<boolean> {
   for (;;) {
+    await session.actOnPending(domain)
     for (const table of session.derivationTables.get(domain) ?? []) {
-      if (!table.hasClaimed) continue
+      // A table that answers for several topics runs what the strictest of their policies picks
+      const topics = session.topicsOf(table, domain)
+      const policy = strictest((topics.length > 0 ? topics : [undefined]).map(topic => policyFor(session.verifyPolicy, domain, topic, release)))
+      if (policy === 'never' || !table.hasClaimed) continue
       if (!table.executes) return false
-      await session.withContent(() => table.verifyClaimed())
+      const seed = typeof policy === 'object' ? policy.seed ?? session.identity.publicKeyHex : ''
+      await session.withContent(() => table.verifyClaimed(policy === 'always' ? undefined : answer => sampled(seed, answer.keys.drvHash, policy.sample)))
     }
     if (!session.overturnedDomains.has(domain)) return true
     await session.rebuildDomainEngineNow(domain)
     session.overturnedDomains.delete(domain)
   }
+}
+
+/**
+ * The verification policy for a topic's claimed answers: the most specific setting (topic, then
+ * domain, then default) or, when none is set, `always` before a final read leaves the replica (an
+ * effect is irreversible) and `never` for a checkpoint (lazy: readers check what they use).
+ */
+export function policyFor(setting: VerifySetting | undefined, domain: string, topic: string | undefined, release: 'final' | 'checkpoint'): VerificationPolicy {
+  const fallback = release === 'final' ? 'always' : 'never'
+  if (setting === undefined) return fallback
+  if (setting === 'never' || setting === 'always' || 'sample' in setting) return setting
+  const own = (m: Readonly<Record<string, VerificationPolicy>> | undefined, key: string | undefined) =>
+    m !== undefined && key !== undefined && Object.hasOwn(m, key) ? m[key] : undefined
+  return own(setting.topics, topic) ?? own(setting.domains, domain) ?? setting.default ?? fallback
+}
+
+/** The strictest of `policies`: `never` < `{ sample: n }` < `{ sample: m }` (m < n) < `always`. */
+export function strictest(policies: readonly VerificationPolicy[]): VerificationPolicy {
+  const rank = (p: VerificationPolicy) => p === 'never' ? 0 : p === 'always' ? Infinity : 1 / p.sample
+  return policies.reduce((a, b) => rank(b) > rank(a) ? b : a, 'never')
+}
+
+/** Whether the replica seeded `seed` audits `drvHash` under a one-in-`n` sample: a fixed pick per seed and derivation. */
+export function sampled(seed: string, drvHash: string, n: number): boolean {
+  const digest = sha256Sync(utf8(`chronolog/derive/sample/v1:${seed}:${drvHash}`))
+  return new DataView(digest.buffer, digest.byteOffset, 4).getUint32(0) % n === 0
 }

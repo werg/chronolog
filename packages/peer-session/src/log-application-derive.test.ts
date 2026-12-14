@@ -152,18 +152,21 @@ describe('application submissions with same-fact derivation claims', () => {
     const candidate = await app.session.openCandidate('os')
     const { host, programHash } = fixture
     const getContent = host.getContent.bind(host)
-    let simulated = false
+    let simulated: Promise<unknown> | undefined
+    let programFetches = 0
     const hook = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
-      if (!simulated && hashes.includes(programHash)) {
-        simulated = true
-        const run = await candidate.simulate(updates('simulation'))
-        expect(run.topicState('process')).toMatchObject({ text: 'echo\0simulation' })
+      if (hashes.includes(programHash)) programFetches++
+      if (simulated === undefined && hashes.includes(programHash)) {
+        // A simulation while the preflight waits for the program: it waits on the same request
+        simulated = candidate.simulate(updates('simulation')).then(run => run.topicState('process'))
+        await new Promise(resolve => setTimeout(resolve, 10))
       }
       return getContent(logId, hashes, options)
     })
     context.onTestFinished(() => hook.mockRestore())
     const operation = await app.submit({ operationId: 'isolated', updates: updates('author'), attest: true })
-    expect(simulated).toBe(true)
+    expect(await simulated).toMatchObject({ text: 'echo\0simulation' })
+    expect(programFetches).toBe(1)
     await app.sync()
     const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
     expect(extractClaimAssertions(fact)).toHaveLength(1)

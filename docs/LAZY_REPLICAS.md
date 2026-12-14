@@ -136,7 +136,7 @@ The counter names match the kit's lazy harness:
 | `executedSteps` | Derivations run here |
 | `trustedSteps` | Derivations taken from an eligible claim |
 | `provenSteps` | Derivations taken from a proof |
-| `pendingSteps` | Derivations folded pending (no claim yet, nobody needs them); counted once deferral lands |
+| `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`) |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 
@@ -230,7 +230,7 @@ only until the window opens, and the actor signed it.
 Status:
 
 - **fix now**: changed by this work;
-- **DX14j**: being fixed on `demo-flagship` as U1 to U4, then generalized here;
+- **DX14j**: fixed on `demo-flagship` as U1 to U4 (merged here), then generalized by the plan;
 - **later**: designed here, needs a format or model change first;
 - **kept**: eager on purpose, with its reason and bound.
 
@@ -240,9 +240,9 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 
 | Site | What happens | Status |
 |---|---|---|
-| `materializer/src/derivation-table.ts:406-419` | Under `trust`, a derivation with no claim yet runs at once (U4) | DX14j (`deferUnclaimedMs`); then the `act` lease and grace decide it |
+| `materializer/src/derivation-table.ts:406-419` | Under `trust`, a derivation with no claim yet runs at once (U4) | fixed (DX14j): another device's unclaimed step folds pending (`deferUnclaimedMs`, kernel reason `derivation-pending`) and resolves from a late claim, on the grace, or when this device writes, simulates or releases; step 2 adds the `act` lease |
 | `materializer/src/derivation-table.ts:394-405` | A `wasm-continuation-v1` step runs under every policy except `claims-only`; continuation claims are provenance only (U10) | planned (step 5): needs `ContinuationConsent`/`ContinuationPrefixes` changes so a claimed step and its checkpoint can be taken, and the next step resumes from it |
-| `peer-session/src/log-session-derivations.ts:195-206` `verifyForRelease` | `queryFinal` and `exportCheckpoint` re-execute every claimed answer of the domain (U3) | DX14j (`verify` option); then per-topic policy |
+| `peer-session/src/log-session-derivations.ts:195-206` `verifyForRelease` | `queryFinal` and `exportCheckpoint` re-execute every claimed answer of the domain (U3) | fixed (DX14j): `verify` policy per default, domain and topic, `always` before a final read and `never` before a checkpoint |
 | `peer-session/src/log-session.ts:422-476` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | planned (step 4): a `proof` part or claim context carries the certificate; the table's `#fromProofs` takes it |
 | `materializer/src/wasi-process-proof.ts:723-726` | Adopting a proof reads each package's whole entry Wasm, though the binding check needs only the package node | fixed: `resolveExecutableIdentity` reads the package node, and a raw module's first chunk at most |
 | `materializer/src/wasi-proc-v3.ts:1879-1892`, `wasi-process-runner.ts:205-215` | A run reads the whole program before looking up the compile cache, which is keyed by hash | kept: reading the program proves this log holds it. The compile cache is shared across logs, so a hit there must not skip the read. The bytes are local after the first run |
@@ -260,12 +260,12 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 
 | Site | What happens | Status |
 |---|---|---|
-| `peer-session/src/log-session-checkpoints.ts:74-137` `contentClosure` | A public checkpoint inlines up to 2 MiB of content its state names: process checkpoints, memory, programs (U1) | DX14j: public checkpoints carry references only |
-| `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | DX14j for the fetches; page-level hydration follows [lazy memory](LAZY_MEMORY.md): Wasm that polls fuel unwinds at poll sites (option B) with recent dirty pages prefetched, Wasm that polls I/O restarts (option A), behind a measured gate |
+| `peer-session/src/log-session-checkpoints.ts:74-137` `contentClosure` | A public checkpoint inlines up to 2 MiB of content its state names: process checkpoints, memory, programs (U1) | fixed (DX14j): public checkpoints carry references only |
+| `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | fetches fixed (DX14j); page-level hydration follows [lazy memory](LAZY_MEMORY.md): Wasm that polls fuel unwinds at poll sites (option B) with recent dirty pages prefetched, Wasm that polls I/O restarts (option A), behind a measured gate |
 | `materializer/src/derivation-table.ts` `#descriptor` | A trusting replica missing a step's descriptor faulted it in through the fold, which fetches all it links: the program too | fixed: the table fetches the descriptor node alone |
 | `peer-session/src/log-session-derivations.ts` `verifyForRelease` | Verifying a claimed answer outside a fold had no way to fetch the program or state the run reads; it worked only because the fold had fetched them already | fixed: verification faults content in as the fold does |
 | Disproved claims | A replica that overturned a claim trusts it again after a reopen, until it verifies again | later: keep disproved claims in the store, as rejected snapshots are |
-| `peer-session/src/log-session.ts:1170-1241` | Concurrent folds fetch the same nodes twice (U2) | DX14j (one in-flight map); every request then goes through it and is counted |
+| `peer-session/src/log-session.ts:1170-1241` | Concurrent folds fetch the same nodes twice (U2) | fixed (DX14j): one in-flight map (`requestContent`); every request is counted, and an answer joined from another request is cut to the nodes asked for |
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
 | `peer-session/src/log-application.ts:931` `content.has` | Fetches the target's whole linked closure to answer yes or no | fixed: the root node alone answers |
 | `peer-session/src/log-application.ts:925-930` `content.get` | Fetches the whole closure before reading | fixed for ranges (U14): `content.get(ref, { offset, length })` fetches only the nodes on the path to those bytes (`LogSession.readContentRange`). A whole read still fetches the closure in one batch, since it reads every node |
@@ -296,8 +296,8 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 ## Plan
 
 1. Done: counters, attestation state, explicit verify and the lazy-against-eager harness.
-2. After DX14j's U1 to U4 land: leases (`session.demand`), the `act` trigger for pending steps,
-   per-topic verification policy and explicit verify, built on DX14j's `verify` and
+2. Next, on DX14j's U1 to U4 (merged): leases (`session.demand`), an `act` lease resolving pending
+   steps (`resolvePending`), and leases deciding what folds, on DX14j's per-topic `verify` and
    `deferUnclaimedMs`.
 3. Store disproved claims, so an overturn survives a reopen (like rejected snapshots).
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,

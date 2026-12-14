@@ -131,11 +131,44 @@ still uses its original destination and length. Engine failures while compiling
 or linking validated code and host allocation failures leave the request
 available for retry.
 
-The existing execute, trust and claims-only policies apply unchanged. Claimed
-answers must still be independently executed before checkpoints or effects leave
-the replica. Private-domain derivations are refused until their outputs can be
+The existing execute, trust and claims-only policies apply unchanged. Before a
+final read (`queryFinal`, so an effect) leaves a trusting replica, it runs the
+claimed answers itself by default; a checkpoint takes them as claimed unless
+`modules.derive.verify` says otherwise ([lazy replicas](#lazy-replicas)).
+Private-domain derivations are refused until their outputs can be
 sealed. This integration is a bounded WASI command as a native reducer operation;
 it does not admit the experimental native Linux continuation profile.
+
+## Lazy replicas
+
+A trusting replica (`modules.derive.policy.mode: 'trust'`) pays for what its user looks at or
+acts on:
+
+- `deferUnclaimedMs` is the grace for a late claim. A step of another device's fact that nobody
+  has claimed yet stays unexecuted that long. Meanwhile the domain's fold stops before that fact:
+  `interruptedFolds` reports it with reason `derivation-pending` and the derivation hash, and
+  `pendingDerivations(domain)` lists it. The reducer never sees it, the fact has no outcome yet and
+  the domain shows what came before it. The fold goes on from that fact, never again from the
+  start, when a claim for the step arrives, when the grace passes (checked on sync), when this
+  device writes to or simulates on the domain (its own write runs the pending steps first and
+  claims nothing computed on a fold that still waits), on `resolvePending(domain)`, or before a
+  release. Omitted, a step runs at once; `Infinity` runs it only on need. It never applies to this
+  device's own facts, to continuations or to a `claims-only` replica.
+- `verify` picks the claimed answers a replica runs itself before a final read or a checkpoint
+  leaves it: `'never'`, `'always'` or `{ sample: n, seed? }` (about one in `n`, a fixed pick per
+  seed, by default the replica's key, and derivation), or `{ default, domains, topics }` with the
+  most specific winning; topics bound to one program share the strictest of their policies.
+  Unset, a final read runs every claimed answer (an effect is irreversible) and a checkpoint none.
+  A contradicted answer is reported and folds the domain again. Display never waits on it.
+- A query that reaches for a content node the replica lacks (a public checkpoint carries
+  references only) fetches that node and a bounded window of its siblings, then reads again.
+  Every content request of a session goes through one path that asks for each node once, however
+  many folds, queries and reads want it at the same time (`requestContent`).
+
+A resumed process still loads its whole memory image before it runs. Wasm has no page faults, so
+hydrating pages as a run touches them needs a compiled residency check; [lazy process
+memory](LAZY_MEMORY.md) compares the ways to do it and recommends one. The fetch itself is shared
+and bounded as above.
 
 ## Descriptor and execution
 

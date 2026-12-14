@@ -422,6 +422,20 @@ export type DerivationEvidence =
   | { readonly kind: 'equivocation'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly signerHex: string; readonly readsRoot: string }
   | { readonly kind: 'overturn'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly claimedOutputRoot: string; readonly executedOutputRoot: string; readonly claimers: readonly string[] }
 
+/**
+ * Which claimed answers a replica runs itself: `never`; `always`; or `{ sample: n }`, about one in
+ * `n`, picked by `seed` (default: this replica's key) and the derivation, so replicas audit
+ * different answers and one replica audits the same ones after a reopen.
+ */
+export type VerificationPolicy = 'never' | 'always' | { readonly sample: number; readonly seed?: string }
+
+/** A verification policy, or one per topic and per domain (`modules.derive.verify`): topic, then domain, then default. */
+export type VerifySetting = VerificationPolicy | {
+  readonly default?: VerificationPolicy
+  readonly domains?: Readonly<Record<string, VerificationPolicy>>
+  readonly topics?: Readonly<Record<string, VerificationPolicy>>
+}
+
 export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -475,6 +489,26 @@ export interface LogSessionOptions {
        * waits for others' answers instead of answering differently.
        */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
+      /**
+       * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
+       * final read (`queryFinal`, so an effect released from it) or a checkpoint leaves it. One
+       * policy, or one per topic and per domain, the most specific winning. Unset: every one
+       * before a final read (`always`: an effect is irreversible), none before a checkpoint
+       * (`never`: a reader checks what it uses). A contradicted answer is reported
+       * (`derivationEvidence`) and the domain folds again. Display never waits on verification.
+       */
+      readonly verify?: VerifySetting
+      /**
+       * `trust` only: how long a derivation of another device's fact that nobody has claimed yet
+       * stays unexecuted here (the late-claim grace). Meanwhile the domain's fold stops before that
+       * fact (`interruptedFolds`, reason `derivation-pending`; `pendingDerivations`): it is shown as
+       * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
+       * a claim for it arrives, when the time passes (checked on sync), when this device writes to
+       * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
+       * `Infinity`: only on need. Never applies to continuations, to this device's own facts, or to
+       * a `claims-only` replica (which waits instead).
+       */
+      readonly deferUnclaimedMs?: number
     }
   }
   /**

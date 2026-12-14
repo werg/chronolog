@@ -1258,9 +1258,10 @@ export class QuickJsSandbox {
           if (err instanceof MachineReplayDivergedError && ++diverged <= 1) continue
           if (err instanceof DerivationPendingError && input.derive !== undefined) {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
-            // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
+            // run again. A resolution that leaves it unknown is a host fault, never a guest outcome;
+            // one this replica leaves pending (no claim yet) interrupts the fold before this fact.
             if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
-            await input.derive.resolve(err.request, deriveView(input))
+            await input.derive.resolve(err.request, deriveView(input), input.tx?.factId)
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }

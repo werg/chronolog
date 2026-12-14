@@ -146,6 +146,11 @@ export interface DerivationTableOptions {
    * eligible claims in `trust` mode.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
+  /**
+   * Fetch the nodes a descriptor (`cas:sha256-…`) names, each alone, once before the first run of a
+   * descriptor this table fetched by itself. A replica that only takes claims never calls it.
+   */
+  readonly fetchProgram?: (descriptorRef: string) => Promise<void>
   readonly partition?: CasPartition
   readonly logId?: string | null
   /** Called once per answer as it becomes known. */
@@ -160,6 +165,8 @@ export interface DerivationTableOptions {
   readonly onOverturn?: (overturn: DerivationOverturn) => void
   /** A claimed answer was run here to check it (`verifyClaimed`, `verifyRequest`), matching or not. */
   readonly onVerify?: (answer: DerivationAnswer) => void
+  /** A step is left pending (`defer`): each time a fold stops before it unanswered. */
+  readonly onPending?: (drvHash: string) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
   readonly onRun?: (profile: DerivationDescriptor['profile']) => void
   /**
@@ -168,6 +175,28 @@ export interface DerivationTableOptions {
    * the fold. Default: every failure is a fault.
    */
   readonly isDeterministicCode?: (code: string) => boolean
+  /**
+   * `trust` only: leave a derivation nobody has claimed unexecuted for now, for the facts `applies`
+   * picks (another device's), for `forMs` from when this replica first asked. `resolve` interrupts
+   * the fold before that fact meanwhile (`FoldInterruptedError`, `derivation-pending`): the guest
+   * never sees it, and the fold goes on from that fact once the answer is known (`forgetPending` on
+   * a claim, `resolvePending`) or the time passed. Never a continuation.
+   */
+  readonly defer?: {
+    readonly forMs: number
+    readonly now: () => number
+    readonly applies: (factId: string | undefined) => boolean
+  }
+}
+
+/** A request left unexecuted until it is claimed or needed (`DerivationTableOptions.defer`). */
+interface PendingRequest {
+  readonly d: DerivationDescriptor
+  readonly request: DeriveRequest
+  readonly keys: DeriveKeys
+  readonly view: DeriveView | undefined
+  /** The fact whose fold asked for it: a fold that resolves it goes again from there. */
+  readonly factId: string | undefined
 }
 
 /**
@@ -236,6 +265,12 @@ export class DerivationTable implements DeriveHost {
   /** Execution keys whose claimed answer this replica ran and confirmed. */
   readonly #verified = new Set<string>()
   #overturned = 0
+  /** Requests left unexecuted for now, by execution key, and when this replica first asked each. */
+  readonly #pending = new Map<string, PendingRequest>()
+  /** Descriptors this table fetched alone, and those whose named nodes `fetchProgram` then fetched. */
+  readonly #descriptorAlone = new Set<string>()
+  readonly #programFetched = new Set<string>()
+  readonly #firstAsked = new Map<string, number>()
   /**
    * The pinned process-proof verifier behind `chronolog_proc.zk_verify` in the `wasi-proc-v3`
    * runs this table executes (`processProofs`). Without it a run that calls `zk_verify` faults:
@@ -356,6 +391,7 @@ export class DerivationTable implements DeriveHost {
       if (node === null && this.#options.fetchClaimNodes !== undefined) {
         await this.#options.fetchClaimNodes([hash]).catch(() => {})
         node = await this.#options.cas.get(hash, partition)
+        if (node !== null) this.#descriptorAlone.add(fn)
       }
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
@@ -379,12 +415,20 @@ export class DerivationTable implements DeriveHost {
     return Object.freeze({ fn, inputs: snapshot, context })
   }
 
-  async resolve(request: DeriveRequest, view?: DeriveView): Promise<void> {
+  async resolve(request: DeriveRequest, view?: DeriveView, factId?: string): Promise<void> {
     if (this.#refusal(request) !== null) return
-    await this.#resolve(this.#capture(request), view)
+    await this.#resolve(this.#capture(request), view, factId)
   }
 
-  async #resolve(request: DeriveRequest, view?: DeriveView): Promise<void> {
+  /** Whether the request under `execKey`, asked for while folding `factId`, stays unexecuted for now. */
+  #defers(execKey: string, factId: string | undefined): boolean {
+    const defer = this.#options.defer
+    if (defer === undefined || this.#options.policy.mode !== 'trust' || !defer.applies(factId)) return false
+    const since = this.#firstAsked.get(execKey)
+    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs
+  }
+
+  async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
@@ -439,6 +483,7 @@ export class DerivationTable implements DeriveHost {
     } else if (policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy, view)
       if (taken !== null && taken !== 'disputed') {
+        this.#pending.delete(keys.execKey)
         this.#learn(taken)
         return
       }
@@ -448,8 +493,74 @@ export class DerivationTable implements DeriveHost {
           detail: `${taken === 'disputed' ? 'DERIVATION_DISPUTED' : 'DERIVATION_AWAITING_ATTESTATION'}:${keys.drvHash}`,
         })
       }
+      // Nobody claimed it yet: another device's step folds unexecuted, pending, until it is
+      // claimed or needed here. A dispute runs at once.
+      if (taken === null && this.#defers(keys.execKey, factId)) {
+        if (!this.#firstAsked.has(keys.execKey)) this.#firstAsked.set(keys.execKey, this.#options.defer!.now())
+        if (!this.#pending.has(keys.execKey)) this.#options.onPending?.(keys.drvHash)
+        this.#pending.set(keys.execKey, { d, request, keys, view, factId })
+        throw new FoldInterruptedError({ reason: 'derivation-pending', derivation: keys.drvHash })
+      }
     }
+    this.#pending.delete(keys.execKey)
+    await this.#prefetchProgram(request.fn)
     this.#learn(await this.#executed(d, request, keys, view))
+  }
+
+  /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
+  get hasPending(): boolean {
+    return this.#pending.size > 0
+  }
+
+  /** The derivation hashes of the steps pending here: all of them, or (`due`) those whose time passed. */
+  pending(due = false): readonly string[] {
+    const defer = this.#options.defer
+    const out = new Set<string>()
+    for (const [execKey, p] of this.#pending) {
+      if (!due || (defer !== undefined && defer.now() - (this.#firstAsked.get(execKey) ?? 0) >= defer.forMs)) out.add(p.keys.drvHash)
+    }
+    return [...out].sort()
+  }
+
+  /**
+   * A claim for `drvHash` arrived: its pending requests are asked again at the next fold (which
+   * takes the claim when it is eligible). Returns the facts whose folds left them pending: the fold
+   * goes again from the earliest.
+   */
+  forgetPending(drvHash: string): readonly string[] {
+    const facts: string[] = []
+    for (const [execKey, p] of this.#pending) {
+      if (p.keys.drvHash !== drvHash) continue
+      this.#pending.delete(execKey)
+      if (p.factId !== undefined) facts.push(p.factId)
+    }
+    return facts
+  }
+
+  /**
+   * Resolve pending steps now (all, or those of `drvHashes`): from an eligible claim, else by running
+   * them here. Returns the facts whose folds left them pending: the fold goes again from the earliest.
+   */
+  async resolvePending(drvHashes?: Iterable<string>): Promise<readonly string[]> {
+    const wanted = drvHashes === undefined ? null : new Set(drvHashes)
+    const facts: string[] = []
+    for (const [execKey, p] of [...this.#pending]) {
+      if (wanted !== null && !wanted.has(p.keys.drvHash)) continue
+      if (this.#pending.get(execKey) !== p) continue
+      const policy = this.#options.policy
+      const taken = policy.mode === 'execute' ? null : await this.#fromClaims(p.d, p.request, p.keys, policy, p.view)
+      this.#pending.delete(execKey)
+      try {
+        if (taken === null || taken === 'disputed') await this.#prefetchProgram(p.request.fn)
+        this.#learn(taken !== null && taken !== 'disputed' ? taken : await this.#executed(p.d, p.request, p.keys, p.view))
+      } catch (err) {
+        // Still pending if the run stops (for content it reaches for): it is asked again
+        if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)
+        throw err
+      }
+      if (p.factId !== undefined) facts.push(p.factId)
+    }
+    return facts
   }
 
   /** The first proof of this run that binds to the request and reads validly in its context. */
@@ -523,8 +634,20 @@ export class DerivationTable implements DeriveHost {
     return this.known(request)
   }
 
+  /**
+   * A descriptor this table fetched by itself (for claims) came without the nodes it names: fetch
+   * those once, each alone, before the first run here, so the run does not restart for each of them.
+   * Best effort: the run faults in whatever is still missing.
+   */
+  async #prefetchProgram(fn: string): Promise<void> {
+    const fetchProgram = this.#options.fetchProgram
+    if (fetchProgram === undefined || !this.#descriptorAlone.has(fn) || this.#programFetched.has(fn)) return
+    await fetchProgram(fn).then(() => { this.#programFetched.add(fn) }, () => {})
+  }
+
   async #verifyAnswer(a: DerivationAnswer): Promise<DerivationOverturn | null> {
     const d = await this.#descriptor(a.request.fn)
+    await this.#prefetchProgram(a.request.fn)
     const executed = await this.#executed(d, a.request, a.keys, a.view)
     if (this.#answers.get(a.keys.execKey) === a) this.#learn(executed)
     this.#displaced.delete(a)
@@ -559,14 +682,13 @@ export class DerivationTable implements DeriveHost {
   /**
    * Run every answer this replica took from claims. One that matches becomes executed; one that
    * does not is replaced by what running it gave, and reported (`onOverturn`): a fold that used it
-   * must fold again. Before anything leaves the replica on the strength of a claimed answer (an
-   * effect, a published checkpoint), it is run here.
+   * must fold again. `select` runs only the answers it picks (a sampled audit).
    */
-  async verifyClaimed(): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
+  async verifyClaimed(select?: (answer: DerivationAnswer) => boolean): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
     let verified = 0
     const overturned: DerivationOverturn[] = []
     for (const a of [...this.#displaced, ...this.#answers.values()]) {
-      if (a.basis !== 'claimed') continue
+      if (a.basis !== 'claimed' || (select !== undefined && !select(a))) continue
       const overturn = await this.#verifyAnswer(a)
       if (overturn === null) {
         verified++

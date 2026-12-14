@@ -106,7 +106,12 @@ export interface DeriveRefusal { readonly error: string }
  */
 export interface DeriveHost {
   answer(request: DeriveRequest, view?: DeriveView, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
-  resolve(request: DeriveRequest, view?: DeriveView): Promise<void>
+  /**
+   * Learn the answer (a claim, a proof, or a run here), for the fold of `factId`. May instead
+   * interrupt the fold (`FoldInterruptedError`): `derivation-pending` when this replica leaves an
+   * unclaimed step of another device's fact unexecuted for now. The guest never sees either.
+   */
+  resolve(request: DeriveRequest, view?: DeriveView, factId?: string): Promise<void>
 }
 
 const PENDING_BRAND = Symbol.for('chronolog.derivation-pending')

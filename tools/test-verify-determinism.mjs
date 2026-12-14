@@ -479,6 +479,9 @@ globalThis.__verifyResult = Promise.all([loadBytes('/ledger-v1.export'), loadByt
     bundle: true,
     format: 'esm',
     platform: 'browser',
+    // As the session artifact (tools/package-peer-session.mjs): binaryen imports `module` only
+    // under its Node check, so the import stays external and a browser never reaches it
+    external: ['module'],
     plugins: [{
       name: 'node-unused-shim',
       setup(b) {
