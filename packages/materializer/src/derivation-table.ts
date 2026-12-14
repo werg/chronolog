@@ -2,13 +2,15 @@ import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, contentResourceHashes, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
   prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
+import type { MachineWorkingSet } from './machine-bridge.js'
+import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
   readWasiProcV3Descriptor, validateWasiProcV3Reads,
@@ -72,6 +74,11 @@ export interface DerivationClaim {
   /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
+  /**
+   * A machine run's working sets (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`): advice a replica that
+   * runs the step, or the next one, prefetches by. No claim key or output commits to it.
+   */
+  readonly hotPages?: string
 }
 
 /** Eligible claims that disagree: two outputs reached the threshold for runs valid in one context. */
@@ -124,6 +131,11 @@ export interface DerivationAnswer {
   readonly claimers: readonly string[]
   /** For a proven answer: the receipt of the proof it adopted (`cas:sha256-…`). */
   readonly proofRef?: string
+  /**
+   * For an executed machine run: the RAM pages it touched (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`),
+   * which its claim names beside the read set (`context.hotPages`). Advice, outside every key.
+   */
+  readonly hotPagesRef?: string
 }
 
 /** How one answer a table holds was obtained (`DerivationTable.step`). */
@@ -311,6 +323,17 @@ function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): stri
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
 const HOST_SPECIFIER = 'chronolog/machine-host'
+/** Roots and working-set nodes a table remembers for prefetching machine resumes (each map, oldest dropped first). */
+const HOT_PAGES_ROOTS = 256
+/** Working-set nodes read before one machine run, and the largest one read. */
+const HOT_PAGES_NODES_PER_RUN = 4
+const HOT_PAGES_NODE_BYTES = 64 * 1024
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > HOT_PAGES_ROOTS) map.delete(map.keys().next().value as K)
+}
 // A request context is bounded independently. Its recorded read-set adds exactly one
 // object, one depth level and twelve JSON bytes ({"context":...}).
 const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 32 + 1 }
@@ -351,6 +374,15 @@ export class DerivationTable implements DeriveHost {
    */
   readonly #zkVerifier: (() => Promise<WasiProcessVerifierSource>) | undefined
   #verifierLoad: Promise<Uint8Array> | undefined
+  /**
+   * Machine resumes (docs/LAZY_MEMORY.md, D): RAM roots with the pages a run touched there, the
+   * working-set node a claimed answer's claim named for each root its output names, the nodes read,
+   * and the roots this replica holds the touched pages of (it ran from or to them, or prefetched them).
+   */
+  readonly #hotPages = new Map<string, readonly number[]>()
+  readonly #hintRefs = new Map<string, string>()
+  readonly #hintsRead = new Map<string, true>()
+  readonly #pagesHeld = new Map<string, true>()
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
@@ -704,8 +736,15 @@ export class DerivationTable implements DeriveHost {
     const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
     const outputRoot = `cas:sha256-${await store(run.output)}`
     const readsRoot = `cas:sha256-${await store(run.reads, true)}`
+    // What the run's machines touched: this replica holds those pages, and its claim names the node for others
+    let hotPagesRef: string | undefined
+    if (run.workingSets !== undefined && run.workingSets.length > 0) {
+      for (const set of run.workingSets) for (const root of [set.from, ...set.to]) if (root !== null) remember(this.#pagesHeld, root, true)
+      const bytes = encodeMachineHotPages(run.workingSets)
+      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition))
+    }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
-      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}) }
+      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}) }
     if (d.profile !== CONTINUATION_PROFILE) return answer
     // A reducer can execute without a ContinuationChain. Persist the exact predecessor
     // before making it eligible for a later request, including after a failed write.
@@ -915,6 +954,12 @@ export class DerivationTable implements DeriveHost {
     if (qualifying.length === 0) return null
     const output = await this.#readJson(qualifying[0]!.outputRoot, strict)
     if (output === undefined) return null
+    if (d.profile === MACHINE_PROFILE) {
+      // The machines this output names resume from roots its claimers' runs touched: remember where that advice is
+      const taken = qualifying[0]!
+      const hint = this.#options.claims?.(keys.drvHash).find(c => c.hotPages !== undefined && c.outputRoot === taken.outputRoot && c.readsRoot === taken.readsRoot)?.hotPages
+      if (hint !== undefined) for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)
+    }
     return {
       profile: d.profile, request, keys, output,
       outputRoot: qualifying[0]!.outputRoot,
@@ -971,7 +1016,8 @@ export class DerivationTable implements DeriveHost {
    * Anything else it reaches for ends it `content:undeclared`, which `#execute` treats as a fault of
    * the run, never as its outcome: a replica that trusted a claim would otherwise fold differently.
    */
-  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined, run?: DeriveScheduling) {
+  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined, run?: DeriveScheduling,
+    onWorkingSets?: (sets: readonly MachineWorkingSet[]) => void) {
     const partition = this.#options.partition ?? 'public'
     // A host that queries the log reads it as the asking reducer does: its topics, through their programs
     const log = d.queriesLog === true ? view : undefined
@@ -1001,7 +1047,50 @@ export class DerivationTable implements DeriveHost {
       reportUsage: true,
       // A machine run is long work, unless the call that asked waits on it
       ...scheduled(run, method === 'derive' ? 'long' : undefined),
+      ...(onWorkingSets !== undefined ? { onMachineWorkingSets: onWorkingSets } : {}),
     })
+  }
+
+  /**
+   * Before a machine run here: fetch the RAM pages it is likely to touch, one request per tree level
+   * (docs/LAZY_MEMORY.md, D), so it does not stop and start again for each page it lacks. The advice
+   * is what a run touched at a root this request names: a claim of this very run, or the claim of the
+   * answer whose output named the root. Best effort and outside the run: what it fetches changes what
+   * this replica holds, never what the run reads, outputs or is charged.
+   */
+  async #prefetchMachine(request: DeriveRequest, keys: DeriveKeys): Promise<void> {
+    const fetch = this.#options.fetchClaimNodes
+    if (fetch === undefined) return
+    const partition = this.#options.partition ?? 'public'
+    const roots = contentResourceHashes([request.inputs, request.context]).filter(h => !this.#pagesHeld.has(h))
+    if (roots.length === 0) return
+    const refs = new Set<string>()
+    for (const c of this.#options.claims?.(keys.drvHash) ?? []) if (c.hotPages !== undefined) refs.add(c.hotPages)
+    for (const root of roots) {
+      const ref = this.#hintRefs.get(root)
+      if (ref !== undefined && !this.#hotPages.has(root)) refs.add(ref)
+    }
+    const unread = [...refs].flatMap(r => {
+      const h = CAS_REF.exec(r)?.[1]
+      return h !== undefined && !this.#hintsRead.has(h) ? [h] : []
+    }).slice(0, HOT_PAGES_NODES_PER_RUN)
+    const absent: string[] = []
+    for (const h of unread) if (await this.#options.cas.get(h, partition) === null) absent.push(h)
+    if (absent.length > 0) await fetch(absent).catch(() => {})
+    for (const h of unread) {
+      remember(this.#hintsRead, h, true)
+      const node = await this.#options.cas.get(h, partition)
+      if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES) continue
+      for (const set of parseMachineHotPages(node.bytes) ?? []) {
+        for (const root of [set.from, ...set.to]) if (root !== null && !this.#hotPages.has(root)) remember(this.#hotPages, root, set.pages)
+      }
+    }
+    for (const root of roots) {
+      const pages = this.#hotPages.get(root)
+      if (pages === undefined) continue
+      remember(this.#pagesHeld, root, true)
+      await prefetchMerklePages(this.#options.cas, root, pages, { partition, fetch }).catch(() => 0)
+    }
   }
 
   #queryTopicFn(view: DeriveView | undefined, maxFuel: number, run?: DeriveScheduling): ProcTopicQueryFn | undefined {
@@ -1093,7 +1182,7 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; workingSets?: readonly MachineWorkingSet[] }> {
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({
@@ -1148,14 +1237,16 @@ export class DerivationTable implements DeriveHost {
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
       return { output: res.output, reads: { context: request.context } }
     }
-    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run)
+    await this.#prefetchMachine(request, this.#keys(request, d))
+    let workingSets: readonly MachineWorkingSet[] = []
+    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run, sets => { workingSets = sets })
     if (res.usage !== undefined) this.#options.onUsage?.(res.usage)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })
     }
     const v = res.ok ? res.value as { output?: JsonValue; reads?: JsonValue } | null : null
-    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads }
+    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads, workingSets }
     return { output: { rejected: res.ok ? 'derive:invalid_output' : res.code }, reads: { context: request.context } }
   }
 }
@@ -1177,14 +1268,15 @@ export class DerivationClaimIndex {
     for (const c of extractClaimAssertions(fact)) {
       if (c.kind !== 'execution') continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
-      const ctx = c.context as { readonly reads?: unknown } | null
+      const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
+      const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const key = `${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId })
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId, ...(hotPages !== undefined ? { hotPages } : {}) })
     }
   }
 

@@ -38,6 +38,7 @@ import type {
   DerivationStep,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
+import { ContentProgressEmitter, ContentReadProgress, type ContentProgress } from './log-content-progress.js'
 import { LogDemand, type DemandTarget } from './log-demand.js'
 
 /** A fact's basis is the first of these its steps have (`factAttestation`). */
@@ -414,6 +415,7 @@ export class LogSession {
   readonly #host: LogServiceApi | null
   /** What this session paid since it opened (`costs()`). */
   readonly #costs = new CostMeter()
+  readonly #contentProgress = new ContentProgressEmitter()
 
   /**
    * What this device's user needs now: leases that observe or act on domains and topics
@@ -715,6 +717,17 @@ export class LogSession {
   /** What this session paid since it opened: content fetched, guest runs, steps by basis, folds. */
   costs(): SessionCostSnapshot {
     return this.#costs.snapshot()
+  }
+
+  /**
+   * Hear how far each cold content read is (`ContentProgress`): a blob read whole
+   * (`fetchContent`, `app.content.get`) or a tree a run reads whole (a package a fold fetches).
+   * Reports come at most every 100 ms per read, and once more when it ends (`done`). Reads of
+   * single nodes (a page, a range) and reads of held content report nothing. Display only: no
+   * fold, hash or replay sees it. Returns the unsubscribe.
+   */
+  onContentProgress(listener: (progress: ContentProgress) => void): () => void {
+    return this.#contentProgress.on(listener)
   }
 
   /**
@@ -1897,6 +1910,8 @@ export class LogSession {
     readonly signal?: AbortSignal
     /** `false`: fetch the named nodes alone, not what they link (pages of a working set). */
     readonly links?: false
+    /** The data bytes of the one root, when its reference declares them (`ContentProgress.total`). */
+    readonly total?: number
   }): Promise<number> {
     this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
@@ -1912,9 +1927,28 @@ export class LogSession {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
+    readonly total?: number
   }): Promise<number> {
     const host = this.host
     if (host === null) return 0
+    // A whole read (what the roots link too) reports its progress; a node read alone does not
+    const shown = progress?.links !== false && this.#contentProgress.active
+      ? new ContentReadProgress(this.#contentProgress, [...new Set(hashes)], progress?.total) : null
+    let completed = false
+    try {
+      const fetched = await this.#fetchNodesInto(cas, host, hashes, shown, progress)
+      completed = true
+      return fetched
+    } finally {
+      shown?.flush(true, completed)
+    }
+  }
+
+  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
+    readonly onBytes?: (bytes: number) => void
+    readonly signal?: AbortSignal
+    readonly links?: false
+  }): Promise<number> {
     const want = [...new Set(hashes)]
     const seen = new Set<string>()
     let fetched = 0
@@ -1927,7 +1961,10 @@ export class LogSession {
         const node = await cas.get(h, 'public')
         progress?.signal?.throwIfAborted()
         if (node === null) todo.push(h)
-        else if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
+        else {
+          shown?.node(h, node.bytes.byteLength, node.links, false)
+          if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
+        }
       }
       if (todo.length === 0) continue
       // Split large missing-hash sets into deterministic 24-hash slices (~1.7 KiB wire JSON,
@@ -1968,6 +2005,11 @@ export class LogSession {
           nodes.push({ hash: n.hash, bytes, partition: 'public' as const })
         }
       }
+      if (shown !== null) for (const n of nodes) {
+        const node = decodeCasNode(n.bytes)
+        shown.node(n.hash, node.bytes.byteLength, node.links, true)
+      }
+      shown?.flush()
       if (nodes.length > 0) {
         await cas.putManyVerified(nodes)
         // Plain bytes, as a builtin's expected size counts them
@@ -2541,9 +2583,16 @@ export class LogSession {
           for (const h of trees) tried.add(h)
           const cas = this.#modulePrograms?.options.cas
           const host = this.host
-          if (cas && host && await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS,
-            hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', { closure: true },
-          ).then(() => true, () => false)) continue
+          // One tree a run reads whole (a package): pages can show it streaming in
+          const shown = trees.length === 1 && this.#contentProgress.active ? new ContentReadProgress(this.#contentProgress, trees) : null
+          const loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS,
+            hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', {
+              closure: true,
+              ...(shown !== null ? { onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => shown.node(h, bytes, links, fetched), onAnswer: () => shown.flush() } : {}),
+            },
+          ).then(() => true, () => false) : false
+          shown?.flush(true, loaded)
+          if (loaded) continue
         }
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)

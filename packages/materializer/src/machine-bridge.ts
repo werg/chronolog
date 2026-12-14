@@ -97,6 +97,23 @@ const STOP_KINDS = ['cycles', 'wfi', 'virtio9p', 'halted', 'fatal', 'virtioMmio9
  */
 const PAGE_MISSING = -2
 
+/**
+ * The most RAM pages a machine records as its working set (`MachineInstance.hotPages`): 4 MiB, the
+ * first pages it touched. A resume fetches at most these ahead of the run (docs/LAZY_MEMORY.md, D).
+ */
+export const MACHINE_HOT_PAGES_MAX = 1024
+
+/**
+ * The RAM pages (4 KiB indices, first touched first) a machine read or wrote between opening at
+ * `from` and checkpointing to each of `to`. Advice for a later resume from any of those roots,
+ * never part of what a step computes: two devices may record different sets and agree on everything else.
+ */
+export interface MachineWorkingSet {
+  readonly from: string | null
+  readonly to: readonly string[]
+  readonly pages: readonly number[]
+}
+
 /** A host call's outcome on a resumable machine: done, refused for a missing page (call it again), or the machine is unusable. */
 export type MachineCallOutcome = 'done' | 'missing' | 'lost'
 
@@ -324,6 +341,8 @@ export class MachineInstance {
   #miss: unknown = null
   #missing = false
   #closed = false
+  /** RAM pages read or written, first touched first, up to `MACHINE_HOT_PAGES_MAX`. Never seen by the guest. */
+  readonly #touched = new Set<number>()
 
   constructor(options: MachineOpenOptions) {
     this.#options = options
@@ -337,6 +356,7 @@ export class MachineInstance {
       // RAM past the end of the image is zero (`readInto` zero-fills; a missing node throws)
       read: (_h: number, offset: number, out: Uint8Array): number => {
         if (ram.file === null) return -1
+        this.#touch(offset >>> 0, out.byteLength)
         this.#missing = false
         try {
           ram.file.readInto(offset >>> 0, out)
@@ -350,6 +370,7 @@ export class MachineInstance {
       },
       write: (_h: number, offset: number, data: Uint8Array): number => {
         if (ram.file === null) return -1
+        this.#touch(offset >>> 0, data.byteLength)
         ram.file.writeFrom(offset >>> 0, data)
         return data.byteLength
       },
@@ -435,6 +456,18 @@ export class MachineInstance {
     })
     return file.readRange(0, file.byteLength)
   }
+
+  #touch(offset: number, length: number): void {
+    if (length <= 0) return
+    const last = Math.floor((offset + length - 1) / MACHINE_PAGE_SIZE)
+    for (let page = Math.floor(offset / MACHINE_PAGE_SIZE); page <= last && this.#touched.size < MACHINE_HOT_PAGES_MAX; page++) this.#touched.add(page)
+  }
+
+  /** The RAM root this machine was opened at (`null`: booted, or opened without RAM). */
+  get ramRoot(): string | null { return this.#options.ramRoot }
+
+  /** The RAM pages it touched so far (`MachineWorkingSet.pages`), first touched first. */
+  hotPages(): readonly number[] { return [...this.#touched] }
 
   get cycles(): number { return toSafe(this.#backend.cycles(), 'CYCLES') }
 
@@ -546,10 +579,13 @@ export class MachineCallLog {
   readonly preloadedFiles = new Map<string, ReadMerklePageFileResult>()
   pending: PendingMachineCall | null = null
   nextId = 1
+  /** What each checkpointed machine touched (`MachineWorkingSet`), by handle, reported once the invocation ends. */
+  readonly workingSets = new Map<number, MachineWorkingSet>()
 
   /** Forget everything: the next attempt runs every call afresh (a machine that could not stop cleanly). */
   reset(): void {
     for (const m of this.live.values()) m.close()
+    this.workingSets.clear()
     this.calls = []
     this.live.clear()
     this.pending = null
