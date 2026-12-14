@@ -3,7 +3,7 @@
 // with their authors and author times, under the destination's own rules.
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeFactId, signFact } from '@chronolog/kernel'
+import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import {
@@ -245,6 +245,36 @@ describe('fork families: following and merging with the original facts', () => {
     // A refused import takes nothing: the owner's own import of the command holds
     expect((await child.session.importFamilyFacts('board', [of(owner).fact]))[0]).toMatchObject({ ok: true, known: false })
     expect(await board(child.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:on the copy`, `${owner.publicKeyHex.slice(0, 8)}:by the owner`])
+  }, 120_000)
+
+  it('a copy holds a family command as itself only when it wrote it, so no hand-signed import applies one twice', async () => {
+    const { host, now, settlement } = anchoringHost()
+    const owner = createLogIdentity()
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    const parent = await bound(host, parentGenesis, owner, now)
+    const root = await parent.session.familyRootLogId()
+    // Every copy follows the import rules: its genesis carries no pre-import mode
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    expect(childGenesis.origin).not.toHaveProperty('imports')
+    const child = await bound(host, childGenesis, owner, now)
+    const importOf = (fact: SignedFact) => signFact({ v: 1, author: owner.publicKey, authorTime: now(), target: { kind: 'log', logId: childGenesis.logId },
+      label: 'public', parts: [{ kind: 'import', fact }] }, owner.signingSeed)
+    const by = (text: string) => `${owner.publicKeyHex.slice(0, 8)}:${text}`
+    // The parent's (untagged) family command never enters the copy as itself, at the service or from a peer
+    const { fact: parentFact } = await post(parent.session, 'from the parent', root)
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: parentFact }] })).toMatchObject([{ ok: false, code: 'FAMILY_NOT_HOME' }])
+    expect((await child.session.ingestPeerFacts('board', [parentFact])).rejected).toBe(1)
+    // Only by a hand-signed import, once: a delivery of it as itself afterwards is refused again
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: importOf(parentFact) }] })).toMatchObject([{ ok: true }])
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: parentFact }] })).toMatchObject([{ ok: false, code: 'FAMILY_NOT_HOME' }])
+    expect(await board(child.session)).toEqual([by('from the parent')])
+    // The copy's own command, held as itself: a hand-signed import of it is refused there
+    const { fact: own } = await post(child.session, 'on the copy', root)
+    await child.session.syncWithHost()
+    const ownAgain = importOf(own)
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: ownAgain }] })).toMatchObject([{ ok: false, code: 'FAMILY_IMPORT_OWN' }])
+    expect((await child.session.ingestPeerFacts('board', [ownAgain])).rejected).toBe(1)
+    expect(await board(child.session)).toEqual([by('from the parent'), by('on the copy')])
   }, 120_000)
 
   it('an application session writes to its family by default and imports another family log\'s facts', async () => {

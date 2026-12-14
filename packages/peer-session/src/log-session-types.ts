@@ -53,12 +53,6 @@ export interface ForkOriginMetadata {
   readonly inheritedGroups?: readonly string[]
   /** What the child forked from, so every participant starts from the same base (`ForkBase`). */
   readonly base?: ForkBase
-  /**
-   * `'redated'` (every copy `createLog` makes): another family log's commands enter this copy only
-   * as imports, folded at the import's place, so a family command folds once wherever it arrives
-   * from. Absent on a copy made before imports: it still takes an untagged family command as itself.
-   */
-  readonly imports?: 'redated'
 }
 
 /**

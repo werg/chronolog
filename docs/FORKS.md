@@ -97,8 +97,6 @@ The command enters its home as itself. Every other log of the family takes it on
   the state root once non-empty) and refuses any other import of one of them
   (`FAMILY_IMPORT_DUPLICATE`). A log never imports its own command (`FAMILY_IMPORT_OWN`) or one dated
   before its genesis (`BEFORE_GENESIS`).
-- A copy made before imports (its `origin` without `imports: 'redated'`, which `createLog` now sets)
-  still takes untagged family commands as itself; the importer skips those it already holds.
 
 Family facts move between logs this way:
 

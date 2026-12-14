@@ -6,7 +6,7 @@ import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSigne
 import { verifyProllyProof } from '@chronolog/prolly'
 import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { familyHomeOf, familyRootOf, computeGenesisLogId, targetMatchesLog } from './log-session-genesis.js'
+import { familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
@@ -362,17 +362,6 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
       results.push({ factId, ok: true, known: false })
     }
   }
-  // A copy made before imports also took untagged family commands as themselves: those it holds
-  // (behind its checkpoint too) are no imports
-  if (foreign.some(f => targetMatchesLog(f.fact.target, genesis))) {
-    const held = await heldFamilyIds(session, domain, Math.min(...foreign.map(f => f.fact.authorTime ?? 0)))
-    for (let i = foreign.length - 1; i >= 0; i--) {
-      const { index } = foreign[i]!
-      if (!held.has(results[index]!.factId)) continue
-      results[index] = { factId: results[index]!.factId, ok: true, known: true }
-      foreign.splice(i, 1)
-    }
-  }
   const settle = (at: number, res: SubmitEntryResult, importId?: string) => {
     const factId = results[at]!.factId
     if (!res.ok) results[at] = { factId, ok: false, code: res.code, reason: 'reason' in res ? res.reason : res.code }
@@ -457,17 +446,5 @@ async function admitImportedAuthors(
     const res = await session.submitAuthority([{ relation: 'admit', principalHex, role }])
     if (res.ok) continue
     for (const index of indexes) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }
-  }
-}
-
-/** The ids of the family facts this log holds from `fromMs` on, as itself or imported (behind its checkpoint too). */
-async function heldFamilyIds(session: LogSessionForeignAccess, domain: string, fromMs: number): Promise<Set<string>> {
-  const held = new Set<string>()
-  let after = { authorTimeMs: fromMs - 1, factId: 'f'.repeat(64) }
-  for (;;) {
-    const page = await fetchFamilyFacts(session, domain, { after, limit: 1_000 })
-    for (const f of page) held.add(f.factId)
-    if (page.length < 1_000) return held
-    after = { authorTimeMs: page[page.length - 1]!.authorTimeMs, factId: page[page.length - 1]!.factId }
   }
 }

@@ -210,8 +210,8 @@
   {
     "id": "finality-family-raw-outside-home",
     "source": "packages/peer-session/src/log-session-genesis.ts",
-    "find": "  return familyHomeOf(target) === genesis.logId || (target.logId === undefined",
-    "replace": "  return true || (target.logId === undefined",
+    "find": "  return familyHomeOf(target) === genesis.logId\n",
+    "replace": "  return true\n",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a copy follows its parent, a merge carries a copy back, and each log decides by its own rules"
   },
