@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 import { NativeBytesStore } from '@chronolog/peer-session/native'
 import { seedStandardModules } from '@chronolog/materializer'
 import {
@@ -180,6 +180,30 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       expect(forced.code, forced.stderr).toBe(0)
       expect(await readFile(join(dir, 'app/package.json'), 'utf8')).toContain('"name": "app"')
       expect(await readFile(join(dir, 'app/test/app.test.mjs'), 'utf8')).not.toBe('keep me\n')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('the private template seals its domain under its key group; the counter and sql templates leave it public', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-init-privacy-'))
+    try {
+      const group = 'ab'.repeat(32)
+      const key = generateEpochKey()
+      for (const [template, content] of [['private', { group }], ['counter', 'public'], ['sql', 'public']] as const) {
+        const res = await captureCli(dir, ['init', template, '--template', template])
+        expect(res.code, res.stderr).toBe(0)
+        // The scaffold's domain list, as `createApp` passes it to `createLog`
+        const source = await readFile(join(dir, template, 'src/app.mjs'), 'utf8')
+        const module = join(dir, `${template}-domains.mjs`)
+        await writeFile(module, `export default group => (${/domains: (\[.*\]),\n/u.exec(source)![1]!})\n`, 'utf8')
+        const { default: domainsOf } = await import(pathToFileURL(module).href) as { default: (g: string) => NonNullable<Parameters<typeof createLog>[1]['domains']> }
+        const domains = domainsOf(group)
+        const genesis = await createLog(new LogService(), {
+          creator: createLogIdentity(), domains, ...(template === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
+        })
+        expect(genesis.domains.map(d => [d.domain, d.privacy.content])).toEqual([['app', content]])
+      }
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

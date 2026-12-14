@@ -394,7 +394,7 @@ ${isPrivate ? `  const group = bytesToHex(crypto.getRandomValues(new Uint8Array(
   const key = generateEpochKey()
 ` : ''}  const genesis = await createLog(host, {
     creator: identity,
-    domains: [{ domain: 'app', label: ${isPrivate ? 'group' : "'public'"}, topics: ['app'], isDefaultDomain: true }],
+    domains: [{ domain: 'app',${isPrivate ? ' privacy: { content: { group } },' : ''} topics: ['app'], isDefaultDomain: true }],
 ${isPrivate ? '    initialGroups: [groupEpoch(group, key)],\n' : ''}  })
   const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
   try {
