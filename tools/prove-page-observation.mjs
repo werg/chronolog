@@ -11,8 +11,8 @@
  * The witnesses and the work directory hold the private facts and traces: keep them on this
  * device and delete them when done. The bundle holds receipts and public journals only.
  *
- * Authentication is incremental: the facts are cut into batches of 16 (one signature-statement
- * digest each, `SIGNATURE_CHUNK`), and each batch's authentication receipt is kept in a cache keyed
+ * Authentication is incremental: the facts are cut into batches of 26 (10 batches cover the
+ * 256-fact limit; each full batch commits two signature-statement digests of SIGNATURE_CHUNK = 13), and each batch's authentication receipt is kept in a cache keyed
  * by its fact ids (CHRONOLOG_PAGE_PROOF_CACHE, default ~/.cache/chronolog/page-auth; `off` disables
  * it). A later proof reuses every full cached batch whose facts it still covers and proves only the
  * rest, then the projection. The cache holds receipts, public journals and batch salts, no fact.
@@ -47,9 +47,10 @@ async function prove(stage, name, witness) {
   return { receipt: (await readFile(`${work}/${name}.receipt`)).toString('base64'), journal: (await readFile(`${work}/${name}.journal`)).toString('base64') }
 }
 
-/** Facts per authentication batch: one signature-statement digest (the page core's `SIGNATURE_CHUNK`). */
-const BATCH = 16
-const MAX_BATCHES = 16
+/** Facts per authentication batch, the cache unit: two whole signature chunks (13 each), so no
+ * batch pays a circuit proof for a short chunk; 10 batches cover `PAGE_PROOF_MAX_FACTS`. */
+const BATCH = 26
+const MAX_BATCHES = 10
 const sha256 = (...parts) => { const h = createHash('sha256'); for (const p of parts) h.update(p); return h.digest('hex') }
 const facts = witnesses.project.batches.flatMap(b => b.facts).map(f => ({ ...f, id: sha256(Buffer.from(f.payload), Buffer.from(f.signature)) }))
 const covered = new Map(facts.map(f => [f.id, f]))

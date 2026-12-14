@@ -233,14 +233,15 @@ volunteer prover, a GPU host. The existing code is its starting point and stays 
   flipped three ways, 10k+ cases), the @noble/post-quantum vectors, and the hint-encoding rules.
 - **The expanded matrix cached per author key** within a run (decoding a key with ExpandA costs
   about 0.52 M cycles).
-- **Committed signature statements.** Both guests commit, per batch, `signatures: { chunk: 16,
-  count, digests }`: one SHAKE256 digest of `tr ‖ µ ‖ SHAKE256(sig)` per 16 checks, in witness
-  order. This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
+- **Committed signature statements.** Both guests commit, per batch, `signatures: { chunk: 13,
+  count, digests }`: one SHAKE256 digest of `tr ‖ µ ‖ SHAKE256(sig)` per 13 checks, in witness
+  order (13 fills the circuit's Keccak trace; the circuit has keys for any chunk up to 16). This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
   its vectors are checked here). `verify_signatures` is the one function that checks signatures,
   so the circuit can replace it without changing what is committed. Computing the entries costs
   about 0.1 M cycles per fact, in both guests.
 - **Authentication receipts cached by batch** (`tools/prove-page-observation.mjs`). Facts are cut
-  into batches of 16, one digest each. Each batch's receipt is kept, keyed by its fact ids, in a
+  into batches of 26 (two whole digests of 13 each, so no batch pays a circuit proof for a
+  short chunk; 10 batches cover the 256-fact limit). Each batch's receipt is kept, keyed by its fact ids, in a
   cache of receipts, journals and salts, never facts. A later proof reuses every full batch it
   still covers, so a new ballot re-proves at most one batch of 16 plus the projection. One
   receipt per fact, composed as assumptions in the projection, remains the next step: with a

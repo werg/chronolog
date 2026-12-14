@@ -38,8 +38,9 @@ const REPLAY: Limits = Limits { facts: REPLAY_MAX_FACTS, journal: 1 << 20, work:
 const SIGNATURE_BYTES: usize = mldsa65::SIGNATURE_BYTES;
 const KEY_BYTES: usize = mldsa65::PUBLIC_KEY_BYTES;
 /// Signature checks per committed digest (`SignatureStatement`): one ML-DSA circuit proof each, once
-/// the checks move behind that circuit (docs/VERIFIABLE_SHARING.md, Tier Z).
-pub const SIGNATURE_CHUNK: usize = 16;
+/// the checks move behind that circuit (docs/VERIFIABLE_SHARING.md, Tier Z). 13 fills the circuit's
+/// Keccak trace (about 200 permutations per check, 24 rows each: 95% of 2¹⁶ rows; 16 would need 2¹⁷).
+pub const SIGNATURE_CHUNK: usize = 13;
 
 /// One signed page fact: the signed payload (`encodeUnsignedFactPayload`) and its signature.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -239,7 +240,7 @@ pub fn signature_entries(checks: &[SignatureCheck]) -> Result<Vec<StatementEntry
         .collect()
 }
 
-/// The digests a batch commits for its entries (`SIGNATURE_CHUNK` checks each).
+/// The digests a batch commits for its entries (`SIGNATURE_CHUNK` checks each, the last chunk shorter).
 pub fn signature_statement(entries: &[StatementEntry]) -> SignatureStatement {
     SignatureStatement {
         chunk: SIGNATURE_CHUNK as u32,
@@ -286,10 +287,19 @@ fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str) -> Result<(Fact, S
         Cbor::Integer(n) if (0..=MAX_SAFE_INTEGER as i128).contains(n) => *n as i64,
         _ => return Err("author_time_range".into()),
     };
+    // `log` this log, or `family` with this log as the family's root: both admit the fact to it
     let target = fields(m["target"])?;
-    only(&target, &["kind", "logId"], &["kind", "logId"])?;
-    need(text_of(target["kind"])? == "log", "unsupported_target")?;
-    need(text_of(target["logId"])? == source, "source_mismatch")?;
+    match text_of(target.get("kind").ok_or("unsupported_target")?)? {
+        "log" => {
+            only(&target, &["kind", "logId"], &["kind", "logId"])?;
+            need(text_of(target["logId"])? == source, "source_mismatch")?;
+        }
+        "family" => {
+            only(&target, &["kind", "rootLogId"], &["kind", "rootLogId"])?;
+            need(text_of(target["rootLogId"])? == source, "source_mismatch")?;
+        }
+        _ => return Err("unsupported_target".into()),
+    }
     need(text_of(m["label"])? == label, "label_mismatch")?;
     if let Some(e) = m.get("epoch") { need(matches!(e, Cbor::Integer(n) if *n >= 0), "epoch_invalid")?; }
     if let Some(n) = m.get("nonce") { bytes_of(n)?; }

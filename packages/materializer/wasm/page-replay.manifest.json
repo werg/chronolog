@@ -17,7 +17,7 @@
     "rust/page-replay/Cargo.toml",
     "rust/page-replay/src/lib.rs"
   ],
-  "sourceSha256": "9335cb3fef7a71f17eedf674c27a45256f868eaf21c53234b8db2b1717534388",
-  "wasmSha256": "bd982fa23ff168182aad930e8436802327f856dd844831d69053b65190f68936",
-  "casRef": "cas:sha256-2be8d25b40e578ecef4f772eb0c24859b18ea4ca24d22284803e3494ca45b99d"
+  "sourceSha256": "54ff83fb7c0075ef55b0273f84edf4124c8c28d2f59b0eae8691cf47273e24f1",
+  "wasmSha256": "9546182e91b3f7438286ef6ffea90d44e578adbdd390187e9b9b75de5200d56d",
+  "casRef": "cas:sha256-b4b67d73a1c4a70050baba50c53fce0b840f635def8bc2228fdf55b60e657c71"
 }

@@ -485,7 +485,8 @@ function sequenceFacts(genesis: DomainLogGenesis, domain: string, facts: readonl
   const spec = domainSpecOf(genesis, domain)
   const ordered = authoredOrder(facts)
   checkFacts(genesis, spec, ordered)
-  if (ordered.some(f => f.target.kind !== 'log')) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:fact-target')
+  // The page core takes this log's own facts and its family's when this log is the family root
+  if (ordered.some(f => !(f.target.kind === 'log' || (f.target.kind === 'family' && f.target.rootLogId === genesis.logId)))) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:fact-target')
   if (ordered.length > max) throw new Error('PAGE_OBSERVATION_TOO_MANY_FACTS')
   return { label: spec.label, facts: ordered }
 }

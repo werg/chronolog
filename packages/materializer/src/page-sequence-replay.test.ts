@@ -1,4 +1,6 @@
 import { readFile } from 'node:fs/promises'
+import { encodeUnsignedFactPayload, signFact, type FactTarget } from '@chronolog/kernel'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { readPageSequenceJournal, type PageSequenceProgram } from './page-sequence-proof.js'
 import { replayPageSequence, type PageSequenceReplayFact } from './page-sequence-replay.js'
@@ -45,5 +47,20 @@ describe('page-sequence replay', () => {
     await expect(replayPageSequence(f, { wasm: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]) })).rejects.toThrow('PAGE_SEQUENCE_REPLAY_PROGRAM_MISMATCH')
     const pinned = new Uint8Array(await readFile(new URL('../wasm/page-replay.wasm', import.meta.url)))
     expect((await replayPageSequence(f, { wasm: pinned })).output).toEqual(f.proved.output)
+  })
+
+  it('takes facts targeting the family this log is the root of, and no other family', async () => {
+    const seed = new Uint8Array(32).fill(5)
+    const source = 'ab'.repeat(32)
+    const fact = (target: FactTarget, choice: string, i: number): PageSequenceReplayFact => {
+      const f = signFact({ v: 1, author: mldsa65PublicKeyFromSeedSync(seed), authorTime: 1000 + i, target, label: 'public', commandId: `vote-${i}`,
+        parts: [{ kind: 'command', topic: 'ballots', command: 'vote', input: { choice } }] }, seed)
+      return { payload: encodeUnsignedFactPayload(f), signature: f.signature }
+    }
+    const program: PageSequenceProgram = { profile: { kind: 'signed-updates' }, filter: { op: 'literal', value: true }, output: { kind: 'tally', key: { op: 'field', path: ['input', 'choice'] } } }
+    const facts = [fact({ kind: 'log', logId: source }, 'yes', 0), fact({ kind: 'family', rootLogId: source }, 'no', 1)]
+    expect((await replayPageSequence({ source, label: 'public', program, facts })).output).toEqual({ yes: 1, no: 1 })
+    await expect(replayPageSequence({ source, label: 'public', program, facts: [...facts, fact({ kind: 'family', rootLogId: 'cd'.repeat(32) }, 'no', 2)] }))
+      .rejects.toThrow('PAGE_SEQUENCE_REPLAY_REFUSED:source_mismatch')
   })
 })

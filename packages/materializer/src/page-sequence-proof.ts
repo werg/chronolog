@@ -119,7 +119,8 @@ function signatureStatement(value: unknown, count: number): boolean {
   const s = value as Record<string, unknown>
   if (Object.keys(s).sort().join() !== 'chunk,count,digests') return false
   const { chunk, digests } = s
-  return Number.isSafeInteger(chunk) && (chunk as number) >= 1 && s.count === count && Array.isArray(digests) &&
+  // The ML-DSA circuit pins a key for every chunk size up to 16
+  return Number.isSafeInteger(chunk) && (chunk as number) >= 1 && (chunk as number) <= 16 && s.count === count && Array.isArray(digests) &&
     digests.length === Math.ceil(count / (chunk as number)) && digests.every(d => typeof d === 'string' && DIGEST.test(d))
 }
 
