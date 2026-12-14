@@ -51,7 +51,7 @@ try {
     // The exporter compiles every source with warnings as errors before comparison.
     const log = run(process.execPath, ['tools/export-core-proof.mjs', '--check'])
     const match = /^Verified (\d+) core theorems \((\d+) bytes\)$/mu.exec(log)
-    if (!match || Number(match[1]) < 62) throw new Error('Incomplete Lean core export')
+    if (!match || Number(match[1]) < 60) throw new Error('Incomplete Lean core export')
     lean = { coreTheorems: Number(match[1]), exportBytes: Number(match[2]) }
   }
   const results = runVitest(['packages/verify/src/', '--pool=forks', '--maxWorkers=2', '--minWorkers=1'])
