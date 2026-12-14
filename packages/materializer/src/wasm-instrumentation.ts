@@ -736,7 +736,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const paramsStart = s.pos
         let parameterWeight = 0
         for (let j = 0; j < params; j++) parameterWeight += readValType(s, policy) === 0x7b ? 4 : 1
-        if (allowProcImports || options.linking === 'main') typeParams.push(body.subarray(paramsStart, s.pos))
+        if (allowProcImports || options.linking !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
         const results = s.u32()
         const resultTypes: number[] = []
         for (let j = 0; j < results; j++) resultTypes.push(readValType(s, policy))
@@ -775,7 +775,8 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
         const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
-        const allowedDl = options.linking === 'main' && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
+        // The host's dl calls, any of them, in a main or a side module alike.
+        const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
         const allowedSide = side && mod === 'env' && kind === 0
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))

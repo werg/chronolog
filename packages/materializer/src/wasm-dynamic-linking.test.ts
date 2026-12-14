@@ -17,7 +17,7 @@ import {
 } from './wasm-dynamic-linking.js'
 
 const fixture = (name: string): Uint8Array => new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
-const LIBRARIES = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']
+const LIBRARIES = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so', 'libloader.so']
 
 /** Run the fixture's dynamic main once, with its side modules in /pkg/lib. */
 async function runMain(stdin: string, libraries: Record<string, Uint8Array> = Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)]))) {
@@ -73,6 +73,38 @@ describe('dynamic linking', () => {
       'again=1 close=0',
       '',
     ].join('\n'))
+  })
+
+  it('gives a side module the host dl calls, sharing the main\'s handles and dlerror slot, in a one-shot run and a resident process forked while it waits', async () => {
+    // libloader opens liba itself, waits for input inside its own frame, then leaves an error
+    // that the main reads; the main's dlopen of liba returns the library's handle.
+    const loaded = (c: string) => `start\nloader: got ${c} twice=10\nloader_entry=11 same=1 main dlerror: symbol not found: nope\n`
+    expect(await runMain('lXq')).toMatchObject({ exitCode: 0, stdout: loaded('X') })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
+    const lib = (await putTreeDag(cas, Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'public')).ref
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib }, maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+      program: await putWasmContinuationProgram(cas, await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true }), 'public'),
+    }
+    const run = async (quantum: Record<string, JsonValue>) => (await executeWasiProcV3({
+      cas, descriptor, partition: 'public', context: {},
+      inputs: { quantum: { entry: '_start', tty: { raw: true }, env: { LD_LIBRARY_PATH: '/pkg/lib' }, ...quantum } },
+    })).output as { status?: string; stdout?: string; checkpointRoot?: string }
+    const waiting = await run({ stdin: 'l' })
+    expect(waiting).toMatchObject({ status: 'suspended', stdout: 'start\n' })
+    // Two forks of the process stopped inside libloader, with liba loaded from there.
+    for (const c of 'XY') {
+      expect(await run({ checkpointRoot: waiting.checkpointRoot!, deliveries: [{ kind: 'stdin', data: `${c}q` }] }))
+        .toMatchObject({ status: 'exited', stdout: loaded(c) })
+    }
+    // Nearest refusal: a side module whose dl call has another signature is refused.
+    const bad = sideFromText('(module (import "env" "dlopen" (func $open (param i32) (result i32))) (func (export "f") (drop (call $open (i32.const 0)))))', 0)
+    expect((await runMain('uq', { ...Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'libunresolved.so': bad })).stdout)
+      .toBe('start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: refused (WASM_MODULE_REJECTED:import_signature:env.dlopen)\n')
+    // A main may import any of the four calls: CPython's never imports dlclose.
+    expect(isDynamicMain(wasmFromText('(module (import "env" "dlerror" (func (result i32))))'))).toBe(true)
+    expect(isDynamicMain(wasmFromText('(module (import "env" "dlclosed" (func (result i32))))'))).toBe(false)
   })
 
   it('reports a missing library and an unresolved symbol through dlerror, and keeps running', async () => {

@@ -10,7 +10,7 @@ import {
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import {
-  completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isModuleRefusal,
+  completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isModuleRefusal,
   type DynamicLinkState, type LinkedModule, type SideModule,
 } from './wasm-dynamic-linking.js'
 
@@ -77,7 +77,7 @@ export interface WasmContinuationQuantumOptions {
   readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   /** Optional cooperative yield predicate checked at poll sites (e.g. `chronolog_proc.await_input`). */
   readonly shouldYield?: () => boolean
-  /** The loader of a dynamic main, which imports `env.dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
+  /** The loader of a dynamic main, which imports any of the dl calls (docs/WASI_DYNAMIC_LINKING.md). */
   readonly linking?: ContinuationLinking
 }
 export interface ContinuationLinking {
@@ -346,7 +346,8 @@ export async function runWasmContinuationQuantum(
     if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
   }
   const module = await modulePromise
-  const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.name === 'dlopen') ? options.linking : undefined
+  const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name))
+    ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined
     : readCheckpoint(new Uint8Array(checkpoint), program, commitment, entryName, argsImage, fuelPolicy, maxFuel, linking !== undefined)
   let threshold = 0n

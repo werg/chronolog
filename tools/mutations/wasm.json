@@ -624,6 +624,30 @@
     "test": "raises a queued signal where the program waits, and the interrupted read answers EINTR"
   },
   {
+    "id": "wasm-dl-side-dl-unbound",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "        if (imp.module === 'env' && imp.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name)) return HOST_PROVIDER\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
+    "id": "wasm-dl-side-dl-signature-unchecked",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "        const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)",
+    "replace": "        const allowedDl = options.linking === 'main' && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
+    "id": "wasm-dl-main-needs-dlopen",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "      if (kind === 0 && module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)) return true",
+    "replace": "      if (kind === 0 && module === 'env' && name === 'dlopen') return true",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
     "id": "wasm-run-io-tree-fault-one-node",
     "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
     "find": "await cas.hydrateTree(error.treeRoot, partition)",
