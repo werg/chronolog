@@ -190,11 +190,11 @@ state. This fits the model as an observation, with no new machinery:
 
 - The actor attaches a preview to a point it writes: a content reference to at most 16 KiB (a
   thumbnail), as an observation part of the fact, signed like the rest of it.
-- Folding the fact checks the signature and the size bound and records the reference. It fetches
-  nothing.
-- A visible summary holds an `observe` lease on the preview, not on the window's topic. That
-  fetches the one bounded node. A summary scrolled away or hidden releases it, and nothing is
-  fetched.
+- Folding the fact checks its signature, as for any fact; listing its previews checks the form
+  and the size bound. Neither fetches anything.
+- A visible summary reads the preview (`app.previews.read`), not the window's topic: one bounded
+  node, fetched alone. A read is the observation itself, so it needs no lease: a summary scrolled
+  away or hidden simply does not read, and nothing is fetched.
 - A preview is never state. No reducer reads it, no derivation takes it as input, and it is in no
   state root, output or read set. Two replicas agree on everything whether or not they fetched it.
 - Opening the window takes an `observe` (or `act`) lease on the topic itself, and the usual rules
