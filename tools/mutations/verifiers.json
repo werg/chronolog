@@ -102,5 +102,69 @@
     "replace": "    const before = length - 1\n    return before < 0 ? Number.NEGATIVE_INFINITY : c.atMs[before]! - slackMs",
     "suite": "packages/verify/src/finality-differential.test.ts",
     "test": "agree decision for decision and byte for byte on the verifier state"
+  },
+  {
+    "id": "verifiers-page-auth-receipt-unverified",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "    const a = owned(proof)\n    verifier.verify(a, limits)\n",
+    "replace": "    const a = owned(proof)\n",
+    "suite": "packages/verify/src/page-sequence-proof.test.ts",
+    "test": "refuses a conditional receipt, an unrelated or misplaced authentication, another statement, altered bytes and another verifier"
+  },
+  {
+    "id": "verifiers-page-auth-unrelated-accepted",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "  if (p.authentication.some(a => !supplied.has(canonicalJson(a as unknown as JsonValue)))) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/verify/src/page-sequence-proof.test.ts",
+    "test": "refuses a conditional receipt, an unrelated or misplaced authentication, another statement, altered bytes and another verifier"
+  },
+  {
+    "id": "verifiers-page-grammar-any-profile",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "  } else invalid()\n  if (p.authors !== undefined) {",
+    "replace": "  } else keys(profile, ['kind'])\n  if (p.authors !== undefined) {",
+    "suite": "packages/verify/src/page-sequence-proof.test.ts",
+    "test": "takes only the signed-updates and records profiles"
+  },
+  {
+    "id": "verifiers-page-grammar-authority-profile",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "  } else invalid()\n  if (p.authors !== undefined) {",
+    "replace": "  } else if (profile.kind !== 'authority') invalid()\n  if (p.authors !== undefined) {",
+    "suite": "packages/verify/src/proof-authority-qualification.test.ts",
+    "test": "rejects historical native authority proof statements in every projection form before they can influence target policy"
+  },
+  {
+    "id": "verifiers-page-verifier-ref-unchecked",
+    "source": "packages/peer-session/src/page-observation.ts",
+    "find": "    if (certificate.proof.verifierRef !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_UNREGISTERED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "refuses a certificate naming a ref the registry does not hold at its coverage, and a name that is not a proof verifier"
+  },
+  {
+    "id": "verifiers-page-verifier-kind-unchecked",
+    "source": "packages/peer-session/src/page-observation.ts",
+    "find": "    if (entry.registry !== 'proof') throw new Error('REGISTRY_NAME_UNKNOWN')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "refuses a certificate naming a ref the registry does not hold at its coverage, and a name that is not a proof verifier"
+  },
+  {
+    "id": "verifiers-page-verifier-bytes-unchecked",
+    "source": "packages/peer-session/src/page-observation.ts",
+    "find": "      if (casRef(computeCasHash(options.verifierWasm, [])) !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "a certificate under the resolved ref passes every registry check and reaches the receipt verifier"
+  },
+  {
+    "id": "verifiers-page-verifier-latest-entry",
+    "source": "packages/peer-session/src/page-observation-registry.ts",
+    "find": "registryAt(registers, PAGE_PROOF_VERIFIER, Math.max(position, GENESIS_POSITION))",
+    "replace": "registryAt(registers, PAGE_PROOF_VERIFIER, Math.max(position, GENESIS_POSITION, Number.MAX_SAFE_INTEGER))",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "after a rotation an older certificate still verifies with its old ref; a newer one needs the rotated verifier"
   }
 ]
