@@ -404,6 +404,9 @@ export function createLogServiceHandler(
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
+    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {
+      return reply(406, { error: 'LOG_CONTENT_CBOR_REQUIRED: getContent answers in CBOR only; send Accept: application/cbor' })
+    }
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
     if (request.method === 'GET' && method === 'getContent') return contentByGet(host, request)
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
@@ -426,7 +429,7 @@ export function createLogServiceHandler(
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
       const result = await host.call(method as LogServiceMethod, args)
-      return method === 'getContent' ? contentReply(request, result) : reply(200, { result })
+      return method === 'getContent' ? contentReply(result) : reply(200, { result })
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -460,15 +463,10 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
     (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
 }
 
-function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
-  // JSON without `Accept: application/cbor` is kept for the bundles Personal Homes run from their own
-  // logs: Tendriller sends CBOR only since f6e8a50f, and the deployed Homes' bundles (Chronolog
-  // bdf636bb and earlier) send none. Remove it once the carry-over (docs/MIGRATION.md) has refreshed
-  // every Home's in-log bundle and R has confirmed the calls the oldest one makes, or at the next
-  // protocol break.
-  const binary = request.headers.get('accept')?.includes('application/cbor')
-  return new Response(binary ? encodeKernelCbor({ result }) as BodyInit : encodeLogWire({ result }), {
-    headers: { 'content-type': binary ? 'application/cbor' : 'application/json', 'cache-control': cache, vary: 'Accept' },
+/** A `getContent` answer: CBOR, the only encoding it has (a request without `Accept: application/cbor` is refused first). */
+function contentReply(result: unknown, cache = 'no-store'): Response {
+  return new Response(encodeKernelCbor({ result }) as BodyInit, {
+    headers: { 'content-type': 'application/cbor', 'cache-control': cache, vary: 'Accept' },
   })
 }
 
@@ -480,7 +478,7 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return contentReply(request, result, cache)
+    return contentReply(result, cache)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -571,7 +569,7 @@ export function connectLogService(
       const encoded = encodeLogWire(wireArgs)
       const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
       const headers: Record<string, string> = {}
-      if (method === 'getContent') headers.accept = 'application/cbor, application/json'
+      if (method === 'getContent') headers.accept = 'application/cbor'
       response = options?.pullByGet === true && (publicPull || publicContent) && encoded.length <= 2048
         ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', headers, signal: controller.signal })
         : await doFetch(`${base}/${method}`, {

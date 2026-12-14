@@ -246,5 +246,13 @@
     "replace": "  if (false) throw",
     "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
     "test": "refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one"
+  },
+  {
+    "id": "peers-content-json-accepted",
+    "source": "packages/peer-session/src/log-service.ts",
+    "find": "    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {\n",
+    "replace": "    if (method === 'getContent' && request.headers.get('accept') === 'none') {\n",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED"
   }
 ]
