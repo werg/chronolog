@@ -134,5 +134,29 @@
     "replace": "if (c >= 0) hi = mid",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-joined-answer-uncut",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "others.flatMap(a => a.nodes).filter(n => wanted.has(n.hash) && keep(n))",
+    "replace": "others.flatMap(a => a.nodes).filter(n => keep(n))",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "answers a reader that joined another request in flight with only the nodes it asked for"
+  },
+  {
+    "id": "lazy-pending-lost-on-fault",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps a pending step pending when running it stops for content, and fetches a lone descriptor's nodes before its run"
+  },
+  {
+    "id": "lazy-lone-descriptor-unfetched",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (fetchProgram === undefined || !this.#descriptorAlone.has(fn) || this.#programFetched.has(fn)) return",
+    "replace": "    return",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps a pending step pending when running it stops for content, and fetches a lone descriptor's nodes before its run"
   }
 ]

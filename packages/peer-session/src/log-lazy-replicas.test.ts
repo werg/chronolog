@@ -105,7 +105,7 @@ async function page(context: TestContext) {
   }
   const states = async (s: LogSession) => [await s.query('d', 'calc', null), await s.query('d', 'plain', null)]
   const advance = (byMs: number) => { ms += byMs }
-  return { host, logId, a, device, writer, write, settle, states, advance }
+  return { host, logId, a, device, writer, write, settle, states, advance, descriptor }
 }
 
 const run = (n: number, prev: number) => ({ n, prev })
@@ -344,5 +344,49 @@ describe('lazy replicas', () => {
     expect(asked).toEqual([blob])
     expect(await b.cas.get(blob, 'public')).not.toBeNull()
     expect(logId).toBeTruthy()
+  }, 60_000)
+
+  it('keeps a pending step pending when running it stops for content, and fetches a lone descriptor\'s nodes before its run', async context => {
+    const { host, a, device, writer, write, states, descriptor } = await page(context)
+    await write(a.session, 'plain', 'y', 5)
+    // The log withholds what the descriptor names (the machine's host module) until told otherwise
+    const named = (await a.cas.get(descriptor.slice('cas:sha256-'.length), 'public'))!.links
+    const getContent = host.getContent.bind(host)
+    let withhold = true
+    const spy = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
+      const answer = await getContent(logId, hashes, options)
+      return withhold ? { nodes: answer.nodes.filter(n => !named.includes(n.hash)), absent: [...answer.absent, ...hashes.filter(h => named.includes(h))] } : answer
+    })
+    context.onTestFinished(() => spy.mockRestore())
+    const b = await device(await writer('bob'), { policy: TRUST, deferUnclaimedMs: Infinity })
+    const pending = b.session.pendingDerivations('d')
+    expect(pending).toHaveLength(1)
+    // The run stops for the missing module: the step stays pending, to be asked again
+    await expect(b.session.resolvePending('d')).rejects.toThrow()
+    expect(b.session.pendingDerivations('d')).toEqual(pending)
+    withhold = false
+    const before = b.runs.length
+    expect(await b.session.resolvePending('d')).toBe(1)
+    // One run: the descriptor's nodes came before it, so it did not restart to fault them in
+    expect(b.runs.length - before).toBe(1)
+    expect(b.session.pendingDerivations('d')).toEqual([])
+    expect(await states(b.session)).toEqual(await states(a.session))
+  }, 60_000)
+
+  it('answers a reader that joined another request in flight with only the nodes it asked for', async context => {
+    const { host, a, device, writer } = await page(context)
+    const leaves = await Promise.all([1, 2, 3].map(i => a.cas.put(utf8(`leaf ${i}`), [], 'public')))
+    const root = await a.cas.put(utf8('root'), [...leaves].sort(), 'public')
+    await a.session.publishContent([root])
+    const b = await device(await writer('bob'), { policy: TRUST })
+    const requests = vi.spyOn(host, 'getContent')
+    context.onTestFinished(() => requests.mockRestore())
+    // A closure fetch of the tree and a fetch of the root alone, at once: the second joins the first,
+    // whose answer carries the leaves too, which the second did not ask for and must not be handed
+    const [whole, alone] = await Promise.all([b.session.fetchContent([root]), b.session.fetchContent([root], undefined, { links: false })])
+    expect(requests).toHaveBeenCalledTimes(1)
+    expect(whole).toBe(4)
+    expect(alone).toBe(1)
+    for (const hash of [root, ...leaves]) expect(await b.cas.get(hash, 'public')).not.toBeNull()
   }, 60_000)
 })
