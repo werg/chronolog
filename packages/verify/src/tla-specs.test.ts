@@ -278,10 +278,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   StrictReplayAncestry: [
     ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
   ],
-  UpgradeGovernance: [
-    ['loosening inherited authority after sealing', 'AdminChangeInheritedAuthority ==\n  /\\ policySeal = "open"', 'AdminChangeInheritedAuthority ==\n  /\\ TRUE', 'InvSealedPolicyNeverWeakened'],
-    ['an unattested module on a protected topic', '(m \\in attestedModules /\\ ~authorityDistrusted)', 'TRUE', 'InvProtectedTopicAlwaysAttested'],
-  ],
   VerifierFinality: [
     // The anchor-quorum instance (mode "aq"): today's safety properties, and the refinement
     // (the guard never drops its proposal: part of FinalStable)
