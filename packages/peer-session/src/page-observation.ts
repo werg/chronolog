@@ -84,7 +84,14 @@ export interface PageProofCertificate {
 export interface PageSequenceReplayCertificate {
   readonly format: 'chronolog-page-observation/v1'
   readonly source: string
-  readonly page: { readonly profile: 'page-sequence-replay/v1'; readonly genesisRef: string; readonly domain: string; readonly factsRef: string; readonly programRef: string }
+  readonly page: {
+    readonly profile: 'page-sequence-replay/v1'; readonly genesisRef: string; readonly domain: string; readonly factsRef: string; readonly programRef: string
+    /**
+     * The domain's finality certificate (`chronolog-finality-certificate/v1`): when present, the
+     * facts are exactly what it accepted, so the result is complete through its cut.
+     */
+    readonly finality?: string
+  }
   readonly projection: PageSequenceProjection
   /** The coverage commitment of the facts (`chronolog-coverage/v1`) and their count. */
   readonly coverage: { readonly facts: string; readonly count: number }
@@ -118,7 +125,7 @@ export interface PageConsent {
   readonly at: number
 }
 
-/** What a verification established. It says nothing about completeness. */
+/** What a verification established. Without a finality certificate it says nothing about completeness. */
 export interface PageObservationVerdict {
   readonly id: string
   readonly source: string
@@ -128,6 +135,8 @@ export interface PageObservationVerdict {
   /** Covered fact ids, sorted, their count and the coverage commitment. */
   readonly coverage: { readonly ids: readonly string[]; readonly count: number; readonly digest: string }
   readonly evidence: 'replay' | 'page-proof'
+  /** The finality certificate that made the coverage complete through `cut` (author time), or `null`. */
+  readonly finality: { readonly certificate: string; readonly cut: number } | null
   /** The source's consent for this export, or `null` when the certificate carries none. */
   readonly consent: PageConsent | null
 }
@@ -200,13 +209,15 @@ export function normalizePageCertificate(raw: unknown): PageObservationCertifica
   }
   exactKeys(c, ['format', 'source', 'page', 'projection', 'coverage', ...consent, 'result'])
   if (page.profile === 'page-sequence-replay/v1') {
-    exactKeys(page, ['profile', 'genesisRef', 'domain', 'factsRef', 'programRef'])
-    if (!isRef(page.factsRef) || page.programRef !== PAGE_REPLAY_CAS_REF || result.present !== true) throw new Error('PAGE_OBSERVATION_INVALID')
+    const finality = Object.hasOwn(page, 'finality') ? ['finality'] : []
+    exactKeys(page, ['profile', 'genesisRef', 'domain', 'factsRef', 'programRef', ...finality])
+    if (!isRef(page.factsRef) || page.programRef !== PAGE_REPLAY_CAS_REF || result.present !== true || (finality.length > 0 && !isRef(page.finality))) throw new Error('PAGE_OBSERVATION_INVALID')
     const projection = normalizeExportProjection(c.projection)
     if (projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_INVALID')
     return {
       format: 'chronolog-page-observation/v1', source: c.source,
-      page: { profile: 'page-sequence-replay/v1', genesisRef: page.genesisRef, domain: page.domain, factsRef: page.factsRef, programRef: PAGE_REPLAY_CAS_REF },
+      page: { profile: 'page-sequence-replay/v1', genesisRef: page.genesisRef, domain: page.domain, factsRef: page.factsRef, programRef: PAGE_REPLAY_CAS_REF,
+        ...(finality.length > 0 ? { finality: page.finality as string } : {}) },
       projection, coverage: { facts: coverage.facts, count: coverage.count }, ...tail, result: { present: true, value },
     }
   }
@@ -227,6 +238,7 @@ function certificateLinks(c: PageObservationCertificate): string[] {
   const refs = isProof(c)
     ? [c.page.genesisRef, ...[c.proof.projection, ...c.proof.authentication].flatMap(r => [r.receiptRef, r.journalRef])]
     : [c.page.genesisRef, c.page.factsRef]
+  if (c.page.profile === 'page-sequence-replay/v1' && c.page.finality !== undefined) refs.push(c.page.finality)
   if (c.consent !== undefined) refs.push(c.consent)
   return [...new Set(refs.map(parseCasRef))].sort()
 }
@@ -546,6 +558,8 @@ export async function createPageSequenceReplayObservation(input: {
   readonly program: PageSequenceProgram
   readonly facts: readonly SignedFact[]
   readonly consent?: PageObservationPacket
+  /** The domain's finality certificate (its ref, in `cas`): `facts` must be exactly what it accepted. */
+  readonly finality?: { readonly certificate: string; readonly cas: ContentAddressedStore }
 }): Promise<PageObservationPacket> {
   const program = normalizePageSequenceProgram(input.program)
   const { label, facts } = sequenceFacts(input.genesis, input.domain, input.facts, PAGE_OBSERVATION_MAX_FACTS)
@@ -557,9 +571,11 @@ export async function createPageSequenceReplayObservation(input: {
   const manifest: SequenceFactsManifest = { format: 'chronolog-page-sequence-facts/v1', source: input.genesis.logId, domain: input.domain, facts: hashes }
   const factsHash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [...new Set(hashes)].sort(), 'public')
   const consent = await addPacket(cas, input.consent)
+  if (input.finality !== undefined) await copyClosure(input.finality.cas, cas, parseCasRef(input.finality.certificate))
   return packetOf(cas, normalizePageCertificate({
     format: 'chronolog-page-observation/v1', source: input.genesis.logId,
-    page: { profile: 'page-sequence-replay/v1', genesisRef: casRef(genesisHash), domain: input.domain, factsRef: casRef(factsHash), programRef: PAGE_REPLAY_CAS_REF },
+    page: { profile: 'page-sequence-replay/v1', genesisRef: casRef(genesisHash), domain: input.domain, factsRef: casRef(factsHash), programRef: PAGE_REPLAY_CAS_REF,
+      ...(input.finality === undefined ? {} : { finality: input.finality.certificate }) },
     projection: { kind: 'page-sequence', program },
     coverage: { facts: coverageDigest(statement.coverage), count: statement.coverage.length },
     ...(consent === undefined ? {} : { consent }),
@@ -758,7 +774,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     if (digest !== certificate.coverage.facts || statement.coverage.length !== certificate.coverage.count ||
         canonicalJson(normalizeJsonValue(statement.output)) !== canonicalJson(certificate.result.value)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
-      coverage: { ids: [...statement.coverage], count: statement.coverage.length, digest }, evidence: 'page-proof' }
+      coverage: { ids: [...statement.coverage], count: statement.coverage.length, digest }, evidence: 'page-proof', finality: null }
   } else if (!isFoldReplay(certificate)) {
     const label = domainSpecOf(genesis, certificate.page.domain).label
     const facts = await readSequenceFacts(cas, certificate)
@@ -770,8 +786,19 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     const digest = coverageDigest(statement.coverage)
     if (digest !== certificate.coverage.facts || statement.coverage.length !== certificate.coverage.count ||
         canonicalJson(normalizeJsonValue(statement.output)) !== canonicalJson(certificate.result.value)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    let finality: PageObservationVerdict['finality'] = null
+    if (certificate.page.finality !== undefined) {
+      const { readFinalityCertificate, verifyFinalityCertificate } = await import('./finality-certificate.js')
+      const f = await readFinalityCertificate(cas, certificate.page.finality)
+      if (f.genesis !== certificate.page.genesisRef || f.domain !== certificate.page.domain || f.cut.lane !== 'authored-order') throw new Error('PAGE_OBSERVATION_FINALITY_MISMATCH')
+      const decided = await verifyFinalityCertificate(f, cas)
+      // Complete through the cut: the replayed facts are exactly the ones the domain's verifier accepted
+      const covered = new Set(statement.coverage)
+      if (decided.decided.accepted.length !== covered.size || decided.decided.accepted.some(id => !covered.has(id))) throw new Error('PAGE_OBSERVATION_INCOMPLETE')
+      finality = { certificate: certificate.page.finality, cut: f.cut.finalThroughMs }
+    }
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
-      coverage: { ids: [...statement.coverage], count: statement.coverage.length, digest }, evidence: 'replay' }
+      coverage: { ids: [...statement.coverage], count: statement.coverage.length, digest }, evidence: 'replay', finality }
   } else {
     const { authority, facts } = await readManifest(cas, certificate)
     if (authority.length + facts.length !== certificate.coverage.count) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
@@ -780,7 +807,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     if (canonicalJson(result) !== canonicalJson(certificate.result)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     const ids = [...folded.authorityKey === '' ? [] : folded.authorityKey.split(','), ...folded.domainIds].sort()
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
-      coverage: { ids, count: ids.length, digest: certificate.coverage.facts }, evidence: 'replay' }
+      coverage: { ids, count: ids.length, digest: certificate.coverage.facts }, evidence: 'replay', finality: null }
   }
   const consent = await verifyConsent(cas, certificate, sandbox)
   if (options.recipient !== undefined && (consent === null || (consent.to !== '*' && !consent.to.includes(options.recipient)))) throw new Error('PAGE_OBSERVATION_NOT_CONSENTED')

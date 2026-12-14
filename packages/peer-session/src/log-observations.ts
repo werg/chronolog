@@ -6,6 +6,7 @@
  * result: services only store and relay content.
  */
 import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
+import { computeFactId } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
 import type { PageSequenceProofBundle, ReducerSandbox } from '@chronolog/materializer'
@@ -246,7 +247,15 @@ export class PageObservations {
    * attached; over a private domain a replay is made only when asked for. A replay over a private
    * domain discloses its inner facts to whoever gets the packet: hand it to the recipient only.
    */
-  async share(name: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<PageObservationPacket> {
+  async share(name: string, options: {
+    readonly evidence?: 'replay' | 'proof'
+    /**
+     * A `page-sequence` replay complete through the domain's final cut: it covers exactly the facts
+     * the domain's finality verifier accepted, with the finality certificate that shows it (nothing
+     * waits: the cut is wherever this replica's anchors put it now).
+     */
+    readonly final?: boolean
+  } = {}): Promise<PageObservationPacket> {
     const lib = await observationLib()
     const entry = await this.#export(name)
     const consent = await this.#consentPacket(name)
@@ -255,10 +264,23 @@ export class PageObservations {
       const label = this.#host.genesis.domains.find(d => d.domain === entry.domain)?.label
       if (options.evidence === 'replay' || (options.evidence === undefined && (proved === null || proved.byteLength === 0) && label === 'public')) {
         await this.#host.flush()
-        const facts = this.#host.session.heldFacts(entry.domain)
+        const session = this.#host.session
+        const facts = session.heldFacts(entry.domain)
         if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
-        return lib.createPageSequenceReplayObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts,
-          ...(consent === undefined ? {} : { consent }) })
+        let finality: { readonly certificate: string; readonly cas: ContentAddressedStore } | undefined
+        let covered = facts
+        if (options.final === true) {
+          const { certifyDomain } = await import('./finality-certificate.js')
+          const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+          const certified = await certifyDomain(cas, {
+            genesis: this.#host.genesis, domain: entry.domain, authorityFacts: session.heldFacts(AUTHORITY_DOMAIN) ?? [], facts,
+            authorityStatements: session.anchorStatements(AUTHORITY_DOMAIN), statements: session.anchorStatements(entry.domain),
+          })
+          finality = { certificate: certified.ref, cas }
+          covered = facts.filter(f => certified.accepted.has(computeFactId(f)))
+        }
+        return lib.createPageSequenceReplayObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts: covered,
+          ...(consent === undefined ? {} : { consent }), ...(finality === undefined ? {} : { finality }) })
       }
       const raw = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
       if (raw === null || raw.byteLength === 0) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
