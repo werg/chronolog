@@ -38,6 +38,8 @@ export interface LogSessionCheckpointsAccess {
   guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
+  /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
+  forgetFolds(domain: string): void
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
@@ -184,8 +186,16 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             session.store?.deleteFact(domain,id)
           }
           session.prunedBehind.delete(domain)
+          // The base it leaves stays a starting point for reads of the past, at its own cut
+          const previous = session.checkpointBases.get(domain)
+          if (previous !== undefined) session.keepPastCheckpoint(previous)
         }
         session.settledEngines.delete(domain)
+        // A fold that went on from the base it leaves goes no further (one holding no fact past it
+        // would otherwise pass for the new base's). Only an install that changes the base gets
+        // here: an empty domain takes its first base, and a rebase a later cut; the same checkpoint
+        // again is refused above, and a reopen restores its base and kept fold without installing
+        session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
         await session.rebuildDomainEngine(domain)

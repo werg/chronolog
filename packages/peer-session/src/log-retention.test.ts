@@ -112,6 +112,52 @@ describe('history retention', () => {
     await Promise.all([reader.close(), fresh.close(), owned.close()])
   }, 300_000)
 
+  it('a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from', async () => {
+    const clock = { ms: Date.now() }
+    const { service, owned, genesis } = await counterPage(clock)
+    await owned.setHistoryRetention({ keep: 'auto', minEntries: 1_000, minAgeMs: DAY })
+    await writeMany(owned, 5)
+    await settle(owned, clock)
+    const [early] = await owned.publishCheckpoint('app')
+    const store = new MemoryBytesStore()
+    const open = () => LogApplicationSession.open({ genesis, identity: reader, host: service, store, syncIntervalMs: 0, now: () => clock.ms })
+    const reader = createLogIdentity()
+    let app = await open()
+    await app.sync()
+    expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(early!.throughMs)
+
+    // It stays away while the service drops the bodies it has not read, behind a newer checkpoint
+    clock.ms++
+    await writeMany(owned, 1_000)
+    await settle(owned, clock)
+    expect(await owned.publishCheckpoint('app')).toHaveLength(1)
+    clock.ms += 2 * DAY
+    await writeMany(owned, 5)
+    await settle(owned, clock)
+    const [late] = await owned.publishCheckpoint('app')
+    expect(await firstBody(service, genesis.logId)).toBeUndefined()
+    const atEarly = await owned.readViewAt({ atMs: early!.throughMs })
+    const expected = { n: atEarly.topic('count'), root: atEarly.stateRoot }
+    atEarly.release()
+    expect(expected.n).toEqual({ n: 5 })
+
+    // It starts again from the newest checkpoint, and the one it leaves still serves its cut
+    await app.sync()
+    expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(late!.throughMs)
+    expect(await count(app)).toBe(1_010)
+    expect(app.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([early!.throughMs])
+    const seen = async () => {
+      const view = await app.readViewAt({ atMs: early!.throughMs })
+      try { return { n: view.topic('count'), root: view.stateRoot } } finally { view.release() }
+    }
+    expect(await seen()).toEqual(expected)
+    await expect(app.readViewAt({ atMs: early!.throughMs + 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
+    await app.close()
+    app = await open()
+    expect(await seen()).toEqual(expected)
+    await Promise.all([app.close(), owned.close()])
+  }, 240_000)
+
   it('keep: all, and a Paranoid log, keep every body', async () => {
     for (const setting of ['all', 'paranoid'] as const) {
       const clock = { ms: Date.now() }

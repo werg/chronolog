@@ -399,6 +399,50 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 120_000)
 
+  it('reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold', async context => {
+    const { host, owner, genesis, now, settle } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    context.onTestFinished(() => app.close())
+    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    const [cp] = await app.publishCheckpoint('app')
+    const store = new MemoryBytesStore()
+    const id = createLogIdentity()
+    const open = async () => {
+      const reader = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+      context.onTestFinished(() => reader.close())
+      await reader.sync()
+      return reader
+    }
+    const first = await open()
+    expect(first.session.checkpointBaseOf('app')?.throughMs).toBe(cp!.throughMs)
+    for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { more: i })
+    await settle(app)
+    await first.sync()
+    // and three not yet final, which only its live fold holds
+    for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { open: i })
+    await app.sync()
+    await first.sync()
+    expect((await first.query<{ n: number }>('counter', null)).n).toBe(48)
+    await first.close()
+
+    // Reopened, it goes on from the fold it kept over its checkpoint: no fact folds again
+    resetPerfCounters()
+    const reader = await open()
+    expect(perfCounters()['session.fold-snapshot.restored']).toBe(1)
+    expect(reduces()).toBe(0)
+    expect(reader.session.checkpointBaseOf('app')).toEqual({ throughMs: cp!.throughMs, entryCount: 5, withdrawn: 0 })
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(48)
+    // The same checkpoint again changes no base: it is refused, and the live fold stays as it was
+    const parts = await Promise.all(cp!.bundle!.refs.map(async ref => (await reader.content.get(ref as never))!))
+    const bundle = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0))
+    parts.reduce((at, p) => { bundle.set(p, at); return at + p.byteLength }, 0)
+    expect(await reader.session.installCheckpoints([{ checkpoint: cp!, bundle }])).toEqual({ installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_DOMAIN_NOT_EMPTY' }] })
+    const view = await reader.readViewAt({ atMs: now() })
+    try { expect([view.topic('counter'), view.cost]).toEqual([expect.objectContaining({ n: 48 }), { reused: 43, folded: 0 }]) } finally { view.release() }
+    expect(reduces()).toBe(0)
+  })
+
   it('a fact backdated behind a checkpoint is refused as late: the reader keeps its checkpoint', async context => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const open = async (identity: typeof owner) => {
