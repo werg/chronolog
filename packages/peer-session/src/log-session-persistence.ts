@@ -24,6 +24,8 @@ export interface LogSessionPersistenceAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
+  /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
+  restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
   rebuildDomainEngine(domain: string): Promise<void>
   readonly setGroupKey: LogSession['setGroupKey']
   changeSource: LogChangeSource
@@ -76,6 +78,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
     })
   }
+  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
 

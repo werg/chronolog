@@ -190,5 +190,29 @@
     "replace": "const authorTime = this.#authorNow(domain)",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "the third write in a window is refused as quota, shown provisionally, and lands in the next window as a new fact"
+  },
+  {
+    "id": "guests-quota-refusal-not-durable",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#store?.putQuotaRefusal({ domain, factId, fact, requeued: false })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a write the service refused as quota survives a restart before it is written again: the reopened device writes it in the next window, once, under the same operation and command"
+  },
+  {
+    "id": "guests-quota-refusal-not-restored",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a write the service refused as quota survives a restart before it is written again: the reopened device writes it in the next window, once, under the same operation and command"
+  },
+  {
+    "id": "guests-quota-requeue-twice",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.revisedWrite(id) !== undefined) { settled(); continue }",
+    "replace": "      if (false && this.revisedWrite(id) !== undefined) { settled(); continue }",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
   }
 ]

@@ -231,7 +231,11 @@ A device whose write is refused as `quota`, by the service or by the fold, write
 fact with the same command id, dated at the start of the next window (or now, if later), and the
 app sees it as a revision of the same operation: `op.inspect().revisions` lists the refused fact and
 its code, `opId` names the new fact, and the local view shows the write provisionally throughout. It
-never waits for finality to do so.
+never waits for finality to do so. A service refusal is recorded in the device store before the
+write leaves the outbox (`StoredQuotaRefusal`), so a restart before the new fact is signed reads it
+back and signs it then, once, under the same operation and command id (it reuses the write's own
+sign-in credential if the device has not signed in again). A fold refusal needs no record: the
+refused fact stays in the store.
 
 ## Policies
 
@@ -540,7 +544,8 @@ Chronolog OS and Tendriller migrate as follows.
   forged facts and statements from a peer. The `guest limits in the fold` tests in
   `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
-  a third write is re-authored and lands in the next window; the service keeps refusing after a
+  a third write is re-authored and lands in the next window, also when the device restarts between
+  the refusal and the re-author; the service keeps refusing after a
   reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
   writing offline at once converge on the account's earliest facts.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
@@ -549,7 +554,8 @@ Chronolog OS and Tendriller migrate as follows.
   write dated ahead of the service dropped instead of kept queued. The `guests` group covers the
   fold ignoring the limits, counting in arrival order, the service not checking or not rebuilding its
   index on restore, a signer listing a refused fact, a listing blocking the cut, a checkpoint not
-  carrying counted facts, a dropped refusal and a re-authored write in the same window.
+  carrying counted facts, a dropped refusal, a service refusal not recorded or not read back after a
+restart, a write re-authored twice, and a re-authored write in the same window.
 
 ## Input settlement in ApplicationSession
 

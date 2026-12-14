@@ -616,6 +616,56 @@ describe('guest limits in the fold', () => {
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
+  it('a write the service refused as quota survives a restart before it is written again: the reopened device writes it in the next window, once, under the same operation and command', async () => {
+    const { clock, host, owned, genesis, now } = await limitedPage('service')
+    const visitor = createLogIdentity()
+    // The device's store, as it stood when the refused write left the outbox (a crash right then)
+    const disk = new CrashPointStore()
+    const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: disk, now, syncIntervalMs: 0 })
+    await guest.sync()
+    guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t }) })
+    const ops = []
+    for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
+    const third = await ops[2]!.inspect()
+    disk.at = third.opId
+    await guest.sync()
+    expect(guest.session.refusalOf(third.opId)).toMatchObject({ code: 'quota' })
+    const crashed = disk.crashed
+    expect(crashed).not.toBeNull()
+    guest.setOnline(false)
+    await guest.close()
+
+    // Reopened from that store, without signing in again: the refusal is read back and written again
+    const back = await LogApplicationSession.open({ genesis, identity: visitor, host, store: crashed!, now, syncIntervalMs: 0 })
+    await back.sync()
+    await back.session.requeueQuotaWrites()
+    const op = (await back.operations.get(third.operationId))!
+    expect(op.id).toBe(third.opId)
+    const revised = await op.inspect()
+    expect(revised.revisions).toEqual([{ factId: third.opId, code: 'quota' }])
+    expect(Number(revised.authorTimestampMs) % WINDOW).toBe(0)
+    // The same command, by the first fact's id (it named none of its own)
+    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.opId)
+    expect(await texts(back)).toEqual(['a', 'b', 'c'])
+    // Due: it lands once, everywhere
+    clock.t = Number(revised.authorTimestampMs) + 10
+    await back.sync()
+    expect(await back.session.requeueQuotaWrites()).toBe(0)
+    await host.anchor()
+    clock.t += 1_500
+    await host.anchor()
+    await back.sync()
+    await owned.sync()
+    expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
+    // A second reopen writes nothing again
+    await back.close()
+    const again = await LogApplicationSession.open({ genesis, identity: visitor, host, store: crashed!, now, syncIntervalMs: 0 })
+    await again.sync()
+    expect(await again.session.requeueQuotaWrites()).toBe(0)
+    await Promise.all([again.close(), owned.close()])
+  }, 60_000)
+
   it('a checkpoint carries the guest facts counted in a window it cuts through: a device booted from it refuses the window\'s third write over a link', async () => {
     const { clock, host, owned, genesis, open } = await limitedPage('service')
     const visitor = createLogIdentity()
@@ -695,3 +745,20 @@ const SIGNED_BOOK = `export default {
   reduce(state, tx) { return { ok: true, state: [...(Array.isArray(state) ? state : []), String(tx.payload)] } },
   query(state) { return state }
 }`
+
+/**
+ * A device store that keeps a copy of itself as it stood the moment a given write left the outbox
+ * (`ls/<log>/o/<fact>` deleted): what a restart right then would read back.
+ */
+class CrashPointStore extends MemoryBytesStore {
+  /** The fact whose leaving the outbox is the crash point. */
+  at: string | null = null
+  crashed: MemoryBytesStore | null = null
+  override async delete(key: string): Promise<void> {
+    await super.delete(key)
+    if (this.crashed !== null || this.at === null || !key.endsWith(`/o/${this.at}`)) return
+    const copy = new MemoryBytesStore()
+    for await (const e of this.iteratePrefix('')) await copy.put(e.key, e.value)
+    this.crashed = copy
+  }
+}

@@ -1575,7 +1575,8 @@ export class LogApplicationSession {
       }
     }
     return {
-      id: first.factId,
+      // The fact it was first signed as, across revisions and reopens
+      id: first.revisions?.[0]?.factId ?? first.factId,
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),

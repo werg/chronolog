@@ -18,6 +18,18 @@ export interface StoredOutboxItem {
   readonly authoredEpoch?: number
 }
 
+/**
+ * A write of this device the service refused as past the guest limits (`quota`): kept until the
+ * session signed it again in a later window (`requeued`), and after, so the write's operation still
+ * finds the fact that replaced it.
+ */
+export interface StoredQuotaRefusal {
+  readonly domain: string
+  readonly factId: string
+  readonly fact: SignedFact
+  readonly requeued: boolean
+}
+
 export type { LogCheckpointBase }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
@@ -29,6 +41,7 @@ export interface LoadedSessionState {
   readonly genesis: unknown
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
+  readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
 }
 
@@ -121,6 +134,11 @@ export class LogSessionStore {
     return seq
   }
 
+  /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
+  putQuotaRefusal(item: StoredQuotaRefusal): void {
+    this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
+  }
+
   deleteOutbox(factId: string): void {
     this.#del(`o/${factId}`)
   }
@@ -139,6 +157,7 @@ export class LogSessionStore {
     const checkpointBases = new Map<string, LogCheckpointBase>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
+    const quotaRefusals: StoredQuotaRefusal[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
@@ -159,6 +178,9 @@ export class LogSessionStore {
         case 'o':
           outbox.push({ ...(value as StoredOutboxItem), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
+        case 'q':
+          quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
+          break
         case 'k':
           groupKeys.push(value as LoadedSessionState['groupKeys'][number])
           break
@@ -173,6 +195,7 @@ export class LogSessionStore {
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,
+      quotaRefusals,
       groupKeys,
     }
   }

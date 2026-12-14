@@ -74,6 +74,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
     session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: item.fact.commandId ?? item.factId })
+    // Past the guest limits: recorded (before the outbox forgets it) and written again later
     if (code === 'quota') session.requeueQuota(domain, item.factId, item.fact)
     session.knownFacts.get(domain)?.delete(item.factId)
     session.store?.deleteFact(domain, item.factId)

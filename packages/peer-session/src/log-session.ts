@@ -2576,6 +2576,17 @@ export class LogSession {
 
   /** Write again, in a later window, a write of this device past the guest limits (`quota`). */
   #requeueQuota(domain: string, factId: string, fact: SignedFact): void {
+    // Durable before the outbox forgets the fact (the store writes in order): a restart in between
+    // reads the refusal back and writes it again
+    this.#store?.putQuotaRefusal({ domain, factId, fact, requeued: false })
+    this.#quotaBounced.set(factId, { domain, fact })
+    this.#scheduleRequeue()
+  }
+
+  /** A quota refusal read back from the store: its write is written again unless it was. */
+  #restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void {
+    this.#refusedWrites.set(factId, { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window', commandId: fact.commandId ?? factId })
+    if (requeued) return
     this.#quotaBounced.set(factId, { domain, fact })
     this.#scheduleRequeue()
   }
@@ -2603,6 +2614,8 @@ export class LogSession {
   async #requeueNow(): Promise<number> {
     const me = this.identity.publicKeyHex
     const todo = new Map(this.#quotaBounced)
+    // Refused by the service: recorded in the store until written again (`StoredQuotaRefusal`)
+    const recorded = new Set(todo.keys())
     this.#quotaBounced.clear()
     for (const id of this.#quotaRefused) {
       for (const [domain, facts] of this.#knownFacts) {
@@ -2612,24 +2625,36 @@ export class LogSession {
     }
     let written = 0
     for (const [id, { domain, fact }] of todo) {
-      if (this.revisedWrite(id) !== undefined) continue
-      const t = fact.authorTime ?? 0
-      const g = this.#authorityView?.registersAt(t).guestWrites ?? null
+      const settled = (): void => {
+        if (recorded.has(id)) this.#store?.putQuotaRefusal({ domain, factId: id, fact, requeued: true })
+      }
+      // Written again already (before a restart, say): exactly once
+      if (this.revisedWrite(id) !== undefined) { settled(); continue }
+      const view = this.#authorityView
       const spec = this.#domainSpecs.get(domain)
-      // No guest writes any more (or no such domain): the refusal stands
-      if (g === null || spec === undefined) continue
+      // Not ready to tell yet (booting): later
+      if (view === null || spec === undefined) { this.#quotaBounced.set(id, { domain, fact }); continue }
+      const t = fact.authorTime ?? 0
+      const g = view.registersAt(t).guestWrites
+      // No guest writes any more: the refusal stands
+      if (g === null) { settled(); continue }
       const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(g)).to, this.#authorNow(domain))
       const { signature: _signature, nonce: _nonce, content: _content, ...rest } = fact
+      // The current sign-in, or the one the write was signed under (a restart forgets the sign-in)
+      const credential = this.#guestCredentialParts(spec)
+      const evidence = credential.length > 0 ? credential : fact.parts.filter(p => p.kind === 'assertion' && (p.relation === 'credential' || p.relation === 'guest_name'))
       const unsigned: UnsignedFact = {
         ...rest,
         authorTime,
         commandId: fact.commandId ?? id,
-        parts: [...fact.parts.filter(part => !isEvidenceAssertionPart(part)), ...this.#guestCredentialParts(spec)],
+        parts: [...fact.parts.filter(part => !isEvidenceAssertionPart(part)), ...evidence],
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
       }
       await commitAuthored(this.#authoringAccess, domain, unsigned, { nowMs: authorTime, attest: false })
+      settled()
       written++
     }
+    if (this.#quotaBounced.size > 0) setTimeout(() => this.#scheduleRequeue(), 50)
     if (written > 0) this.#notifyChange([...new Set([...todo.values()].map(v => v.domain))])
     return written
   }
@@ -3760,6 +3785,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
+      restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
       pendingOutbox: this.#pendingOutbox,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       setGroupKey: (...args) => this.setGroupKey(...args),
