@@ -206,5 +206,45 @@
     "replace": "",
     "suite": "packages/materializer/src/proc-tree-history.test.ts",
     "test": "gives a process its spawn packages as step inputs and keeps them in its identity and its forks"
+  },
+  {
+    "id": "ecosystem-proc-members-admits-guests",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "  if (rule === 'members') return tx.guest === undefined && ctx.can('writer', tx.author);\\n",
+    "replace": "  if (rule === 'members') return ctx.can('writer', tx.author);\\n",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "takes members at spawn: a guest is refused even with a writer grant, a member is not"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-anyone",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "      if (!checkPermission('owner', existing, tx, ctx)) {\\n        return { ok: false, code: 'proc:permissions_denied' };",
+    "replace": "      if (!canWrite(ctx, tx)) {\\n        return { ok: false, code: 'proc:permissions_denied' };",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-children-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "        for (const c of p.children) if (cur.procs[c] && cur.procs[c].command && !ended(cur.procs[c])) apply(cur.procs[c]);\\n",
+    "replace": "",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-unchecked-rule",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "        if (!rule) return { ok: false, code: 'proc:invalid_permissions' };\\n        permissions[k] = rule;",
+    "replace": "        permissions[k] = rule ?? raw[k];",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-after-end",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "      if (ended(existing)) return { ok: false, code: 'proc:terminated' };\\n      const raw = input.permissions",
+    "replace": "      const raw = input.permissions",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
   }
 ]
