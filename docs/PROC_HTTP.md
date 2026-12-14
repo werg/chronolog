@@ -4,7 +4,7 @@ A resident Asyncify guest asks for an external observation without performing ne
 
 ## Guest ABI
 
-Compile the guest with `compileWasmContinuationPrototype(..., { allowWasi: true, maxMemoryBytes })`. Import `chronolog_proc.await_http(ptr: i32, len: i32) -> i32` with a UTF-8 JSON `chronolog-http/v2` request. A request is at most 8,192 bytes. Include an HTTPS URL, method, and a unique ID. Only a symbolic secret binding may be included. Any data in this request becomes part of process state.
+Compile the guest with `compileWasmContinuation(..., { allowWasi: true, maxMemoryBytes })`. Import `chronolog_proc.await_http(ptr: i32, len: i32) -> i32` with a UTF-8 JSON `chronolog-http/v2` request. A request is at most 8,192 bytes. Include an HTTPS URL, method, and a unique ID. Only a symbolic secret binding may be included. Any data in this request becomes part of process state.
 
 ```json
 {"format":"chronolog-http/v2","id":"weather","url":"https://example.org/weather","method":"GET"}

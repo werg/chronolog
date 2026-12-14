@@ -74,11 +74,11 @@ const NATIVE_WAT = `(module
 const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
   import binaryen from 'binaryen';
   import { bytesToHex, sha256Sync } from './packages/canonical/src/index.ts';
-  import { compileWasmContinuationPrototype } from './tools/prototypes/compile-wasm-continuation.ts';
+  import { compileWasmContinuation } from './packages/materializer/src/wasm-continuation-compiler.ts';
   import { compilePinnedNativeWasmContinuation } from './tools/prototypes/compile-native-wasm-continuation.ts';
   const module = binaryen.parseText(${JSON.stringify(CONTINUATION_WAT)});
   let bytes; try { bytes = module.emitBinary(); } finally { module.dispose(); }
-  const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: 131072, stackMemoryBytes: 65536 });
+  const program = await compileWasmContinuation(bytes, { maxMemoryBytes: 131072, stackMemoryBytes: 65536 });
   const nativeModule = binaryen.parseText(${JSON.stringify(NATIVE_WAT)});
   let nativeBytes; try { nativeModule.setFeatures(binaryen.Features.All); nativeBytes = nativeModule.emitBinary(); } finally { nativeModule.dispose(); }
   const native = compilePinnedNativeWasmContinuation(nativeBytes, {

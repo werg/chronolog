@@ -369,7 +369,7 @@ runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_IN
 
 A run reads its store synchronously and restarts on a node the store does not hold yet. A fault
 inside a content tree the run reads whole (a mounted package with its files, a drive file's pages
-or blob, the program, a side module's resident program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
+or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
 starts again, so a cold run restarts about once per tree instead of once per node; a resident
 process does the same for each step. The loaded nodes are retained for the run (beyond the
 store's LRU cache) up to the store's `maxRetainedBytes` (`DEFAULT_CAS_RETAINED_BYTES`, 512 MiB),
@@ -380,9 +380,9 @@ bound, so the nodes the run reads stay held. A run whose reads alone exceed the 
 cache) cannot finish and fails with `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, on every device with that
 bound. Loading only changes what is in memory: output, reads and fuel are the same however warm
 the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cache with a warm
-one). A resident process's program and its side modules' programs are read from the store once
-and reused across steps. A side-module program the store has not loaded interrupts the step like
-any other fault; it never fails the `dlopen`, so a cold device records what a warm one does.
+one). A resident process's program is read from the store once and reused across steps. A side
+module whose file the store has not loaded interrupts the step like any other fault; it never
+fails the `dlopen`, so a cold device records what a warm one does.
 
 In a resident process, an engine stack overflow (the host's own stack, below the program's
 metered depth limit) is a host fault: it depends on the engine and the thread, so it is never

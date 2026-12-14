@@ -4,7 +4,7 @@ import {
   executeWasiProcV3, putWasmContinuationProgram, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 // The terminal, signal and process-identity imports a POSIX libc builds on (wasi_ext tty_get,
 // tty_set, sig_next, proc_ids, /dev/tty), and the batch runtime's spawn launch options, large
@@ -94,7 +94,7 @@ const noTerminal = `(module ${common}
     (call $ok (call $sigNext (i32.const 640))) (call $eq (i32.load (i32.const 640)) (i32.const 0))))`
 
 async function quantumProgram(cas: ContentAddressedStore, wat: string) {
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(wasm(wat), {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(wat), {
     maxMemoryBytes: 131072, allowWasi: true, stackMemoryBytes: 65536,
   }), 'public')
   return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 131072, maxFuel: 10_000_000 } as const

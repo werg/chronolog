@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag,
 } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
@@ -70,7 +70,7 @@ async function both(cas: ContentAddressedStore, bytes: Uint8Array, packages?: Re
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, bytes, 'public')).hash),
     maxMemoryBytes: MEMORY, maxFuel: 100_000_000, ...(packages === undefined ? {} : { packages }),
   } as WasiProcV3Descriptor
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes: MEMORY, stackMemoryBytes: 64 * 1024,
   }), 'public')
   const resident = { ...oneShot, program }
@@ -257,19 +257,16 @@ describe('cold side modules', () => {
   const fixture = (name: string): Uint8Array =>
     new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
 
-  it('loads a resident process\'s side-module programs from a cold store with the warm run\'s output and reads', async () => {
+  it('loads a resident process\'s side modules from a cold store with the warm run\'s output and reads', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
-    const resident = async (name: string, side: boolean) =>
-      putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(fixture(name), { ...limits, allowWasi: true, side }), 'public')
-    const libraries: Record<string, string> = {}
-    for (const name of ['liba.so', 'libb.so', 'libthrow.so']) libraries[bytesToHex(sha256Sync(fixture(name)))] = await resident(name, true)
     const names = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']
     const lib = (await putTreeDag(cas, Object.fromEntries(names.map(n => [n, fixture(n)])), 'public')).ref
     const descriptor = {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib }, libraries,
-      program: await resident('main.wasm', false), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib },
+      program: await putWasmContinuationProgram(cas, await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true }), 'public'),
+      maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
     } as WasiProcV3Descriptor
     await cas.looseSettled
     const run = (executionCas: ContentAddressedStore) => executeWasiProcV3({
@@ -281,11 +278,7 @@ describe('cold side modules', () => {
     const cold = new ContentAddressedStore({ store, maxCacheBytes: 64 * 1024 })
     const faults = vi.spyOn(cold, 'ensureLoaded')
     expect(await run(cold)).toEqual(warm)
-    // At most one restart for the library package and one for each side module's program.
-    expect(faults.mock.calls.length).toBeLessThanOrEqual(4)
-    // The store keeps the programs it read: the next step reads none of them again.
-    faults.mockClear()
-    expect(await run(cold)).toEqual(warm)
+    // One restart for the library package, whose files dlopen reads, however many it loads.
     expect(faults.mock.calls.length).toBeLessThanOrEqual(1)
   })
 })

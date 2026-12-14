@@ -38,12 +38,36 @@ sequence. A local Node pass with a browser skip does not establish browser equiv
 
 ## Automatic control-stack suspension
 
-The [offline compiler](../tools/prototypes/compile-wasm-continuation.ts) accepts ordinary Wasm
-without guest yield calls. It applies the existing deterministic metering, NaN and weighted
-call-depth instrumentation, adds a polling import after each hard-fuel check, then runs the pinned
-Binaryen 123 Asyncify transformation. Asyncify's `asyncify-in-secondary-memory` mode puts its
-serialized control stack in a separate memory, so it cannot collide with the guest's heap, C
-stack, `memory.size` or `memory.grow`.
+The [compiler](../packages/materializer/src/wasm-continuation-compiler.ts),
+`compileWasmContinuation(bytes, options)` (exported from `@chronolog/peer-session/kernel`),
+accepts ordinary Wasm without guest yield calls. It lowers exceptions, applies the existing
+deterministic metering, NaN and weighted call-depth instrumentation, adds the stop points, then
+runs the pinned Binaryen 123 Asyncify transformation. Asyncify's `asyncify-in-secondary-memory`
+mode puts its serialized control stack in a separate memory, so it cannot collide with the guest's
+heap, C stack, `memory.size` or `memory.grow`. Binaryen loads on first use.
+
+Options:
+
+- `maxMemoryBytes`; `stackMemoryBytes`, the Asyncify stack (default 256 KiB), which must hold the
+  frames between the entry and the deepest stop, or the quantum fails with
+  `WASM_CONTINUATION_STACK_EXHAUSTED`; `allowWasi`.
+- `polls`: `fuel` (default) stops after any fuel check, so a process runs in bounded quanta. `io`
+  stops only where the program waits: a `fd_read` or `poll_oneoff` that would block (`EAGAIN`) or an
+  `await_input` that finds nothing stops, then calls again once resumed, and `sched_yield` stops
+  after its call. A quantum then runs until the program waits or exits, and Asyncify instruments
+  only the functions that can reach such a call.
+- Under `io`, a program that exports its libc `raise(signo)` gets its signals where it waits: a
+  wait that would block first raises each queued signal (CPython's handler raises
+  KeyboardInterrupt on SIGINT) and answers `EINTR`. The export is removed.
+- `optimize`: `fast` (and `auto`) runs Asyncify at optimization level 1, which merges each
+  function's temporaries before Asyncify adds the code that saves every local, and then cleans each
+  function on its own, so memory stays bounded by the largest function. Without it a function
+  with thousands of call sites keeps a local per site, and the engine's frame for it can exceed its
+  stack. `size` also folds code and merges duplicate functions. `none` skips both.
+- `side`: compile a side module (docs/WASI_DYNAMIC_LINKING.md).
+
+The program records its `profile` (the compiler, `polls` and `optimize`), from which a process
+builds the side modules it loads, and which its checkpoints commit to.
 
 The [runtime](../packages/materializer/src/wasm-continuation-prototype.ts) creates a fresh
 `WebAssembly.Instance` for every quantum. It transfers both memories and every mutable numeric
@@ -221,7 +245,7 @@ compare generated inventories with real engine imports, exports and live global 
 The unpublished API makes the policy mandatory:
 
 ```ts
-const program = await compileWasmContinuationPrototype(wasmBytes, {
+const program = await compileWasmContinuation(wasmBytes, {
   maxMemoryBytes: 16 * 1024 * 1024,
   stackMemoryBytes: 256 * 1024,
   maxCounterBytes: 32,

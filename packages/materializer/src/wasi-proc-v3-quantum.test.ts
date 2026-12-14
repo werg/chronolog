@@ -6,7 +6,7 @@ import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/prot
 import { bytesToBase64, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr } from './wasi-proc-v3-vfs.js'
@@ -56,7 +56,7 @@ async function fixture(body: string, partition: 'public' | 'private' = 'public',
   wasm.dispose()
   const store = new MemoryBytesStore()
   const cas = appCas ?? new ContentAddressedStore({ store })
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), partition)
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 }
@@ -282,7 +282,7 @@ async function guest(cas: ContentAddressedStore, body: string, data: string) {
   )`)
   const bytes = wasm.emitBinary()
   wasm.dispose()
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), 'public')
   return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 } as const
@@ -418,7 +418,7 @@ it('resumes a process with a 30 MiB memory image from a cold store', async () =>
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
   const maxMemoryBytes = 32 * 1024 * 1024
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes, stackMemoryBytes: 64 * 1024,
   }), 'public')
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes, maxFuel: 1_000_000 }
@@ -479,7 +479,7 @@ async function deviceDescriptors(cas: ContentAddressedStore, guestBytes: Uint8Ar
     oneShot: { ...base, program: casRef(await cas.put(guestBytes, [], 'public')), maxMemoryBytes: 65_536 },
     resident: {
       ...base, maxMemoryBytes: 256 * 1024,
-      program: await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(guestBytes, {
+      program: await putWasmContinuationProgram(cas, await compileWasmContinuation(guestBytes, {
         allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
       }), 'public'),
     },
@@ -610,7 +610,7 @@ it('runs a C++ program that throws and catches where it waits, in one quantum or
   const limits = { maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 }
   const descriptor = {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, exceptions: WASI_PROC_V3_EXCEPTIONS_V1, ...limits,
-    program: await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(cxx, {
+    program: await putWasmContinuationProgram(cas, await compileWasmContinuation(cxx, {
       allowWasi: true, maxMemoryBytes: limits.maxMemoryBytes, stackMemoryBytes: 64 * 1024,
     }), 'public'),
   }

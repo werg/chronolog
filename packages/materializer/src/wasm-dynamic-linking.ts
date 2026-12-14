@@ -7,9 +7,7 @@
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
-import { WasmReader } from './wasm-instrumentation.js'
-import { isHostStackOverflow } from './wasm-sandbox.js'
+import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
@@ -35,6 +33,8 @@ const MAX_NAME_BYTES = 4096
 const MAX_ALIGN_LOG2 = 16
 /** Every table slot the host adds, across all modules of a process. */
 export const MAX_DYNAMIC_TABLE_SLOTS = 1 << 20
+/** The most side modules one process loads. */
+export const MAX_LOADED_MODULES = 1024
 const ERROR_BUFFER_BYTES = 256
 
 /** A refusal `dlopen` reports through `dlerror`: a deterministic result of the file view. */
@@ -63,6 +63,8 @@ export interface SideExport {
   readonly kind: 'function' | 'global' | 'other'
 }
 export interface SideModule {
+  /** The module's bytes, and their SHA-256. */
+  readonly bytes: Uint8Array
   readonly hash: string
   readonly dylink: Dylink
   /** Data at offsets from the module's memory base; the rest of `memSize` is zero. */
@@ -71,6 +73,16 @@ export interface SideModule {
   readonly exports: readonly SideExport[]
   /** The module without its start function, data segments and custom sections: ready to lower and meter. */
   readonly prepared: Uint8Array
+}
+
+/**
+ * Whether a side module's compiler refused the module itself, as it does on every device, so the
+ * `dlopen` fails. Any other error while building (a store not loaded yet, memory the host could not
+ * allocate, the compiler missing) is the device's and must never be recorded as the outcome.
+ */
+export function isModuleRefusal(error: unknown): boolean {
+  return error instanceof WasmModuleRejectedError || error instanceof WebAssembly.CompileError ||
+    (error instanceof Error && /^WASM_CONTINUATION_(?:UNSUPPORTED|LIMIT_INVALID|NO_CHECKPOINT_SITES|TRANSFORM_INVALID)\b/u.test(error.message))
 }
 
 /** Whether a main program imports the host's `dlopen`: such a program is linked dynamically. */
@@ -278,7 +290,7 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
   let at = 8
   for (const s of kept) { prepared.set(bytes.subarray(s.start, s.end), at); at += s.end - s.start }
   if (!WebAssembly.validate(prepared)) throw new DynamicLinkError('invalid module')
-  return { hash: bytesToHex(sha256Sync(bytes)), dylink, data, imports, exports, prepared }
+  return { bytes, hash: bytesToHex(sha256Sync(bytes)), dylink, data, imports, exports, prepared }
 }
 
 /** One loaded side module, as the checkpoint records it. */
@@ -514,6 +526,7 @@ export class DynamicLinker {
     }
     const rootIndex = visit(root)
     const first = this.state.modules.length
+    if (first + plan.length > MAX_LOADED_MODULES) throw new DynamicLinkError(`${root.path}: too many loaded libraries`)
 
     // Resolve every import of every planned module before anything changes.
     const exportsOf = (index: number): readonly SideExport[] => index < first
@@ -553,9 +566,10 @@ export class DynamicLinker {
         p.module = this.#host.compile(p.side)
       } catch (error) {
         if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${p.path}: ${error.message}`)
-        // The device's failure, not the module's: a program the store has not loaded yet
-        // interrupts the step, which runs again once it is loaded. Never a refused dlopen.
-        if (error instanceof MissingDependencyError || error instanceof HostFaultError || isHostStackOverflow(error)) throw error
+        // Only the compiler refusing this module, as every device does, fails the dlopen. Anything
+        // else is the device's failure (a store not loaded yet, a host fault, the engine's stack):
+        // it interrupts the step, which runs again, and is never a refused dlopen.
+        if (!isModuleRefusal(error)) throw error
         // The instrumentation's refusal, such as a forbidden instruction.
         const reason = error instanceof Error ? error.message : String(error)
         throw new DynamicLinkError(`${p.path}: refused (${reason})`)

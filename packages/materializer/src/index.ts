@@ -30,6 +30,8 @@ export {
 } from './continuation-chain.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
+export * from './wasm-continuation-compiler.js'
+export { WASM_CONTINUATION_COMPILER, type ContinuationProfile, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 export * from './derivation.js'
 export * from './derivation-salt.js'
 export * from './claim-verifier.js'
