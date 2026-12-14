@@ -586,8 +586,10 @@ export interface LogApplicationStatus {
   readonly syncError: string | null
   readonly canAuthor: boolean
   /**
-   * This device stopped reading at a fact it holds no key for yet (`LogSession.awaitingKeys`): a
-   * member that holds the key seals it to this device. Until then the state shows what came before.
+   * This device stopped reading at a fact it holds no key for yet (`LogSession.awaitingKeys`), or
+   * holds nothing yet of a domain it may read but has no key for (the domain waits for the key to
+   * start from its checkpoint): a member that holds the key seals it to this device. Until then the
+   * state shows what came before.
    */
   readonly awaitingKeys: boolean
   /**
@@ -1004,6 +1006,8 @@ export class LogApplicationSession {
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
+    // Before any pull or link: an empty domain starts from its checkpoint
+    app.#holdEmptyDomains()
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
@@ -1046,10 +1050,7 @@ export class LogApplicationSession {
         if (spec === undefined || !app.isReader(device)) return false
         return spec.label === 'public' || app.holdsGroup(spec.label, device)
       },
-      selfReads: domain => {
-        const spec = app.session.peerDomain(domain)
-        return spec !== undefined && (spec.label === 'public' || app.session.getGroupKey(spec.label) !== null)
-      },
+      selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
@@ -2467,8 +2468,46 @@ export class LogApplicationSession {
   /** Boot from the host once, for a device that is not a member yet. */
   async #boot(): Promise<void> {
     if (!this.#needsBoot) return
-    await this.session.bootFromHost()
+    await this.#bootFromHost()
     this.#needsBoot = false
+  }
+
+  /**
+   * Boot from the host, starting each empty domain it can read from the answer's checkpoint
+   * (every boot of the application does: a joining device's first one included).
+   */
+  #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
+    return this.session.bootFromHost(this.#checkpointTrust === 'none'
+      ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
+      : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+  }
+
+  /** Whether this device reads `domain` now: a public domain, or one whose group key it holds. */
+  #readable(domain: string): boolean {
+    const spec = this.session.peerDomain(domain)
+    return spec !== undefined && (spec.label === 'public' || this.session.getGroupKey(spec.label) !== null)
+  }
+
+  /**
+   * Hold every empty domain for its checkpoint (`LogSession.holdForCheckpoint`): a device that
+   * holds nothing of a domain starts it from the newest trusted checkpoint, never from what a peer
+   * or a pull hands it first. Released once a boot tried the checkpoint with the domain readable.
+   */
+  #holdEmptyDomains(): void {
+    if (this.#checkpointTrust === 'none') return
+    for (const spec of this.session.peerDomains()) {
+      if (!this.session.holdsFacts(spec.domain) && this.session.checkpointBaseOf(spec.domain) === undefined) this.session.holdForCheckpoint(spec.domain, true)
+    }
+  }
+
+  /** A domain held for its checkpoint that this device reads now (its key arrived): boot again to try it. */
+  #checkpointDue(): boolean {
+    for (const spec of this.session.peerDomains()) {
+      if (!this.session.heldForCheckpoint(spec.domain)) continue
+      if (this.session.holdsFacts(spec.domain)) { this.session.holdForCheckpoint(spec.domain, false); continue }
+      if (this.#readable(spec.domain)) return true
+    }
+    return false
   }
 
   /** Admit a device with a role (needs `admit`; `admin` for owners and admins). */
@@ -2578,7 +2617,7 @@ export class LogApplicationSession {
    */
   async unlockWith(keyring: LogPrincipalIdentity): Promise<number> {
     if (this.#needsBoot) {
-      await this.session.bootFromHost()
+      await this.#bootFromHost()
       this.#needsBoot = false
     }
     const gained = await this.session.adoptGroupKeys(keyring)
@@ -2665,7 +2704,7 @@ export class LogApplicationSession {
    */
   async join(how: LogJoin): Promise<void> {
     if (this.#needsBoot) {
-      await this.session.bootFromHost()
+      await this.#bootFromHost()
       this.#needsBoot = false
     }
     if (how.displayName !== undefined && !validDisplayName(how.displayName)) {
@@ -2932,7 +2971,7 @@ export class LogApplicationSession {
       clearTimeout(this.#timer)
       this.#timer = null
     }
-    const boot = this.#needsBoot
+    const boot = this.#needsBoot || this.#checkpointDue()
     this.#syncing = this.#runSync(boot).finally(() => {
       this.#syncing = null
       if (this.#closed) return
@@ -3019,6 +3058,10 @@ export class LogApplicationSession {
   /** Whether this device stopped at a fact of a group it is entitled to and has no key for yet. */
   #awaitingKeys(): boolean {
     for (const { group } of this.session.awaitingKeys.values()) if (this.session.authority === null || this.holdsGroup(group)) return true
+    // An empty domain held for its checkpoint is not read until its key comes
+    for (const spec of this.session.peerDomains()) {
+      if (spec.label !== 'public' && this.session.heldForCheckpoint(spec.domain) && this.session.getGroupKey(spec.label) === null && this.holdsGroup(spec.label)) return true
+    }
     return false
   }
 
@@ -3079,9 +3122,7 @@ export class LogApplicationSession {
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
       if (boot) {
-        const { response } = await this.session.bootFromHost(this.#checkpointTrust === 'none'
-          ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
-          : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+        const { response } = await this.#bootFromHost()
         afterBoot = response
         this.#needsBoot = false
       }
@@ -3128,6 +3169,9 @@ export class LogApplicationSession {
       await this.#startFromCheckpointsNow(response, rebase)
     } finally {
       this.#readingCheckpoints = false
+      // Tried with the domain readable (installed, refused or none offered): the domain reads on
+      // from here. One this device cannot read yet stays held until its key arrives.
+      for (const spec of this.session.peerDomains()) if (this.#readable(spec.domain)) this.session.holdForCheckpoint(spec.domain, false)
     }
   }
 

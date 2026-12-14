@@ -386,6 +386,19 @@ had sent it. A service that reorders, drops, delays or duplicates facts can dela
 another path delivers them. It can't change the order (authored) or finality (signed statements),
 unless it is a signer, and then only within its votes.
 
+A checkpoint claim is a candidate, not verified state. A domain's cursor moves past a cut only
+from that cut's installed state, whose header hashes to the claimed root: the device stores the
+header text itself, so reopening hashes it again and drops a base (with its cursor) that no longer
+matches. A boot answer's delta past a claim is taken only by a device that installed that claim,
+and a sibling tab's cursor is taken only by a tab that stands on the same base (or none). Anything
+else reads the domain from the genesis or the last verified checkpoint.
+
+A device that holds nothing of a domain starts it from the checkpoint, never from whatever arrives
+first. The application holds each empty domain (`LogSession.holdForCheckpoint`): it takes no facts
+from peers and pulls nothing from the service until a boot tried the checkpoint with the domain
+readable. A member whose key arrives after its first sync boots again once it holds the key. A
+link offering a device the history behind the checkpoint it started from is not opened or kept.
+
 ### Service connection: one hibernating socket
 
 A page holds one socket to the service, used only to be woken: relayed signal frames for members

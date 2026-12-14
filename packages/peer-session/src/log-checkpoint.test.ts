@@ -483,13 +483,17 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await reader.sync()
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
     await reader.close()
-    // A base this version does not read (an older format, without author heads)
+    // A base this version does not read (an older format, without author heads), under a root of its own
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
+    const { checkpointStateRoot } = await import('./log-session.js')
+    const { decodeLogWire, encodeLogWire } = await import('./log-wire.js')
     const key = (await store.keys()).find(k => k.endsWith('/cb/app'))!
-    const base = decodeKernelCbor((await store.get(key))!) as { format?: string; state: Record<string, unknown> }
+    const record = decodeKernelCbor((await store.get(key))!) as { stateRoot: string; header: string }
+    const base = decodeLogWire(record.header) as { format?: string; state: Record<string, unknown> }
     delete base.format
     delete base.state.authorLastOps
-    await store.put(key, encodeKernelCbor(base))
+    const header = encodeLogWire(base)
+    await store.put(key, encodeKernelCbor({ stateRoot: checkpointStateRoot(header), header }))
 
     const again = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0, now })
     expect(again.session.checkpointBaseOf('app')).toBeUndefined()

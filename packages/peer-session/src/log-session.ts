@@ -125,7 +125,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
 } from './log-session-wire-limits.js'
-import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { type LogCheckpointBundle, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -2278,6 +2278,8 @@ export class LogSession {
 
   /** Pull one domain's new entries and statements from the service, then fold. */
   async #pullDomain(domain: string): Promise<number> {
+    // Held for its checkpoint: the next boot reads it, from the checkpoint (`holdForCheckpoint`)
+    if (this.#heldForCheckpoint.has(domain)) return 0
     // Stopped at a fact whose key this device lacks: ask for that key alone (its lockbox). The page
     // from the stuck cursor would end at the same fact again, so it is pulled again only once the
     // key comes, or the authority changed (a withdrawal can take that fact's body away)
@@ -2310,7 +2312,10 @@ export class LogSession {
 
   /** The entries a boot answer carried for `domain` and where they end: the pull goes on from there. */
   async #takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void> {
-    if (from !== 'cursor' && from !== null && this.#checkpointBases.get(domain)?.throughMs !== from.throughMs) return
+    if (this.#heldForCheckpoint.has(domain)) return
+    // Past a checkpoint only from that checkpoint's installed, verified state: a claim alone (its
+    // state not loaded, or another state at the same cut) never moves the cursor
+    if (from !== 'cursor' && from !== null && !sameCheckpointBase(this.#checkpointBases.get(domain), from)) return
     const page = await this.#ingestEntries(domain, entries)
     if (page.locked || typeof cursor !== 'string') return
     this.#serviceCursors.set(domain, cursor)
@@ -3419,6 +3424,25 @@ export class LogSession {
   /** When this device last wrote a fact or took new facts or anchor statements from a link (`Date.now()`). */
   get linkNewsAt(): number { return this.#linkNewsAt }
 
+  readonly #heldForCheckpoint = new Set<string>()
+
+  /**
+   * Hold `domain` for its checkpoint: while held, the domain takes no facts from peers (a link
+   * would otherwise hand an empty device the whole history before it read the boot answer's
+   * checkpoint, and a domain holding facts no longer starts from one). The caller releases it once
+   * it tried the checkpoint with the domain readable. Not the authority domain.
+   */
+  holdForCheckpoint(domain: string, held: boolean): void {
+    if (domain === AUTHORITY_DOMAIN || !this.#domainSpecs.has(domain)) return
+    if (held) this.#heldForCheckpoint.add(domain)
+    else this.#heldForCheckpoint.delete(domain)
+  }
+
+  /** Whether `domain` is held for its checkpoint (`holdForCheckpoint`). */
+  heldForCheckpoint(domain: string): boolean {
+    return this.#heldForCheckpoint.has(domain)
+  }
+
   /** The domains peers exchange: the application domains and the authority domain. */
   peerDomains(): DomainSpec[] {
     return [AUTHORITY_SPEC, ...[...this.#domainSpecs.values()].filter(spec => spec.domain !== AUTHORITY_DOMAIN)]
@@ -3508,19 +3532,22 @@ export class LogSession {
   async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }
     const genesis = await this.#logGenesis()
     const accepted: string[] = []
     const added: string[] = []
     let rejected = 0
     const entries: StoredLogEntry[] = []
     const known = this.#knownFacts.get(domain)
+    const floor = this.#checkpointBases.get(domain)?.throughMs
     for (const f of facts) {
       let id: string
       try {
         if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }
         id = computeFactId(f)
         const held = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true : known!.has(id)
-        if (held) { accepted.push(id); continue }
+        // Behind the checkpoint this domain started from: its state holds it, nothing to check or keep
+        if (held || (floor !== undefined && (f.authorTime ?? 0) <= floor)) { accepted.push(id); continue }
         if (!verifySignedFact(f)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       accepted.push(id)
@@ -3558,16 +3585,20 @@ export class LogSession {
     const spec = this.peerDomain(domain)
     const known = this.#knownFacts.get(domain)
     if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }
     const genesis = await this.#logGenesis()
     const accepted: string[] = []
     const added: string[] = []
     let rejected = 0
+    const floor = this.#checkpointBases.get(domain)?.throughMs
     for (const env of envelopes) {
       let fact: SignedFact
       try {
         if (spec.label === 'public' || env.label !== spec.label || !targetMatchesLog(env.target, genesis)) { rejected += 1; continue }
         const named = env.outerNoticeHeader?.factHash
         if (named !== undefined && known.has(named) && (this.#peerEnvelopes.get(domain)?.has(named) === true || this.#receivedEnvelopes.get(domain)?.has(named) === true)) { accepted.push(named); continue }
+        // Behind the checkpoint this domain started from: not opened (its time is on the outside)
+        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) { if (named !== undefined) accepted.push(named); continue }
         if (!verifyEnvelopeOuter(env, () => true).ok) { rejected += 1; continue }
         const key = await this.#obtainGroupKey(env.label, env.epoch)
         if (key === null) continue
@@ -3581,7 +3612,7 @@ export class LogSession {
       if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
       if (!map.has(id)) map.set(id, env)
       this.#noteEntryId(domain, id, entryFactId({ encryptedEnvelope: env })!)
-      if (known.has(id) || this.#refusedWrites.has(id)) continue
+      if (known.has(id) || this.#refusedWrites.has(id) || (floor !== undefined && (fact.authorTime ?? 0) <= floor)) continue
       if (this.#isFuture(domain, fact.authorTime ?? 0)) continue
       known.set(id, fact)
       this.#ingestClaims(fact, fact.authorTime ?? 0)
