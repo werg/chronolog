@@ -81,6 +81,27 @@ describe('Unified CAS Merkle-DAG objects', () => {
     await expect(put({ ...schema, examples: [Infinity] })).rejects.toThrow('PKG_TOOL_SCHEMA_INVALID')
   })
 
+  it('pins per-program limits in the package and refuses limits a run could not apply', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const base = {
+      runtime: 'wasi-proc-v3' as const, files: { 'bin/cc.wasm': Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0) },
+      tool: { bin: { cc: 'bin/cc.wasm' } },
+    }
+    const put = (limits: Record<string, unknown>) =>
+      putPackageDag(cas, { ...base, tool: { ...base.tool, limits: limits } })
+    const limits = { maxMemoryBytes: 2 ** 32, maxFuel: 20_000_000_000 }
+    const stored = await put(limits)
+    expect(decodePackageNode((await cas.get(stored.hash))!.bytes).tool?.limits).toEqual(limits)
+    // The limits are part of the package's content: other limits, another package.
+    expect((await put({ maxFuel: limits.maxFuel, maxMemoryBytes: limits.maxMemoryBytes })).hash).toBe(stored.hash)
+    expect((await put({ maxFuel: limits.maxFuel })).hash).not.toBe(stored.hash)
+    expect((await putPackageDag(cas, base)).hash).not.toBe(stored.hash)
+    for (const bad of [{}, { maxMemoryBytes: 65_536 + 1 }, { maxMemoryBytes: 0 }, { maxMemoryBytes: 2 ** 32 + 65_536 }, { maxFuel: 0 },
+      { maxFuel: 1.5 }, { maxFuel: 2 ** 53 }, { maxFuel: 1, stack: 1 }]) {
+      await expect(put(bad)).rejects.toThrow('PKG_TOOL_LIMITS_INVALID')
+    }
+  })
+
   it('stores, stats, reads, and streams small and multi-chunk chronolog-blob/v1 DAGs', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 

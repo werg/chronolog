@@ -470,10 +470,11 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
   if (!Array.isArray(args) || (args.length !== 2 && args.length !== 3) || typeof args[0] !== 'string' || !Array.isArray(args[1])) return false
   if (!args[1].every(hash => typeof hash === 'string')) return false
   if (args.length === 2) return true
-  const options = args[2] as { encodings?: unknown } | null
+  const options = args[2] as { encodings?: unknown; closure?: unknown } | null
   if (options === null || typeof options !== 'object' || Object.getPrototypeOf(options) !== Object.prototype) return false
-  return Object.keys(options).every(k => k === 'encodings') && (options.encodings === undefined ||
-    (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
+  return Object.keys(options).every(k => k === 'encodings' || k === 'closure') && (options.encodings === undefined ||
+    (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string'))) &&
+    (options.closure === undefined || typeof options.closure === 'boolean')
 }
 
 function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
@@ -485,7 +486,7 @@ function contentReply(request: Request, result: unknown, cache = 'no-store'): Re
 
 async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
   const args = getArguments(new URL(request.url))
-  if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings in a' })
+  if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings and closure in a' })
   try {
     const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.

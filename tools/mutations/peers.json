@@ -694,5 +694,37 @@
     "replace": "    return only !== null && only[1].size >= 1 ?",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "peers-session-closure-answer-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          if (!allowed.has(n.hash)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
+  },
+  {
+    "id": "peers-bounded-closure-answer-unlinked",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "!(requested.has(item.hash) || (closure && linked.has(item.hash)))",
+    "replace": "!(requested.has(item.hash) || closure)",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "refuses a closure answer that carries a node no admitted node links, or counts past the node limit"
+  },
+  {
+    "id": "peers-bounded-closure-uncounted",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "      if (!requested.has(item.hash) && !discovered.has(item.hash)) unasked++\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "refuses a closure answer that carries a node no admitted node links, or counts past the node limit"
+  },
+  {
+    "id": "peers-host-closure-ignored",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (options?.closure === true) {",
+    "replace": "        if (options?.closure === false) {",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
   }
 ]

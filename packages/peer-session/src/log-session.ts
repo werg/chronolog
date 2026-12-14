@@ -27,7 +27,7 @@ import type {
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
-import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import {
   type LogSessionBranchesAccess,
   openCandidate,
@@ -1377,23 +1377,32 @@ export class LogSession {
       for (let i = 0; i < todo.length; i += FETCH_SLICE_HASHES) slices.push(todo.slice(i, i + FETCH_SLICE_HASHES))
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
       let cursor = 0
+      // Following links: each answer also carries what its nodes link, breadth first, as far as its
+      // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
+      const closure = progress?.links !== false
       const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
         while (cursor < slices.length) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
-          results[index] = await this.#getContentOnce(slices[index]!)
+          results[index] = await this.#getContentOnce(slices[index]!, closure)
         }
       })
       await Promise.all(workers)
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
-      for (const got of results) {
+      for (const [index, got] of results.entries()) {
         if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
         const inflate = { inflated: 0 }
+        // An answer carries only what it was asked for and what a node before it in the answer links.
+        const allowed = new Set(slices[index])
         for (const n of got.nodes) {
+          if (!allowed.has(n.hash)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+          const bytes = plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate)
+          if (closure) for (const link of decodeCasNode(bytes).links) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
-          nodes.push({ hash: n.hash, bytes: plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate), partition: 'public' as const })
+          seen.add(n.hash)
+          nodes.push({ hash: n.hash, bytes, partition: 'public' as const })
         }
       }
       if (nodes.length > 0) {
@@ -1426,7 +1435,7 @@ export class LogSession {
    * folds and reads of one open (two domains binding one module, a fold and a query faulting one
    * page) fetch each node once. The answer holds what the requests in flight brought.
    */
-  #getContentOnce(hashes: readonly string[]): Promise<ContentAnswer> {
+  #getContentOnce(hashes: readonly string[], closure = false): Promise<ContentAnswer> {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
     const shared = new Set<Promise<ContentAnswer>>()
@@ -1436,19 +1445,23 @@ export class LogSession {
       if (inFlight !== undefined) shared.add(inFlight)
       else if (!fresh.includes(h)) fresh.push(h)
     }
+    let own: Promise<ContentAnswer> | undefined
     if (fresh.length > 0) {
-      const own = host.getContent(this.logId, fresh, { encodings: ['deflate-raw'] })
-      for (const h of fresh) this.#contentInFlight.set(h, own)
-      const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === own) this.#contentInFlight.delete(h) }
-      own.then(done, done)
-      shared.add(own)
+      const asked = host.getContent(this.logId, fresh, { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) })
+      own = asked
+      for (const h of fresh) this.#contentInFlight.set(h, asked)
+      const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === asked) this.#contentInFlight.delete(h) }
+      asked.then(done, done)
+      shared.add(asked)
     }
     return Promise.all(shared).then(answers => {
-      if (answers.length === 1) return answers[0]!
+      if (shared.size === 1 && own !== undefined) return answers[0]!
+      // Another request's answer carries what that request asked for: keep only what this one
+      // asked for, as a reader checks every node of an answer against its request.
       const wanted = new Set(hashes)
       const seen = new Set<string>()
       return {
-        nodes: answers.flatMap(a => a.nodes).filter(n => !seen.has(n.hash) && seen.add(n.hash) !== undefined),
+        nodes: answers.flatMap(a => a.nodes).filter(n => wanted.has(n.hash) && !seen.has(n.hash) && seen.add(n.hash) !== undefined),
         absent: [...new Set(answers.flatMap(a => a.absent))].filter(h => wanted.has(h)),
       }
     })
@@ -1848,6 +1861,17 @@ export class LogSession {
         done += folded.facts
         fuel = folded.statementFuelUsed
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
+        // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
+        // bytes allow, bounded and checked node by node, instead of one restart per node.
+        const trees = fresh.length > 0 && fetchMissing === undefined ? err.trees.filter(h => !tried.has(h)) : []
+        if (trees.length > 0) {
+          for (const h of trees) tried.add(h)
+          const cas = this.#modulePrograms?.options.cas
+          const host = this.host
+          if (cas && host && await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS,
+            hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', { closure: true },
+          ).then(() => true, () => false)) continue
+        }
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
           if (windows > 0 && fresh.length === 1) {
@@ -1868,6 +1892,7 @@ export class LogSession {
         throw new FoldInterruptedError({
           reason: err.reason,
           missing: err.missing,
+          trees: err.trees,
           ...(err.factId !== undefined ? { factId: err.factId } : {}),
           ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
           ...(err.detail !== undefined ? { detail: err.detail } : {}),

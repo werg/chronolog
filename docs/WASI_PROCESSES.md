@@ -332,12 +332,12 @@ This profile supplies the current WASI Preview 1 file/process subset and `chrono
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
 
 - `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
-- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs `/pkg/<name>` synchronously against the remaining fuel and inherited descriptors. Pass a UTF-8 path and NUL-separated argv byte span. Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`; options are zero or `WNOHANG` (1). `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2.
+- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2.
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not the terminal answers `NOTTY` (59), a closed one `BADF`. Only proc-tree processes with a `tty` have a terminal: their standard descriptors and `/dev/tty` (`NXIO` without one). The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL` and `VEOF`, `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. `VTIME`, `VLNEXT`, `VREPRINT`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters and proc-tree `signal`/`resize` deliveries), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
 - A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links. It keeps no times a process can set: `fd_filestat_set_times` and `path_filestat_set_times` answer `NOTSUP`.
-- A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`.
+- A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`. Outside `/mnt` and `/pkg` only the root directory exists: a missing path there is `NOENT` (a program probing a search path such as `/usr/lib/python3.13` moves on), and creating one is `ROFS` (`INVAL` in a one-shot run, whose namespaces are its own).
 - In a proc-tree quantum `CLOCK_REALTIME` (0) is the operation's time, like a one-shot run's, and the CPU clocks (2, 3) count the fuel the process has used across all its steps, one microsecond a unit. `CLOCK_MONOTONIC` (1) is the later of the operation's time and every earlier operation time the process read it at, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork continues from its parent's checkpoint. Replays read the same values.
 - `mmap(hint, length, prot, flags, fd, offset, addrOut)` ignores the hint. Reserve space at the **top of existing linear memory**, outside the guest allocator. Regions descend in 4 KiB pages. Use Linux `MAP_PRIVATE | MAP_ANONYMOUS` (34), file `MAP_PRIVATE` (2) or `MAP_SHARED` (1) with a 4 KiB-aligned offset. `mprotect(addr, length, prot)` and `munmap(addr, length)` operate on whole mappings. Protection cannot intercept direct Wasm loads or stores. `msync(addr, length, flags)` requires `PROT_WRITE` (2) for shared writeback, does not extend files and never writes private pages. Sync before unmapping.
 - `sock_open(domain, type, fdOut)` accepts `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2). `sock_bind(fd, addr, len)` and `sock_connect(fd, addr, len)` use absolute Unix paths or literal `127.0.0.1:port` UTF-8 strings. Stream servers call `sock_listen(fd, backlog)` then `sock_accept(fd, fdOut)`. `sock_poll(fds, count, readyOut)` checks `{i32 fd, i16 events, i16 revents}` records without blocking; masks are `POLLIN` (1), `POLLOUT` (4), `POLLERR` (8), `POLLHUP` (16) and `POLLNVAL` (32).
@@ -397,6 +397,83 @@ the output is recorded, so it is the same however a file or stream is recorded.
 A `posix/v1` process proof records every write and stream inline, so a run whose output names a
 blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
 runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+
+## Loading packages and drive files
+
+A run reads its store synchronously and restarts on a node the store does not hold yet. A fault
+inside a content tree the run reads whole (a mounted package with its files, a drive file's pages
+or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
+starts again, so a cold run restarts about once per tree instead of once per node; a resident
+process does the same for each step. The loaded nodes are retained for the run (beyond the
+store's LRU cache) up to the store's `maxRetainedBytes` (`DEFAULT_CAS_RETAINED_BYTES`, 512 MiB),
+and released when the run ends. Size it for the largest toolchain a device runs: clang with
+libc++ headers and CPython with its standard library are 150 to 300 MB. A tree past the bound is
+not held whole: each fault in it loads the node with read-ahead, which may fill at most half the
+bound, so the nodes the run reads stay held. A run whose reads alone exceed the bound (and the
+cache) cannot finish and fails with `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, on every device with that
+bound. Loading only changes what is in memory: output, reads and fuel are the same however warm
+the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cache with a warm
+one). A resident process's program is read from the store once and reused across steps. A side
+module whose file the store has not loaded interrupts the step like any other fault; it never
+fails the `dlopen`, so a cold device records what a warm one does.
+
+In a resident process, an engine stack overflow (the host's own stack, below the program's
+metered depth limit) is a host fault: it depends on the engine and the thread, so it is never
+recorded as the process's outcome, and the step stays unavailable on that device.
+
+## Program limits
+
+A `wasi-proc-v3` package may set limits for every run of its commands in `tool.limits`:
+`maxMemoryBytes` (a whole number of 64 KiB pages, at most 4 GiB) and `maxFuel` (a positive safe
+integer). They are part of the package node, so a package reference pins them with the code.
+They apply wherever the command starts: as a run's program, and when any process at any depth
+spawns it as `/pkg/<name>` (the path `posix_spawnp`, `exec` and `system()` resolve a command to)
+or through `chronolog_proc.spawn`. `make` calling `cc` and `pip` calling a compiler give the
+compiler its own limits. A program file run by its path (a drive file, or a file inside a
+package) and a raw Wasm blob have no limits of their own.
+
+A resident process's program carries its memory maximum from compilation
+(`compileWasmContinuation`'s `maxMemoryBytes`), so it cannot be clamped. A descriptor admits it
+only when that maximum is at most the descriptor's `maxMemoryBytes`: `putWasiProcV3Descriptor`
+refuses a larger one when it binds (`WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR`), and an
+executor checks again before the process's first step and refuses to run it. It is a
+configuration error, so no replica records an outcome for it. Compile the program for the memory
+the descriptor gives it.
+
+The descriptor's `maxMemoryBytes` and `maxFuel` stay the tree's caps; a package cannot exceed
+them:
+
+- **Memory.** A program's maximum is its package's `maxMemoryBytes`, clamped to the
+  descriptor's `maxMemoryBytes`; without one it is the descriptor's. The maximum is compiled into
+  the program's metered module (the compiled-module cache keys on it) and into each library it
+  `dlopen`s, which shares the process's memory and counts toward it. A program that asks to grow
+  past its maximum sees `memory.grow` fail (`malloc` returns `NULL`), on every host. Files stay
+  bounded by the descriptor's cap.
+- **Fuel.** A process runs within a budget taken from what the process that starts it has left:
+  its package's `maxFuel` when that is less, otherwise the rest of its parent's. A run's first
+  program takes its budget from the run's fuel. Its own children run within its budget, so a
+  child without a budget of its own shares its parent's. A process that uses its own budget stops
+  as `RLIMIT_CPU` stops a Linux process: its parent's `waitpid` reports `SIGXCPU` (24), and
+  `chronolog_proc.spawn` answers exit code 152 with `"signal": 24` and the output so far. The
+  parent pays exactly the budget and goes on. A run whose first program uses its own budget
+  ends as `wasi:fuel_exhausted`, as when the run's fuel runs out.
+
+**Clamped, not refused.** A package's limits say what its program may need; the descriptor says
+what this tree admits. A package is shared across trees, and a memory maximum is a ceiling the
+program grows into, not a reservation: refusing a package that asks for more than a tree's cap
+would make the same `cc` unusable in that tree even for inputs that fit. Clamping keeps both
+pins deterministic: the effective limits are a function of the package node and the descriptor,
+which the run's derivation names by content. Fuel already works this way: a run's `maxFuel`
+input is clamped to the descriptor's, and a budget is clamped to what its parent has left.
+
+Limits are part of what every replica runs: an executing replica, a replay and a trusting
+replica's checks derive them from the same package and descriptor, and a limit hit is a recorded
+outcome (a failed `memory.grow`, a `SIGXCPU` status). A host that cannot grow a program's memory
+below the program's maximum (it is out of memory itself) raises a host fault in both hosts, and
+the run stays unavailable on that device. A `posix/v1` process proof commits each package's
+limits in its pre-state and the reference engine applies them as the runtime does, so a proven
+run is proven under its limits; adoption requires them to be the packages' own
+([process proofs](WASI_PROCESS_PROOFS.md)).
 
 ## Optional execution engines for wasi-proc-v3
 

@@ -606,7 +606,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
       profile: WASI_PROC_V3_PROFILE,
       program: progRef,
-      maxMemoryBytes: 65536,
+      // A descriptor admits a resident program compiled for at most its memory cap.
+      maxMemoryBytes: 256 * 1024,
       maxFuel: 2_000_000,
     })
     await app.session.bindTopic({

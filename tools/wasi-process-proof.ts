@@ -19,7 +19,7 @@ import { dirname, relative, resolve } from 'node:path'
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import console from 'node:console'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, type ChronologProgramLimits } from '@chronolog/records'
 import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
 import { putWasiProcessProof, wasiProcessProofBundle, type WasiProcessJetBuild } from '../packages/materializer/src/wasi-process-proof.js'
 import type { WasiProcV3Reads } from '../packages/materializer/src/wasi-proc-v3.js'
@@ -44,13 +44,17 @@ if (process.argv[2] === 'fixtures') {
   await writeFile(process.argv[4], JSON.stringify(input))
 } else if (process.argv[2] === 'certify' && process.argv[5] !== undefined) {
   const [inputPath, dir, out] = process.argv.slice(3) as [string, string, string]
-  const input = JSON.parse(await readFile(inputPath, 'utf8')) as { executables: { package: string; bin: string; module: string; env: Record<string, string> }[] }
+  const input = JSON.parse(await readFile(inputPath, 'utf8')) as {
+    executables: { package: string; bin: string; module: string; env: Record<string, string>; limits?: ChronologProgramLimits }[]
+  }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const ref = async (m: string) => {
     const bytes = m.startsWith('base64:') ? Buffer.from(m.slice(7), 'base64') : await readFile(resolve(dirname(inputPath), m))
     return casRef((await putBlobDag(cas, new Uint8Array(bytes), 'public')).hash)
   }
-  const executables = await Promise.all(input.executables.map(async e => ({ package: e.package, bin: e.bin, module: await ref(e.module), env: e.env })))
+  const executables = await Promise.all(input.executables.map(async e => ({
+    package: e.package, bin: e.bin, module: await ref(e.module), env: e.env, ...(e.limits === undefined ? {} : { limits: e.limits }),
+  })))
   const proof = JSON.parse(await readFile(resolve(dir, 'proof.json'), 'utf8')) as { engine: 'reference' | 'jet'; image: string; jet?: WasiProcessJetBuild }
   const certificate = await putWasiProcessProof(cas, {
     engine: proof.engine, image: proof.image, receipt: new Uint8Array(await readFile(resolve(dir, 'receipt.bin'))),

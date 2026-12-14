@@ -46,5 +46,13 @@
     "replace": "if (fn(copy(state), copy(next), copy(input), r1.ok) === undefined)",
     "suite": "packages/verify/src/reducer-verification.test.ts",
     "test": "checks both accepted and rejected transitions against the original state"
+  },
+  {
+    "id": "reducer-fold-tree-unnamed",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "const trees = typeof rec.treeRoot === 'string' && HEX64.test(rec.treeRoot) ? [rec.treeRoot] : []",
+    "replace": "const trees: string[] = []",
+    "suite": "packages/kernel/src/domain-fold-interruption.test.ts",
+    "test": "a missing node of a tree read whole stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does"
   }
 ]

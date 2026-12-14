@@ -8,6 +8,14 @@
     "diagnostic": "unsolved goals"
   },
   {
+    "id": "proofs-guided-retry-skips-waiting-fact",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "  | n + 1, cursor => guidedRetries step plan n (retryPage step cursor (plan cursor))",
+    "replace": "  | n + 1, cursor => guidedRetries step plan n (retryPage step ⟨cursor.state, cursor.pending.drop 1⟩ (plan cursor))",
+    "test": "page_guided_retries_preserve_replay",
+    "diagnostic": "Tactic `rewrite` failed: Did not find an occurrence of the pattern"
+  },
+  {
     "id": "proofs-include-out-of-scope-operation",
     "source": "specs/lean/ChronologCore.lean",
     "find": "else filterScope inScope rest",

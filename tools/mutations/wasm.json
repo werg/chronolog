@@ -58,8 +58,8 @@
   {
     "id": "wasm-process-proof-fuel-off-by-one",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)",
-    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint) + 1",
+    "find": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)",
+    "replace": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor) + 1",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "charges the exact fuel the runtime meter consumed, across query restarts"
   },
@@ -98,7 +98,7 @@
   {
     "id": "wasm-zk-verify-uncharged",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "      shared.fuel.charge(ZK_VERIFY_FUEL)\n",
+    "find": "      chargeUnits(ZK_VERIFY_FUEL)\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "verifies inside a process within the default fuel through chronolog_proc.zk_verify"
@@ -106,8 +106,8 @@
   {
     "id": "wasm-process-proof-adopt-unbound-executables",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
-    "replace": "    if (casRef(exec.wasmHash) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
+    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||",
+    "replace": "    if (casRef(exec.wasmHash) !== e.module ||",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "runs instead when a proof does not bind or verify, and a claims-only replica waits"
   },
@@ -506,7 +506,7 @@
   {
     "id": "wasm-dl-resident-child-no-loader",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "          ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, descriptor.maxMemoryBytes) } : {}),\n",
+    "find": "        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory) } : {}),\n",
     "replace": "",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
@@ -710,5 +710,213 @@
     "replace": "    program.profile.optimize === o.optimize &&\n",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "wasm-run-io-tree-fault-one-node",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "await cas.hydrateTree(error.treeRoot, partition)",
+    "replace": "void error.treeRoot",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "loads a package and a drive file larger than the cache in batches, and a package past the retained bound file by file, with the warm run's output and reads"
+  },
+  {
+    "id": "wasm-run-io-missing-outside-erofs",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (full !== '/') return creat ? 69 : 44",
+    "replace": "if (full !== '/') return 69",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "answers ENOENT for a missing path a program probes, EROFS only for a create, in both hosts"
+  },
+  {
+    "id": "wasm-run-io-drive-spawn-unscoped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (!allowed(path)) return ERRNO_NOTCAPABLE",
+    "replace": "if (path === '') return ERRNO_NOTCAPABLE",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "runs the same programs in a resident process, and refuses a drive file outside its scope"
+  },
+  {
+    "id": "wasm-run-io-package-name-plus",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._+-]{1,64}$/u",
+    "replace": "export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "refuses a package name or command outside the name grammar"
+  },
+  {
+    "id": "wasm-run-io-read-ahead-fills-retained",
+    "source": "packages/records/src/cas.ts",
+    "find": "if (this.#retainedBytes + node.bytes.byteLength <= this.#retainLimit() / 2) this.#retain(hash, node, partition)",
+    "replace": "this.#retain(hash, node, partition)",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "loads a package and a drive file larger than the cache in batches, and a package past the retained bound file by file, with the warm run's output and reads"
+  },
+  {
+    "id": "wasm-limits-child-budget-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return maxFuel !== undefined && maxFuel < shared.fuel.remaining - parent.floor\n",
+    "replace": "  return maxFuel !== undefined && maxFuel < 0\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-signal-status-dropped",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8",
+    "replace": "(result.exitCode & 255) << 8",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-memory-unclamped",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return Math.min(limits?.maxMemoryBytes ?? descriptor.maxMemoryBytes, descriptor.maxMemoryBytes)\n",
+    "replace": "  return limits?.maxMemoryBytes ?? descriptor.maxMemoryBytes\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-memory-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      const memory = wasiProgramMemory(descriptor, exec.limits)\n",
+    "replace": "      const memory = descriptor.maxMemoryBytes\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-resident-child-memory-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      const memory = wasiProgramMemory(descriptor, limits)\n",
+    "replace": "      const memory = descriptor.maxMemoryBytes\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-resident-budget-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < left",
+    "replace": "const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < 0n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-shared-budget-stops-child",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err\n",
+    "replace": "    if (!(err instanceof ProgramFuelLimitError)) throw err\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-kill-overcharged",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      shared.fuel.chargeResource('wasmOps', cap)\n",
+    "replace": "      shared.fuel.chargeResource('wasmOps', cap - rem)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "charges the parent exactly the budget of a child that used it"
+  },
+  {
+    "id": "wasm-limits-resident-kill-overcharged",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "parent.fuel.value = left - budget + (own && rest < 0n ? 0n : rest)",
+    "replace": "parent.fuel.value = left - budget + rest",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "charges the parent exactly the budget of a child that used it"
+  },
+  {
+    "id": "wasm-limits-root-budget-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "childBudget(shared, RUN_BUDGET, exec.maxFuel))",
+    "replace": "RUN_BUDGET)",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "bounds the program a one-shot run starts by its package's fuel budget"
+  },
+  {
+    "id": "wasm-limits-root-stop-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          if (res.signal !== undefined) {\n",
+    "replace": "          if (res.signal === -1) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "bounds the program a one-shot run starts by its package's fuel budget"
+  },
+  {
+    "id": "wasm-limits-proof-executable-unbound",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "      return { bin: e.bin, env: { ...e.env }, ...(limits === undefined ? {} : { limits: { ...limits } }), module: e.module, package: e.package }\n",
+    "replace": "      return { bin: e.bin, env: { ...e.env }, module: e.module, package: e.package }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-budget"
+  },
+  {
+    "id": "wasm-limits-proof-root-unbound",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "    ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-root-budget"
+  },
+  {
+    "id": "wasm-limits-proof-root-floor-dropped",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)\n",
+    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
+  },
+  {
+    "id": "wasm-limits-proof-adopt-unchecked",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": " ||\n        stableJson((limitsDoc(exec.limits) ?? null) as JsonValue) !== stableJson((limitsDoc(e.limits) ?? null) as JsonValue)) {\n",
+    "replace": ") {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
+  },
+  {
+    "id": "wasm-limits-grow-refusal-outcome",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {\n",
+    "replace": "        if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === -1) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "is a host fault in both hosts, not the program's outcome"
+  },
+  {
+    "id": "wasm-limits-resident-grow-refusal-outcome",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "          if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {\n",
+    "replace": "          if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === -1) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "is a host fault in both hosts, not the program's outcome"
+  },
+  {
+    "id": "wasm-limits-manifest-page-unchecked",
+    "source": "packages/records/src/cas-objects.ts",
+    "find": "      (maxMemoryBytes as number) % WASM_PAGE_BYTES !== 0 || ",
+    "replace": "",
+    "suite": "packages/records/src/cas-objects.test.ts",
+    "test": "pins per-program limits in the package and refuses limits a run could not apply"
+  },
+  {
+    "id": "wasm-limits-resident-root-unadmitted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-limits-binding-admits-oversized",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (memory !== undefined) assertContinuationProgramAdmitted(memory, d.maxMemoryBytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-limits-admission-refuses-cap",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  if (programMaxMemoryBytes > descriptorMaxMemoryBytes) throw",
+    "replace": "  if (programMaxMemoryBytes >= descriptorMaxMemoryBytes) throw",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
   }
 ]

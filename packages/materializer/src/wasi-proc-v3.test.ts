@@ -288,8 +288,9 @@ async function seedVfsTree(cas: ContentAddressedStore, files: Record<string, str
 }
 
 describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn, pure memo & jets', () => {
-  it('faults cold executables by blob branch without hydrating unrelated package files', async () => {
-    // Force a second tree level and a read-ahead budget smaller than one branch.
+  it('loads a cold executable\'s blob whole in one restart without loading unrelated package files', async () => {
+    // A blob with a second tree level and more chunks than one branch: the first fault in it loads
+    // the whole blob, and nothing else in the package.
     const store = new MemoryBytesStore()
     const writer = new ContentAddressedStore({ store, compression: 'none' })
     const hello = buildHelloWasm('branch')
@@ -311,10 +312,8 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       cas.markPartial()
       const ensureLoaded = cas.ensureLoaded.bind(cas)
       let faults = 0
-      const branches = new Set<string>()
       cas.ensureLoaded = async (hash, partition, options) => {
         faults++
-        if (options?.siblingsOf !== undefined) branches.add(options.siblingsOf)
         return ensureLoaded(hash, partition, options)
       }
       const result = await executeWasiProcV3({
@@ -326,8 +325,7 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       })
       expect(result.output).toMatchObject({ stdout: 'branch', exitCode: 0 })
       expect(cas.hasLoadedSync(lib, 'public')).toBe(false)
-      expect([...branches].some(parent => casRef(parent) !== raw)).toBe(true)
-      expect(faults).toBeLessThan(CAS_BLOB_FANOUT)
+      expect(faults).toBe(1)
     }
   })
 

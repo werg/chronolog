@@ -48,6 +48,10 @@ fn guest_input(request: &str, target: &Target) -> Result<Vec<u8>, String> {
             if manifest["maxMemoryBytes"].as_u64() != Some(inv.max_memory_bytes) {
                 return Err("JET_MEMORY_LIMIT: request maxMemoryBytes differs from the jet build".into());
             }
+            // A jet is built for the descriptor's memory, which a statement names: its program runs with that.
+            if inv.program_memory() != inv.max_memory_bytes {
+                return Err("JET_MEMORY_LIMIT: the program's package limits its memory below the jet build; prove it on the reference image".into());
+            }
             Ok(inv.encode(&[]))
         }
     }

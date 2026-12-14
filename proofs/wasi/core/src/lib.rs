@@ -67,6 +67,8 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         ..Default::default()
     };
     sh.set_limit(inv.max_fuel);
+    // The run's first program runs within its package's fuel budget.
+    sh.enter(inv.program_limits.max_fuel);
     let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
     (header, sh, launch, core::mem::take(&mut inv.stdin))
 }
@@ -89,7 +91,7 @@ pub fn classify(sh: &mut Shared, inst: &mut dyn Instance, end: End) -> Result<i3
             }
             sh.sync_from(inst)?;
             if inst.fuel() <= 0 {
-                Err(Stop::FuelExhausted)
+                Err(sh.exhausted())
             } else if depth > meter::WASM_MAX_CALL_DEPTH {
                 Err(Stop::StackExhausted)
             } else {
@@ -114,7 +116,8 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
     let outcome = match result {
         Ok(code) => Outcome::Exit(code),
         Err(Stop::Exit(code)) => Outcome::Exit(code),
-        Err(Stop::FuelExhausted) => Outcome::FuelExhausted,
+        // The run's first program used the budget its package sets: the run ends as when its fuel is out.
+        Err(Stop::FuelExhausted) | Err(Stop::FuelLimit) => Outcome::FuelExhausted,
         Err(Stop::StackExhausted) => Outcome::StackExhausted,
         Err(Stop::Trapped) => Outcome::Trapped,
         Err(Stop::ModuleRejected) => Outcome::ModuleRejected,
@@ -132,7 +135,8 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         fuel_used: match outcome {
             Outcome::FuelExhausted => header.max_fuel,
             Outcome::ModuleRejected => 0,
-            _ => (header.max_fuel as i128 - i128::from(root_fuel.unwrap_or(header.max_fuel as i64))) as u64,
+            // The root's counter holds what is left of its budget, above its floor.
+            _ => (header.max_fuel as i128 - i128::from(root_fuel.map_or(header.max_fuel as i64, |f| f + sh.budget.floor as i64))) as u64,
         },
         reads: json::Json::Null,
     };

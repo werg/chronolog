@@ -16,17 +16,18 @@ import {
   sha1Hex,
   tryParseCasRef,
   type CasPartition,
+  type ChronologProgramLimits,
   type ContentAddressedStore,
 } from '@chronolog/records'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, missingPackageIndex, openCommittedVfsFile, PackageMounts,
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
   readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { ExtDescriptors, WasiExt } from './wasi-ext.js'
-import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
+import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
+import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import type { ProgramBuilds } from './program-builds.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
@@ -139,7 +140,7 @@ export interface WasiProcV3JetInput {
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 const HEX64_RE = /^[0-9a-f]{64}$/u
-const PKG_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u
+const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
 const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
 const MAX_SPAWN_DEPTH = 16
@@ -160,6 +161,7 @@ const ERRNO_FBIG = 22
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
+const ERRNO_NOEXEC = 45
 const ERRNO_NOSPC = 51
 const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
@@ -239,6 +241,11 @@ export async function putWasiProcV3Descriptor(
   partition: CasPartition = 'public',
 ): Promise<string> {
   const d = validateWasiProcV3Descriptor(descriptor)
+  // Binding admits a resident program only within the descriptor's memory cap (its executor checks
+  // again before the first step, for a descriptor stored without this check).
+  const program = await cas.get(parseCasRef(d.program), partition)
+  const memory = program === null ? undefined : continuationProgramMemory(program.bytes)
+  if (memory !== undefined) assertContinuationProgramAdmitted(memory, d.maxMemoryBytes)
   return casRef(await cas.put(utf8(canonicalJson(d as unknown as JsonValue)), descriptorLinks(d), partition))
 }
 
@@ -341,17 +348,26 @@ function compileV3Module(
   return mod
 }
 
+/**
+ * The program a package (or a raw Wasm blob) runs as `binName`. A missing node of it is a fault in
+ * the package's tree (`MissingContentTreeError`), which a run loads whole before it restarts.
+ */
 export function resolveExecutableWasm(
   cas: ContentAddressedStore,
   refOrHash: string,
   partition: CasPartition | 'any',
-  onMissing: (hash: string, parent?: string) => never,
   binName?: string,
-): { readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv?: Readonly<Record<string, string>> } {
+): {
+  readonly wasmHash: string
+  readonly bytes: Uint8Array
+  readonly toolEnv?: Readonly<Record<string, string>>
+  readonly limits?: ChronologProgramLimits
+} {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
+  const onMissing = missingInTree(hash)
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return missingPackageIndex(hash)
+  if (node === null) return onMissing(hash)
   if (isWasmMagic(node.bytes)) {
     return { wasmHash: hash, bytes: node.bytes }
   }
@@ -372,7 +388,17 @@ export function resolveExecutableWasm(
     wasmHash: entryHash,
     bytes: entryBytes,
     ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
+    ...(pkg.tool?.limits !== undefined ? { limits: pkg.tool.limits } : {}),
   }
+}
+
+/**
+ * A program's memory maximum: its package's `tool.limits.maxMemoryBytes`, at most the descriptor's
+ * cap. A larger request runs with the cap: a maximum is a ceiling, not a reservation, so the same
+ * package runs in every tree, and the module compiled for it declares exactly this maximum.
+ */
+export function wasiProgramMemory(descriptor: Pick<WasiProcV3Descriptor, 'maxMemoryBytes'>, limits: ChronologProgramLimits | undefined): number {
+  return Math.min(limits?.maxMemoryBytes ?? descriptor.maxMemoryBytes, descriptor.maxMemoryBytes)
 }
 
 // --- Demand-paged VFS + /pkg + /tmp overlay ------------------------------------------------------
@@ -467,7 +493,7 @@ class DemandVfs {
     const path = this.#split(rawPath)
     if (path?.ns !== 'mnt' || this.mntOverlay.has(path.sub) || this.#mntDeletedAnc(path.sub)) return undefined
     const entry = this.#recordMntRead(path.sub)
-    return openCommittedVfsFile(this.#cas, entry, this.#partition, this.#onMissing)
+    return openCommittedVfsFile(this.#cas, entry, this.#partition)
   }
 
   #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev'; readonly sub: string } | null {
@@ -767,17 +793,14 @@ export async function validateWasiProcV3Reads(
       }
       return true
     }
+    const hydrated = new Set<string>()
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
         if (!checkSync()) return false
         break
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          const loaded = await cas.ensureLoaded(err.hash, partition, {
-              prefetch: err.source !== 'wasi-package-index',
-              ...(err.parent === undefined ? {} : { siblingsOf: err.parent }),
-            })
-          if (!loaded) throw err
+          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
           continue
         }
         throw err
@@ -814,6 +837,27 @@ class WasiExitSignal extends Error {
 
 class WasiGuestTrap extends Error {}
 
+/**
+ * A process used its program's fuel budget. The process whose package set that budget stops; a
+ * child without a budget of its own shares its parent's, so the error passes up to that process.
+ */
+class ProgramFuelLimitError extends Error {
+  constructor() {
+    super('WASI_PROGRAM_FUEL_LIMIT')
+  }
+}
+
+/**
+ * The part of the run's fuel one process may use: down to `floor` remaining in the run's meter.
+ * `own` when the program's `tool.limits.maxFuel` set it; otherwise it is the rest of its parent's.
+ */
+interface FuelBudget {
+  readonly floor: number
+  readonly own: boolean
+}
+
+const RUN_BUDGET: FuelBudget = { floor: 0, own: false }
+
 interface OpenFd {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
   readonly path: string
@@ -848,7 +892,10 @@ export interface WasiProcV3Observer {
   /** The read set the attempt observed, for every outcome (a rejection reports none of its own). */
   readonly reads?: (reads: WasiProcV3Reads) => void
   /** A program resolved for the run or a child (`resolveProgram(ref, bin)`). */
-  readonly program?: (program: { readonly ref: string; readonly bin: string; readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv: Readonly<Record<string, string>> }) => void
+  readonly program?: (program: {
+    readonly ref: string; readonly bin: string; readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv: Readonly<Record<string, string>>
+    readonly limits?: ChronologProgramLimits
+  }) => void
 }
 
 function observeReads(observer: WasiProcV3Observer | undefined, vfs: DemandVfs, shared: SharedProcState): void {
@@ -892,6 +939,20 @@ function prepareWrite(entry: OpenFd, end: number): void {
 interface ResolvedProgram {
   readonly mod: CompiledV3Module
   readonly defaults: Readonly<Record<string, string>>
+  /** The memory maximum `mod` (and each library it loads) declares. */
+  readonly memory: number
+  /** The package's `tool.limits.maxFuel`. */
+  readonly maxFuel?: number
+}
+
+/**
+ * The budget of a program a process with budget `parent` starts now: its own `maxFuel` when that
+ * is less than what the process has left, else the rest of the process's.
+ */
+function childBudget(shared: SharedProcState, parent: FuelBudget, maxFuel: number | undefined): FuelBudget {
+  return maxFuel !== undefined && maxFuel < shared.fuel.remaining - parent.floor
+    ? { floor: shared.fuel.remaining - maxFuel, own: true }
+    : { floor: parent.floor, own: false }
 }
 
 interface SharedProcState {
@@ -934,7 +995,7 @@ function deterministicRandomBytes(intentId: string, counter: number, len: number
 
 function runSingleWasmInstance(
   shared: SharedProcState,
-  mod: CompiledV3Module,
+  program: ResolvedProgram,
   invocation: {
     readonly args: readonly string[]
     readonly env: Readonly<Record<string, string>>
@@ -944,7 +1005,9 @@ function runSingleWasmInstance(
     readonly output?: (kind: 'stdout' | 'stderr', chunk: Uint8Array) => void
   },
   depth: number,
-): { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly overflow: boolean } {
+  budget: FuelBudget,
+): { readonly exitCode: number; readonly signal?: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly overflow: boolean } {
+  const { mod } = program
   const stdoutChunks: Uint8Array[] = []
   let stdoutTotal = 0
   const stderrChunks: Uint8Array[] = []
@@ -972,17 +1035,33 @@ function runSingleWasmInstance(
 
   const runtime: { memory?: WebAssembly.Memory; fuelGlobal?: WebAssembly.Global; depthGlobal?: WebAssembly.Global } = {}
 
+  // The guest's counter holds what is left of this process's budget. A process that uses its own
+  // budget is charged exactly that budget and stops; one that uses the run's fuel ends the run.
+  const exhausted = (): Error => budget.floor > 0 ? new ProgramFuelLimitError() : new FuelExhaustedError()
   const syncFuelFromWasm = (): void => {
     const rem = Number(runtime.fuelGlobal!.value as bigint)
-    const cap = shared.fuel.remaining
-    if (rem < cap) shared.fuel.chargeResource('wasmOps', cap - rem)
+    const cap = shared.fuel.remaining - budget.floor
+    if (rem >= cap) return
+    if (rem < 0 && budget.floor > 0) {
+      shared.fuel.chargeResource('wasmOps', cap)
+      throw exhausted()
+    }
+    shared.fuel.chargeResource('wasmOps', cap - rem)
   }
   const syncFuelToWasm = (): void => {
-    runtime.fuelGlobal!.value = BigInt(Math.max(0, shared.fuel.remaining))
+    runtime.fuelGlobal!.value = BigInt(Math.max(0, shared.fuel.remaining - budget.floor))
+  }
+  const chargeUnits = (units: number): void => {
+    const left = shared.fuel.remaining - budget.floor
+    if (budget.floor > 0 && units > left) {
+      if (left > 0) shared.fuel.charge(left)
+      throw exhausted()
+    }
+    shared.fuel.charge(units)
   }
   const chargeHost = (bytes = 0): void => {
     syncFuelFromWasm()
-    shared.fuel.charge(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+    chargeUnits(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
     syncFuelToWasm()
   }
 
@@ -1056,6 +1135,26 @@ function runSingleWasmInstance(
   const argBytes = invocation.args.map(a => utf8(a))
   const envBytes = envList.map(e => utf8(e))
 
+  // A program file run by its path (`./hello` on the drive): whoever may read the file may run it,
+  // with no execute bit (a WASI program cannot set one). The bytes are the file's now: on the
+  // drive the read set binds them by content, so a replay runs the same program. Reading them
+  // costs what reading the file costs.
+  const fileProgram = (path: string): ResolvedProgram | number => {
+    const st = shared.vfs.stat(path)
+    if (st === null) return ERRNO_NOENT
+    if (st.kind !== 'file') return ERRNO_ACCES
+    const committed = st.reader ?? shared.vfs.openCommitted(path)
+    const bytes = committed !== undefined ? readCommittedVfsFile(committed) : shared.vfs.readOverlay(path)
+    chargeHost(bytes.byteLength)
+    if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
+    // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
+    return {
+      mod: compileV3Module(computeBlobDagHash(bytes), bytes, shared.descriptor.maxMemoryBytes, shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1),
+      defaults: {},
+      memory: shared.descriptor.maxMemoryBytes,
+    }
+  }
+
   const ext = new WasiExt(table, {
     memory: u8, charge: chargeHost,
     write(file, offset, bytes) {
@@ -1065,15 +1164,18 @@ function runSingleWasmInstance(
       file.data.set(bytes, offset)
       return shared.vfs.writeFile(file.path, file.data)
     },
-    spawn(name, args, inherited, options) {
+    spawn(path, args, inherited, options) {
       if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) return 6
-      if (!Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
-      const child = shared.resolveProgram(shared.packages[name]!, name)
+      const name = packageCommand(path)
+      if (name !== null && !Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
+      const child = name !== null ? shared.resolveProgram(shared.packages[name]!, name) : fileProgram(path)
+      if (typeof child === 'number') return child
       shared.spawnCount++
-      const result = runSingleWasmInstance(shared, child.mod, {
+      syncFuelFromWasm()
+      const result = runSingleWasmInstance(shared, child, {
         args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
         stdin: new Uint8Array(0), inherited, output,
-      }, depth + 1)
+      }, depth + 1, childBudget(shared, budget, child.maxFuel))
       syncFuelToWasm()
       return result
     },
@@ -1520,7 +1622,7 @@ function runSingleWasmInstance(
         (imagePtr !== 0 && (imagePtr >>> 0) + 32 > size)) return -2
       chargeHost(rl + jl)
       syncFuelFromWasm()
-      shared.fuel.charge(ZK_VERIFY_FUEL)
+      chargeUnits(ZK_VERIFY_FUEL)
       syncFuelToWasm()
       if (shared.zkVerifier === undefined) throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
       const input = {
@@ -1691,16 +1793,18 @@ function runSingleWasmInstance(
       const baseEnv = isRecord(req.env)
         ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)]))
         : invocation.env
-      const childRes = runSingleWasmInstance(shared, childExec.mod, {
+      const childRes = runSingleWasmInstance(shared, childExec, {
         args: childArgs,
         env: { ...childExec.defaults, ...baseEnv },
         cwd: typeof req.cwd === 'string' ? req.cwd : invocation.cwd,
         stdin: childStdin,
-      }, depth + 1)
+      }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
       syncFuelToWasm()
+      // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
       const payload = utf8(JSON.stringify({
         ok: true,
-        exitCode: childRes.exitCode,
+        exitCode: childRes.signal !== undefined ? 128 + childRes.signal : childRes.exitCode,
+        ...(childRes.signal !== undefined ? { signal: childRes.signal } : {}),
         stdoutBase64: bytesToBase64(childRes.stdout),
         stderrBase64: bytesToBase64(childRes.stderr),
       }))
@@ -1741,7 +1845,8 @@ function runSingleWasmInstance(
       cwd: () => invocation.cwd,
       libraryPath: () => (invocation.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
       charge: bytes => chargeHost(bytes),
-      compile: side => compileWasiSideModule(side, shared.descriptor.maxMemoryBytes),
+      // A library shares the process's memory, so it counts toward the process's maximum.
+      compile: side => compileWasiSideModule(side, program.memory),
       compiled: () => { throw new Error('WASI_PROC_V3_DYNAMIC_RESTORE') },
       callGuest: call => call(),
     }, inst)
@@ -1749,29 +1854,42 @@ function runSingleWasmInstance(
   }
 
   let exitCode = 0
+  let signal: number | undefined
   try {
-    const start = exports._start
-    if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
-    ;(start as () => void)()
-    syncFuelFromWasm()
-  } catch (err) {
-    if (err instanceof WasiExitSignal) {
-      exitCode = err.code
-    } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
-      throw err
-    } else {
+    try {
+      const start = exports._start
+      if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
+      ;(start as () => void)()
       syncFuelFromWasm()
-      const remaining = runtime.fuelGlobal.value as bigint
-      if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw new FuelExhaustedError()
-      if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
-      if (allowExceptions && err instanceof WebAssembly.RuntimeError &&
-          (exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === 0) {
-        throw new WasiGuestTrap()
+    } catch (err) {
+      if (err instanceof WasiExitSignal) {
+        exitCode = err.code
+      } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError ||
+          err instanceof ProgramFuelLimitError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+        throw err
+      } else {
+        // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
+        if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {
+          throw new HostFaultError('wasi: the host refused to grow memory below the program maximum', { cause: err })
+        }
+        syncFuelFromWasm()
+        const remaining = runtime.fuelGlobal.value as bigint
+        if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw exhausted()
+        if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+        if (allowExceptions && err instanceof WebAssembly.RuntimeError) throw new WasiGuestTrap()
+        throw err
       }
-      throw err
     }
+  } catch (err) {
+    // This program used its own budget (or a child that shared it did): it stops with SIGXCPU and
+    // its parent goes on. A budget it shares with its parent is the parent's to end.
+    if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err
+    signal = SIGXCPU
   }
-  return { exitCode, stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES }
+  return {
+    exitCode, ...(signal === undefined ? {} : { signal }),
+    stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
+  }
 }
 
 export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> {
@@ -1799,26 +1917,31 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   }
 
   if (isRecord(inputs.quantum)) {
+    // A program a resident process spawns, from a package or a file.
+    // Its package's limits apply as in a one-shot run.
+    const child = (hash: string, bytes: Uint8Array, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
+      const memory = wasiProgramMemory(descriptor, limits)
+      const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1)
+      return {
+        module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults,
+        ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
+        // A dynamic child runs to completion inside its parent's step, so it loads side modules
+        // as a one-shot run does.
+        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory) } : {}),
+      }
+    }
     // A continuation program's exceptions were lowered when it was compiled.
     const qRes = await executeWasiProcV3Quantum({
       cas,
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,
+      descriptorMaxMemoryBytes: descriptor.maxMemoryBytes,
       resolveChild(name) {
         if (!Object.hasOwn(effectivePackages, name)) return undefined
-        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, (hash, parent) => {
-          throw new MissingDependencyError(hash, 'cas', parent)
-        }, name)
-        const mod = compileV3Module(
-          exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
-        )
-        return {
-          module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {},
-          // A dynamic child runs to completion inside its parent's step, so it loads side modules
-          // as a one-shot run does.
-          ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, descriptor.maxMemoryBytes) } : {}),
-        }
+        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, name)
+        return child(exec.wasmHash, exec.bytes, exec.toolEnv ?? {}, exec.limits)
       },
+      compileChild: bytes => child(computeBlobDagHash(bytes), bytes, {}),
       quantum: inputs.quantum,
       packages: effectivePackages,
       context,
@@ -1851,7 +1974,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
     const treeRoot = wasiDriveRoot(context)
 
-    const release = cas.retainReads()
+    const release = cas.retainReads({ wholeTrees: true })
+    const hydrated = new Set<string>()
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
     const programs = new Map<string, ResolvedProgram>()
@@ -1860,13 +1984,17 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       const key = ref + '\0' + (bin ?? '')
       const cached = programs.get(key)
       if (cached !== undefined) return cached
-      const exec = resolveExecutableWasm(cas, ref, partition, onMissing, bin)
-      options.observer?.program?.({ ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.bytes, toolEnv: exec.toolEnv ?? {} })
-      const resolved = {
-        mod: compileV3Module(
-          exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
-        ),
+      const exec = resolveExecutableWasm(cas, ref, partition, bin)
+      options.observer?.program?.({
+        ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.bytes, toolEnv: exec.toolEnv ?? {},
+        ...(exec.limits === undefined ? {} : { limits: exec.limits }),
+      })
+      const memory = wasiProgramMemory(descriptor, exec.limits)
+      const resolved: ResolvedProgram = {
+        mod: compileV3Module(exec.wasmHash, exec.bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1),
         defaults: exec.toolEnv ?? {},
+        memory,
+        ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
       }
       if (programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
       return resolved
@@ -1914,10 +2042,15 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           const exec = resolveProgram(descriptor.program, args[0])
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
-            res = runSingleWasmInstance(shared, exec.mod, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0)
+            res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))
           } catch (error) {
             if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError)) observeReads(options.observer, vfs, shared)
             throw error
+          }
+          // The program used the budget its package sets: the run ends as when the run's fuel is out.
+          if (res.signal !== undefined) {
+            observeReads(options.observer, vfs, shared)
+            return { output: { rejected: 'wasi:fuel_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           }
           const blobs: Uint8Array[] = []
           const commands = vfs.stagedVfsCommands(blobs)
@@ -1954,11 +2087,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           return result
         } catch (err) {
           if (err instanceof MissingDependencyError) {
-            const loaded = await cas.ensureLoaded(err.hash, partition, {
-              prefetch: err.source !== 'wasi-package-index',
-              ...(err.parent === undefined ? {} : { siblingsOf: err.parent }),
-            })
-            if (!loaded) throw err
+            if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
             continue
           }
           if (err instanceof PendingProcQueryError) {

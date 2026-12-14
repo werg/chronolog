@@ -276,6 +276,11 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   readonly code = 'FOLD_INTERRUPTED' as const
   readonly reason: FoldInterruptionReason
   readonly missing: readonly string[]
+  /**
+   * Content trees the missing nodes belong to, when the reader knows it reads them whole (a WASI
+   * run's package, drive file or program): fetching each tree at once spares a restart per node.
+   */
+  readonly trees: readonly string[]
   readonly factId?: string
   readonly derivation?: string
   /** The fault, as the error that raised it described it. */
@@ -289,6 +294,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   constructor(init: {
     readonly reason: FoldInterruptionReason
     readonly missing?: readonly string[]
+    readonly trees?: readonly string[]
     readonly factId?: string
     readonly derivation?: string
     readonly folded?: FoldedPrefix
@@ -297,7 +303,8 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     readonly cause?: unknown
   }) {
     const missing = [...new Set(init.missing ?? [])].sort()
-    for (const h of missing) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
+    const trees = [...new Set(init.trees ?? [])].sort()
+    for (const h of [...missing, ...trees]) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
     if (init.derivation !== undefined && !HEX64.test(init.derivation)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${init.derivation}`)
     if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
     const what = init.reason === 'missing-content'
@@ -308,6 +315,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     this.name = 'FoldInterruptedError'
     this.reason = init.reason
     this.missing = missing
+    this.trees = trees
     if (init.factId !== undefined) this.factId = init.factId
     if (init.derivation !== undefined) this.derivation = init.derivation
     if (init.detail !== undefined) this.detail = init.detail
@@ -331,11 +339,13 @@ function isDeterministicOutcome(err: unknown): boolean {
 function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
   const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
   if (err instanceof FoldInterruptedError) {
-    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
+    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, trees: err.trees, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
   }
-  const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown } : {}
+  const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown } : {}
   if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
-    return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], ...at })
+    // A node of a tree read whole (`MissingContentTreeError`) names its tree, fetched at once.
+    const trees = typeof rec.treeRoot === 'string' && HEX64.test(rec.treeRoot) ? [rec.treeRoot] : []
+    return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], trees, ...at })
   }
   return new FoldInterruptedError({ reason: 'host-fault', detail: err instanceof Error ? err.message : String(err), ...at })
 }

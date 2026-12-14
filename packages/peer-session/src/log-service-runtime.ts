@@ -31,7 +31,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
 interface HostLogState {
@@ -2759,12 +2759,15 @@ export class LogService {
    * Public content of a log by hash: the nodes held, and the hashes it does not hold. With
    * `encodings: ['deflate-raw']` a node stored compressed comes back as its compressed body
    * (`encodeCasBody`), which the caller inflates and hash-checks; the answer's byte budget counts
-   * plain bytes either way.
+   * plain bytes either way. With `closure: true` the answer goes on, while its byte budget lasts,
+   * with what the answered nodes link, breadth first (a node after the one linking it), so a
+   * reader fetching a whole tree gets it in about one answer per budget; a linked node the log
+   * does not hold is left out, never reported absent.
    */
   getContent(
     logId: string,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[] },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#run(async () => {
       await this.#getLog(logId)
@@ -2772,19 +2775,36 @@ export class LogService {
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
       const absent: string[] = []
+      const sent = new Set<string>()
+      const linked: string[] = []
       let bytes = 0, plainBytes = 0
-      for (const hash of hashes) {
-        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
+      const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
         const got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getTransferBody(hash, compression)
-        if (got === null) {
-          absent.push(hash)
-          continue
-        }
+        if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
-          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) break
+          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
         nodes.push({ hash, encoded: got.body, partition: 'public' })
+        sent.add(hash)
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength
+        if (options?.closure === true) {
+          const node = await this.cas.get(hash, 'public')
+          if (node !== null) for (const link of node.links) if (linked.length < 16 * LOG_SERVICE_CONTENT_CLOSURE_NODES) linked.push(link)
+        }
+        return 'added'
+      }
+      for (const hash of hashes) {
+        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
+        if (sent.has(hash)) continue
+        const added = await add(hash)
+        if (added === 'absent') absent.push(hash)
+        if (added === 'full') return { nodes, absent }
+      }
+      // Bounded by the byte budget, and by the node count a 2 MiB answer of small nodes reaches.
+      for (let at = 0; at < linked.length && nodes.length < hashes.length + LOG_SERVICE_CONTENT_CLOSURE_NODES; at++) {
+        const hash = linked[at]!
+        if (sent.has(hash)) continue
+        if (await add(hash) === 'full') break
       }
       return { nodes, absent }
     })

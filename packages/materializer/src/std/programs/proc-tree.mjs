@@ -168,7 +168,7 @@ function attenuate(ceiling, request) {
 }
 
 // Read-only `/pkg/<name>` mounts, as a one-shot run's input packages: name -> content ref.
-const PKG_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u;
+const PKG_NAME_RE = /^[A-Za-z0-9._+-]{1,64}$/u;
 const MAX_PACKAGES = 256;
 
 function parsePackages(raw) {

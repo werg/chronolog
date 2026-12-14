@@ -1,6 +1,8 @@
-import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
+import { ExtDescriptors, packageCommand, SIGXCPU, WasiExt, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
-import { HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
+import {
+  HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
+} from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   assertCanonicalCbor,
@@ -32,8 +34,8 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, PackageMounts, readCommittedVfsFile,
-  vfsEntryDigest, wasiDriveRoot, type VfsEntry,
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
+  readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError } from './sandbox-errors.js'
 import {
@@ -247,7 +249,43 @@ export async function putWasmContinuationProgram(
   return casRef(hash)
 }
 
+/**
+ * Programs read from each store, by partition and ref: a resident process resumes the same
+ * program at every step and restarts a step after each fault, and a large one (CPython's is
+ * 24 MiB) is read and reassembled from its blob only once. Scoped to the store, which already
+ * holds the bytes under the same access, and to its last four programs.
+ */
+const readPrograms = new WeakMap<ContentAddressedStore, Map<string, WasmContinuationProgram>>()
+
+function readProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition): WasmContinuationProgram | undefined {
+  const key = `${partition}:${programRef}`
+  const programs = readPrograms.get(cas)
+  const hit = programs?.get(key)
+  if (hit !== undefined) {
+    programs!.delete(key)
+    programs!.set(key, hit)
+  }
+  return hit
+}
+
+function keepProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition, program: WasmContinuationProgram): WasmContinuationProgram {
+  let programs = readPrograms.get(cas)
+  if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
+  programs.set(`${partition}:${programRef}`, program)
+  if (programs.size > 4) programs.delete(programs.keys().next().value!)
+  return program
+}
+
 async function readContinuationProgram(
+  cas: ContentAddressedStore,
+  programRef: string,
+  partition: CasPartition,
+): Promise<WasmContinuationProgram> {
+  return readProgram(cas, programRef, partition) ??
+    keepProgram(cas, programRef, partition, await readStoredContinuationProgram(cas, programRef, partition))
+}
+
+async function readStoredContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
   partition: CasPartition,
@@ -260,6 +298,32 @@ async function readContinuationProgram(
   const modBytes = await readBlobDag(cas, moduleCasHash, partition)
   if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
   return continuationProgram(parsed, modBytes)
+}
+
+/**
+ * The memory maximum compiled into the stored continuation program `bytes`, or undefined when the
+ * node is not one (a Wasm blob a one-shot run starts).
+ */
+export function continuationProgramMemory(bytes: Uint8Array): number | undefined {
+  if (bytes[0] !== 0x7b) return undefined
+  let parsed: Partial<StoredContinuationManifest>
+  try {
+    parsed = JSON.parse(decodeUtf8(bytes)) as Partial<StoredContinuationManifest>
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || parsed.format !== WASM_CONTINUATION_CAS_FORMAT) return undefined
+  if (!Number.isSafeInteger(parsed.maxMemoryBytes)) throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
+  return parsed.maxMemoryBytes
+}
+
+/**
+ * Admit a resident process's program under a descriptor: its compiled memory maximum must fit the
+ * descriptor's cap. The maximum is compiled in, so it cannot be clamped as a package's can; a
+ * descriptor that names a larger program is a configuration error, never a process outcome.
+ */
+export function assertContinuationProgramAdmitted(programMaxMemoryBytes: number, descriptorMaxMemoryBytes: number): void {
+  if (programMaxMemoryBytes > descriptorMaxMemoryBytes) throw new Error('WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR')
 }
 
 function continuationManifest(bytes: Uint8Array): Partial<StoredContinuationManifest> {
@@ -583,6 +647,8 @@ const isStdio = (entry?: QuantumFd) => entry?.kind === 'stdin' || entry?.kind ==
 const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.data.byteLength
 
 const ERRNO_NOTCAPABLE = 76
+/** The root directory, the one path outside the drive and the packages. */
+const ROOT_DIR: VfsEntry = { kind: 'dir', path: '/', ino: 1 }
 
 /** A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. */
 function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonly id: string }) | null {
@@ -609,6 +675,7 @@ function mountPath(sub: string): string {
 /** Build checkpointable WASI preview1 + `chronolog_proc` imports for a resumable WASI continuation. */
 function buildQuantumWasiHost(init: {
   readonly resolveChild: ExecuteWasiProcV3QuantumOptions['resolveChild']
+  readonly compileChild: ExecuteWasiProcV3QuantumOptions['compileChild']
   readonly state: StoredWasiHostState
   /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival. */
   readonly input: Uint8Array
@@ -916,7 +983,36 @@ function buildQuantumWasiHost(init: {
     return 0
   }
 
+  // A program file run by its path, as in a one-shot run: whoever may read it may run it, and the
+  // drive read records its content, so a replay and a fork run the same program.
+  const fileProgram = (path: string): ReturnType<ExecuteWasiProcV3QuantumOptions['compileChild']> | number => {
+    const pkg = pkgSub(path)
+    let bytes: Uint8Array
+    if (pkg !== null) {
+      const node = init.packages.stat(pkg)
+      if (node === null) return 44
+      if (node.kind !== 'file') return 2 // EACCES
+      bytes = readCommittedVfsFile(node.reader)
+    } else {
+      const sub = stripMnt(path)
+      if (sub === null) return 44
+      if (!allowed(path)) return ERRNO_NOTCAPABLE
+      const entry = stat(sub)
+      if (entry === null) return 44
+      if (entry.kind !== 'file') return 2
+      const local = overlay.get(sub)
+      const file = local === undefined ? openCommittedVfsFile(cas, entry, partition) : undefined
+      bytes = local ?? (file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file))
+    }
+    charge(bytes.byteLength)
+    if (!isWasmMagic(bytes)) return 45 // ENOEXEC
+    return init.compileChild(bytes)
+  }
+
   let fuel: WebAssembly.Global
+  // A child's counter holds what is left of its own budget; `fuelFloor` is the fuel the processes
+  // above it keep back, so their sum is what is left of the process's fuel.
+  let fuelFloor = 0n
   let depth = 0
   const charge = (bytes = 0): void => {
     extUsed = true
@@ -938,7 +1034,7 @@ function buildQuantumWasiHost(init: {
   const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
   let clockRead = init.state.clockMs !== undefined
   const cpuNs = (): bigint => {
-    const left = fuel.value as bigint
+    const left = (fuel.value as bigint) + fuelFloor
     return (init.fuel.used + startFuel - (left < 0n ? 0n : left)) * 1_000n
   }
   const clockNs = (id: number): bigint => {
@@ -958,13 +1054,19 @@ function buildQuantumWasiHost(init: {
         flush(file)
         return 0
       },
-      spawn(name, args, child, options) {
+      spawn(path, args, child, options) {
         if (depth >= 16) return 6
-        const program = init.resolveChild(name)
+        const name = packageCommand(path)
+        const program = name !== null ? init.resolveChild(name) : fileProgram(path)
+        if (typeof program === 'number') return program
         if (!program) return 44
-        // The synchronous child gets its own execution frame but the same scoped drive,
-        // open descriptions, output streams and remaining continuation fuel.
+        // The synchronous child gets its own execution frame but the same scoped drive, open
+        // descriptions and output streams. Its fuel is its package's budget when that is less than
+        // what the parent has left, else the rest of the parent's.
         const parent = { memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
+        const left = parent.fuel.value as bigint
+        const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < left
+        const budget = own ? BigInt(program.maxFuel) : left
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
@@ -978,7 +1080,8 @@ function buildQuantumWasiHost(init: {
         depth++
         memory = exports.memory as WebAssembly.Memory
         fuel = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
-        fuel.value = parent.fuel.value as bigint
+        fuel.value = budget
+        fuelFloor += left - budget
         fds = child.files
         nextFd = 4
         ext = childExt
@@ -1003,13 +1106,20 @@ function buildQuantumWasiHost(init: {
           return { exitCode: 0 }
         } catch (error) {
           if (error instanceof WasmContinuationExitSignal) return { exitCode: error.code }
+          if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {
+            throw new HostFaultError('wasm continuation: the host refused to grow a child\'s memory below its maximum', { cause: error })
+          }
+          // The child used its own budget: it stops with SIGXCPU, and the parent pays that budget.
+          if (own && (fuel.value as bigint) < 0n) return { exitCode: 0, signal: SIGXCPU }
           if (Number((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value) > WASM_MAX_CALL_DEPTH) {
             throw new Error('WASM_CONTINUATION_DEPTH_EXHAUSTED', { cause: error })
           }
           throw error
         } finally {
           for (const file of fds.values()) flush(file)
-          parent.fuel.value = fuel.value as bigint
+          const rest = fuel.value as bigint
+          parent.fuel.value = left - budget + (own && rest < 0n ? 0n : rest)
+          fuelFloor -= left - budget
           ;({ memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult } = parent)
           depth--
         }
@@ -1028,7 +1138,7 @@ function buildQuantumWasiHost(init: {
     if (sub === null || existing?.kind !== 'file') return null
     const local = overlay.get(sub)
     if (local !== undefined) return local.slice()
-    const file = openCommittedVfsFile(cas, existing, partition, onMissingCas)
+    const file = openCommittedVfsFile(cas, existing, partition)
     return file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file)
   }
   let ext = makeExt(new ExtDescriptors(fds))
@@ -1366,9 +1476,21 @@ function buildQuantumWasiHost(init: {
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
-      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
-      if (sub === null) return 69
+      if (sub === null) {
+        // Outside the drive and the packages only the root directory exists, and nothing can be
+        // created: a missing path is ENOENT, as a search path a program probes expects. The root
+        // opens as a one-shot run opens it, as a read-only directory.
+        if (full !== '/') return creat ? 69 : 44
+        if (creat && exclusive) return 20
+        const fd = ext.table.openSlot(nextFd)
+        if (fd < 0) return 33
+        nextFd = fd + 1
+        fds.set(fd, { kind: 'dir', path: full, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false })
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return 0
+      }
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const fd = ext.table.openSlot(nextFd)
       if (fd < 0) return 33
       const existing = stat(sub)
@@ -1386,7 +1508,7 @@ function buildQuantumWasiHost(init: {
         deleted.delete(sub)
       } else if (kind === 'file') {
         const local = overlay.get(sub)
-        const file = local === undefined ? openCommittedVfsFile(cas, existing, partition, onMissingCas) : undefined
+        const file = local === undefined ? openCommittedVfsFile(cas, existing, partition) : undefined
         data = local?.slice() ?? (file === undefined ? undefined : readCommittedVfsFile(file)) ?? data
       }
       nextFd = fd + 1
@@ -1409,9 +1531,13 @@ function buildQuantumWasiHost(init: {
         writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
         return 0
       }
-      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
-      if (sub === null) return 69
+      if (sub === null) {
+        if (full !== '/') return 44
+        writeFilestat(outPtr, ROOT_DIR)
+        return 0
+      }
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const entry = stat(sub)
       if (entry === null) return 44
       writeFilestat(outPtr, entry)
@@ -1422,9 +1548,9 @@ function buildQuantumWasiHost(init: {
       if (full === null) return 28
       const pkg = pkgSub(full)
       if (pkg !== null) return init.packages.stat(pkg) === null ? 44 : 28 // packages hold no links
-      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
-      if (sub === null) return 69
+      if (sub === null) return full === '/' ? 28 : 44
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const entry = stat(sub)
       if (entry === null) return 44
       if (entry.kind !== 'symlink' || entry.target === undefined) return 28 // EINVAL: not a link
@@ -1607,7 +1733,8 @@ function buildQuantumWasiHost(init: {
   }
   // A response body stored as a blob, read whole once its size is known to fit.
   const httpBody = (ref: string): Uint8Array | null => {
-    const reader = openBlobDagSync(cas, parseCasRef(ref), partition, onMissingCas)
+    const hash = parseCasRef(ref)
+    const reader = openBlobDagSync(cas, hash, partition, missingInTree(hash))
     if (reader.byteLength > CHRONOLOG_DEVICE_HTTP_MAX_BYTES) return null
     const bytes = new Uint8Array(reader.byteLength)
     reader.readInto(0, bytes)
@@ -1803,14 +1930,25 @@ function buildQuantumWasiHost(init: {
   }
 }
 
+/** A program a resident process spawns: it runs to completion inside the parent's step. */
+interface QuantumChild {
+  readonly module: WebAssembly.Module
+  readonly defaults: Readonly<Record<string, string>>
+  readonly compileSide?: (side: SideModule) => WebAssembly.Module
+  /** Its package's `tool.limits.maxFuel`; its memory maximum is compiled into `module`. */
+  readonly maxFuel?: number
+}
+
 interface ExecuteWasiProcV3QuantumOptions {
   /** A child program; a dynamic main also gets the one-shot compiler of its side modules. */
-  readonly resolveChild: (name: string) => {
-    module: WebAssembly.Module; defaults: Readonly<Record<string, string>>; compileSide?: (side: SideModule) => WebAssembly.Module
-  } | undefined
+  readonly resolveChild: (name: string) => QuantumChild | undefined
+  /** The child a program file's bytes run as (`posix_spawn` of a path outside `/pkg/<name>`). */
+  readonly compileChild: (bytes: Uint8Array) => QuantumChild
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
+  /** The descriptor's memory cap, which the program's compiled maximum must fit. */
+  readonly descriptorMaxMemoryBytes: number
   readonly quantum: Record<string, unknown>
   /** Packages mounted read-only at `/pkg/<name>`: the descriptor's, with the run's input packages over them. */
   readonly packages?: Readonly<Record<string, string>>
@@ -1834,7 +1972,8 @@ interface QuantumResult {
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
   const { cas, partition } = options
   const treeRoot = wasiDriveRoot(options.context)
-  const release = cas.retainReads()
+  const release = cas.retainReads({ wholeTrees: true })
+  const hydrated = new Set<string>()
   const answers = new Map<string, TopicAnswer>()
   try {
     for (let attempt = 0; attempt < 256; attempt++) {
@@ -1846,7 +1985,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
           answers.set(canonicalJson([error.topic, error.query]), await options.queryTopic(error.topic, error.query))
           continue
         }
-        if (!(error instanceof MissingDependencyError) || !await cas.ensureLoaded(error.hash, partition)) throw error
+        if (!(error instanceof MissingDependencyError) || !await loadWasiFault(cas, error, partition, hydrated)) throw error
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
@@ -1861,6 +2000,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   const timeMs = options.timeMs ?? 0
   const intentId = options.intentId ?? '0'.repeat(64)
   const program = await readContinuationProgram(cas, programRef, partition)
+  // Before any step: a program over the descriptor's cap is never run, nor its refusal recorded.
+  assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)
   const entryName = typeof quantum.entry === 'string' && quantum.entry.length > 0 ? quantum.entry : 'run'
   const entryDef = program.entries.find(e => e.name === entryName)
   if (entryDef === undefined) {
@@ -1991,6 +2132,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       : baseState.tty
     wasiHost = buildQuantumWasiHost({
       resolveChild: options.resolveChild,
+      compileChild: options.compileChild,
       vfs,
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
