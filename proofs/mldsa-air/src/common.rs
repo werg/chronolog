@@ -113,6 +113,10 @@ pub fn range1<AB: InteractionBuilder>(b: &mut AB, v: AB::Expr, bits: u32) {
 }
 
 /// A row-major trace under construction.
+/// Minimum table height. Hiding FRI masks each table with as many random rows as it has, and
+/// needs `2·(4·points + queries)` of them: 256 covers two opening points and up to 120 queries.
+pub const MIN_ROWS: usize = 256;
+
 pub struct Trace {
     pub width: usize,
     pub values: Vec<F>,
@@ -120,7 +124,7 @@ pub struct Trace {
 
 impl Trace {
     pub fn new(width: usize, rows: usize) -> Self {
-        let height = rows.max(4).next_power_of_two();
+        let height = rows.max(MIN_ROWS).next_power_of_two();
         Trace { width, values: vec![F::ZERO; width * height] }
     }
     pub fn height(&self) -> usize {
