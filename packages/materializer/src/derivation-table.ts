@@ -7,13 +7,13 @@ import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDesc
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
   prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
-import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
+import { deriveKeys, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  readWasiProcV3Descriptor, validateWasiProcV3Reads,
+  describeWasiProcV3Reads, readWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
@@ -23,7 +23,7 @@ import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import type { ProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
-  BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds,
+  BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
 } from './program-builds.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
@@ -75,6 +75,8 @@ export interface DerivationClaim {
   /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
+  /** The author's time of the fact that carried the claim, when it names one. */
+  readonly atMs?: number
   /**
    * A machine run's working sets (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`): advice a replica that
    * runs the step, or the next one, prefetches by. No claim key or output commits to it.
@@ -349,6 +351,8 @@ export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   readonly #answers = new Map<string, DerivationAnswer>()
+  /** Read sets asked for (`DeriveRequest.reads`), per answer: made once, from the answer and its request. */
+  readonly #readSets = new WeakMap<DerivationAnswer, DeriveReadSet | null>()
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
@@ -475,7 +479,7 @@ export class DerivationTable implements DeriveHost {
    * answer checked valid in this view: the same request in another view (the log moved on, a fold
    * of another order) is checked again (`resolve`) before it is used.
    */
-  answer(request: DeriveRequest, viewOrFactId?: DeriveView | string, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined {
+  answer(request: DeriveRequest, viewOrFactId?: DeriveView | string, factId?: string): DeriveAnswer | DeriveRefusal | undefined {
     const refusal = this.#refusal(request)
     if (refusal !== null) return refusal
     const d = this.#descriptors.get(request.fn)
@@ -485,8 +489,22 @@ export class DerivationTable implements DeriveHost {
     if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
     if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
+    // A read set not made yet: `resolve` makes it
+    const reads = request.reads === true ? this.#readSets.get(a) : null
+    if (reads === undefined) return undefined
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
-    return { output: a.output }
+    return request.reads === true ? { output: a.output, reads } : { output: a.output }
+  }
+
+  /** Make the read set of the answer to `request` (`DeriveReadSet`), once. */
+  async #describeReads(request: DeriveRequest): Promise<void> {
+    const d = await this.#descriptor(request.fn)
+    const a = this.#answers.get(this.#keys(request, d).execKey)
+    if (a === undefined || this.#readSets.has(a)) return
+    const reads = d.profile === WASI_PROC_V3_PROFILE
+      ? await describeWasiProcV3Reads(this.#options.cas, this.#options.partition ?? 'public', request.context, a.reads)
+      : null
+    this.#readSets.set(a, reads)
   }
 
   /** A claimed answer disproved after it was taken, as by a sibling over the same store (`isDisproved`). */
@@ -546,6 +564,7 @@ export class DerivationTable implements DeriveHost {
   async resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     await this.#resolve(this.#capture(request), view, factId, run)
+    if (request.reads === true) await this.#describeReads(request)
   }
 
   /** Whether the request under `execKey`, asked for while folding `factId`, stays unexecuted for now. */
@@ -1303,7 +1322,8 @@ export class DerivationClaimIndex {
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId, ...(hotPages !== undefined ? { hotPages } : {}) })
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId,
+        ...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}) })
     }
   }
 

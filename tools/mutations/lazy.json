@@ -418,8 +418,8 @@
   {
     "id": "lazy-hot-pages-claim-unparsed",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "readsRoot, factId: c.factId, ...(hotPages !== undefined ? { hotPages } : {}) })",
-    "replace": "readsRoot, factId: c.factId })",
+    "find": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}) })",
+    "replace": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}) })",
     "suite": "packages/materializer/src/machine-hot-pages.test.ts",
     "test": "a signed claim carries the advice beside its read set, and the claim index keeps it"
   },

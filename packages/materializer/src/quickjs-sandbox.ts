@@ -2590,9 +2590,10 @@ export class QuickJsSandbox {
                 throw err
               }
               if ('error' in answer) throw new Error(answer.error)
-              // What the answer names (machine checkpoints) is readable: its claim or its run published it
-              if (contentScope !== undefined) for (const hash of contentResourceHashes([answer.output])) linkedContent.add(hash)
-              const out = canonicalJson(answer.output)
+              // What the answer names (machine checkpoints) is readable: its claim or its run published it.
+              // A read set names content of the request's drive, which the request was admitted to read.
+              if (contentScope !== undefined) for (const hash of contentResourceHashes([answer.output, request.reads === true ? answer.reads ?? null : null])) linkedContent.add(hash)
+              const out = canonicalJson(request.reads === true ? { output: answer.output, reads: (answer.reads ?? null) as JsonValue } : answer.output)
               chargeBytes(utf8(out).length)
               return ctx.newString(out)
             })

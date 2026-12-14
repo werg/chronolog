@@ -166,6 +166,19 @@ describe('program builds as claimed derivations', () => {
     const c = await device(await writer('c'), { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex, mallory.publicKeyHex]), threshold: 1 } })
     expect(await run(c.session, 'abXtsq')).toBe(done)
     expect(await c.kept()).toEqual([keyOf('libb.so')])
+    // Who claimed what, earliest first, whatever the device trusts: B, trusting only Mallory, lists the owner's claims too
+    for (const s of [b.session, c.session]) {
+      await s.syncWithHost()
+      const builds = await s.programBuilds({ domain: 'd', topic: 'proc' })
+      const libbClaims = builds.claims(keyOf('libb.so'))
+      expect(libbClaims.map(x => x.signerHex)).toEqual([owner.publicKeyHex, mallory.publicKeyHex])
+      expect(libbClaims[0]!.outputRoot).not.toBe(libbClaims[1]!.outputRoot)
+      expect(libbClaims[0]!.atMs).toBeLessThanOrEqual(libbClaims[1]!.atMs!)
+      // liba: two signers, one build
+      expect(new Set(builds.claims(keyOf('liba.so')).map(x => x.outputRoot)).size).toBe(1)
+      expect(builds.claims(keyOf('liba.so'))).toHaveLength(2)
+      expect(builds.claims('0'.repeat(64))).toEqual([])
+    }
   }, 120_000)
 
   it('builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules', async context => {

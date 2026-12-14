@@ -307,4 +307,78 @@ export default {
     // Level by level the same fetch takes 5 requests (descriptor, program and package, files...).
     expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, true])
   }, 30_000)
+  it('answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content', async context => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const bob = createLogIdentity({ accountId: 'bob' })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice,
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool', 'plain'] }],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
+      const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest } })
+      context.onTestFinished(() => app.close())
+      await app.sync()
+      return app
+    }
+    const writer = await open(alice, { mode: 'execute' }, true)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const std = await seedStandardModules(writer.cas)
+    const programHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(programHash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+    })
+    // Each run keeps its read set; 'plain' asks without reads: true (or with another value) and gets the output alone.
+    const reducer = (reads: string) => `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const answer = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['tool'], intentId: tx.opId }, context: { drive: ctx.topic('vfs') }${reads} });
+    const out = ${reads === '' || reads.includes("'yes'") ? 'answer' : 'answer.output'};
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: [...(state || []), { last: out.stdout, keys: Object.keys(answer).sort(), reads: answer.reads ?? null }] };
+  },
+  query(state) { return state; },
+};`
+    const bind = async (topic: string, reads: string) => expect((await writer.session.bindTopic({ domain: 'os', topic,
+      module: casRef(await writer.cas.put(utf8(reducer(reads)), [], 'public')), config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    await bind('tool', ', reads: true')
+    await bind('plain', ", reads: 'yes'")
+    const write = async (topic: string, command: string, input: unknown) => expect(await (await writer.write(topic, command, input)).finalized()).toMatchObject({ outcome: 'accepted' })
+    const seed = (text: string) => write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text } })
+
+    await seed('first-bytes')
+    await write('tool', 'run', {})
+    await write('plain', 'run', {})
+    // The same bytes written again (a new version, a later time) and then other bytes
+    await seed('other')
+    await seed('first-bytes')
+    await write('tool', 'run', {})
+    await seed('other-bytes')
+    await write('tool', 'run', {})
+
+    type Run = { readonly last: string; readonly keys: readonly string[]; readonly reads: { readonly entries: Record<string, { readonly kind: string; readonly contentRef: string | null; readonly size: number } | null>; readonly pure: boolean } | null }
+    const runs: readonly Run[] = await writer.query('tool', null)
+    expect(runs.map(r => r.last)).toEqual(['first-bytes', 'first-bytes', 'other-bytes'])
+    expect(runs[0]!.keys).toEqual(['output', 'reads'])
+    const first = runs[0]!.reads!
+    expect(first.pure).toBe(false)
+    expect(first.entries['/in.txt']).toEqual({ kind: 'file', contentRef: expect.stringMatching(/^cas:sha256-[0-9a-f]{64}$/u), size: 'first-bytes'.length })
+    // A path the run looked up and did not find
+    expect(Object.entries(first.entries).filter(([, e]) => e === null).map(([path]) => path)).toContain('/out.txt')
+    // By content: the same bytes again give the same entry; other bytes another
+    expect(runs[1]!.reads!.entries['/in.txt']).toEqual(first.entries['/in.txt'])
+    expect(runs[2]!.reads!.entries['/in.txt']).toEqual({ kind: 'file', contentRef: expect.stringMatching(/^cas:sha256-/u), size: 'other-bytes'.length })
+    expect(runs[2]!.reads!.entries['/in.txt']!.contentRef).not.toBe(first.entries['/in.txt']!.contentRef)
+    // Without reads: true, the output alone, as before
+    expect(await writer.query('plain', null)).toEqual([{ last: 'first-bytes', keys: expect.not.arrayContaining(['reads']), reads: null }])
+
+    // A trusting replica takes alice's claims without running the program, and reports the same read sets
+    await truster.sync()
+    expect(await truster.query('tool', null)).toEqual(runs)
+    expect(await truster.cas.get(programHash, 'public')).toBeNull()
+  }, 60_000)
 })

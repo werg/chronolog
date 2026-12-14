@@ -306,7 +306,7 @@ describe('dynamic linking', () => {
     /** A device's kept builds: what it finds, and what its runs compiled */
     const device = (known: ReadonlyMap<string, string> = new Map()) => {
       const compiled = new Map<string, string>()
-      const builds: ProgramBuilds = { find: key => known.get(key)?.slice('cas:sha256-'.length), built: (key, ref) => { compiled.set(key, ref) } }
+      const builds: ProgramBuilds = { find: key => known.get(key)?.slice('cas:sha256-'.length), built: (key, ref) => { compiled.set(key, ref) }, claims: () => [] }
       return { builds, compiled }
     }
     const run = async (builds: ProgramBuilds, on = cas) => {

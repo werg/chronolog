@@ -49,6 +49,18 @@ The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-pr
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
 - Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
 
+A reducer that needs to know what a run read asks for it:
+`derive({ fn, inputs, context, reads: true })` answers `{ output, reads }` instead of the output
+alone. `reads` (`DeriveReadSet`) is `{ entries, pure }`. `entries` names each drive path the run
+looked up, with what is there by content: `{ kind, contentRef, size }` (`contentRef` is the file's
+page or blob root, null for a directory; a symlink adds `target`), or `null` for a path that was not
+there. The entry never carries an inode, version or modification time, so writing the same bytes
+again later gives the same entry. The replica builds it from the answer's stored read set and the
+request's drive, so an executing replica and one that took a claim report the same read set. The
+flag is not part of the derivation's key, and the answer is charged by its bytes like any other.
+A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`.
+The content the entries name is readable by the reducer, as the drive it came from is.
+
 `chronolog_proc.user_lookup(namePtr, nameLen, uid, outPtr, outCap) -> i32` looks up
 `{ user, uid }` in `context.accounts` (a map or array). A nonempty name takes priority over
 `uid`; otherwise a nonnegative `uid` selects a user, and a negative one enumerates users sorted by
