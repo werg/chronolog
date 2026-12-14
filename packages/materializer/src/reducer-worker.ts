@@ -149,8 +149,6 @@ class WorkerCas extends ContentAddressedStore {
 interface Mirror {
   readonly topics: Map<string, JsonValue>
   keys: readonly string[]
-  readonly capTopics: Map<string, JsonValue>
-  capKeys: readonly string[]
   imports: ReducerInvocationInput['imports']
   builtins: ReducerInvocationInput['builtins']
   topicBindings: ReducerInvocationInput['topicBindings'] | undefined
@@ -261,12 +259,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     if (wire.topicBindings !== undefined) mirror.topicBindings = wire.topicBindings ?? undefined
     const topics = applyTopics(mirror.topics, mirror.keys, wire.topics)
     mirror.keys = topics.keys
-    let capabilityView: ReducerInvocationInput['capabilityView']
-    if (wire.capabilityView !== undefined) {
-      const cap = applyTopics(mirror.capTopics, mirror.capKeys, wire.capabilityView.topics)
-      mirror.capKeys = cap.keys
-      capabilityView = { ...wire.capabilityView, topics: cap.record }
-    }
     const state = 'topic' in wire.state ? topics.record[wire.state.topic]! : wire.state.value
     // Proxies for the session callbacks the invocation offers; their answers last the whole call
     let hosted: Partial<ReducerInvocationInput> = {}
@@ -283,7 +275,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       imports: mirror.imports,
       builtins: mirror.builtins,
       ...(mirror.topicBindings === undefined ? {} : { topicBindings: mirror.topicBindings }),
-      ...(capabilityView === undefined ? {} : { capabilityView }),
       state,
       topics: topics.record,
       cas,
@@ -334,7 +325,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs
-        const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], capTopics: new Map<string, JsonValue>(), capKeys: [], imports: {}, builtins: {}, topicBindings: undefined }
+        const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], imports: {}, builtins: {}, topicBindings: undefined }
         let sandbox: QuickJsSandbox | Error
         try {
           // In process the session's own options open it, synchronously (so it is there for the next message)

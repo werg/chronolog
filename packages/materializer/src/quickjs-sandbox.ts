@@ -457,15 +457,6 @@ export interface ReducerInvocationInput {
    */
   readonly derive?: DeriveHost | undefined
   readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
-  /** Atomic history inclusion fixes permission queries at its pre-state while data evolves. */
-  readonly capabilityView?: {
-    readonly imports: Readonly<Record<string, string>>
-    readonly builtins: Readonly<Record<string, string>>
-    readonly topicBindings: NonNullable<ReducerInvocationInput['topicBindings']>
-    readonly topics: Readonly<Record<string, JsonValue>>
-    readonly executionState: ExecutionStateView | null
-    readonly publicOnly: boolean
-  }
   readonly moduleSpecifier: string
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
@@ -1344,11 +1335,6 @@ export class QuickJsSandbox {
    */
   #nestedQuery(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
     const rawQueryInput = JSON.parse(inputJson) as unknown
-    if (input.capabilityView !== undefined && topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' &&
-        (rawQueryInput as { readonly kind?: unknown }).kind === 'can') {
-      const { capabilityView, ...rest } = input
-      return this.#nestedQuery(qjs, { ...rest, ...capabilityView }, depth, fuel, stack, topicName, inputJson)
-    }
     const local = input.local === true
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')

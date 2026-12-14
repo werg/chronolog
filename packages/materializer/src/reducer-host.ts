@@ -128,16 +128,13 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'topics' | 'state' | 'capabilityView' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'localViewReader'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'localViewReader'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
   readonly imports?: ReducerInvocationInput['imports']
   readonly builtins?: ReducerInvocationInput['builtins']
   readonly topicBindings?: ReducerInvocationInput['topicBindings'] | null
-  readonly capabilityView?: Omit<NonNullable<ReducerInvocationInput['capabilityView']>, 'topics'> & {
-    readonly topics: WireTopics
-  }
   readonly observeReads: boolean
 }
 
@@ -375,14 +372,12 @@ interface Pending {
 interface SandboxMirror {
   readonly topics: Map<string, JsonValue>
   keys: readonly string[]
-  readonly capTopics: Map<string, JsonValue>
-  capKeys: readonly string[]
   imports: unknown
   builtins: unknown
   topicBindings: unknown
 }
 
-const emptyMirror = (): SandboxMirror => ({ topics: new Map<string, JsonValue>(), keys: [], capTopics: new Map<string, JsonValue>(), capKeys: [], imports: undefined, builtins: undefined, topicBindings: undefined })
+const emptyMirror = (): SandboxMirror => ({ topics: new Map<string, JsonValue>(), keys: [], imports: undefined, builtins: undefined, topicBindings: undefined })
 
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false
@@ -834,7 +829,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader, priority: _priority, nested: _nested, topics, state, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader, priority: _priority, nested: _nested, topics, state, imports, builtins, topicBindings, historyRows, ...rest } = input
   const wireRest: WireInvocation['rest'] = historyRows === undefined
     ? rest
     : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
@@ -843,12 +838,6 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
   let stateRef: WireInvocation['state'] = { value: state }
   if (state !== null && typeof state === 'object') {
     for (const key of delta.keys) if (topics[key] === state) { stateRef = { topic: key }; break }
-  }
-  let cap: WireInvocation['capabilityView']
-  if (capabilityView !== undefined) {
-    const capDelta = topicDelta(mirror.capTopics, mirror.capKeys, capabilityView.topics)
-    mirror.capKeys = capDelta.keys
-    cap = { ...capabilityView, topics: capDelta.wire }
   }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
     rest: wireRest,
@@ -860,7 +849,6 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
   if (mirror.imports !== imports) { mirror.imports = imports; out.imports = imports }
   if (mirror.builtins !== builtins) { mirror.builtins = builtins; out.builtins = builtins }
   if (mirror.topicBindings !== topicBindings) { mirror.topicBindings = topicBindings; out.topicBindings = topicBindings ?? null }
-  if (cap !== undefined) out.capabilityView = cap
   return out
 }
 
