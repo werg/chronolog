@@ -692,3 +692,7 @@ export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, DEFAU
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 export { verifyPageObservation, createPageObservation, createPageProofObservation, pageProofWitnesses, decodePageProofBundle, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, normalizeExportProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
   type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type PageProofCertificate, type PageObservationProjection, type PageExportProjection, type PageSequenceProjection, type PageConsent, type PageProofWitnesses, type VerifyPageObservationOptions } from './page-observation.js'
+
+// The portable signed-record codec (`@chronolog/authority/codec`), for a host that loads only this
+// package: a bundle holding both packages holds two ML-DSA modules and two verification memos
+export { signRecord, verifyRecord, recordDigest, createSigningIdentity, exportSigningIdentity, importSigningIdentity, type Signed, type SigningIdentity } from '@chronolog/authority/codec'
