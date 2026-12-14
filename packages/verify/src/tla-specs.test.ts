@@ -158,6 +158,16 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The service storing a fact past the limit (an in-memory meter that restarted)
     ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
   ],
+  GuestQuotaCuts: [
+    // A quota refusal committed past the shared cut: an earlier fact the lagging domain later refuses as late releases it
+    ['exclusion committed beyond the shared cut', 'Committed(r) == {f \\in Provisional(r) : AT[f] <= Window(r)}', 'Committed(r) == Provisional(r)', 'CommittedInCut'],
+    // A domain's cut taken from its statements alone, without holding the facts they list: an earlier listed fact arriving later flips a shown acceptance
+    ['a cut that passes listed facts not held', 'HoldsThrough(r, d, t) == \\A f \\in sig[d] : AT[f] <= t => f \\in held[r]', 'HoldsThrough(r, d, t) == TRUE', 'NoFlip'],
+    // A fact refused as late still counted: once a replica holds it, it displaces a decided one
+    ['a late fact counted toward the limits', 'Trial(r) == held[r] \\ Late', 'Trial(r) == held[r]', 'NoFlip'],
+    // A replica breaking same-millisecond ties the other way decides stably, but not as the others do
+    ['a replica breaking ties in reverse', 'Earlier(r, g, f) == Before(g, f)', 'Earlier(r, g, f) == IF r = 1 THEN Before(g, f) ELSE (AT[g] < AT[f] \\/ (AT[g] = AT[f] /\\ g > f))', 'Agreement'],
+  ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
     ['spurious callback return', "stack' = stack\n", "stack' = <<>>\n", 'RealReturnsOnly'],
@@ -310,6 +320,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
+  GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },

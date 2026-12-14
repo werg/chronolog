@@ -640,6 +640,14 @@ Chronolog OS and Tendriller migrate as follows.
     than the limit, every final prefix is the service log's counted facts, and the service stores
     only facts that count unless an earlier-authored one reached it later. Its mutations: a fold that
     ignores the limits, a refused fact counted over a link, and a service that stores past the limit.
+  - [`GuestQuotaCuts.tla`](../specs/tla/GuestQuotaCuts.tla) models [the closed window](#guest-limits):
+    two public domains whose signers seal their cuts independently, one account with one fact
+    counted per window, an earlier fact in the lagging domain, and two replicas that receive the
+    facts over links in any order. A committed decision, once shown, never changes (`NoFlip`); only
+    facts at or before the shared cut are committed accepted or quota (`CommittedInCut`); and the
+    replicas show the same committed decisions (`Agreement`). Its mutations: a quota refusal
+    committed past the shared cut, a cut passing listed facts the replica does not hold, a fact
+    refused as late still counted, and a replica breaking same-millisecond ties the other way.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
