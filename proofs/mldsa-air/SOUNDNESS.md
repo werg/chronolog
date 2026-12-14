@@ -317,7 +317,9 @@ this is exactly Verify_internal accepting `(pk, µ, sig)`. The lengths are fixed
 ## 10. Residual assumptions
 
 1. Assumption K (`p3-keccak-air`), and the soundness of `p3-lookup` (LogUp with bounded counts),
-   `p3-batch-stark`, `p3-fri` and the hiding PCS as implemented.
+   `p3-batch-stark`, `p3-fri` and the hiding PCS as implemented. `p3-fri` and `p3-merkle-tree` are
+   vendored 0.8.0 (`vendor/`), patched only to release the salt RNG's lock before parallel work (the
+   `chronolog:` comments). The values drawn and the proofs are unchanged.
 2. Fiat–Shamir over the Poseidon2 duplex challenger (random-oracle model), and Poseidon2 collision resistance
    for the Merkle commitments (124 bits for 8-element digests).
 3. The FRI soundness regime. "Conjectured" means the random-words conjecture (2025/2010). "Proven" is
