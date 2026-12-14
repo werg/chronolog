@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor, resetDerivationJobRunners,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import * as processRunner from '../../materializer/src/wasi-process-derive-runner.js'
@@ -102,7 +102,9 @@ describe('application submissions with same-fact derivation claims', () => {
     const { app } = await setup(context, true)
     const run = vi.fn(processRunner.createWasiProcessDescriptorRunner())
     const spy = vi.spyOn(processRunner, 'createWasiProcessDescriptorRunner').mockReturnValue(run)
-    context.onTestFinished(() => { spy.mockRestore() })
+    // The runner is created once per thread: an earlier test in this file may have made it already
+    resetDerivationJobRunners()
+    context.onTestFinished(() => { spy.mockRestore(); resetDerivationJobRunners() })
     const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
     const simulation = await app.simulate(submission)
     expect(simulation.outcomes.map(outcome => outcome.outcome)).toEqual(['accepted', 'accepted'])

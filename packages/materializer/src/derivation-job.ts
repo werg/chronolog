@@ -51,7 +51,13 @@ export interface DerivationJobResult {
   readonly reads?: JsonValue
 }
 
+/** The `wasi-process` runner, created once per thread (its compiled modules serve every table). */
 let wasiProcessRunner: Promise<(cas: ContentAddressedStore, d: WasiProcessDescriptor, input: JsonValue, partition: CasPartition) => Promise<JsonValue>> | undefined
+
+/** Tests: forget the runner, so the next `wasi-process` job creates it again (`createWasiProcessDescriptorRunner`). */
+export function resetDerivationJobRunners(): void {
+  wasiProcessRunner = undefined
+}
 
 /** Run `job` against `env` (on whichever thread calls it). */
 export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
