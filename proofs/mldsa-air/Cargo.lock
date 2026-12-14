@@ -56,6 +56,7 @@ dependencies = [
 name = "chronolog-mldsa-air"
 version = "0.1.0"
 dependencies = [
+ "chronolog-mldsa-plan",
  "hex",
  "keccak 0.1.6",
  "ml-dsa",
@@ -81,6 +82,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "chronolog-mldsa-plan"
+version = "0.1.0"
 
 [[package]]
 name = "cmov"

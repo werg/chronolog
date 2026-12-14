@@ -3,7 +3,7 @@
 pub mod common;
 pub mod layout;
 pub mod mldsa;
-pub mod plan;
+pub use chronolog_mldsa_plan as plan;
 pub mod prover;
 pub mod security;
 pub mod tables;

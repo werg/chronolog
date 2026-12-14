@@ -50,6 +50,7 @@ dependencies = [
 name = "chronolog-mldsa-air"
 version = "0.1.0"
 dependencies = [
+ "chronolog-mldsa-plan",
  "hex",
  "keccak",
  "p3-air",
@@ -79,6 +80,10 @@ version = "0.1.0"
 dependencies = [
  "chronolog-mldsa-air",
 ]
+
+[[package]]
+name = "chronolog-mldsa-plan"
+version = "0.1.0"
 
 [[package]]
 name = "cobs"

@@ -25,6 +25,7 @@ p3-fri = "=0.8.0"
 p3-merkle-tree = "=0.8.0"
 p3-symmetric = "=0.8.0"
 p3-maybe-rayon = "=0.8.0"
+chronolog-mldsa-plan = { path = "plan" }
 rayon = { version = "1.12", optional = true }
 p3-security = "=0.8.0"
 keccak = "=0.1.6"
