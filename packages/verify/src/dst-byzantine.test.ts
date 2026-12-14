@@ -47,18 +47,21 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
       const [admin, peerB, peerC, blind] = ['admin', 'b', 'c', 'blind'].map(name => createLogIdentity({ accountId: `acct:dst-${name}` }))
       const group = 'ab'.repeat(32), key = generateEpochKey()
+      const skews = { admin: -250, peerB: 0, peerC: 350, blind: 0 } as const
+      // The log is created no later than the slowest clock reads, so no peer writes before its genesis
       const genesis = await createLog(host, {
         creator: admin!,
+        createdAtMs: cluster.virtualTimeMs + Math.min(...Object.values(skews)),
         initialGroups: [groupEpoch(group, key)],
         domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],
       })
       for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.publicKeyHex, role: 'writer' })
       const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
       const keys = [[group, 1, key]] as const
-      await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: -250 })
-      await cluster.addPeer({ ...base, id: 'peerB', identity: peerB!, groupKeys: keys, clockSkewMs: 0 })
-      await cluster.addPeer({ ...base, id: 'peerC', identity: peerC!, groupKeys: keys, clockSkewMs: 350 })
-      await cluster.addPeer({ ...base, id: 'blind', identity: blind!, clockSkewMs: 0 })
+      await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: skews.admin })
+      await cluster.addPeer({ ...base, id: 'peerB', identity: peerB!, groupKeys: keys, clockSkewMs: skews.peerB })
+      await cluster.addPeer({ ...base, id: 'peerC', identity: peerC!, groupKeys: keys, clockSkewMs: skews.peerC })
+      await cluster.addPeer({ ...base, id: 'blind', identity: blind!, clockSkewMs: skews.blind })
       // Every peer learns the authority (admissions) from the service once, then works offline
       for (const peer of cluster.peers.values()) await peer.session.syncWithHost()
       cluster.setOnline(false)
