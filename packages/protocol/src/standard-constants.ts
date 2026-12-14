@@ -13,11 +13,6 @@ export const MLDSA65_SEED_BYTES = 32
 export const MLKEM768_PUBLIC_KEY_BYTES = 1184
 export const MLKEM768_ENCAPSULATED_KEY_BYTES = 1088
 
-/** Host attestation (`chronolog/host-attestation/v2`) domain and time window, read by `@chronolog/authority`'s v2 admission. */
-export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
-export const HOST_ATTESTATION_SKEW_MS = 120_000
-export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
-
 /**
  * Capabilities on a log with Datalog authority (the page log), whose roles are owner > admin >
  * key-courier > writer > reader. Its authority actions (`role_capability`) are
@@ -58,9 +53,6 @@ export function logCapabilitiesOf(actions: readonly string[]): string[] {
   }
   return out
 }
-
-/** The capabilities a host pass may carry (`@chronolog/authority`'s v2 admission). */
-export const HOST_PASS_CAPABILITIES: readonly string[] = Object.freeze(['writer'])
 
 /** Hex shapes of the keys above, for validators on both sides of the log. */
 export const SIGNING_PUBLIC_KEY_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$`, 'u')
