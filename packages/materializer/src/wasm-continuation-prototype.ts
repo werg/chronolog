@@ -145,7 +145,25 @@ export type WasmContinuationQuantumResult = QuantumObservations & (
 const PAGE = 65_536
 const scalarBytes = (type: ContinuationNumericType): number => type === 'i32' || type === 'f32' ? 4 : 8
 type WasmFunction = (...args: (number | bigint)[]) => number | bigint | (number | bigint)[] | undefined
-const fail = (code: string): never => { throw new Error(`WASM_CONTINUATION_${code}`) }
+const FAILURE_BRAND = Symbol.for('chronolog.wasm-continuation-failure')
+/**
+ * A run refused by the continuation runner's own rules (`code`: `WASM_CONTINUATION_<reason>`): fuel,
+ * depth, counters, a checkpoint that does not bind, a guest trap. Its code is the runner's, the
+ * same on every engine, unlike an engine error's message.
+ */
+export class WasmContinuationFailure extends Error {
+  readonly code: string
+  readonly [FAILURE_BRAND] = true
+  constructor(code: string) {
+    super(code)
+    this.name = 'WasmContinuationFailure'
+    this.code = code
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (FAILURE_BRAND in value || Object.prototype.isPrototypeOf.call(WasmContinuationFailure.prototype, value))
+  }
+}
+const fail = (code: string): never => { throw new WasmContinuationFailure(`WASM_CONTINUATION_${code}`) }
 const digest = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
 
 function functionExport(instance: WebAssembly.Instance, name: string): WasmFunction {

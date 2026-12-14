@@ -32,7 +32,7 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, isHostAllocationFailure } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, OperationalTimeoutError } from './sandbox-errors.js'
 
 export const WASM_BUILTIN_ID = 'wasm@1'
 
@@ -233,6 +233,20 @@ export class ReducerStuckError extends Error {
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (REDUCER_STUCK_BRAND in value || Object.prototype.isPrototypeOf.call(ReducerStuckError.prototype, value))
+  }
+}
+
+const WASM_MEMORY_LIMIT_BRAND = Symbol.for('chronolog.wasm-memory-limit')
+/** A module declaring more memory than the invocation may use: `vm:limit`, on every engine. */
+export class WasmMemoryLimitError extends Error {
+  readonly code = 'WASM_MEMORY_LIMIT_EXCEEDED' as const
+  readonly [WASM_MEMORY_LIMIT_BRAND] = true
+  constructor() {
+    super('WASM_MEMORY_LIMIT_EXCEEDED')
+    this.name = 'WasmMemoryLimitError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (WASM_MEMORY_LIMIT_BRAND in value || Object.prototype.isPrototypeOf.call(WasmMemoryLimitError.prototype, value))
   }
 }
 
@@ -485,7 +499,7 @@ export class WasmSandbox {
     readonly metered: <T>(fn: () => T) => T
   } {
     const compiled = this.#compileOrGet(wasmHash, host)
-    if (compiled.maxMemoryBytes > host.maxMemoryBytes) throw new Error('WASM_MEMORY_LIMIT_EXCEEDED')
+    if (compiled.maxMemoryBytes > host.maxMemoryBytes) throw new WasmMemoryLimitError()
     let mem: WebAssembly.Memory | null = null
     let fuelGlobal: WebAssembly.Global | null = null
 
@@ -690,12 +704,18 @@ export class WasmSandbox {
       // The device failed (storage, or memory the host could not allocate): never the program's outcome
       if (err instanceof HostFaultError) throw err
       if (isHostAllocationFailure(err)) throw new HostFaultError(`wasm: ${(err as Error).message}`, { cause: err })
+      // The engine's own stack ran out below the metered depth limit (`WasmStackExhaustedError`):
+      // how deep a host goes depends on the engine and the thread, never the program's outcome
+      if (isHostStackOverflow(err)) throw new HostFaultError('wasm: engine stack exhausted', { cause: err })
+      if (err instanceof OperationalTimeoutError) throw err
       const withUsage = input.host.fuel.costSchedule !== null ? { usage: input.host.fuel.usage() } : {}
       if (err instanceof FuelExhaustedError || input.host.fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
       if (err instanceof WasmStackExhaustedError) return { ok: false, code: 'vm:stack_exhausted', ...withUsage }
       if (err instanceof WasmModuleRejectedError) return { ok: false, code: 'vm:module_rejected', detail: err.reason, ...withUsage }
-      if (err instanceof Error && err.message === 'WASM_MEMORY_LIMIT_EXCEEDED') return { ok: false, code: 'vm:limit', ...withUsage }
-      return { ok: false, code: 'reducer:crash', detail: err instanceof Error ? err.message : String(err), ...withUsage }
+      if (err instanceof WasmMemoryLimitError) return { ok: false, code: 'vm:limit', ...withUsage }
+      // Recorded with the outcome, so it says what failed, never an engine's words for it (V8,
+      // SpiderMonkey and JavaScriptCore word a trap or a host error differently)
+      return { ok: false, code: 'reducer:crash', detail: err instanceof WebAssembly.RuntimeError ? 'trap' : 'host_error', ...withUsage }
     }
   }
 }

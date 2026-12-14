@@ -1022,5 +1022,37 @@
     "replace": "  if (programMaxMemoryBytes >= descriptorMaxMemoryBytes) throw",
     "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
     "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-continuation-rejection-from-message",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  return 'wasi:run_failed'\n}\n",
+    "replace": "  return `wasi:${err instanceof Error ? err.message.toLowerCase() : 'run_failed'}`\n}\n",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome and digest for a continuation step whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
+    "id": "wasm-continuation-trap-from-message",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  if (err instanceof WebAssembly.RuntimeError) return 'wasi:wasm_continuation_guest_trap'\n",
+    "replace": "  if (err instanceof WebAssembly.RuntimeError) return `wasi:${err.message.toLowerCase()}`\n",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome and digest for a continuation step whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
+    "id": "wasm-reducer-crash-detail-from-message",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "detail: err instanceof WebAssembly.RuntimeError ? 'trap' : 'host_error', ...withUsage }",
+    "replace": "detail: err instanceof Error ? err.message : String(err), ...withUsage }",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome for a pure Wasm reducer whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
+    "id": "wasm-reducer-engine-stack-as-outcome",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "      if (isHostStackOverflow(err)) throw new HostFaultError('wasm: engine stack exhausted', { cause: err })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome for a pure Wasm reducer whatever engine words its failure, and leaves the engine's stack to the device"
   }
 ]

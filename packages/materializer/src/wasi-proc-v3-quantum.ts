@@ -37,7 +37,7 @@ import {
   digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
   readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
-import { HostFaultError, isHostAllocationFailure, MissingDependencyError } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
   chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
@@ -47,12 +47,14 @@ import {
   MAX_LINK_BYTES,
   WASM_CONTINUATION_CHECKPOINT,
   WasmContinuationExitSignal,
+  WasmContinuationFailure,
   type ContinuationEntry,
   type ContinuationGlobal,
   type ContinuationProfile,
   type WASM_CONTINUATION_TRANSFORM,
   type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
+import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import {
   compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, sideCompileOptions, type WasmContinuationCompileOptions,
@@ -2072,6 +2074,23 @@ interface ExecuteWasiProcV3QuantumOptions {
 interface QuantumResult {
   readonly output: JsonValue
   readonly reads: QuantumVfsReads
+  /** Why a run failed, in the engine's words: for a person reading logs, never in the output or any digest. */
+  readonly diagnostic?: string
+}
+
+/**
+ * The recorded refusal of a continuation run that threw, from what the error is (its class or the
+ * runner's declared code), never from an engine's wording of it, which differs between V8,
+ * SpiderMonkey and JavaScriptCore and would split replicas: the runner's own refusals keep their
+ * code (`wasi:wasm_continuation_<reason>`), a module the engine will not compile or link is
+ * `wasi:module_rejected`, a trap outside the runner's watch is `wasi:wasm_continuation_guest_trap`,
+ * and anything else is `wasi:run_failed`.
+ */
+export function continuationRejection(err: unknown): string {
+  if (err instanceof WasmContinuationFailure) return `wasi:${err.code.toLowerCase()}`
+  if (err instanceof WebAssembly.CompileError || err instanceof WebAssembly.LinkError || err instanceof WasmModuleRejectedError) return 'wasi:module_rejected'
+  if (err instanceof WebAssembly.RuntimeError) return 'wasi:wasm_continuation_guest_trap'
+  return 'wasi:run_failed'
 }
 
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
@@ -2312,8 +2331,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     // Nor a store, allocation or compiler failure, such as building a side module inside dlopen.
     if (err instanceof HostFaultError) throw err
     if (isHostAllocationFailure(err)) throw new HostFaultError(`wasm continuation: ${(err as Error).message}`, { cause: err })
-    const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
-    return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads }
+    if (err instanceof OperationalTimeoutError) throw err
+    return { output: { rejected: continuationRejection(err) }, reads, diagnostic: err instanceof Error ? `${err.name}: ${err.message}` : String(err) }
   }
 
   const { rootRef: memoryRoot, dirtyPages } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemoryBytes, res.memory, partition)

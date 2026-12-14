@@ -421,6 +421,23 @@ In a resident process, an engine stack overflow (the host's own stack, below the
 metered depth limit) is a host fault: it depends on the engine and the thread, so it is never
 recorded as the process's outcome, and the step stays unavailable on that device.
 
+A recorded refusal never carries an engine's words. V8, SpiderMonkey and JavaScriptCore word a
+trap, a link failure or a host error differently, and an outcome is hashed into the history. So a
+step that throws is named by what it threw (`continuationRejection`):
+
+- The runner's own refusals (`WasmContinuationFailure`) keep their code:
+  `wasi:wasm_continuation_<reason>`.
+- A module the engine will not compile or link is `wasi:module_rejected`.
+- A trap outside the runner's watch is `wasi:wasm_continuation_guest_trap`.
+- Anything else is `wasi:run_failed`.
+
+The engine's text is kept only as an unhashed `diagnostic`. A pure Wasm reducer's crash is
+recorded the same way: `reducer:crash` with detail `trap` or `host_error`. A QuickJS limit code
+(`vm:limit`, `vm:stack_exhausted`) comes only from QuickJS's own error class and the pinned
+engine's exact message, never from a pattern a program's own error could match.
+`packages/materializer/src/engine-neutral-failures.test.ts` throws each failure in each engine's
+words and requires one outcome and digest.
+
 ## Program limits
 
 A `wasi-proc-v3` package may set limits for every run of its commands in `tool.limits`:

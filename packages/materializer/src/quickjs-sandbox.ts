@@ -3284,11 +3284,15 @@ export class QuickJsSandbox {
             }
           }
           const detail = formatJsError(dumped)
-          // An out-of-memory error here, with no growth refused (`settleGrowth`), is the engine's own
-          // allocation limit (`setMemoryLimit`, counted the same on every host)
-          const code = /out of memory|memory limit/i.test(detail)
+          // Errors QuickJS itself raises, by their class and the pinned engine's exact words (never
+          // a pattern, which a host's wording could also match): its allocation limit
+          // (`setMemoryLimit`, counted the same on every host, with no growth refused,
+          // `settleGrowth`) and its own stack limit. The host's stack overflowing under a bridge
+          // latches `stack.exhausted` instead (`#invokeSync`).
+          const raised = quickJsRaised(dumped)
+          const code = raised === 'out-of-memory'
             ? 'vm:limit'
-            : QUICKJS_STACK_ERROR.test(detail) || detail === 'WASM_STACK_EXHAUSTED'
+            : raised === 'stack-overflow' || detail === 'WASM_STACK_EXHAUSTED'
               ? 'vm:stack_exhausted'
               : detail.startsWith('INVALID_STATE:')
                 ? 'vm:invalid_output'
@@ -3357,6 +3361,15 @@ export class QuickJsSandbox {
       }
     }
   }
+}
+
+/** A limit QuickJS raised itself: its own error class and message, as the pinned quickjs-ng words them. */
+function quickJsRaised(dumped: unknown): 'out-of-memory' | 'stack-overflow' | null {
+  if (dumped === null || typeof dumped !== 'object') return null
+  const { name, message } = dumped as { readonly name?: unknown; readonly message?: unknown }
+  if (name === 'InternalError' && message === 'out of memory') return 'out-of-memory'
+  if ((name === 'RangeError' || name === 'InternalError') && QUICKJS_STACK_ERROR.test(String(message))) return 'stack-overflow'
+  return null
 }
 
 function formatJsError(dumped: unknown): string {
