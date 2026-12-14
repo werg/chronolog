@@ -349,6 +349,44 @@ describe('QuickJsSandbox signature verification memo', () => {
     expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
     expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
   })
+
+  it('takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes', async () => {
+    const { createHmac, generateKeyPairSync, sign } = await import('node:crypto')
+    // RFC 4231 test case 3: key 20 x 0xaa, data 50 x 0xdd (not UTF-8)
+    const hmacKey = 'aa'.repeat(20)
+    const data = new Array<number>(50).fill(0xdd)
+    const vector = '773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe'
+    expect(createHmac('sha256', Buffer.from(hmacKey, 'hex')).update(Uint8Array.from(data)).digest('hex')).toBe(vector)
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const jwk = publicKey.export({ format: 'jwk' })
+    const pub = '04' + Buffer.from(jwk.x!, 'base64url').toString('hex') + Buffer.from(jwk.y!, 'base64url').toString('hex')
+    const msg = [0xff, 0x00, 0x80, 0x7f, 0xc3, 0x28, 1, 2, 3]
+    const compact = sign('sha256', Uint8Array.from(msg), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('hex')
+    const der = sign('sha256', Uint8Array.from(msg), privateKey).toString('hex')
+    const { input } = await setup(`
+      import { hmacSha256, verifyP256 } from 'chronolog:crypto';
+      export default {
+        reduce(_state, tx) {
+          const { hmacKey, data, pub, msg, compact, der, shape } = tx.payload;
+          const bytes = Uint8Array.from(msg);
+          const tampered = Uint8Array.from(msg); tampered[0] ^= 1;
+          const throws = (call) => { try { call(); return 'returned'; } catch (e) { return String(e && e.message); } };
+          if (shape === 'invalid') return { ok: true, state: [{ 0: 1 }, msg, null, 7].flatMap(m => [throws(() => hmacSha256(hmacKey, m)), throws(() => verifyP256(pub, m, compact, 'compact'))]) };
+          return { ok: true, state: [
+            hmacSha256(hmacKey, Uint8Array.from(data)), hmacSha256(hmacKey, Uint8Array.from(data).subarray(1)),
+            verifyP256(pub, bytes, compact, 'compact'), verifyP256(pub, bytes, der, 'der'), verifyP256(pub, tampered, compact, 'compact'),
+          ] };
+        },
+      };
+    `)
+    const call = (shape: string) => input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { hmacKey, data, pub, msg, compact, der, shape } })
+    const shorter = createHmac('sha256', Buffer.from(hmacKey, 'hex')).update(Uint8Array.from(data.slice(1))).digest('hex')
+    expect(await new QuickJsSandbox().invoke(call('bytes'))).toMatchObject({ ok: true, value: { state: [vector, shorter, true, true, false] } })
+    // An object, a plain array, null and a number: the same error from both, on every run
+    const invalid = new Array<string>(8).fill('crypto:message_invalid')
+    expect(await new QuickJsSandbox().invoke(call('invalid'))).toMatchObject({ ok: true, value: { state: invalid } })
+    expect(await new QuickJsSandbox().invoke(call('invalid'))).toMatchObject({ ok: true, value: { state: invalid } })
+  })
 })
 
 describe('QuickJsSandbox deterministic fuel', () => {

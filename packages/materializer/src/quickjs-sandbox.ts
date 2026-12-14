@@ -582,9 +582,9 @@ const _h = globalThis.__chronologHost;
 const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _applicationEffectId = _h.applicationEffectId, _commandRequestKey = _h.commandRequestKey, _Str = String;
 delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson; delete _h.applicationEffectId; delete _h.commandRequestKey;
 export function sha256(input) { return input instanceof Uint8Array ? _sha256(Array.from(input), true) : _sha256(input); }
-export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
+export function hmacSha256(keyHex, message) { return message instanceof Uint8Array ? _hmacSha256(keyHex, Array.from(message), true) : _hmacSha256(keyHex, message); }
 export function verifyMLDSA65(pubKeyHex, message, sigHex) { return message instanceof Uint8Array ? _verifyMLDSA65(pubKeyHex, Array.from(message), sigHex, true) : _verifyMLDSA65(pubKeyHex, message, sigHex); }
-export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
+export function verifyP256(pubKeyHex, message, sigHex, format) { return message instanceof Uint8Array ? _verifyP256(pubKeyHex, Array.from(message), sigHex, _Str(format), true) : _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
 export function canonicalJson(value, limits) { return limits === undefined ? _canonicalJson(value) : _canonicalJson(value, limits); }
 export function applicationEffectId(request, slot, generation = 0) { return _applicationEffectId(request, slot, generation); }
 export function commandRequestKey(request) { return _commandRequestKey(request); }
@@ -2106,26 +2106,30 @@ export class QuickJsSandbox {
               return ctx.newString(applicationEffectId(request, slot, generation))
             })
 
-            bindFn('hmacSha256', (keyH, msgH) => {
-              const keyHex = exactString(keyH)
-              if (!/^(?:[0-9a-f]{2})+$/u.test(keyHex) || keyHex.length > 2048) throw new Error('HMAC_KEY_INVALID')
-              const msgRaw = exactDump(msgH)
-              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
-              chargeBytes(msgBytes.byteLength)
-              return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
-            })
-
-            // The message is a string (signed as UTF-8) or a Uint8Array, which the shim hands over
-            // as a byte array with `binary` set; anything else is the program's error, never `false`
-            bindFn('verifyMLDSA65', (pubH, msgH, sigH, binaryH) => {
-              const pubHex = exactString(pubH)
-              const msgRaw = exactDump(msgH)
-              const sigHex = exactString(sigH)
-              const binary = binaryH !== undefined && exactDump(binaryH) === true
+            // A message (HMAC, ML-DSA, P-256) is a string (as UTF-8) or a Uint8Array, which the shim
+            // hands over as a byte array with `binary` set; anything else is the program's error
+            const cryptoMessage = (msgRaw: unknown, binary: boolean): Uint8Array => {
               let msgBytes: Uint8Array
               if (binary && Array.isArray(msgRaw) && msgRaw.every(v => Number.isInteger(v) && v >= 0 && v <= 255)) msgBytes = Uint8Array.from(msgRaw as number[])
               else if (!binary && typeof msgRaw === 'string') msgBytes = utf8(msgRaw)
               else throw new Error('crypto:message_invalid')
+              return msgBytes
+            }
+
+            bindFn('hmacSha256', (keyH, msgH, binaryH) => {
+              const keyHex = exactString(keyH)
+              if (!/^(?:[0-9a-f]{2})+$/u.test(keyHex) || keyHex.length > 2048) throw new Error('HMAC_KEY_INVALID')
+              const hmacBinary = binaryH !== undefined && exactDump(binaryH) === true
+              const msgBytes = cryptoMessage(exactDump(msgH), hmacBinary)
+              chargeBytes(msgBytes.byteLength)
+              return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
+            })
+
+            // A message that is neither text nor bytes is the program's error, never `false`
+            bindFn('verifyMLDSA65', (pubH, msgH, sigH, binaryH) => {
+              const pubHex = exactString(pubH)
+              const sigHex = exactString(sigH)
+              const msgBytes = cryptoMessage(exactDump(msgH), binaryH !== undefined && exactDump(binaryH) === true)
               if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
               fuel.chargeResource('sigVerifies', 1, SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
@@ -2134,14 +2138,14 @@ export class QuickJsSandbox {
             })
 
             // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
-            bindFn('verifyP256', (pubH, msgH, sigH, formatH) => {
+            bindFn('verifyP256', (pubH, msgH, sigH, formatH, binaryH) => {
               const pubHex = exactString(pubH)
-              const msgRaw = exactDump(msgH)
               const sigHex = exactString(sigH)
+              const p256Binary = binaryH !== undefined && exactDump(binaryH) === true
+              const msgBytes = cryptoMessage(exactDump(msgH), p256Binary)
               const format = formatH === undefined ? '' : exactString(formatH)
               if (format !== 'der' && format !== 'compact') return ctx.false
               if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
-              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
               fuel.chargeResource('sigVerifies', 2, 2 * SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
               return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false

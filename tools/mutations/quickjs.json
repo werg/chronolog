@@ -86,5 +86,21 @@
     "replace": "",
     "suite": "packages/materializer/src/quickjs-stack.test.ts",
     "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
+  },
+  {
+    "id": "quickjs-hmac-bytes-as-object",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "return message instanceof Uint8Array ? _hmacSha256(keyHex, Array.from(message), true) : _hmacSha256(keyHex, message);",
+    "replace": "return _hmacSha256(keyHex, message);",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-p256-message-untyped",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "              const msgBytes = cryptoMessage(exactDump(msgH), p256Binary)\n",
+    "replace": "              const p256Raw = exactDump(msgH)\n              const msgBytes = typeof p256Raw === 'string' ? utf8(p256Raw) : utf8(JSON.stringify(p256Raw))\n",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes"
   }
 ]
