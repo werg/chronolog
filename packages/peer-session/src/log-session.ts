@@ -24,6 +24,7 @@ import type {
   DerivationAnswer,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
+import { LogDemand } from './log-demand.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -298,6 +299,32 @@ export class LogSession {
   readonly #host: LogServiceApi | null
   /** What this session paid since it opened (`costs()`). */
   readonly #costs = new CostMeter()
+
+  /**
+   * What this device's user needs now: leases that observe or act on domains and topics
+   * (`demand.observe({ topic })`, `lease.act()`, `demand.verify(target)`). Acting runs the steps the
+   * target rests on that wait for a claim (`deferUnclaimedMs`) now, and later ones as they fold.
+   */
+  readonly demand: LogDemand = new LogDemand({
+    domainOf: target => {
+      const domain = target.topic !== undefined ? this.domainOfTopic(target.topic) : target.domain
+      if (domain === undefined || (target.domain !== undefined && target.domain !== domain) || !this.#domainSpecs.has(domain)) {
+        throw new Error(`DEMAND_UNKNOWN_TARGET:${target.topic ?? target.domain ?? ''}`)
+      }
+      return domain
+    },
+    acted: (domain, topic) => this.#withDomainLock(domain, async () => {
+      const hashes = new Set<string>()
+      for (const table of this.#derivationTables.get(domain) ?? []) {
+        if (!table.hasPending || (topic !== undefined && !this.#tableTopics(table, domain).includes(topic))) continue
+        for (const h of table.pending()) hashes.add(h)
+      }
+      if (hashes.size > 0) await this.#resolvePendingNow(domain, [...hashes])
+      // A step of another topic that the fold stops at blocks the target too, as for a write here
+      await this.#actOnPending(domain)
+    }),
+    verify: target => this.verify(target),
+  })
   readonly #now: () => number
   /**
    * The trust axes this session acts under: each is the stronger of what the log's genesis sets
@@ -421,11 +448,15 @@ export class LogSession {
     }
   }
 
-  /** Resolve pending steps whose time passed (`deferUnclaimedMs`), on sync. */
+  /** Resolve pending steps whose time passed (`deferUnclaimedMs`), and those a lease acts on, on sync. */
   async #resolveDuePending(): Promise<void> {
     for (const [domain, tables] of this.#derivationTables) {
       const due = [...tables].flatMap(t => t.hasPending ? t.pending(true) : [])
       if (due.length > 0) await this.resolvePending(domain, due)
+      // The user acts in this domain: its fold must not stop before what they act on, as for a write
+      if (this.#interrupted.get(domain)?.reason === 'derivation-pending' && this.demand.held().some(l => l.acting && l.domain === domain)) {
+        await this.#withDomainLock(domain, () => this.#actOnPending(domain))
+      }
     }
   }
 
@@ -602,7 +633,7 @@ export class LogSession {
         if (descriptors === null) return undefined
         const claims = this.#derivationClaims!
         const evidence = (e: DerivationEvidence) => { this.#derivationEvidence.push(e) }
-        const table = new this.#derivations!.DerivationTable({
+        const table: DerivationTable = new this.#derivations!.DerivationTable({
           cas: modules.cas,
           // Outputs, read sets and checkpoints are stored and published as plain content: a private
           // domain's would leak, so its derivations are refused until they are sealed
@@ -617,7 +648,9 @@ export class LogSession {
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)
           ...(derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
             forMs: derive.deferUnclaimedMs, now: this.#now,
-            applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),
+            // Not while the user acts on a topic the table answers for: its steps run as they fold
+            applies: (factId: string | undefined): boolean => factId !== undefined && this.#othersFact(binding.domain, factId) &&
+              !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),
           } }),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           fetchProgram: async ref => {

@@ -158,5 +158,45 @@
     "replace": "    return",
     "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
     "test": "keeps a pending step pending when running it stops for content, and fetches a lone descriptor's nodes before its run"
+  },
+  {
+    "id": "lazy-acting-step-deferred",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": " &&\n              !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),",
+    "replace": ",",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-act-runs-nothing",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (hashes.size > 0) await this.#resolvePendingNow(domain, [...hashes])\n      // A step of another topic that the fold stops at blocks the target too, as for a write here\n      await this.#actOnPending(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-acting-fold-stops",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.#interrupted.get(domain)?.reason === 'derivation-pending' && this.demand.held().some(l => l.acting && l.domain === domain)) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-observe-keeps-acting",
+    "source": "packages/peer-session/src/log-demand.ts",
+    "find": "  observe(): void { this.#acting = false }",
+    "replace": "  observe(): void { void this.#acting }",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-released-lease-held",
+    "source": "packages/peer-session/src/log-demand.ts",
+    "find": "    this.demand.leases.delete(this)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
   }
 ]

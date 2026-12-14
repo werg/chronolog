@@ -31,6 +31,7 @@ function fakeSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: (
  */
 function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}, remote?: { from: ContentAddressedStore; into: ContentAddressedStore }) {
   const fetched: { hashes: readonly string[]; links: boolean }[] = []
+  const acting = new Set<string>()
   const code: { hash: string; links: boolean }[] = []
   const copy = async (hash: string, links: boolean): Promise<void> => {
     const node = await remote?.from.get(hash, 'any')
@@ -40,6 +41,7 @@ function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<
   }
   const session = {
     bindings: () => bindings,
+    demand: { actsOn: (_domain: string, topics: readonly string[]) => topics.some(t => acting.has(t)) },
     getEngine: () => ({ getTopicState: (topic: string) => states[topic] ?? null }),
     fetchContent: async (hashes: readonly string[], _limits?: unknown, progress?: { onBytes?: (n: number) => void; links?: false }) => {
       // A program's own code (read to see what it imports) is not a prefetch
@@ -52,7 +54,7 @@ function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<
       return hashes.length
     },
   }
-  return { session: session as unknown as LogSession, fetched, code }
+  return { session: session as unknown as LogSession, fetched, code, acting }
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5))
@@ -73,7 +75,7 @@ async function hintsFor(options: {
   const sqlite = fakeSqlite()
   const builtins = new BuiltinRuntime({ providers: [sqlite.provider, machineProvider()], schedule: now, saveData: options.saveData ?? false })
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const { session, fetched, code } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas })
+  const { session, fetched, code, acting } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas })
   cas.putSync(MACHINE_DESCRIPTOR, [], 'public')
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
@@ -83,7 +85,7 @@ async function hintsFor(options: {
   })
   await hints.open()
   await settle()
-  return { hints, builtins, fetched, code, sqliteLoads: sqlite.loads }
+  return { hints, builtins, fetched, code, acting, sqliteLoads: sqlite.loads }
 }
 
 const vmBinding = binding({ topic: 'vm', domain: 'app', module: `cas:sha256-${hex(9)}`, imports: {}, config: { derive: { descriptors: [`cas:sha256-${DESCRIPTOR}`] } } })
@@ -190,6 +192,17 @@ describe('page-log builtin hints', () => {
       await settle()
       expect(fetchedRoots(fetched)).toEqual(expected)
     }
+  })
+
+  it('a topic the user acts on fetches its images under trust; one merely bound does not', async () => {
+    const { hints, fetched, acting } = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, policy: 'trust' })
+    hints.afterSync()
+    await settle()
+    expect(fetchedRoots(fetched)).toEqual([])
+    acting.add('vm')
+    hints.afterSync()
+    await settle()
+    expect(fetchedRoots(fetched)).toContain(IMAGE)
   })
 
   it('this device\'s recent runs fetch the image and the sessions it ran, remembered across reopen for 14 days', async () => {

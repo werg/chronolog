@@ -389,4 +389,45 @@ describe('lazy replicas', () => {
     expect(alone).toBe(1)
     for (const hash of [root, ...leaves]) expect(await b.cas.get(hash, 'public')).not.toBeNull()
   }, 60_000)
+
+  it('runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released', async context => {
+    const { a, device, writer, write, states } = await page(context)
+    await write(a.session, 'plain', 'y', 5)
+    const b = await device(await writer('bob'), { policy: TRUST, deferUnclaimedMs: Infinity })
+    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    // Observing runs nothing
+    const lease = b.session.demand.observe({ topic: 'plain' })
+    await b.session.syncWithHost()
+    expect(b.runs).toEqual([])
+    expect(lease.acting).toBe(false)
+    // Acting runs what the topic rests on now
+    await lease.act()
+    expect(inputs(b.runs)).toEqual([run(5, 0)])
+    expect(b.session.pendingDerivations('d')).toEqual([])
+    // While it acts, a new step on the topic runs as it folds, and so does a step of another topic
+    // the domain's fold would stop at before it
+    const acting = b.session.costs()
+    await write(a.session, 'calc', 'x', 1)
+    await write(a.session, 'plain', 'y', 6)
+    await b.session.syncWithHost()
+    expect(inputs(b.runs)).toEqual([run(5, 0), run(1, 0), run(6, 5)])
+    // Only the other topic's step was ever left pending; the acted-on topic's ran as it folded
+    expect(b.session.costs().since(acting).pendingSteps).toBe(1)
+    expect(await states(b.session)).toEqual(await states(a.session))
+    // Back to observing, then released: the next step waits for a claim again
+    lease.observe()
+    await write(a.session, 'plain', 'z', 7)
+    await b.session.syncWithHost()
+    expect(b.runs).toHaveLength(3)
+    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    lease.release()
+    expect(b.session.demand.held()).toEqual([])
+    await expect(lease.act()).rejects.toThrow('DEMAND_LEASE_RELEASED')
+    expect(() => b.session.demand.observe({ topic: 'nope' })).toThrow('DEMAND_UNKNOWN_TARGET')
+    // Acting through `demand.act` on the domain answers what waits there
+    const domainLease = await b.session.demand.act({ domain: 'd' })
+    expect(inputs(b.runs)).toEqual([run(5, 0), run(1, 0), run(6, 5), run(7, 0)])
+    expect(await states(b.session)).toEqual(await states(a.session))
+    domainLease.release()
+  }, 60_000)
 })

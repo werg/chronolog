@@ -19,7 +19,7 @@
  * Content (machine images, `BuiltinProvider.content`), only for a vm topic (a binding that may
  * derive) this device will run soon:
  * - it authored a command on the topic in the last `RECENT_USE_MS` (the sessions those commands
- *   name select whose machine images), or
+ *   name select whose machine images), or its user acts on the topic (`session.demand`), or
  * - its derive policy runs every machine step (`execute`; attesting under `trust` does not) and the
  *   boot answer's tail (facts after the checkpoints, public domains) holds a command on the topic
  *   it has not folded yet.
@@ -155,7 +155,9 @@ export class LogBuiltinHints {
     for (const b of this.#vmBindings()) {
       const ran = this.#memory.runs[b.topic]
       const recent = ran !== undefined && ran.at >= since
-      if (!recent && !(runsHere && this.#tailTopics.has(b.topic))) continue
+      // The user acts on the topic (`demand`): it will run here soon
+      const acting = this.#o.session.demand.actsOn(b.domain, [b.topic])
+      if (!recent && !acting && !(runsHere && this.#tailTopics.has(b.topic))) continue
       let state: unknown
       try { state = this.#o.session.getEngine(b.domain).getTopicState(b.topic) } catch { continue }
       topics.push({ domain: b.domain, topic: b.topic, state, ranSessions: recent ? ran.sessions : [] })

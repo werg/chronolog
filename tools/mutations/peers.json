@@ -522,8 +522,8 @@
   {
     "id": "peers-own-step-deferred",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "            applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),",
-    "replace": "            applies: (factId: string | undefined) => factId !== undefined,",
+    "find": "            applies: (factId: string | undefined): boolean => factId !== undefined && this.#othersFact(binding.domain, factId) &&",
+    "replace": "            applies: (factId: string | undefined): boolean => factId !== undefined &&",
     "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
     "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
   },

@@ -48,9 +48,16 @@ lease.release()                                              // the window close
 - `observe`: keep the target's value current and render it. Checkpoint first, claims before
   execution, content faulted in as the renderer reads it.
 - `act`: the user is about to write to the target. Its unclaimed steps run now instead of waiting
-  for a late claim. Program and state prefetch for it is allowed, within the read-ahead bound.
+  for a late claim (`await lease.act()` resolves once they have), and new ones run as they fold.
+  A step of another topic that the domain's fold stops at runs too, as for a write here, since
+  the fold cannot reach the target past it. Program and state prefetch for it is allowed, within
+  the read-ahead bound (machine images: `LogBuiltinHints`). `lease.observe()` steps back to
+  observing.
 - `verify` is a one-off action, not a lease. It re-executes the claimed answers the target rests
   on, reports any overturn as evidence, and folds again if one was wrong.
+
+`session.demand.held()` lists the leases held; `app.demand` is the same object. Today `observe`
+records interest; folding a domain only on observation comes later (plan step 8).
 
 Leases are local and ephemeral. They never reach the log and never change what any replica folds
 for a fact, only when it does the work.
@@ -296,9 +303,10 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 ## Plan
 
 1. Done: counters, attestation state, explicit verify and the lazy-against-eager harness.
-2. Next, on DX14j's U1 to U4 (merged): leases (`session.demand`), an `act` lease resolving pending
-   steps (`resolvePending`), and leases deciding what folds, on DX14j's per-topic `verify` and
-   `deferUnclaimedMs`.
+2. Done: leases (`session.demand`), an `act` lease resolving pending steps and keeping its
+   domain's fold moving, machine prefetch for acted-on topics, on DX14j's per-topic `verify` and
+   `deferUnclaimedMs`. `LazyReplicas.tla` now releases leases too. Next: previews (below), as an
+   `observe` lease on a point's bounded preview.
 3. Store disproved claims, so an overturn survives a reopen (like rejected snapshots).
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.

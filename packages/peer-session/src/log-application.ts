@@ -1294,6 +1294,15 @@ export class LogApplicationSession {
     return this.session.attestation(topic === undefined ? {} : { topic })
   }
 
+  /**
+   * What the user needs now (`LogSession.demand`): `demand.observe({ topic })` while a window shows
+   * it, `lease.act()` while the user interacts (steps waiting for a claim run now), `release()` when
+   * it closes, and `demand.verify({ topic })` for the user's Verify.
+   */
+  get demand(): LogSession['demand'] {
+    return this.session.demand
+  }
+
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
     const domain = this.session.domainOfTopic(topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
