@@ -50,7 +50,7 @@ import {
   verifierBindingProblem,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { registryEntryAt, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { REGISTRY_NAME, registryEntryAt, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { compileAuthorityHook, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -68,8 +68,6 @@ export const AUTHORITY_DOMAIN = 'authority' as const
 export type SealableAction =
   | 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
 const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy', 'uses'])
-/** A registry entry's name. */
-const REGISTRY_NAME = /^[a-z0-9][a-z0-9._/-]{0,127}$/u
 /** Whether `action` on `resource` is a seal a log may state. */
 function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN
@@ -872,7 +870,8 @@ export function domainPrivacyAt(regs: Pick<AuthorityRegistersRecord, 'domainPriv
 }
 /**
  * The registry names `domain` uses at `position`, or undefined while it declares none (then it uses
- * what its bindings name).
+ * what its bindings name). Not `segmentAt`: that answers the first segment for an earlier position,
+ * and a domain whose first list starts after its genesis had none before it.
  */
 export function domainUsesAt(regs: Pick<AuthorityRegistersRecord, 'domainUses'>, domain: string, position: number): readonly string[] | undefined {
   let found: UsesSegment | undefined
@@ -3181,7 +3180,6 @@ export type AuthorityApplyResult =
 type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
 const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
 
-/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
 /** Why `name` cannot be used as a `kind` program at `position` (`REGISTRY_NAME_UNKNOWN`), or null. */
 function registryNameRefusal(regs: AuthorityRegisters, name: string, kind: RegistryKind, position: number): AuthorityRejected | null {
   const entry = registryAt(regs, name, position)
@@ -3195,6 +3193,7 @@ function usesRefusal(uses: readonly string[] | undefined, name: string, domain: 
   return uses === undefined || uses.includes(name) ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
 }
 
+/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
 function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
   return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
 }

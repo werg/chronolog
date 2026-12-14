@@ -10,7 +10,7 @@ import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
 import { DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
-import { STANDARD_REGISTRY } from './program-registry.js'
+import { REGISTRY_NAME, STANDARD_REGISTRY } from './program-registry.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0
@@ -53,8 +53,6 @@ export function laneProblem(lane: unknown): string | null {
   return `DOMAIN_LANE_INVALID: ${String(lane)}`
 }
 
-/** A registry name (`registry_entry`). */
-const REGISTRY_NAME = /^[a-z0-9][a-z0-9._/-]{0,127}$/u
 /** The most registry names one domain lists. */
 const MAX_USES = 64
 
@@ -92,10 +90,16 @@ export function domainPrivacyProblem(privacy: unknown): string | null {
   return null
 }
 
-/** Why `uses` is not a list of registry names a domain uses (distinct, at most 64), or null. */
+/**
+ * Why `uses` is not a list of registry names a domain uses, or null: at most 64, ascending and
+ * distinct (one encoding per set, as the authority registers commit it).
+ */
 export function usesProblem(uses: unknown): string | null {
-  if (!Array.isArray(uses) || uses.length > MAX_USES || !uses.every(n => typeof n === 'string' && REGISTRY_NAME.test(n)) || new Set(uses).size !== uses.length) {
-    return `uses is a list of at most ${MAX_USES} distinct registry names`
+  if (!Array.isArray(uses) || uses.length > MAX_USES || !uses.every(n => typeof n === 'string' && REGISTRY_NAME.test(n))) {
+    return `uses is a list of at most ${MAX_USES} registry names`
+  }
+  for (let i = 1; i < uses.length; i++) {
+    if (!((uses[i - 1] as string) < (uses[i] as string))) return 'uses is ascending and distinct'
   }
   return null
 }

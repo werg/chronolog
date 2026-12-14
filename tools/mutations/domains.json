@@ -158,5 +158,13 @@
     "replace": "  if (false) return",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check"
+  },
+  {
+    "id": "domains-uses-unordered",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "    if (!((uses[i - 1] as string) < (uses[i] as string))) return 'uses is ascending and distinct'",
+    "replace": "    if (false) return 'uses is ascending and distinct'",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
   }
 ]

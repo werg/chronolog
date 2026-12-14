@@ -25,6 +25,9 @@ export interface RegistrySegment {
   readonly profile: string
 }
 
+/** A registry entry's name (`registry_entry`, `uses`, a binding's verifier). */
+export const REGISTRY_NAME = /^[a-z0-9][a-z0-9._/-]{0,127}$/u
+
 /** The byte ABI of a finality verifier program run through `verify_finality` with anchor-quorum's codec. */
 export const ANCHOR_QUORUM_PROFILE = 'finality-verifier-v1/anchor-quorum'
 
