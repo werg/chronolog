@@ -139,6 +139,8 @@ describe('no normal flow waits for finality', () => {
       // Admission: a new writer joins and should read the private domain
       const newcomer = createLogIdentity()
       await a.admitMember({ principalHex: newcomer.publicKeyHex, role: 'writer' })
+      // The secret group's keys sit under a cut: a writer reads them only through its grant there, as writers 1 and 2 do
+      await a.grant({ subject: newcomer.publicKeyHex, role: 'writer', target: `keys:${SECRET}` })
       const n = await LogApplicationSession.open({ genesis, identity: newcomer, host: meteredHost(service, watchers, meters[3]!), store: stores[3]!, syncIntervalMs: 0 })
       apps.push(n)
       await n.sync()
