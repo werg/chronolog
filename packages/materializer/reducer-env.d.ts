@@ -420,7 +420,6 @@ declare module 'chronolog/exports' {
 declare module 'chronolog/builders' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const attestedBuilders: BuiltReducer
-  export const attestedReducers: BuiltReducer
 }
 
 declare module 'chronolog/registry' {

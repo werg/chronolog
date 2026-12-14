@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, signClaim, type JsonValue } from '@chronolog/protocol'
-import { standardSandbox } from './std/standard-sandbox.fixture.js'
+import { utf8 } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   ContentAddressedStore,
@@ -335,35 +334,8 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       sandbox,
     })
     expect(verified.valid).toBe(true)
-
-    // Test M-of-N attestedReducers governance with 2 builders + 1 auditor (non-admin submits upgrade!)
-    const nonAdmin = await generateSigningKeyPair()
-    const b1 = await generateSigningKeyPair()
-    const b2 = await generateSigningKeyPair()
-    const auditor = await generateSigningKeyPair()
-
-    const actor = bytesToHex(nonAdmin.publicKeyBytes)
-    const vm = await standardSandbox({
-      $builders: {
-        builders: [bytesToHex(b1.publicKeyBytes), bytesToHex(b2.publicKeyBytes)].sort(),
-        auditors: [bytesToHex(auditor.publicKeyBytes)], threshold: 2, requireAudit: true, requireMountApproval: null,
-      },
-      $reducers: { runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue, imports: {}, topics: {} },
-    }, { [actor]: ['writer', 'reader', 'member'] })
-
-    const att1 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b1.publicKeyBytes), b1.privateKey)
-    const att2 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b2.publicKeyBytes), b2.privateKey)
-    const aud = await signClaim({ kind: 'audit', outputRef: first.outputRef, verdict: 'approved', notes: 'LGTM' }, bytesToHex(auditor.publicKeyBytes), auditor.privateKey)
-
-    const upgrade = (attestations: readonly unknown[]) => vm.reduce('$reducers', actor, {
-      imports: { '@app/derived': first.outputRef }, topics: { derived: { module: '@app/derived' } },
-      attestations: attestations as JsonValue,
-    })
     try {
-      expect(await upgrade([att1])).toMatchObject({ ok: false, code: 'build_attestation_threshold_unmet' })
-      expect(await upgrade([att1, att2, aud])).toMatchObject({ ok: true })
-      const installed = vm.topic('$reducers') as { imports: Record<string, string> }
-      expect(await reduce(sandbox, cas, installed.imports['@app/derived']!, { v: 21 })).toBe(42)
-    } finally { vm.dispose(); sandbox.dispose() }
+      expect(await reduce(sandbox, cas, first.outputRef, { v: 21 })).toBe(42)
+    } finally { sandbox.dispose() }
   })
 })

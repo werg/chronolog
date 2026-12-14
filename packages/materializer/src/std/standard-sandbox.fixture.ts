@@ -16,7 +16,6 @@ export async function standardSandbox(initial: Record<string, JsonValue>, grants
   const topicBindings = {
     $keys: { module: 'chronolog/groups', export: 'keyGroups' },
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
-    $reducers: { module: 'chronolog/builders', export: 'attestedReducers' },
   }
   type Topic = keyof typeof topicBindings
   let topics = initial

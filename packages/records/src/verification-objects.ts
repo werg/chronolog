@@ -47,8 +47,7 @@ export interface VerifyObligationResult {
 
 /**
  * Canonical JSON CAS node produced by every deterministic verification derivation.
- * Stored as canonical JSON so QuickJS control reducers (`$builders`, `attestedReducers`)
- * can decode and inspect it directly without CBOR overhead.
+ * Stored as canonical JSON so QuickJS programs can decode and inspect it directly without CBOR overhead.
  *
  * Privacy invariant: when `targetRef` or `specRef` is a `salted:sha256-<hex>` commitment
  * (private derivation inputs), `counterexampleRef` MUST be `null` in public CAS so private

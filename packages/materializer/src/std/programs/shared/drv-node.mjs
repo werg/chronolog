@@ -2,8 +2,8 @@ import { get as casGet } from 'chronolog:cas';
 import { derivationNodeShapeError } from '../../../../../records/src/derivation-shape.ts';
 
 /**
- * In-consensus reader of `chronolog-drv/v2` nodes, spliced into `chronolog/builders` and
- * `chronolog/publications` (one definition, no extra module load). `readDerivationNode(ref)`
+ * In-consensus reader of `chronolog-drv/v2` nodes, spliced into `chronolog/publications` (one
+ * definition, no extra module load). `readDerivationNode(ref)`
  * reads the public CAS node (pending until it syncs), decodes its CBOR fully and validates the
  * node's shape with the host's own rule (`derivationNodeShapeError`, which
  * `assertValidDerivationNode` uses too); it returns the decoded node or null.

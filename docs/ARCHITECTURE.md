@@ -273,7 +273,7 @@ Chronolog pins 23 ES modules into public CAS at genesis. They are defaults, not 
 | | `chronolog/reducer` | `defineReducer`: declarative reducers with schema validation, capability and scope checks, hooks and `describe()`. |
 | | `chronolog/publications` | `signedReleases`: static releases referencing public CAS and a `chronolog-tree/v1` `treeRoot`. |
 | | `chronolog/mounts` | `verifiedMounts`: signed snapshots of other logs, queried with `ctx.mountQuery()`. |
-| | `chronolog/builders` | `attestedBuilders` and `attestedReducers`: M-of-N builder and auditor governance. |
+| | `chronolog/builders` | `attestedBuilders`: builder, auditor and verifier keys, challenges resolved by a verifier quorum, sanctions and faults. |
 | **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
 | | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`, `sealRecipientsPolicy`, `groupBoxPolicy`. |
 | | `chronolog/sqlite-helpers` | `defineSqlReducer`, `withDb`, `rowsToObjects` for custom SQLite reducers. |

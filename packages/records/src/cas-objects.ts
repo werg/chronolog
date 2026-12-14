@@ -1235,7 +1235,7 @@ export function assertValidDerivationNode(drv: ChronologDerivationNode): Chronol
 }
 
 /**
- * Canonical CBOR. `chronolog/builders` and `chronolog/publications` decode it in consensus
+ * Canonical CBOR. `chronolog/publications` decodes it in consensus
  * (`std/programs/shared/drv-node.mjs`) and validate it with the same `derivationNodeShapeError`.
  */
 export function encodeDerivationNode(drv: ChronologDerivationNode): {

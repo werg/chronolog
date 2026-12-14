@@ -1,7 +1,7 @@
 /**
  * The one shape rule of a `chronolog-drv/v2` node, dependency-free so the host
- * (`assertValidDerivationNode`) and the in-consensus reader bundled into `chronolog/builders` and
- * `chronolog/publications` (`std/programs/shared/drv-node.mjs`) validate identically.
+ * (`assertValidDerivationNode`) and the in-consensus reader bundled into `chronolog/publications`
+ * (`std/programs/shared/drv-node.mjs`) validate identically.
  */
 export const DERIVATION_PROFILES = Object.freeze(['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2', 'wasi-proc-v3', 'chronolog-replay-v1', 'external'] as const)
 export const MAX_DERIVATION_INPUTS = 256
