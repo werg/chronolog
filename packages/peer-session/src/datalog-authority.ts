@@ -352,6 +352,44 @@ export function guestStanding(
   return g.who === 'anyone' ? { account: null } : undefined
 }
 
+/** A guest's sign-in as one of its accepted guest facts carried it (`guestStanding` gave an account). */
+export interface SignedInGuest {
+  readonly account: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+}
+
+/**
+ * The sign-in `fact` carries, for a fact whose guest standing named an account (the caller has
+ * checked the credential): null when it carries none.
+ */
+export function signedInGuestOf(fact: Pick<SignedFact, 'parts'>): SignedInGuest | null {
+  const c = credentialOf(fact)
+  return c === null ? null : { account: c.accountId, issuedAtMs: c.issuedAtMs, expiresAtMs: c.expiresAtMs }
+}
+
+/** Of two sign-ins of one signer, the one that lasts longer. */
+export function laterSignedInGuest(a: SignedInGuest | null | undefined, b: SignedInGuest): SignedInGuest {
+  return a == null || b.expiresAtMs > a.expiresAtMs ? b : a
+}
+
+/**
+ * Whether a signer that is no reader may use signals as a signed-in guest at `nowMs`: the log opens
+ * writes to guests, the signer's accepted guest facts carried a valid sign-in (`known`) whose
+ * window holds `nowMs`, and neither its key nor its account is banned. The relay and every device
+ * decide this alike; a signer with no such sign-in is refused.
+ */
+export function signedInGuestMaySignal(
+  regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
+  signerHex: string,
+  known: SignedInGuest | null | undefined,
+  nowMs: number,
+): boolean {
+  if (regs.guestWrites === null || known == null) return false
+  if (regs.banned.has(signerHex) || regs.banned.has(accountBanSubject(known.account))) return false
+  return nowMs + GUEST_ATTESTATION_CLOCK_SKEW_MS >= known.issuedAtMs && nowMs <= known.expiresAtMs
+}
+
 /**
  * Whether `authorHex` may upload public CAS content (`putContent`) as a guest under `regs`
  * (`guest_writes`) at authority time `timeMs`: returns the verified account (`null` for `anyone`)

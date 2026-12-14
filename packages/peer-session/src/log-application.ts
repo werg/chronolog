@@ -26,7 +26,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, signedInGuestMaySignal, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -2881,7 +2881,7 @@ export class LogApplicationSession {
     const status = this.status
     for (const l of this.#statusListeners) l(status)
     // Who may signal and who is a reader follow the authority this sync may have advanced
-    const authority = this.session.authority?.size ?? 0
+    const authority = (this.session.authority?.size ?? 0) + this.session.signedInGuestsVersion
     if (authority !== this.#authoritySeen) {
       this.#authoritySeen = authority
       this.#signalEngine?.authorityChanged()
@@ -3375,10 +3375,19 @@ export class LogApplicationSession {
 
   #relayChain: Promise<void> = Promise.resolve()
 
-  /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
+  /**
+   * Who may send signals here, as the relay admits them: a reader; on a log whose signal domain is
+   * public, anyone where anyone may write, or a signed-in guest within the window of the sign-in its
+   * guest facts folded here carried (`signedInGuestMaySignal`). This device too, when it writes as
+   * a signed-in guest.
+   */
   #mayUseSignals(author: string): boolean {
     if (this.isReader(author)) return true
-    return logSignalDomain(this.genesis)?.label === 'public' && this.guestWrites()?.who === 'anyone'
+    if (logSignalDomain(this.genesis)?.label !== 'public') return false
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined || regs.guestWrites === null) return false
+    if (regs.guestWrites.who === 'anyone') return true
+    return signedInGuestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())
   }
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */

@@ -438,5 +438,37 @@
     "replace": "        void named",
     "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
     "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-relay-signals-for-unsigned-guest",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') return true",
+    "replace": "    if (action === 'signal_poll' || log.authority.guestWrites !== null) return true",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-relay-signals-after-sign-in-expiry",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    return signedInGuestMaySignal(log.authority, principalHex, held, this.#now())",
+    "replace": "    return held !== null",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-relay-forgets-sign-in",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (next !== held) this.#put(key, next)",
+    "replace": "        if (next === held) this.#put(key, next)",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-device-signals-for-unsigned-guest",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (regs.guestWrites.who === 'anyone') return true",
+    "replace": "    if (regs.guestWrites !== null) return true",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
   }
 ]

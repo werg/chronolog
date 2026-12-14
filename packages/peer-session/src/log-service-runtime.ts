@@ -15,7 +15,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, laterSignedInGuest, signedInGuestMaySignal, signedInGuestOf, type SignedInGuest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { authorityAllows } from './log-authority-view.js'
@@ -90,6 +90,8 @@ const EntryKeys = {
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
   /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
   guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
+  /** The latest sign-in a guest's accepted facts carried (`SignedInGuest`), by signer: who may use signals as a signed-in guest. */
+  signedInGuest: (logId: string, signerHex: string) => `${LogStoreKeys.log(logId)}sg/${signerHex}`,
 } as const
 
 /** What a `publish_export` request describes: the whole view, or `changes` to its latest cut (O(changed) for the service). */
@@ -1662,6 +1664,16 @@ export class LogService {
       ...(params.publicFact !== undefined ? { publicFact: params.publicFact } : {}),
       ...(params.encryptedEnvelope !== undefined ? { encryptedEnvelope: params.encryptedEnvelope } : {}),
     }
+    // A signed-in guest's accepted fact lets it use signals for its sign-in's window
+    if (guest?.account != null) {
+      const signedIn = signedInGuestOf(params.publicFact!)
+      if (signedIn !== null) {
+        const key = EntryKeys.signedInGuest(logId, senderHex)
+        const held = await this.#get<SignedInGuest>(key)
+        const next = laterSignedInGuest(held, signedIn)
+        if (next !== held) this.#put(key, next)
+      }
+    }
     batch.set(factId, pendingEntry)
     return pendingEntry
   }
@@ -2525,6 +2537,12 @@ export class LogService {
           const id = computeFactId(fact)
           const item = await this.#guestQuotaItemAt(log, id, fact, evaluations)
           if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+          // And the sign-ins the restored guest facts carried (signals)
+          const signedIn = item?.account != null ? signedInGuestOf(fact) : null
+          if (signedIn !== null) {
+            const key = EntryKeys.signedInGuest(logId, bytesToHex(fact.author))
+            this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
+          }
         }
       }
       for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
@@ -2806,10 +2824,18 @@ export class LogService {
     return ring
   }
 
-  #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): boolean {
+  /**
+   * Readers use signals. On a log whose signal domain is public, anyone may listen, and a guest may
+   * send where guests may write: anyone where anyone may, or a signed-in guest within the window of
+   * the sign-in its accepted facts carried (`signedInGuestMaySignal`).
+   */
+  async #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): Promise<boolean> {
     if (this.#isSuspended(log, principalHex)) return false
     if (authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)) return true
-    return (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') && logSignalDomain(log.genesis)?.label === 'public'
+    if (logSignalDomain(log.genesis)?.label !== 'public') return false
+    if (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') return true
+    const held = await this.#get<SignedInGuest>(EntryKeys.signedInGuest(log.genesis.logId, principalHex))
+    return signedInGuestMaySignal(log.authority, principalHex, held, this.#now())
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */
@@ -2819,7 +2845,7 @@ export class LogService {
     if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
     const signerHex = bytesToHex(request.signer)
-    if (!this.#canUseSignals(log, signerHex, action)) throw new Error('SIGNAL_UNAUTHORIZED')
+    if (!await this.#canUseSignals(log, signerHex, action)) throw new Error('SIGNAL_UNAUTHORIZED')
     const ring = this.#ring(request.logId)
     const nonceKey = `${signerHex}:${request.nonce}`
     if (ring.nonces.has(nonceKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
@@ -2843,7 +2869,7 @@ export class LogService {
       if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
       // An addressed frame goes to the one it names; a group frame may be handed to any one member
       if (f.to !== null && (to === null || f.to !== signalRecipientDigest(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
-      if (!this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
+      if (!await this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
       const ring = this.#ring(logId)
       const replayKey = `frame:${f.id}`
       if (ring.nonces.has(replayKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')

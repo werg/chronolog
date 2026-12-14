@@ -13,7 +13,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, guestLimitsOf, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, guestLimitsOf, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type SignedInGuest, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -1881,6 +1881,35 @@ export class LogSession {
     this.#guestCredential = credential
   }
 
+  readonly #signedInGuests = new Map<string, SignedInGuest>()
+  #signedInGuestsVersion = 0
+
+  /** A guest fact folded here with standing under an account: its author signed in, for its credential's window. */
+  #noteSignedInGuest(fact: SignedFact): void {
+    const signedIn = signedInGuestOf(fact)
+    if (signedIn === null) return
+    const author = bytesToHex(fact.author)
+    const held = this.#signedInGuests.get(author)
+    const next = laterSignedInGuest(held, signedIn)
+    if (next === held) return
+    this.#signedInGuests.set(author, next)
+    this.#signedInGuestsVersion++
+  }
+
+  /**
+   * The latest sign-in the guest facts of `authorHex` this device folded carried, checked by the
+   * fold (`guestStanding`), or undefined: what lets a signed-in guest use signals
+   * (`signedInGuestMaySignal`).
+   */
+  signedInGuest(authorHex: string): SignedInGuest | undefined {
+    return this.#signedInGuests.get(authorHex)
+  }
+
+  /** Changes when a guest's sign-in becomes known or lasts longer (signals held for an unknown sender are looked at again). */
+  get signedInGuestsVersion(): number {
+    return this.#signedInGuestsVersion
+  }
+
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle {
     return {
       can: (principalHex, action, resource, position) => {
@@ -1898,7 +1927,11 @@ export class LogSession {
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position),
       ...(this.#authorityView !== null ? {
         grants: (position: number) => this.#authorityView!.grants(position),
-        guest: (fact: SignedFact, topic: string, position: number, timeMs: number) => this.#authorityView!.guest(fact, topic, position, timeMs),
+        guest: (fact: SignedFact, topic: string, position: number, timeMs: number) => {
+          const standing = this.#authorityView!.guest(fact, topic, position, timeMs)
+          if (standing?.account != null) this.#noteSignedInGuest(fact)
+          return standing
+        },
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
         // A withdrawn fact never happened: the latest withdrawals apply wherever it stands
         withdrawn: (factId: string) => this.#authorityView!.withdrawn(factId, Number.MAX_SAFE_INTEGER),
