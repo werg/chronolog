@@ -2532,7 +2532,6 @@ export class LogSession {
     return { added, locked: false }
   }
 
-  /** Whether this device holds a public entry's fact as verified already (its id hashes the fact with its signature). */
   readonly #computePool: ComputeRunner | null
 
   /**
@@ -2556,6 +2555,7 @@ export class LogSession {
     return checks
   }
 
+  /** Whether this device holds a public entry's fact as verified already (its id hashes the fact with its signature). */
   #holdsVerified(domain: string, e: StoredLogEntry): boolean {
     if (e.publicFact === undefined) return false
     if (domain === AUTHORITY_DOMAIN) return this.#authorityView?.has(e.factId) === true
