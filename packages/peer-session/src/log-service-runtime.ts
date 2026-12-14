@@ -2988,13 +2988,13 @@ export class LogService {
 
   /**
    * Relay a signed signal frame (`log-signal-frame.ts`) to the log's other readers (or to one,
-   * `to`). The frame authenticates the request: it is signed by its author (named by key id when
+   * `to`: its key id when this log's authority lists it, else its whole key). The frame authenticates the request: it is signed by its author (named by key id when
    * the log's authority lists it: `SIGNAL_AUTHOR_UNKNOWN` when it does not) and bound to this log,
    * its topic, its recipient, a per-session sequence and its issue time, so the sender signs once
    * rather than a frame and a request around it. Replays inside the freshness window are refused.
    */
   async relaySignalFrame(logId: string, frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
-    const { author, topic, ring } = await this.#run(async () => {
+    const { author, recipient, topic, ring } = await this.#run(async () => {
       const log = await this.#getLog(logId)
       if (isPresenceTick(frame)) return this.#checkPresenceTick(log, frame, to)
       let f: LogSignalFrame
@@ -3005,8 +3005,11 @@ export class LogService {
       const now = this.#now()
       if (Math.abs(now - f.issuedAtMs) > REQUEST_FRESHNESS_MS || f.expiresAtMs <= now) throw new Error('SIGNAL_REQUEST_STALE')
       if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
+      // A recipient by key id (64 hex) is one this log's authority lists; else it is a whole key
+      const recipient = to === null || to.length !== 64 ? to : log.authority.devices.get(`pid:${to}`) ?? null
+      if (to !== null && recipient === null) throw new Error('SIGNAL_RECIPIENT_INVALID')
       // An addressed frame goes to the one it names; a group frame may be handed to any one member
-      if (f.to !== null && (to === null || f.to !== signalRecipientDigest(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
+      if (f.to !== null && (recipient === null || f.to !== signalRecipientDigest(recipient))) throw new Error('SIGNAL_RECIPIENT_INVALID')
       if (!this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
       const ring = this.#ring(logId)
       const replayKey = `frame:${f.id}`
@@ -3019,11 +3022,11 @@ export class LogService {
         ring.chains.delete(key)
         ring.chains.set(key, { author: f.author, issuedAtMs: f.issuedAtMs, expiresAtMs: f.expiresAtMs, steps: f.chain.steps, stepMs: f.chain.stepMs, step: 0, value: hexToBytes(f.chain.head) })
       }
-      return { author: f.author, topic: f.topic, ring }
+      return { author: f.author, recipient, topic: f.topic, ring }
     })
     ring.seq += 1
     // Sender and recipient by key id: the frame names its author, and nobody trusts these fields
-    ring.items.push({ seq: ring.seq, from: signalKeyId(author), to: to === null ? null : signalKeyId(to), topic, payload: { f: frame }, sentAtMs: this.#now() })
+    ring.items.push({ seq: ring.seq, from: signalKeyId(author), to: recipient === null ? null : signalKeyId(recipient), topic, payload: { f: frame }, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
     this.#emitSignal(logId, ring.items[ring.items.length - 1]!)
     return { ring: ring.id, seq: ring.seq }
@@ -3035,7 +3038,7 @@ export class LogService {
    * request freshness window, that hashes back to that step. A relay that lost the chain (it
    * restarted, or the anchor aged out) answers `SIGNAL_CHAIN_UNKNOWN` and the sender anchors anew.
    */
-  #checkPresenceTick(log: HostLogState, bytes: Uint8Array, to: string | null): { readonly author: string; readonly topic: string; readonly ring: SignalRing } {
+  #checkPresenceTick(log: HostLogState, bytes: Uint8Array, to: string | null): { readonly author: string; readonly recipient: null; readonly topic: string; readonly ring: SignalRing } {
     let tick: PresenceTick
     try { tick = decodePresenceTick(bytes, log.genesis.logId) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
     if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
@@ -3051,7 +3054,7 @@ export class LogService {
     if (!this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
     chain.step = tick.step
     chain.value = tick.value
-    return { author: chain.author, topic: LOG_PRESENCE_TOPIC, ring }
+    return { author: chain.author, recipient: null, topic: LOG_PRESENCE_TOPIC, ring }
   }
 
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */

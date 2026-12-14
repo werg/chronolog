@@ -362,7 +362,10 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   Most of those 23,727 bytes were the relay's `from` and `to` fields, which held whole keys. Pushed
   signals now name both by key id (`RelayedSignal`), which brings the refresh to 2,607 pushed
   bytes. The same change takes `presenceUpdate` from 17,636 to 10,057 and `signalFrame` from
-  17,416 to 9,736.
+  17,416 to 9,736. An addressed frame names a listed recipient by key id on its way up as well
+  (`relaySignalFrame`'s `to`, resolved by the relay against the authority; an unlisted recipient
+  still goes by its key). `signalFrameAddressed` sends 4,864 bytes up the signal stream instead of
+  8,704.
 - Tests: `log-presence-chain.test.ts` covers:
   - chain checks;
   - ticks keeping presence for four TTLs on one signature;

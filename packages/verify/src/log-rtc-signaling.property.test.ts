@@ -96,7 +96,8 @@ function relay(actions: readonly Action[], mallory: Identity) {
         isReader: key => readers.has(key),
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),
-        relay: (_topic, bytes, to) => { if (to !== null) send({ to, bytes }); return Promise.resolve() },
+        // A listed recipient comes by key id, as the service relay resolves it
+        relay: (_topic, bytes, to) => { if (to !== null) send({ to: to.length === 64 ? resolveKey(to)! : to, bytes }); return Promise.resolve() },
         wakeRelay: () => undefined,
       }
       // A fresh engine per attempt (a reopened page): replays of earlier attempts pass its dedupe
@@ -109,6 +110,8 @@ function relay(actions: readonly Action[], mallory: Identity) {
         signal: lifetime,
         isReader: (key: string) => readers.has(key),
         signals: {
+          // The link handshake binds each end's signal session (log-link.ts)
+          session: engine.session,
           send: (topic: string, payload: unknown, options: { to: string; signal?: AbortSignal }) => engine.send(topic, payload, options),
           subscribe: (options: { topics?: readonly string[]; signal?: AbortSignal }) => engine.subscribe(options),
         },

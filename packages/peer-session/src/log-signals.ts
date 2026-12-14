@@ -150,7 +150,7 @@ export interface LogSignalsHost {
   isReader(device: string): boolean
   seal(topic: string, text: string): Promise<LogSignalBody>
   open(topic: string, body: LogSignalBody): Promise<string | null>
-  /** Hand a frame to the service relay (`to`: one recipient's key, or null for every reader). */
+  /** Hand a frame to the service relay (`to`: one recipient's key id when the authority lists it, else its key; null for every reader). */
   relay(topic: string, frame: Uint8Array, to: string | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
@@ -499,7 +499,9 @@ export class LogSignals {
 
   async #relay(frame: LogSignalFrame, to: string | null): Promise<void> {
     this.#diag.relayed += 1
-    await this.#host.relay(frame.topic, frame.bytes, to)
+    // A recipient the log's authority lists goes by key id (the relay resolves it): 64 hex, not 3,904
+    const id = to === null ? null : signalKeyId(to)
+    await this.#host.relay(frame.topic, frame.bytes, id !== null && this.#host.resolveKey(id) === to ? id : to)
   }
 
   /** Online sessions (per presence) in a topic's group, other than this device's (`signalMember`s). */

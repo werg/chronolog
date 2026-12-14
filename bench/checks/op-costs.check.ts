@@ -37,6 +37,8 @@ interface Costs {
   readonly sig: SigSummary
   readonly requests: number
   readonly wireSent: number
+  /** Bytes up the signal stream: relayed frames with their recipients. */
+  readonly relayedBytes: number
   readonly wireReceived: number
   readonly pushedBytes: number
   readonly linkFrames: number
@@ -123,7 +125,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
     })
     return {
       sig: scale(sig),
-      requests: per(t.requests), wireSent: per(t.sentBytes), wireReceived: per(t.receivedBytes), pushedBytes: per(t.pushedBytes),
+      requests: per(t.requests), wireSent: per(t.sentBytes), relayedBytes: per(t.relayedBytes), wireReceived: per(t.receivedBytes), pushedBytes: per(t.pushedBytes),
       linkFrames: per(rtc.links.frames), linkBytes: per(rtc.links.bytes),
       deviceStoreWrites: per(stores.reduce((n, s) => n + s.writes, 0)), deviceStoreWriteBytes: per(stores.reduce((n, s) => n + s.writeBytes, 0)),
       serviceStoreWriteBytes: per(serviceStore.writeBytes), serviceStoreReads: per(serviceStore.reads),
@@ -200,6 +202,12 @@ describe('signatures and bytes per page-log operation', () => {
         await writer.signals.send('feed', { r })
         await waitFor(() => got[0]! >= target && got[1]! >= target)
       }))
+      // The same, addressed to one member
+      record('signalFrameAddressed', await page.measure(REPS, async r => {
+        const target = REPS + r + 1
+        await writer.signals.send('feed', { r }, { to: owner.publicKeyHex })
+        await waitFor(() => got[0]! >= target)
+      }))
       stop.abort()
 
       // Admission of a new reader (the owner's authority fact; lockboxes go out once final)
@@ -212,7 +220,7 @@ describe('signatures and bytes per page-log operation', () => {
       record('admitMemberAt50', await page.measure(REPS, async () => {
         await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
       }))
-      for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'admitMember']) gate(name)
+      for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'signalFrameAddressed', 'admitMember']) gate(name)
     } finally {
       await page.close()
     }
@@ -337,7 +345,7 @@ function perFact(c: Costs, n: number): Costs {
       sites: s.sites.map(r => ({ ...r, calls: per(r.calls), full: per(r.full), memo: per(r.memo), redundant: per(r.redundant), bytes: per(r.bytes) })),
     },
     byMethod: Object.fromEntries(Object.entries(c.byMethod).map(([k, v]) => [k, per(v)])),
-    requests: per(c.requests), wireSent: per(c.wireSent), wireReceived: per(c.wireReceived), pushedBytes: per(c.pushedBytes),
+    requests: per(c.requests), wireSent: per(c.wireSent), relayedBytes: per(c.relayedBytes), wireReceived: per(c.wireReceived), pushedBytes: per(c.pushedBytes),
     linkFrames: per(c.linkFrames), linkBytes: per(c.linkBytes), deviceStoreWrites: per(c.deviceStoreWrites), deviceStoreWriteBytes: per(c.deviceStoreWriteBytes),
     serviceStoreWriteBytes: per(c.serviceStoreWriteBytes), serviceStoreReads: per(c.serviceStoreReads), shaBytes: per(c.shaBytes), noticeTags: per(c.noticeTags), vmCalls: per(c.vmCalls), ms: Math.round(c.ms / n),
   }

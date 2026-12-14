@@ -22,6 +22,9 @@ export const BUDGET = {
     // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
     presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
     signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 220, wireSent: 8800, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
+    // A signal frame addressed to one member (2026-12-14): the recipient goes up the signal stream as
+    // its key id. 8,704 bytes up per frame with the whole key, 4,864 after
+    signalFrameAddressed: { signs: 1.25, verifiesDeployed: 2.5, relayedBytes: 5_000, pushedBytes: 5_200, noticeTags: 0 },
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
     admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
     admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },

@@ -966,5 +966,29 @@
     "replace": "    const signerId = signerHex\n",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-addressed-recipient-whole-key",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "id !== null && this.#host.resolveKey(id) === to ? id : to)",
+    "replace": "to)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an addressed frame goes to the relay with a listed recipient's key id, an unlisted one's whole key"
+  },
+  {
+    "id": "peers-addressed-recipient-id-trusted",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "id !== null && this.#host.resolveKey(id) === to ? id : to)",
+    "replace": "id ?? to)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an addressed frame goes to the relay with a listed recipient's key id, an unlisted one's whole key"
+  },
+  {
+    "id": "peers-relay-recipient-id-unlisted",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (to !== null && recipient === null) throw new Error('SIGNAL_RECIPIENT_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   }
 ]
