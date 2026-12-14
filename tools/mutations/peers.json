@@ -312,6 +312,14 @@
     "test": "publishes before the interval once the tail reaches CHECKPOINT_TAIL_BOUND times publishEvery facts"
   },
   {
+    "id": "peers-checkpoint-interval-never-wakes",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      this.#scheduleCheckpointDue()",
+    "replace": "      void 0",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "publishes what the interval held back once it ends, with no write or notice then"
+  },
+  {
     "id": "peers-fold-snapshot-unused",
     "source": "packages/peer-session/src/log-session-persistence.ts",
     "find": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)",

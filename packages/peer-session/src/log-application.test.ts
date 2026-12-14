@@ -538,42 +538,47 @@ describe('background sync scheduling', () => {
   })
 })
 
+async function pushedNotesLog() {
+  const { QuickJsSandbox } = await import('@chronolog/materializer')
+  const { utf8 } = await import('@chronolog/canonical')
+  const slackMs = 1_500
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+  service.signalListener = (_logId, signal) => {
+    for (const l of listeners) if (signal.from !== l.signerHex && (signal.to === null || signal.to === l.signerHex)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
+  }
+  // A host that pushes notices as a page host does: the session keeps no polling timer while its stream is open
+  const host = new Proxy(service, {
+    get(target, key) {
+      if (key === 'watchSignals') {
+        return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+          const answer = await service.authorizeSignalWatch(request)
+          const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+          listeners.add(l)
+          onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
+          await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+          listeners.delete(l)
+        }
+      }
+      const value = Reflect.get(target, key, target) as unknown
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+    },
+  }) as unknown as LogServiceApi
+  const owner = createLogIdentity()
+  const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+  expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  return { owner, service, genesis, host, listeners, slackMs }
+}
+
 describe('an idle owner device publishes the checkpoint it owes once its facts turn final', () => {
   // The service's closing statement comes with a notice of its own: the owner syncs on it and
   // publishes, with no write, no timer and nobody awaiting finality (Tendriller pages rely on it)
   it('syncs on the notice of the closing statement and publishes', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
-    const { utf8 } = await import('@chronolog/canonical')
-    const slackMs = 1_500
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
-    service.signalListener = (_logId, signal) => {
-      for (const l of listeners) if (signal.from !== l.signerHex && (signal.to === null || signal.to === l.signerHex)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
-    }
-    // A host that pushes notices as a page host does: the session keeps no polling timer while its stream is open
-    const host = new Proxy(service, {
-      get(target, key) {
-        if (key === 'watchSignals') {
-          return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
-            const answer = await service.authorizeSignalWatch(request)
-            const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
-            listeners.add(l)
-            onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
-            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
-            listeners.delete(l)
-          }
-        }
-        const value = Reflect.get(target, key, target) as unknown
-        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
-      },
-    }) as unknown as LogServiceApi
-    const owner = createLogIdentity()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    await setup.bootFromHost()
-    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 4 } })
     try {
       await app.sync()
@@ -585,6 +590,24 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       await expect.poll(async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
     } finally { await app.close() }
   }, 30_000)
+
+  it('publishes what the interval held back once it ends, with no write or notice then', async () => {
+    const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 2, minIntervalMs: 4_000 } })
+    try {
+      await app.sync()
+      await expect.poll(() => listeners.size).toBe(1)
+      const latest = async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null
+      for (let i = 0; i < 2; i++) await (await app.write('notes', 'add', { i })).materialized()
+      await expect.poll(latest, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
+      const first = (await latest())!
+      // Two more turn final inside the interval: held back, and nothing comes after them
+      for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
+      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 250 }).toBe(4)
+      expect(await latest()).toBe(first)
+      await expect.poll(latest, { timeout: 10_000, interval: 250 }).toBeGreaterThan(first)
+    } finally { await app.close() }
+  }, 40_000)
 })
 
 describe('notices of new facts pushed by the service', () => {
