@@ -1,5 +1,6 @@
 // Regenerate fixtures/noble-0.7.1.json: hedged ML-DSA-65 signatures by @noble/post-quantum 0.7.1
 // under Chronolog's context and fact domain. Usage: node scripts/noble-vectors.mjs <node_modules dir>
+/* global process, Buffer, TextEncoder, URL */
 import { createRequire } from 'node:module';
 
 const require = createRequire(process.argv[2] + '/');

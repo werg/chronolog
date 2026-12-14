@@ -5,6 +5,7 @@
 //
 // Each run instantiates a fresh module instance, copies the envelope and the expected digest in,
 // and times `verify` alone. A run with a flipped digest must return 0. Prints JSON per runtime.
+/* global atob, performance, WebAssembly */
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import process from 'node:process'
