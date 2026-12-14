@@ -13,7 +13,9 @@ track).
   (`hydrateMerkleMemory`, 64 nodes a batch) and copies it into linear memory before the first
   instruction runs. One notebook cell fetched 266 of the image's 272 nodes. The guest is charged
   `pageReads = ceil(memoryBytes / 4096)` for the resume, whatever the device held. Fetches are
-  shared and bounded (`requestContent`), so the remaining cost is how many pages are fetched.
+  shared and bounded (`requestContent`), so the remaining cost is how many pages are fetched. A
+  program compiled with the residency check (`residency: true`, opt-in) resumes lazily instead: see
+  [Wasm continuations: residency check](#wasm-continuations-residency-check).
 - **Machines** (`riscv-linux-v1`, the RISC-V emulator) already fault pages lazily. Guest RAM is
   read through `chronolog_pages.read`, and an emulator that exports `cm_resume` stops cleanly on a
   missing page (`pageMissing`: the faulting instruction did not happen). The host then fetches the
@@ -124,10 +126,63 @@ Option D is in place for machines.
   `materializer/src/machine-hot-pages.test.ts` compare the output root and usage vector of an eager
   cold replica, a cold replica with the advice, and the replica that ran first.
 
+## Wasm continuations: residency check
+
+Option B, with A's restart under `polls: 'io'` and D's prefetch, is in place for programs compiled
+with `compileWasmContinuation(bytes, { residency: true })`. It is **off by default** until the
+gate below says it pays.
+
+- **A new transform version.** A program built with the check has the format
+  `chronolog-asyncify-secondary-memory-prototype/v2+residency`
+  (`WASM_CONTINUATION_RESIDENT_TRANSFORM`). Its code, and so its module hash and program identity,
+  differ from a build without the check. Existing programs keep their keys and load whole images. A
+  side module is built with the check exactly when its main is, and a main refuses a stored side
+  build of the other format.
+- **The check.** The main module defines a second memory, the residency map: one byte per 4 KiB
+  page of the 32-bit address space (1 MiB, `__chronolog_continuation_resident`; side modules import
+  it). Zero means present, so a fresh instance and the pages `memory.grow` adds start present. Each
+  load and store checks the first and last page it touches; `memory.copy` and `memory.fill` check
+  every page of each range. Operands are evaluated before the check, so a quantum stopped in the
+  middle of one never skips it. The checks come after fuel metering and charge nothing.
+- **A miss under `polls: 'fuel'`** calls `chronolog_continuation.miss(first, last)`, which stops
+  through Asyncify. The host fetches the missed pages' 64 KiB blocks, fills them and rewinds the
+  same instance. The stop is not a quantum boundary: the fuel global, the quantum's counters and the
+  checkpoint never see it.
+- **A miss under `polls: 'io'`**, or inside a call that cannot unwind (a host import running guest
+  code), restarts the quantum (A): the attempt is discarded, the pages are fetched, and the quantum
+  runs again from its checkpoint. After 8 restarts it resumes eagerly.
+- **The host side.** WASI calls and the dynamic linker read and write guest memory through views
+  that fill the pages they touch first, so the host never sees an absent page as zeros.
+- **Resume.** A lazy resume does not call `readMerkleMemory`. It opens the image's page file and
+  fills pages as the run touches them. A page no device can supply stops the step as a missing node
+  (`MISSING_DEPENDENCY:cas/<hash>`), never as an outcome. The next checkpoint is written over the
+  previous image, and only pages the run touched are compared, so an untouched page is never
+  written back. The `pageReads` charge stays `ceil(memoryBytes / 4096)`.
+- **Working sets.** A resident quantum records the pages it filled or wrote
+  (`QuantumWorkingSet`, `{ from, to, pages }` over the memory roots it resumed from and checkpointed
+  to). `DerivationTable` keeps them as machines' advice (`chronolog-machine-hot-pages/v1`), names
+  them in the claim beside its read set, and before a quantum runs prefetches the advised pages of
+  the memory root it resumes from, one request per tree level. A run with this advice starts with
+  its pages present and stops for none of them.
+- **Determinism.** The output, read set, usage vector and fuel of a quantum are identical whether
+  memory is lazy or eager, warm or cold, advised or not. Tests in
+  `materializer/src/wasm-lazy-memory.test.ts` compare them under both poll policies, with a lost
+  page, and through a derivation table on a trusting and an executing replica.
+
+### Gate
+
+`pnpm tsx bench/wasm-lazy-memory.bench.ts` runs a notebook-like cell: a 64 MiB image whose first
+quantum builds a heap, then an interpreter loop with scattered heap reads and a bulk copy. It
+reports code size, compile time, warm run time, and a cold resume's requests, nodes, bytes and
+time (plus `requests × --rtt`) for a build without the check, with it under each poll policy, and
+with it plus advice. `--wasm python3.wasm` adds code size and compile time for a real program. The
+check stays opt-in until those numbers show that it costs less than the fetch it saves on a
+typical cell.
+
 ## Recommendation
 
 - **Machines: D, done** (above).
-- **Wasm continuations: B, with D's dirty-page prefetch.**
+- **Wasm continuations: B, with D's prefetch, implemented and opt-in** (above).
   - Add the residency check in the compiler pass that already inserts fuel guards. Bulk
     operations (`memory.copy`, `memory.fill`) check every page of their range, and pages added by
     `memory.grow` start resident.
@@ -140,6 +195,6 @@ Option D is in place for machines.
     `polls: 'fuel'`.
 - **Gate.** The check is a compiler change, so it changes the program's hash and its profile: it
   is a new transform version, and existing programs keep loading whole images. Before turning it
-  on, compare one notebook cell with the check against one without: run time, code size, and nodes
-  fetched on a cold resume, all of which `session.costs()` counts once DX24's counters land. The
-  check must not cost more than the fetch it saves on a typical cell.
+  on, compare one notebook cell with the check against one without
+  ([the gate](#gate)): run time, code size, and nodes fetched on a cold resume. The check must
+  not cost more than the fetch it saves on a typical cell.
