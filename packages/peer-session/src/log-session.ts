@@ -3659,7 +3659,7 @@ export class LogSession {
       const held = this.#liveFolds.get(domain)
       const cached = held?.settled
       // Folded under an authority since changed for its facts: the rebuild that change causes captures again
-      if (authority === null || held === undefined || cached === undefined || this.#liveStanding(held) !== held.items.length) continue
+      if (authority === null || held === undefined || cached === undefined || this.#liveStanding(domain, held) !== held.items.length) continue
       const settledItems = (this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.fact.authorTime ?? 0 }))
       if (settledItems.length !== cached.applied) continue
         const standing = !this.#interrupted.has(domain)
@@ -3700,6 +3700,8 @@ export class LogSession {
     readonly kept: { count: number; engine: DomainFoldEngine }[]
     /** The settled engine the live fold went on from, and how many final facts it holds. */
     readonly settled: { readonly engine: DomainFoldEngine; readonly applied: number }
+    /** The checkpoint base it started from (none: the domain's whole history). */
+    readonly base: { readonly throughMs: number; readonly stateRoot: string } | undefined
   }>()
   /** Domains folding right now (between awaits of a rebuild or a write): not saved until done. */
   readonly #folding = new Set<string>()
@@ -3707,11 +3709,13 @@ export class LogSession {
   /**
    * How many of the kept live fold's facts still fold as they did under the authority as it is now:
    * those before the first authority fact added since (a fact folds under the authority as of its
-   * author time). -1 when none do: the latest withdrawals (they apply to every fact) changed, or
-   * an authority checker decides instead.
+   * author time). -1 when none do: the domain starts from another checkpoint base than the fold did
+   * (an installed or rebased checkpoint: its state replaces everything before it), the latest
+   * withdrawals (they apply to every fact) changed, or an authority checker decides instead.
    */
-  #liveStanding(held: { readonly items: readonly FoldItem[]; readonly authorityVersion: number; readonly authorityIds: ReadonlySet<string>; readonly withdrawn: ReadonlySet<string> }): number {
+  #liveStanding(domain: string, held: { readonly items: readonly FoldItem[]; readonly authorityVersion: number; readonly authorityIds: ReadonlySet<string>; readonly withdrawn: ReadonlySet<string>; readonly base: { readonly throughMs: number; readonly stateRoot: string } | undefined }): number {
     const view = this.#authorityView
+    if (!sameCheckpointBase(held.base, this.#checkpointBases.get(domain))) return -1
     if (this.#authorityChecker !== null) return -1
     if ((view?.version ?? -1) === held.authorityVersion) return held.items.length
     if (view === null) return -1
@@ -3750,6 +3754,7 @@ export class LogSession {
       engine, items: rows.map(r => ({ id: r.id, t: r.t })), kept: kept.slice(-LIVE_KEPT_COPIES), settled,
       authorityVersion: view?.version ?? -1,
       authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: new Set(view?.latest().registers.withdrawn ?? []),
+      base: this.#checkpointBases.get(domain),
     })
   }
 
@@ -3766,7 +3771,7 @@ export class LogSession {
     if (held === undefined) return null
     let same = 0
     while (same < held.items.length && same < rows.length && held.items[same]!.id === rows[same]!.id) same++
-    const valid = Math.min(same, this.#liveStanding(held))
+    const valid = Math.min(same, this.#liveStanding(domain, held))
     if (valid < 0) return null
     const last = held.items[held.items.length - 1]
     if (valid === held.items.length && valid >= atLeast && this.#engines.get(domain) === held.engine && (last === undefined || this.#bindingsStand(domain, last.t))) {

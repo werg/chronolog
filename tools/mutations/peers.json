@@ -526,5 +526,13 @@
     "replace": "      if (this.#online && this.#foreignSubscriptions.size > 0) {",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
+  },
+  {
+    "id": "peers-live-fold-resumed-across-checkpoint",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (!sameCheckpointBase(held.base, this.#checkpointBases.get(domain))) return -1\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
   }
 ]
