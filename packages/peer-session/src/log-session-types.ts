@@ -19,6 +19,7 @@ import type {
 } from './log-session-identity.js'
 import type { GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
+import type { IdlePrefetchBudget } from './idle-prefetch.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -664,6 +665,28 @@ export interface LogSessionOptions {
    * and keys there, and `LogSession.open` restores them, so it authors offline and survives reloads.
    */
   readonly store?: BytesStore
+  /**
+   * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while nothing else runs, fetch at the lowest
+   * priority what this replica will likely need (the working sets of processes and machines it
+   * follows, their programs, the content recent facts name, and what `prefetch` asks for), within
+   * a budget. Changes only what the store holds. `false` turns it off. Default on.
+   */
+  readonly idlePrefetch?: false | IdlePrefetchOptions
+}
+
+/** How a session prefetches while idle (`LogSessionOptions.idlePrefetch`). */
+export interface IdlePrefetchOptions {
+  /** Default `DEFAULT_IDLE_PREFETCH_BUDGET`: 4 MiB a minute, 32 MiB in all. */
+  readonly budget?: Partial<IdlePrefetchBudget>
+  /**
+   * The user asks to save data: no idle prefetch. Default: `navigator.connection.saveData`, or an
+   * `effectiveType` of `2g` or `slow-2g`, read before every request.
+   */
+  readonly saveData?: boolean | (() => boolean)
+  /** Whether the page is visible (default: `document.visibilityState`, visible without a document). */
+  readonly visible?: () => boolean
+  /** Runs low-priority work (default: `requestIdleCallback`, else a macrotask). */
+  readonly schedule?: (work: () => void) => void
 }
 
 export interface SessionSyncResult {

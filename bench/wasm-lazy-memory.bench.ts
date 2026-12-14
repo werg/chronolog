@@ -16,7 +16,10 @@
  * Builds: `plain` (no check; a cold replica fetches the whole image, one request per tree level, as
  * the fold's fault on the memory root does), `fuel` and `io` (the check under each poll policy; a
  * cold replica resumes lazily and fetches each missed 64 KiB block) and `fuel+advice` (the check,
- * and the pages the origin's run recorded prefetched first, one request per tree level). Every
+ * and the pages the origin's run recorded prefetched first, one request per tree level). The
+ * `fuel+fill` row is the idle fill after the blind `fuel` resume: the rest of the image, level by
+ * level in answers of up to 1 MiB (its cold columns count the fill); a later cell then fetches
+ * nothing. Every
  * build must print the same stdout and charge the cell the same fuel, and each cold resume must
  * charge what its warm one did, the cumulative count included; the script fails otherwise.
  *
@@ -213,9 +216,11 @@ const coldVariants: { label: string; of: Built; advice: readonly number[] | 'all
   { label: 'fuel+advice', of: built[1]!, advice: workingSet },
   { label: 'io', of: built[2]!, advice: null },
 ]
+const coldStores = new Map<string, ContentAddressedStore>()
 for (const variant of coldVariants) {
   const { origin, checkpoint, run } = variant.of
   const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  coldStores.set(variant.label, cold)
   const counts = { requests: 0, nodes: 0, bytes: 0 }
   const fetch = async (hashes: readonly string[]): Promise<void> => {
     counts.requests++
@@ -262,6 +267,46 @@ for (const variant of coldVariants) {
     warmMs: Math.round(warm.get(variant.label) ?? warm.get(variant.of.build)!),
     coldRequests: counts.requests, coldNodes: counts.nodes, coldKiB: Math.round(counts.bytes / 1024),
     coldMs: Math.round(coldMs), coldWithRttMs: Math.round(coldMs + counts.requests * RTT),
+  })
+}
+// Idle fill (docs/LAZY_MEMORY.md#idle-prefetch): after the blind cold resume, the rest of the image
+// comes in the background, level by level, in answers of up to 1 MiB (as closure answers carry it);
+// a later cell, whatever pages it touches, then fetches nothing
+{
+  const { origin, checkpoint, run } = built[1]!
+  const cold = coldStores.get('fuel')!
+  const fill = { requests: 0, nodes: 0, bytes: 0 }
+  const start = performance.now()
+  const parsed = JSON.parse(new TextDecoder().decode((await cold.get(checkpoint.slice('cas:sha256-'.length), 'public'))!.bytes)) as { memoryRoot: string }
+  let level = [parsed.memoryRoot.slice('cas:sha256-'.length)]
+  while (level.length > 0) {
+    const next: string[] = []
+    const missing: string[] = []
+    for (const hash of level) {
+      const held = await cold.get(hash, 'public')
+      if (held === null) missing.push(hash)
+      else next.push(...held.links)
+    }
+    for (let i = 0; i < missing.length; i += 256) {
+      fill.requests++
+      for (const hash of missing.slice(i, i + 256)) {
+        const node = (await origin.get(hash, 'public'))!
+        fill.nodes++
+        fill.bytes += node.bytes.byteLength
+        await cold.put(node.bytes, node.links, 'public')
+        next.push(...node.links)
+      }
+    }
+    level = [...new Set(next)]
+  }
+  const fillMs = performance.now() - start
+  let later = 0
+  const again = await run(cold, checkpoint, { fetchNodes: async () => { later++ } })
+  if (later > 0 || charged(again.output as unknown as Cell) !== reference!.usage) throw new Error('fuel+fill: a later cell fetched or charged differently')
+  results.push({
+    build: 'fuel+fill', codeBytes: built[1]!.codeBytes, compileMs: Math.round(built[1]!.compileMs), warmMs: Math.round(warm.get('fuel')!),
+    coldRequests: fill.requests, coldNodes: fill.nodes, coldKiB: Math.round(fill.bytes / 1024),
+    coldMs: Math.round(fillMs), coldWithRttMs: Math.round(fillMs + fill.requests * RTT),
   })
 }
 results.push({ build: 'fuel/eager', codeBytes: built[1]!.codeBytes, compileMs: Math.round(built[1]!.compileMs), warmMs: Math.round(warm.get('fuel/eager')!) })

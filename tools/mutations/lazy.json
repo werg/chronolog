@@ -402,7 +402,7 @@
   {
     "id": "lazy-hot-pages-next-unhinted",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      if (hint !== undefined) for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)\n",
+    "find": "        for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)\n",
     "replace": "",
     "suite": "packages/materializer/src/machine-hot-pages.test.ts",
     "test": "the next step resumes from the root a claimed answer named: its run prefetches by that claim's advice"
@@ -466,8 +466,8 @@
   {
     "id": "lazy-wasi-hot-pages-unprefetched",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      await this.#prefetchPages(keys, await this.#quantumMemoryRoot(request.inputs))\n",
-    "replace": "",
+    "find": "      const advised = await this.#prefetchPages(keys, resume)\n",
+    "replace": "      const advised = new Set<string>()\n",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
   },
@@ -518,5 +518,117 @@
     "replace": "            if (node !== null) await this.fetchContent(node.links, undefined, { links: false })\n",
     "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
     "test": "fetches a cold executing replica's program and package in a few closure answers, not one request per tree level"
+  },
+  {
+    "id": "lazy-idle-priority-reversed",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "q.rank < next.rank ||",
+    "replace": "q.rank > next.rank ||",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "runs what a page asked for first, then working sets, images, programs and recent content"
+  },
+  {
+    "id": "lazy-idle-starts-while-busy",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    if (this.#options.busy()) { this.#later(() => this.poke(), BUSY_RETRY_MS); return }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "starts nothing while the session is busy, and a demand read stops the job in flight before its next request"
+  },
+  {
+    "id": "lazy-idle-preempt-ignored",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    current.controller.abort(new IdleStop('preempted'))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "starts nothing while the session is busy, and a demand read stops the job in flight before its next request"
+  },
+  {
+    "id": "lazy-idle-budget-unchecked",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "          if (this.#tokens <= 0 || this.#spent >= this.#budget.totalBytes) controller.abort(new IdleStop('budget'))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "keeps to its budget: bytes a minute, then nothing past the total"
+  },
+  {
+    "id": "lazy-idle-total-unbounded",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "    if (this.#spent >= this.#budget.totalBytes) return null\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "keeps to its budget: bytes a minute, then nothing past the total"
+  },
+  {
+    "id": "lazy-idle-save-data-midway",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "      if (this.#options.saveData()) { controller.abort(new IdleStop('budget')); throw signal.reason }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "fetches nothing while the user saves data, and stops at the next request once they turn it on"
+  },
+  {
+    "id": "lazy-idle-cancel-running",
+    "source": "packages/peer-session/src/idle-prefetch.ts",
+    "find": "      if (this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/idle-prefetch.test.ts",
+    "test": "a cancelled job never runs, and one cancelled while it runs stops"
+  },
+  {
+    "id": "lazy-idle-demand-not-preempting",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      this.#idle?.preempt()\n      return () => {",
+    "replace": "      return () => {",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
+  },
+  {
+    "id": "lazy-idle-own-requests-as-demand",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (request !== undefined && this.#idleRequests.has(request)) return undefined\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
+  },
+  {
+    "id": "lazy-idle-save-data-default-off",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      saveData: typeof saveData === 'function' ? saveData : saveData !== undefined ? () => saveData : deviceSavesData,\n",
+    "replace": "      saveData: () => false,\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
+  },
+  {
+    "id": "lazy-idle-hidden-page",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      busy: () => this.#demandReads > 0 || this.#folding.size > 0 || !visible(),\n",
+    "replace": "      busy: () => this.#demandReads > 0 || this.#folding.size > 0,\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
+  },
+  {
+    "id": "lazy-idle-prefetch-false-ignored",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      ...(options.prefetch === false ? { idlePrefetch: false } : options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),\n",
+    "replace": "      ...(options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
+  },
+  {
+    "id": "lazy-idle-advice-held-when-stopped",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        if (stopped !== null) throw (stopped as { readonly error: unknown }).error\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a claimed answer's advice is handed on for idle prefetch: fetched early, the next quantum asks for fewer pages, with the same output and fuel"
+  },
+  {
+    "id": "lazy-idle-blind-when-advised",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        for (const root of resume) if (!advised.has(root)) this.#options.onBlindResume?.(root)\n",
+    "replace": "        for (const root of resume) this.#options.onBlindResume?.(root)\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a lazy resume with no advice is reported, so the rest of its image can come while idle; one with advice is not"
   }
 ]

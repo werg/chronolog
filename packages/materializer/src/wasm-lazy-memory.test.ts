@@ -7,7 +7,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { continuationBuildKey, isContinuationBuildOf } from './program-builds.js'
 import { lazyBlockPages, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
+import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivationTableOptions, type DerivePolicy } from './derivation-table.js'
 import { parseMachineHotPages } from './machine-hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
@@ -408,7 +408,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
   type Origin = Awaited<ReturnType<typeof origin>>
 
   /** A cold replica: it holds nothing and fetches each node it lacks from the origin, counting requests. */
-  function replica(o: Origin, policy: DerivePolicy, claims: (drvHash: string) => readonly DerivationClaim[] = () => []) {
+  function replica(o: Origin, policy: DerivePolicy, claims: (drvHash: string) => readonly DerivationClaim[] = () => [], hooks: Pick<DerivationTableOptions, 'onResumeAdvice' | 'onBlindResume'> = {}) {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const counts = { requests: 0, nodes: 0 }
     const copy = async (hashes: readonly string[]) => {
@@ -423,7 +423,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
     const t = new DerivationTable({
       cas, sandbox, allowed: new Set([o.fn]), policy, claims,
-      onUsage: u => { usage.push(u) }, fetchClaimNodes: copy,
+      onUsage: u => { usage.push(u) }, fetchClaimNodes: copy, ...hooks,
     })
     const resolve = async (request: ReturnType<Origin['step']>): Promise<DerivationAnswer> => {
       for (let i = 0; i < 256; i++) {
@@ -438,7 +438,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       }
       throw new Error('too many faults')
     }
-    return { cas, t, counts, usage, resolve }
+    return { cas, t, counts, usage, resolve, copy }
   }
 
   const withoutAdvice = ({ hotPages: _hotPages, ...claim }: DerivationClaim): DerivationClaim => claim
@@ -490,5 +490,51 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
       results.push(r.counts.requests - before)
     }
     expect(results[1]).toBeLessThan(results[0]!)
+  })
+
+  it('a claimed answer\'s advice is handed on for idle prefetch: fetched early, the next quantum asks for fewer pages, with the same output and fuel', async () => {
+    const o = await origin()
+    const [first, second, third] = o.answers as [DerivationAnswer, DerivationAnswer, DerivationAnswer]
+    const steps = [0, 1, 2].map(i => o.answers[i]!.request as ReturnType<Origin['step']>)
+    const claims = (drv: string) => drv === first.keys.drvHash ? [claimOf(first)] : drv === second.keys.drvHash ? [claimOf(second)] : []
+    const asked: number[] = []
+    for (const idle of [false, true]) {
+      const advice: string[] = []
+      const r = replica(o, { mode: 'trust', trustedSigners: '*', threshold: 1 }, claims, { onResumeAdvice: ref => { advice.push(ref) } })
+      await r.resolve(steps[0]!)
+      await r.resolve(steps[1]!)
+      expect(advice).toEqual([first.hotPagesRef, second.hotPagesRef])
+      // While idle: the pages the second answer's claimers touched, under the root the next quantum
+      // resumes from. A prefetch stopped part way (a demand read preempted it) is not taken as done.
+      if (idle) {
+        let calls = 0
+        const preempted = async (hashes: readonly string[]) => {
+          if (++calls === 2) throw new Error('IDLE_PREFETCH_PREEMPTED')
+          await r.copy(hashes)
+        }
+        await expect(r.t.prefetchAdvised(second.hotPagesRef!, preempted)).rejects.toThrow('IDLE_PREFETCH_PREEMPTED')
+        await r.t.prefetchAdvised(second.hotPagesRef!, r.copy)
+      }
+      const before = r.counts.requests
+      const n = await r.resolve(steps[2]!)
+      expect(n.outputRoot).toBe(third.outputRoot)
+      expect(r.usage.at(-1)).toEqual(o.usage[2])
+      asked.push(r.counts.requests - before)
+    }
+    expect(asked[1]).toBeLessThan(asked[0]!)
+  })
+
+  it('a lazy resume with no advice is reported, so the rest of its image can come while idle; one with advice is not', async () => {
+    const o = await origin()
+    const second = o.answers[1]!
+    const request = second.request as ReturnType<Origin['step']>
+    const memoryRoot = await checkpointMemoryRoot(o.cas, (o.answers[0]!.output as { checkpointRoot: string }).checkpointRoot)
+    const reported: Record<string, string[]> = { blind: [], advised: [] }
+    const blind = replica(o, { mode: 'execute' }, () => [], { onBlindResume: root => { reported.blind!.push(root) } })
+    await blind.resolve(request)
+    const advised = replica(o, { mode: 'execute' }, drv => drv === second.keys.drvHash ? [claimOf(second)] : [], { onBlindResume: root => { reported.advised!.push(root) } })
+    await advised.resolve(request)
+    expect(reported.blind!.map(root => `cas:sha256-${root}`)).toContain(memoryRoot)
+    expect(reported.advised).toEqual([])
   })
 })

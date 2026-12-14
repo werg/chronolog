@@ -6,7 +6,7 @@ import {
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { compareLazyEager } from './lazy-replica-harness.js'
+import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
 import { createLiveView } from './live-view.js'
 import { PREVIEW_MAX_BYTES, previewsOf } from './log-previews.js'
 import type { SignedFact } from '@chronolog/kernel'
@@ -74,7 +74,27 @@ async function pageLog(context: TestContext, reducer: string, descriptorOf: (app
     await replica.sync()
     return replica
   }
-  return { app, owner, open }
+  return { app, owner, open, genesis, host }
+}
+
+/** A host whose next content request waits for `release` once `arm` was called (an idle fetch caught in flight). */
+function gatedHost(host: LogService) {
+  let armed = false
+  let release: () => void = () => {}
+  const gated = new Proxy(host, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown
+      if (key !== 'getContent') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return async (...args: Parameters<LogService['getContent']>) => {
+        if (armed) {
+          armed = false
+          await new Promise<void>(resolve => { release = resolve })
+        }
+        return target.getContent(...args)
+      }
+    },
+  })
+  return { host: gated, arm: () => { armed = true }, release: () => release() }
 }
 
 describe('lazy against eager replicas', () => {
@@ -435,8 +455,116 @@ describe('lazy against eager replicas', () => {
     await observing.release()
     expect(lazy.demand.held()).toEqual([{ domain: 'os', topic: undefined, acting: true }])
     await expect(remote.demand.observe({ topic: 'nope' })).rejects.toThrow('DEMAND_UNKNOWN_TARGET')
+    // Idle prefetch through the client: a handle, cancelled with it (this replica prefetches nothing)
+    const prefetching = remote.prefetch({ topic: 'process' }, { priority: 'idle' })
+    expect((await remote.costs()).idleFetchedBytes).toBe(0)
+    prefetching.cancel()
     stop()
     expect(lazy.demand.held()).toEqual([])
     remote.close()
+  }, 60_000)
+})
+
+describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
+  async function processLog(context: TestContext) {
+    let programHash = ''
+    const log = await pageLog(context, WASI_REDUCER, async a => {
+      const wasm = await putBlobDag(a.cas, buildInvocationWasiProcWasm(), 'public')
+      programHash = wasm.hash
+      return putWasiProcessDescriptor(a.cas, {
+        format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+        maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+      })
+    })
+    // A fact naming content beside its input: what a replica following the topic may read next
+    const attachment = await putBlobDag(log.app.cas, new Uint8Array(20_000).map((_, i) => i * 7), 'public')
+    for (const stdin of ['one', 'two']) {
+      expect(await (await log.app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(attachment.hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+    }
+    await log.app.sync()
+    return { ...log, programHash, attachmentHash: attachment.hash }
+  }
+
+  it('a trusting replica fetches the program and the content its topic names while idle, and folds, verifies and reopens to exactly what one without prefetch reaches', async context => {
+    const { genesis, host, programHash, attachmentHash } = await processLog(context)
+    const open = async (store: MemoryBytesStore, idle: boolean, derive: typeof TRUST | typeof EXECUTE = TRUST) => {
+      const replica = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0, derive,
+        ...(idle ? { idlePrefetch: { schedule: (work: () => void) => { setTimeout(work, 0) }, saveData: false } } : { prefetch: false }) })
+      context.onTestFinished(() => replica.close())
+      await replica.sync()
+      return replica
+    }
+    const stores = { idle: new MemoryBytesStore(), plain: new MemoryBytesStore() }
+    const idle = await open(stores.idle, true)
+    const plain = await open(stores.plain, false)
+    // Idle: the program behind the claims and the attachment come, at the lowest priority
+    await vi.waitFor(async () => {
+      expect(await idle.cas.get(programHash, 'public')).not.toBeNull()
+      expect(await idle.cas.get(attachmentHash, 'public')).not.toBeNull()
+    }, { timeout: 10_000, interval: 50 })
+    expect(idle.costs().idleFetchedBytes).toBeGreaterThan(20_000)
+    expect(await plain.cas.get(programHash, 'public')).toBeNull()
+    expect(plain.costs().idleFetchedBytes).toBe(0)
+    // Only the store differs: the same claims, then the same verified outputs and fuel
+    expect(idle.attestation()).toEqual(plain.attestation())
+    const forced = { idle: await idle.session.verify(), plain: await plain.session.verify() }
+    expect(forced.idle).toMatchObject({ verified: 2, overturned: 0 })
+    expect(forced.idle).toEqual(forced.plain)
+    const facts = heldFactIds(plain)
+    expect(digestMismatch(digestReplica(plain, facts), digestReplica(idle, facts))).toBeNull()
+    await idle.close()
+    const reopened = await open(stores.idle, true)
+    expect(digestMismatch(digestReplica(plain, facts), digestReplica(reopened, facts))).toBeNull()
+    // Executing replicas run the same steps with the same fuel either way
+    const executing = { idle: await open(new MemoryBytesStore(), true, EXECUTE), plain: await open(new MemoryBytesStore(), false, EXECUTE) }
+    expect(executing.idle.costs().fuel).toBe(executing.plain.costs().fuel)
+    expect(executing.idle.costs().executedSteps).toBe(2)
+    expect(digestMismatch(digestReplica(executing.plain, facts), digestReplica(executing.idle, facts))).toBeNull()
+  }, 60_000)
+
+  it('a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing', async context => {
+    const { genesis, host, programHash, attachmentHash } = await processLog(context)
+    const tasks: (() => void)[] = []
+    const gate = gatedHost(host)
+    const replica = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: gate.host, store: new MemoryBytesStore(),
+      syncIntervalMs: 0, derive: TRUST, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false } })
+    context.onTestFinished(() => replica.close())
+    await replica.sync()
+    expect(tasks.length).toBeGreaterThan(0)
+    // The first idle request goes out and waits; a read the page needs comes meanwhile
+    gate.arm()
+    for (const task of tasks.splice(0)) task()
+    await vi.waitFor(() => expect(replica.costs().fetches).toBeGreaterThan(0))
+    const before = replica.costs()
+    const read = replica.session.fetchContent([attachmentHash])
+    await vi.waitFor(() => expect(replica.costs().since(before).idlePreempted).toBe(1))
+    gate.release()
+    await read
+    expect(await replica.cas.get(attachmentHash, 'public')).not.toBeNull()
+    // Idle again: the stopped job runs from its start and the program comes
+    await vi.waitFor(async () => {
+      for (const task of tasks.splice(0)) task()
+      expect(await replica.cas.get(programHash, 'public')).not.toBeNull()
+    }, { timeout: 10_000, interval: 50 })
+    expect(replica.costs().idleFetchedBytes).toBeGreaterThan(0)
+    // The demand read was the one stop: idle prefetch's own requests never stop it
+    expect(replica.costs().idlePreempted).toBe(1)
+
+    // Data saver, a hidden page or prefetch: false: nothing comes, whether followed or asked for
+    const soon = (work: () => void) => { setTimeout(work, 0) }
+    for (const options of [
+      { idlePrefetch: { schedule: soon, saveData: true } },
+      { idlePrefetch: { schedule: soon, saveData: false, visible: () => false } },
+      { prefetch: false as const, idlePrefetch: { schedule: soon, saveData: false } },
+    ]) {
+      const saving = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: TRUST, ...options })
+      context.onTestFinished(() => saving.close())
+      await saving.sync()
+      const handle = saving.prefetch([casRef(programHash)], { priority: 'idle' })
+      await new Promise(resolve => setTimeout(resolve, 300))
+      expect(saving.costs().idleFetchedBytes).toBe(0)
+      expect(await saving.cas.get(programHash, 'public')).toBeNull()
+      handle.cancel()
+    }
   }, 60_000)
 })

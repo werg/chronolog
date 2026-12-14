@@ -39,6 +39,7 @@ import type {
   DerivationStep,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
+import { IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, type IdleHandle, type IdleJob } from './idle-prefetch.js'
 import { ContentProgressEmitter, ContentReadProgress, type ContentProgress } from './log-content-progress.js'
 import { LogDemand, type DemandTarget } from './log-demand.js'
 
@@ -248,6 +249,7 @@ export {
   type FoldedCommand,
   type DerivationEvidence,
   type LogSessionOptions,
+  type IdlePrefetchOptions,
   type VerificationPolicy,
   type VerifySetting,
   type SessionSyncResult,
@@ -389,10 +391,19 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store',
+  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
+
+/** Idle prefetch of recent content: the latest facts of a fold batch, the references of each, those kept per topic, and the topics. */
+const IDLE_RECENT_FACTS = 8
+const IDLE_REFS_PER_FACT = 8
+const IDLE_REFS_PER_TOPIC = 16
+const IDLE_TOPICS = 64
+/** Profiles whose descriptors link a program and packages that a resume reads. */
+const WASI_PROFILES: ReadonlySet<string> = new Set(['wasi-proc-v3', 'wasi-proc-v2'])
+const CAS_REF_HEX = /^cas:sha256-([0-9a-f]{64})$/u
 
 /** Refuse `LogSession` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertLogSessionOptions(options: LogSessionOptions): void {
@@ -416,6 +427,16 @@ export class LogSession {
   readonly #host: LogServiceApi | null
   /** What this session paid since it opened (`costs()`). */
   readonly #costs = new CostMeter()
+  /** Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch); null when off or without a host or a store for content. */
+  readonly #idle: IdlePrefetcher | null = null
+  /** Content requests in flight that someone waits on (not idle prefetch's own). */
+  #demandReads = 0
+  /** The request options of idle prefetch's own content requests. */
+  readonly #idleRequests = new WeakSet<object>()
+  /** Content the latest facts of each public topic name, newest last (`prefetch({ topic })`). */
+  readonly #recentContent = new Map<string, string[]>()
+  /** Roots a claimed answer of each topic resumes from next, with advice (`prefetch({ topic })`). */
+  readonly #recentAdvice = new Map<string, { readonly hotPages: string; readonly table: DerivationTable }>()
   readonly #contentProgress = new ContentProgressEmitter()
 
   /**
@@ -995,7 +1016,13 @@ export class LogSession {
     assertLogSessionOptions(options)
     this.logId = options.logId
     this.identity = options.identity
-    this.#host = options.host === undefined ? null : meteredHost(options.host, this.#costs)
+    this.#host = options.host === undefined ? null : meteredHost(options.host, this.#costs, request => {
+      if (request !== undefined && this.#idleRequests.has(request)) return undefined
+      this.#demandReads++
+      this.#idle?.preempt()
+      return () => { if (--this.#demandReads === 0) this.#idle?.poke() }
+    })
+    this.#idle = this.#openIdlePrefetch(options)
     if (options.genesis !== undefined) {
       assertGenesisV2(options.genesis)
       if (options.genesis.logId !== options.logId || computeGenesisLogId(options.genesis) !== options.logId) throw new Error('SESSION_GENESIS_MISMATCH')
@@ -1060,8 +1087,12 @@ export class LogSession {
           onUsage: usage => this.#costs.add('fuel', computeTotalFuel(usage, DEFAULT_COST_SCHEDULE)),
           onVerify: () => this.#costs.add('verifiedSteps'),
           onPending: () => this.#costs.add('pendingSteps'),
+          onResumeAdvice: hotPages => this.#idleAdvice(binding.topic, table, hotPages),
+          onBlindResume: root => this.#idleImage(root),
           onAnswer: a => {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
+            // A process this replica follows by claims: its program may come while idle
+            if (a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(a.request.fn)
             this.#derivationAnswers.set(a.keys.execKey, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed fact once authoring completes.
@@ -1515,6 +1546,7 @@ export class LogSession {
    */
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing
+    this.#idle?.close()
     this.#closing = (async () => {
       await Promise.all([...this.#domainLocks.values()])
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
@@ -1913,6 +1945,116 @@ export class LogSession {
     return this.#queryEngine(engine, topic, input)
   }
 
+  // ── Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch) ──
+
+  #openIdlePrefetch(options: LogSessionOptions): IdlePrefetcher | null {
+    const idle = options.idlePrefetch
+    const cas = options.modules?.cas
+    if (idle === false || cas === undefined || options.host === undefined) return null
+    // Idle time as the platform reports it; a page's worker has no idle callback but stands for
+    // its page; a server process has neither and prefetches only when given a `schedule`
+    const g = globalThis as { requestIdleCallback?: unknown; WorkerGlobalScope?: unknown }
+    const schedule = idle?.schedule ?? (typeof g.requestIdleCallback === 'function' ? undefined
+      : typeof g.WorkerGlobalScope === 'function' ? (work: () => void) => { setTimeout(work, 50) } : null)
+    if (schedule === null) return null
+    const saveData = idle?.saveData
+    const visible = idle?.visible ?? pageVisible
+    return new IdlePrefetcher({
+      fetch: async (hashes, request) => {
+        const host = this.host
+        if (host === null || this.#closing !== null) return
+        await this.#fetchNodesInto(cas, host, hashes, null, { ...request, idle: true })
+      },
+      busy: () => this.#demandReads > 0 || this.#folding.size > 0 || !visible(),
+      saveData: typeof saveData === 'function' ? saveData : saveData !== undefined ? () => saveData : deviceSavesData,
+      ...(idle?.budget !== undefined ? { budget: idle.budget } : {}),
+      ...(schedule !== undefined ? { schedule } : {}),
+      now: this.#now,
+      onBytes: bytes => this.#costs.add('idleFetchedBytes', bytes),
+      onPreempt: () => this.#costs.add('idlePreempted'),
+    })
+  }
+
+  /**
+   * Fetch `target` while the session is idle, at the lowest priority and within its budget
+   * (docs/LAZY_MEMORY.md#idle-prefetch): content references (`cas:sha256-…` or hex), each with all
+   * it links, or a topic's likely next reads (the pages its processes and machines resume from
+   * next, by their claimers' advice, and the content its latest facts name). Only what the store
+   * holds changes. A no-op when idle prefetch is off or the user saves data.
+   */
+  prefetch(target: readonly string[] | { readonly topic: string }, options: { readonly priority?: 'idle' } = {}): IdleHandle {
+    this.#assertOpen()
+    if (options.priority !== undefined && options.priority !== 'idle') throw new Error('PREFETCH_PRIORITY_INVALID')
+    const idle = this.#idle
+    if (idle === null) return { cancel: () => {} }
+    let hashes: string[]
+    let advice: { readonly hotPages: string; readonly table: DerivationTable } | undefined
+    if (Array.isArray(target)) {
+      hashes = (target as readonly string[]).map(ref => {
+        const h = /^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(ref)?.[1]
+        if (h === undefined) throw new Error('PREFETCH_REF_INVALID')
+        return h
+      })
+    } else {
+      const topic = (target as { readonly topic: string }).topic
+      if (typeof topic !== 'string') throw new Error('PREFETCH_TARGET_INVALID')
+      hashes = [...this.#recentContent.get(topic) ?? []].reverse()
+      advice = this.#recentAdvice.get(topic)
+    }
+    const key = `explicit:${Array.isArray(target) ? hashes.join(',') : `topic:${(target as { topic: string }).topic}`}`
+    return idle.enqueue({ key, priority: 'explicit', run: async fetch => {
+      if (advice !== undefined) await advice.table.prefetchAdvised(advice.hotPages, h => fetch(h, { links: false }))
+      for (const h of hashes) await fetch([h])
+    } })
+  }
+
+  #idleEnqueue(job: IdleJob): void {
+    if (this.#closing === null) this.#idle?.enqueue(job)
+  }
+
+  /** A claimed answer of `topic` came with its claimers' working set: the pages its next resume reads may come while idle. */
+  #idleAdvice(topic: string, table: DerivationTable, hotPages: string): void {
+    if (this.#idle === null) return
+    this.#recentAdvice.set(topic, { hotPages, table })
+    this.#idleEnqueue({ key: `advice:${hotPages}`, priority: 'advice', run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) })
+  }
+
+  /** A resident process resumed from `root` without advice: the rest of its image, in closure answers. */
+  #idleImage(root: string): void {
+    this.#idleEnqueue({ key: `image:${root}`, priority: 'image', run: fetch => fetch([root]) })
+  }
+
+  /** A process this replica follows: its descriptor, then its program and packages in closure answers (never node by node). */
+  #idleProgram(descriptorRef: string): void {
+    const cas = this.#modulePrograms?.options.cas
+    const h = CAS_REF_HEX.exec(descriptorRef)?.[1]
+    if (cas === undefined || h === undefined) return
+    this.#idleEnqueue({ key: `program:${h}`, priority: 'programs', run: async fetch => {
+      if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
+      const node = await cas.get(h, 'public')
+      if (node !== null && node.links.length > 0) await fetch(node.links)
+    } })
+  }
+
+  /** The content the latest public facts name, kept per topic (`prefetch({ topic })`) and fetched while idle. */
+  #idleRecent(facts: readonly SignedFact[]): void {
+    if (this.#idle === null) return
+    for (const fact of facts.slice(-IDLE_RECENT_FACTS)) {
+      const declared = (fact.content ?? []).slice(0, IDLE_REFS_PER_FACT)
+      for (const part of fact.parts) {
+        if (part.kind !== 'command') continue
+        const refs = [...new Set([...contentRefsIn(part.input, IDLE_REFS_PER_FACT), ...declared])].slice(0, IDLE_REFS_PER_FACT)
+        if (refs.length === 0) continue
+        const kept = (this.#recentContent.get(part.topic) ?? []).filter(h => !refs.includes(h))
+        kept.push(...refs)
+        this.#recentContent.delete(part.topic)
+        this.#recentContent.set(part.topic, kept.slice(-IDLE_REFS_PER_TOPIC))
+        while (this.#recentContent.size > IDLE_TOPICS) this.#recentContent.delete(this.#recentContent.keys().next().value!)
+        for (const h of refs) this.#idleEnqueue({ key: `content:${h}`, priority: 'content', run: fetch => fetch([h]) })
+      }
+    }
+  }
+
   /**
    * Fetch public content of the log (and everything it links) into the module store. Throws
    * `CONTENT_MISSING` when the host does not hold a node. With explicit limits, validates the
@@ -1964,6 +2106,8 @@ export class LogSession {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
+    /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
+    readonly idle?: true
   }): Promise<number> {
     const want = [...new Set(hashes)]
     const seen = new Set<string>()
@@ -2000,7 +2144,7 @@ export class LogSession {
         while (cursor < slices.length) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
-          results[index] = await this.#getContentOnce(slices[index]!, closure)
+          results[index] = await this.#getContentOnce(slices[index]!, closure, progress?.idle === true)
         }
       })
       await Promise.all(workers)
@@ -2090,7 +2234,7 @@ export class LogSession {
    * and, from requests it joined, only the nodes it asked for: a reader admits a node only when it
    * asked for it or a node before it links it, and what a joined answer linked is fetched next.
    */
-  #getContentOnce(hashes: readonly string[], closure = false): Promise<ContentAnswer> {
+  #getContentOnce(hashes: readonly string[], closure = false, idle = false): Promise<ContentAnswer> {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
     const joined = new Set<Promise<ContentAnswer>>()
@@ -2102,7 +2246,9 @@ export class LogSession {
     }
     let own: Promise<ContentAnswer> | null = null
     if (fresh.length > 0) {
-      const request = host.getContent(this.logId, fresh, { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) })
+      const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) }
+      if (idle) this.#idleRequests.add(options)
+      const request = host.getContent(this.logId, fresh, options)
       own = request
       for (const h of fresh) this.#contentInFlight.set(h, request)
       const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
@@ -2576,6 +2722,7 @@ export class LogSession {
    */
   async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult> {
     this.#costs.add('foldedFacts', params.facts.length)
+    if (engine.label === 'public') this.#idleRecent(params.facts)
     const fetch = fetchMissing ?? ((hashes: readonly string[]) => this.fetchContent(hashes))
     let windows = fetchMissing === undefined && engine.label === 'public' ? 16 : 0
     const outcomes: CommandOutcomeRecord[] = []
@@ -4722,6 +4869,7 @@ export class LogSession {
     const engine = held!.engine
     let result: ApplyBatchResult
     this.#folding.add(domain)
+    this.#idle?.preempt()
     try { result = await this.#foldRow(engine, domain, { id: factId, fact, t }, false, new Set()) }
     catch (err) {
       if (!(err instanceof FoldInterruptedError)) { this.#liveFolds.delete(domain); throw err }
@@ -4744,6 +4892,7 @@ export class LogSession {
 
   async #foldDomainEngineTimed(domain: string): Promise<void> {
     this.#folding.add(domain)
+    this.#idle?.preempt()
     // A fold that stops part way leaves the live engine part way: nothing goes on from it
     let done = false
     try { await this.#foldDomainEngine(domain); done = true }

@@ -78,6 +78,7 @@ import {
   encodeCheckpointBundle,
   publishCheckpointClaim,
 } from './log-session.js'
+import type { IdleHandle } from './idle-prefetch.js'
 import type { SignedFact } from '@chronolog/kernel'
 import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
@@ -700,7 +701,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch',
+  'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -763,6 +764,8 @@ export interface OpenLogApplicationOptions {
    * and the service's); loads a program needs still happen.
    */
   readonly prefetch?: readonly string[] | false
+  /** Idle prefetch (`LogSessionOptions.idlePrefetch`): its budget and data saver. `prefetch: false` turns it off too. */
+  readonly idlePrefetch?: LogSessionOptions['idlePrefetch']
   /** Who this device believes about derivations (`chronolog:derive`) and whether it attests what it runs (`LogSessionOptions.modules.derive`). */
   readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
@@ -1166,6 +1169,8 @@ export class LogApplicationSession {
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
+      // `prefetch: false` turns idle prefetch off as well as the builtins' hints
+      ...(options.prefetch === false ? { idlePrefetch: false } : options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(computePool !== null ? { computePool } : {}),
       // Finality asks the session's registry first; opted out of the process default, an empty one
@@ -1455,6 +1460,15 @@ export class LogApplicationSession {
   /** What this session paid since it opened (`LogSession.costs`, docs/LAZY_REPLICAS.md). */
   costs(): ReturnType<LogSession['costs']> {
     return this.session.costs()
+  }
+
+  /**
+   * Fetch content this page will likely need while the session is idle, at the lowest priority and
+   * within its budget (`LogSession.prefetch`, docs/LAZY_MEMORY.md#idle-prefetch): references, or a
+   * topic's next resumes and latest content. Only what the device holds changes.
+   */
+  prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' }): IdleHandle {
+    return this.session.prefetch(target, options)
   }
 
   /**

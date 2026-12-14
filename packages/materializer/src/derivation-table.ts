@@ -204,6 +204,19 @@ export interface DerivationTableOptions {
    */
   readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
   /**
+   * A claimed answer came with its claimers' working set as advice (`hotPages`, a
+   * `chronolog-machine-hot-pages/v1` node): a session may prefetch the pages its machine or process
+   * resumes from next while idle (`prefetchAdvised`, docs/LAZY_MEMORY.md#idle-prefetch). Advice
+   * only: no output, key or claim depends on it.
+   */
+  readonly onResumeAdvice?: (hotPages: string) => void
+  /**
+   * A resident process resumed lazily from the memory `root` with no advice for it: its run fetched
+   * each page block it missed. A session may fetch the rest of the image while idle, which the next
+   * steps share all but their written pages with.
+   */
+  readonly onBlindResume?: (root: string) => void
+  /**
    * Fetch the nodes a descriptor (`cas:sha256-…`) names, with what they link, once before the first
    * run of a descriptor this table fetched by itself. A replica that only takes claims never calls it.
    */
@@ -980,7 +993,10 @@ export class DerivationTable implements DeriveHost {
       // The machines or the process this output names resume from roots its claimers' runs touched: remember where that advice is
       const taken = qualifying[0]!
       const hint = this.#options.claims?.(keys.drvHash).find(c => c.hotPages !== undefined && c.outputRoot === taken.outputRoot && c.readsRoot === taken.readsRoot)?.hotPages
-      if (hint !== undefined) for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)
+      if (hint !== undefined) {
+        for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)
+        this.#options.onResumeAdvice?.(hint)
+      }
     }
     return {
       profile: d.profile, request, keys, output,
@@ -1081,12 +1097,14 @@ export class DerivationTable implements DeriveHost {
    * outside the run: what it fetches changes what this replica holds, never what the run reads,
    * outputs or is charged.
    */
-  async #prefetchPages(keys: DeriveKeys, resumes: readonly string[]): Promise<void> {
+  /** Prefetch the pages of `resumes` that this run's claims or a claimed answer's advice name; the roots it had advice for. */
+  async #prefetchPages(keys: DeriveKeys, resumes: readonly string[]): Promise<ReadonlySet<string>> {
     const fetch = this.#options.fetchClaimNodes
-    if (fetch === undefined) return
+    if (fetch === undefined) return new Set()
     const partition = this.#options.partition ?? 'public'
+    const advised = new Set(resumes.filter(h => this.#pagesHeld.has(h)))
     const roots = resumes.filter(h => !this.#pagesHeld.has(h))
-    if (roots.length === 0) return
+    if (roots.length === 0) return advised
     const refs = new Set<string>()
     for (const c of this.#options.claims?.(keys.drvHash) ?? []) if (c.hotPages !== undefined) refs.add(c.hotPages)
     for (const root of roots) {
@@ -1104,15 +1122,58 @@ export class DerivationTable implements DeriveHost {
       remember(this.#hintsRead, h, true)
       const node = await this.#options.cas.get(h, partition)
       if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES) continue
-      for (const set of parseMachineHotPages(node.bytes) ?? []) {
-        for (const root of [set.from, ...set.to]) if (root !== null && !this.#hotPages.has(root)) remember(this.#hotPages, root, set.pages)
-      }
+      this.#rememberHotPages(node.bytes)
     }
     for (const root of roots) {
       const pages = this.#hotPages.get(root)
       if (pages === undefined) continue
+      advised.add(root)
       remember(this.#pagesHeld, root, true)
       await prefetchMerklePages(this.#options.cas, root, pages, { partition, fetch }).catch(() => 0)
+    }
+    return advised
+  }
+
+  /** The working sets of a hot-pages node, by each root they leave or reach; the sets. */
+  #rememberHotPages(bytes: Uint8Array): ReturnType<typeof parseMachineHotPages> {
+    const sets = parseMachineHotPages(bytes)
+    for (const set of sets ?? []) {
+      for (const root of [set.from, ...set.to]) if (root !== null && !this.#hotPages.has(root)) remember(this.#hotPages, root, set.pages)
+    }
+    return sets
+  }
+
+  /**
+   * Prefetch, through `fetch`, the pages a claimed answer's advice (`hotPages`, as `onResumeAdvice`
+   * named it) records under each root its machine or process resumes from next, one request per
+   * tree level (idle prefetch, docs/LAZY_MEMORY.md#idle-prefetch). A root is held, and never
+   * fetched again, only once all its pages came: a prefetch stopped part way runs again. Throws
+   * what `fetch` throws.
+   */
+  async prefetchAdvised(hotPages: string, fetch: (hashes: readonly string[]) => Promise<void>): Promise<void> {
+    const h = CAS_REF.exec(hotPages)?.[1]
+    if (h === undefined) return
+    const partition = this.#options.partition ?? 'public'
+    if (await this.#options.cas.get(h, partition) === null) await fetch([h])
+    const node = await this.#options.cas.get(h, partition)
+    if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES) return
+    remember(this.#hintsRead, h, true)
+    // `prefetchMerklePages` goes on past a level it could not fetch: a stop must end it, undone
+    let stopped: { readonly error: unknown } | null = null
+    const tracked = async (hashes: readonly string[]): Promise<void> => {
+      if (stopped !== null) throw stopped.error
+      await fetch(hashes).catch((error: unknown) => {
+        stopped = { error }
+        throw error
+      })
+    }
+    for (const set of this.#rememberHotPages(node.bytes) ?? []) {
+      for (const root of set.to) {
+        if (root === null || this.#pagesHeld.has(root)) continue
+        await prefetchMerklePages(this.#options.cas, root, set.pages, { partition, fetch: tracked })
+        if (stopped !== null) throw (stopped as { readonly error: unknown }).error
+        remember(this.#pagesHeld, root, true)
+      }
     }
   }
 
@@ -1253,7 +1314,8 @@ export class DerivationTable implements DeriveHost {
       const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
-      await this.#prefetchPages(keys, await this.#quantumMemoryRoot(request.inputs))
+      const resume = await this.#quantumMemoryRoot(request.inputs)
+      const advised = await this.#prefetchPages(keys, resume)
       // A one-shot run this device may have to stop runs where an abort can end it. A job's step
       // stops at its fuel slices instead.
       const lane = signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined
@@ -1277,6 +1339,10 @@ export class DerivationTable implements DeriveHost {
         : res.reads!
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
+      // A resident process that resumed with no advice: the rest of its image may come while idle
+      if ('workingSet' in res && res.workingSet !== undefined) {
+        for (const root of resume) if (!advised.has(root)) this.#options.onBlindResume?.(root)
+      }
       return { output: res.output, reads: reads as JsonValue, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {

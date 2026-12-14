@@ -200,6 +200,51 @@ with advice 9 requests for a tenth; warm, a lazy resume is the fastest and an ea
 costs what an eager plain one does. The check stays opt-in until CPython's build with it is
 measured.
 
+## Idle prefetch
+
+What a replica will likely read next can come before anyone asks for it, while the session has
+nothing else to do (`idle-prefetch.ts`, `LogSessionOptions.idlePrefetch`). Prefetching changes only
+what the device's store holds. Content is addressed by hash, so no fold, run, key, claim or charge
+depends on whether a node came early, late or on demand: `pageReads` charges the whole image either
+way, and an executing replica runs the same steps with the same fuel.
+
+- **When.** A job starts only when the platform reports idle time (`requestIdleCallback`; in a
+  page's worker, a short timer), no content read anyone waits on is in flight, no domain is
+  folding, and the page is visible. A demand read or a fold stops the job in flight before its next
+  request (`idlePreempted`); its fetched nodes stay, and it runs again from its start later, so the
+  nodes it already holds cost nothing. A server process has no idle signal and prefetches only when
+  given a `schedule`.
+- **How much.** A token bucket of `bytesPerMinute` (default 4 MiB) and a session total of
+  `totalBytes` (default 32 MiB). A job stops once its bytes pass either, at the next request (at
+  most one round of requests over). Bytes are counted as `idleFetchedBytes`, and in `fetches`,
+  `nodes` and `bytes` too.
+- **Never.** With data saver on (`navigator.connection.saveData`, or an `effectiveType` of `2g` or
+  `slow-2g`, read before every request), with `idlePrefetch: false`, or with the application's
+  `prefetch: false`.
+- **What, highest first.**
+  1. What the page asks for: `app.prefetch(refs | { topic }, { priority: 'idle' })`, which returns
+     a handle whose `cancel()` drops the job. A topic means the pages its processes and machines
+     resume from next and the content its latest facts name.
+  2. Working sets: a claimed answer that carries its claimers' advice (`hotPages`) hands it to
+     the session (`onResumeAdvice`). `DerivationTable.prefetchAdvised` fetches those pages under
+     each root the next step resumes from, one request per tree level. A notebook kernel's next
+     cell then resumes warm. A root counts as held only once all its pages came.
+  3. The rest of an image: a resident program that resumed lazily without advice reports it
+     (`onBlindResume`). Its whole image then comes in closure answers, which later steps share all
+     but their written pages with.
+  4. Programs: the descriptor of a process this replica follows by claims, then its program and
+     packages in closure answers, never node by node.
+  5. Content that the last facts of each fold batch of a public topic name (`cas:sha256-…` in a
+     command's input, and the fact's declared content), at most 8 references a fact and 16 a
+     topic.
+
+On the gate cell at 16 MiB, the fill after a blind resume (`fuel+fill`) takes 8 requests for the
+remaining 7.5 MiB, after which a later cell fetches nothing.
+
+The TLA+ model's state space is unchanged. Idle prefetch adds no transition to the log, the fold
+or the derivation state: it moves content into a store that the model already treats as able to
+hold any node at any time (a demand fetch can do the same).
+
 ## Recommendation
 
 - **Machines: D, done** (above).

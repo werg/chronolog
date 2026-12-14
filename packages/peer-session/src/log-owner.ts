@@ -45,6 +45,7 @@ import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExpor
 import type { DerivationEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
+import type { IdleHandle } from './idle-prefetch.js'
 import type { LogPreview, PreviewAttachment } from './log-previews.js'
 import type { ContentProgress } from './log-content-progress.js'
 import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
@@ -132,6 +133,7 @@ const READ_METHODS = new Set([
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
+  'prefetch', 'prefetch.cancel',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
@@ -207,6 +209,9 @@ export function serveLogApplication(
   })
   /** Leases this attachment holds (released when it detaches). */
   const leases = new Map<number, DemandLease>()
+  // Idle prefetches a client asked for: cancelled when it closes or detaches
+  const prefetches = new Map<number, IdleHandle>()
+  let nextPrefetchId = 1
   let stopProgress: (() => void) | undefined
   let nextLeaseId = 1
   const lease = (id: number) => {
@@ -457,6 +462,15 @@ export function serveLogApplication(
       leases.get(id)?.release()
       leases.delete(id)
     },
+    prefetch: (target: readonly string[] | { readonly topic: string }, prefetchOptions?: { readonly priority?: 'idle' }) => {
+      const id = nextPrefetchId++
+      prefetches.set(id, session.prefetch(target, prefetchOptions))
+      return id
+    },
+    'prefetch.cancel': (id: number) => {
+      prefetches.get(id)?.cancel()
+      prefetches.delete(id)
+    },
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -506,6 +520,8 @@ export function serveLogApplication(
     logBranches.clear()
     for (const l of leases.values()) l.release()
     leases.clear()
+    for (const p of prefetches.values()) p.cancel()
+    prefetches.clear()
   }
 }
 
@@ -670,6 +686,8 @@ export interface RemoteLogApplication {
    * What the user needs now, held by the owner's session (`LogApplicationSession.demand`): leases
    * this client holds are released when it closes or detaches.
    */
+  /** Fetch while the owner's session is idle (`LogApplicationSession.prefetch`); cancelled with the client. */
+  prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' }): IdleHandle
   readonly demand: {
     observe(target: DemandTarget): Promise<RemoteDemandLease>
     act(target: DemandTarget): Promise<RemoteDemandLease>
@@ -1224,6 +1242,16 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       list: (topic, previewOptions) => call('previews.list', topic, previewOptions),
       latest: async (topic, previewOptions) => (await call<readonly LogPreview[]>('previews.list', topic, previewOptions)).at(-1) ?? null,
       read: preview => call('previews.read', preview),
+    },
+    prefetch: (target, prefetchOptions) => {
+      const id = call<number>('prefetch', target, prefetchOptions)
+      id.catch(() => {})
+      let cancelled = false
+      return { cancel: () => {
+        if (cancelled) return
+        cancelled = true
+        void id.then(n => call('prefetch.cancel', n)).catch(() => {})
+      } }
     },
     demand: {
       observe: async target => remoteLease(await call<WireLease>('demand.observe', target)),

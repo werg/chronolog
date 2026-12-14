@@ -89,7 +89,7 @@ export function digestMismatch(eager: ReplicaDigest, lazy: ReplicaDigest): strin
 }
 
 /** Every fact the eager replica holds, per domain: the facts whose outcomes both must agree on. */
-function heldFactIds(app: LogApplicationSession): Record<string, readonly string[]> {
+export function heldFactIds(app: LogApplicationSession): Record<string, readonly string[]> {
   const out: Record<string, string[]> = {}
   for (const spec of app.session.domains) {
     out[spec.domain] = (app.session.heldFacts(spec.domain) ?? []).map(f => computeFactId(f)).sort()

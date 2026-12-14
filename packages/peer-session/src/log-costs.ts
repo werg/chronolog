@@ -43,6 +43,10 @@ export interface SessionCosts {
    * included), weighed by the default cost schedule.
    */
   readonly fuel: number
+  /** Plain bytes idle prefetch stored (docs/LAZY_MEMORY.md#idle-prefetch); also in `fetches`, `nodes` and `bytes`. */
+  readonly idleFetchedBytes: number
+  /** Idle prefetch jobs stopped because a read or a fold needed the session. */
+  readonly idlePreempted: number
 }
 
 export type SessionCostName = keyof SessionCosts
@@ -51,7 +55,7 @@ const NAMES: readonly SessionCostName[] = Object.freeze([
   'fetches', 'nodes', 'bytes', 'checkpointBytes', 'instantiations', 'executedSteps', 'trustedSteps',
   'provenSteps', 'pendingSteps', 'verifiedSteps', 'overturnedSteps', 'reducerCalls', 'foldedFacts',
   'pastReads', 'pastReusedFacts', 'pastFoldedFacts',
-  'fuel',
+  'fuel', 'idleFetchedBytes', 'idlePreempted',
 ])
 
 /** A snapshot of the costs, and the difference from an earlier snapshot. */
@@ -101,13 +105,19 @@ export function overBudget(costs: SessionCosts, budget: Partial<SessionCosts>): 
  * The log service as the session uses it, counting each content request and what it brought.
  * Every other member is the service's own, called on the service.
  */
-export function meteredHost(host: LogServiceApi, meter: CostMeter): LogServiceApi {
+export function meteredHost(host: LogServiceApi, meter: CostMeter, demand?: (options: Parameters<LogServiceApi['getContent']>[2]) => (() => void) | undefined): LogServiceApi {
   const getContent: LogServiceApi['getContent'] = async (...args) => {
     meter.add('fetches')
-    const got = await host.getContent(...args)
-    meter.add('nodes', got.nodes.length)
-    meter.add('bytes', got.nodes.reduce((n, node) => n + node.encoded.byteLength, 0))
-    return got
+    // A read someone waits on (not idle prefetch's own): idle prefetch steps aside until it ends
+    const end = demand?.(args[2])
+    try {
+      const got = await host.getContent(...args)
+      meter.add('nodes', got.nodes.length)
+      meter.add('bytes', got.nodes.reduce((n, node) => n + node.encoded.byteLength, 0))
+      return got
+    } finally {
+      end?.()
+    }
   }
   return new Proxy(host, {
     get(target, prop) {
