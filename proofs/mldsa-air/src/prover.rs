@@ -143,6 +143,8 @@ impl Setup {
 /// All main traces, the lookup tables' multiplicities computed from the others.
 pub fn traces(setup: &Setup, batch: &Batch) -> Vec<RowMajorMatrix<F>> {
     let layout = &setup.layout;
+    let timing = std::env::var("MLDSA_TIMING").is_ok();
+    let t0 = std::time::Instant::now();
     let mut perms = Vec::with_capacity(layout.perms());
     for row in &layout.sponge {
         perms.push(batch.run(row.run).perms[row.perm].input);
@@ -162,6 +164,9 @@ pub fn traces(setup: &Setup, batch: &Batch) -> Vec<RowMajorMatrix<F>> {
         tables::hint::hint_trace(layout, batch),
         tables::hint::use_hint_trace(layout, batch),
     ];
+    if timing {
+        eprintln!("  main traces {:.2}s", t0.elapsed().as_secs_f64());
+    }
     let pv = public_values(&batch.digest);
     let mut range = vec![0u64; 1 << 17];
     let mut xor = vec![0u64; 1 << 16];
@@ -170,7 +175,11 @@ pub fn traces(setup: &Setup, batch: &Batch) -> Vec<RowMajorMatrix<F>> {
         let air = &setup.airs[i];
         let prep = p3_air::BaseAir::<F>::preprocessed_trace(air);
         let pvs: &[F] = if i == SPONGE { &pv } else { &[] };
+        let t1 = std::time::Instant::now();
         count_queries(air, t, prep.as_ref(), pvs, &mut range, &mut xor, &mut konst);
+        if timing {
+            eprintln!("  count {} {:.2}s", air.name(), t1.elapsed().as_secs_f64());
+        }
     }
     for counts in [range, xor, konst] {
         let col: Vec<F> = counts.into_iter().map(F::from_u64).collect();
@@ -204,11 +213,12 @@ fn count_queries(
     let h = main.height();
     let empty: Vec<F> = Vec::new();
     let konst0 = keys::konst(0);
-    let partial = (0..h)
+    let chunks = 64.min(h);
+    let partial = (0..chunks)
         .into_par_iter()
-        .fold(
-            || (vec![0u64; range.len()], vec![0u64; xor.len()], vec![0u64; konst.len()]),
-            |mut acc, r| {
+        .map(|c| {
+            let mut acc = (vec![0u64; range.len()], vec![0u64; xor.len()], vec![0u64; konst.len()]);
+            for r in c * h / chunks..(c + 1) * h / chunks {
                 let n = (r + 1) % h;
                 let m0 = main.row_slice(r).unwrap();
                 let m1 = main.row_slice(n).unwrap();
@@ -246,9 +256,9 @@ fn count_queries(
                         }
                     }
                 }
-                acc
-            },
-        )
+            }
+            acc
+        })
         .collect::<Vec<_>>();
     for (a, b, c) in partial {
         for (x, y) in range.iter_mut().zip(a) {
@@ -274,7 +284,7 @@ fn all_public_values(setup: &Setup, digest: &[u8; 64]) -> Vec<Vec<F>> {
 /// Witness generation for `(pk, µ, sig)` triples; refuses what FIPS 204 refuses.
 pub fn batch(entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> Result<Batch, (usize, Reject)> {
     let wits = entries
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, (pk, mu, sig))| witness(pk, mu, sig).map_err(|e| (i, e)))
         .collect::<Result<Vec<_>, _>>()?;
