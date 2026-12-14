@@ -93,7 +93,9 @@ Next ==
   \/ \E t \in Topics : SealBinding(t)
   \/ \E n \in Names : SealEntry(n)
   \/ \E t \in Topics, p \in Programs, i \in Inits : Bind(t, p, i)
-  \/ \E t \in Topics, from \in history[t], p \in Programs, io \in Inits \cup {Keep} : Rebind(t, from[1], from[2], p, io)
+  \* Each bound is its own quantifier: a set bound by a variable bound before it (history[t]) is
+  \* not read by the in-repo checker in one multi-bound \E
+  \/ \E t \in Topics : \E from \in history[t] : \E p \in Programs, io \in Inits \cup {Keep} : Rebind(t, from[1], from[2], p, io)
   \/ \E n \in Names, r \in Refs : Entry(n, r)
 
 Spec == Init /\ [][Next]_vars
