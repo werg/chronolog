@@ -230,5 +230,21 @@
     "replace": "      if ((c.runtime ?? MACHINE_PROFILE) !== profile || (policy",
     "suite": "packages/materializer/src/derive.test.ts",
     "test": "an untagged claim names no profile and counts for nothing: a claims-only replica still waits"
+  },
+  {
+    "id": "guests-page-grant-opens-guest-writes",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    target !== PAGE && isUnboundedSubject(subject) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))",
+    "replace": "    isUnboundedSubject(subject) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write"
+  },
+  {
+    "id": "guests-quota-refusal-uncounted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "let excluded = guestQuotaExcluded(itemsOf(d => this.#verifierDecisions.get(d)))",
+    "replace": "let excluded = guestQuotaExcluded(itemsOf(d => this.#decisions.get(d)?.decisions))",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
   }
 ]

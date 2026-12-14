@@ -206,5 +206,13 @@
     "replace": "    const sources: Promise<Uint8Array | null>[] = [[...this.#bodyPeers].reduce<Promise<Uint8Array | null>>((prev, peer) => prev.then(b => b ?? peer.fetchBody(ref, { signal: cancel.signal })), Promise.resolve(null))]",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write"
+  },
+  {
+    "id": "finality-before-genesis-past-ceiling",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const authorityFinal = Math.max(authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY, genesisFloor)",
+    "replace": "    const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen"
   }
 ]

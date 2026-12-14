@@ -16,7 +16,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -1437,7 +1437,7 @@ export class LogService {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
       if (c.id === factId || withdrawn.has(c.id)) continue
       const regs = await this.#registersBefore(log, c.t)
-      if (opensWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits) })
+      if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits) })
     }
     const l = item.limits
     const crowded = held.length >= 2 * l.perLog || held.filter(h => h.key === item.key).length >= 2 * l.perKey ||
@@ -1452,13 +1452,8 @@ export class LogService {
   /** `fact` as the guest limits count it, under the authority through its author time (as replicas fold it). */
   async #guestQuotaItemAt(log: HostLogState, factId: string, fact: SignedFact): Promise<GuestQuotaItem | null> {
     const t = fact.authorTime ?? 0
-    const regs = await this.#registersBefore(log, t)
-    if (!opensWrites(regs)) return null
-    const genesis = authorityGenesisOf(log.genesis)
-    let state: ReturnType<typeof authorityStateOf> | undefined
-    // As replicas judge it (`LogAuthorityView.can` at the fact's time)
-    return guestQuotaItem(factId, fact, genesis, regs, (author, topic) =>
-      canOn(state ??= authorityStateOf(genesis, regs, regs === log.authority ? log.authorityEval : undefined), deviceSubjectOf(author), 'write', resourceTarget(log.genesis.logId, topic), t))
+    // As replicas judge it, from the grants at the fact's time (`guestStanding`)
+    return guestQuotaItem(factId, fact, authorityGenesisOf(log.genesis), await this.#registersBefore(log, t))
   }
 
   /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */

@@ -22,7 +22,7 @@ import {
   evaluationOf,
   guestStanding,
   isJoined,
-  opensWrites,
+  opensGuestWrites,
   partToAssertion,
   signsAs,
   type BindRegister,
@@ -223,10 +223,10 @@ export class LogAuthorityView {
     return registers
   }
 
-  /** Whether the log took guest writes at any time (a grant opening writes to non-members, `opensWrites`). */
+  /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
   everTookGuests(): boolean {
-    if (opensWrites(this.#initial)) return true
-    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (opensWrites(snapshot)) return true
+    if (opensGuestWrites(this.#initial)) return true
+    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (opensGuestWrites(snapshot)) return true
     return false
   }
 

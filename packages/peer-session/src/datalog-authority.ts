@@ -2604,6 +2604,17 @@ export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boo
 }
 
 /**
+ * Whether the log takes guest writes: some grant gives `write` to `@anyone`, `@signed-in` or an
+ * organization group on a target below the page (a topic or a domain). Only those make a key that
+ * has not joined a guest, counted against the guest limits (`guestStanding`); `write` on the page
+ * itself opens the page instead, and a visitor's write there joins it, as a member's.
+ */
+export function opensGuestWrites(regs: AuthorityRegisters): boolean {
+  return grantTuples(regs).some(([subject, role, target]) =>
+    target !== PAGE && isUnboundedSubject(subject) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
+}
+
+/**
  * The assertions that admit a key and grant it `role` on the page (`role: null`: no grant of its
  * own) and each of `also` (a role on another target: `{ role: 'reader', target: 'keys:<g>' }`),
  * bound to `accountId` when given: one fact's worth, for `initialAuthority` or `submitAuthority`.

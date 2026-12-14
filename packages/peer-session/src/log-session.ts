@@ -5,7 +5,7 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf } from './d
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { AnchorBook, anchorSignatureCheck, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorSignatureCheck, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { STANDARD_REGISTRY } from './program-registry.js'
@@ -24,7 +24,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -892,6 +892,8 @@ export class LogSession {
     if (this.#closing !== null) return this.#closing
     this.#closing = (async () => {
       await Promise.all([...this.#domainLocks.values()])
+      // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
+      this.#saveFolds()
       if (this.#online && this.#foreignSubscriptions.size > 0) {
         const access = this.#foreignAccess
         const ending = Promise.allSettled([...this.#foreignSubscriptions.keys()].map(alias => unsubscribeForeignExport(access, alias)))
@@ -2832,7 +2834,11 @@ export class LogSession {
     const bindings = this.#finalityBindings(domain)
     if (bindings.length === 0) return null
     const view = this.#authorityView
-    const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY
+    // The authority is final through the genesis from the start: an authority fact dated before it
+    // is refused (`before_genesis`), so no rotation can govern a fact there, and the verifier may
+    // refuse a fact dated before the genesis at once, before any authority fact is final
+    const genesisFloor = this.#genesis !== null ? this.#genesis.createdAtMs - 1 : Number.NEGATIVE_INFINITY
+    const authorityFinal = Math.max(authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY, genesisFloor)
     const facts: HeldFact[] = []
     const base = this.#checkpointBases.get(domain)
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
@@ -2850,6 +2856,10 @@ export class LogSession {
       ...(excluded !== null ? { excluded } : {}),
       ...(commit ? {} : { commit: false }),
     })
+    // The verifier's own decisions, before the guest limits mark anything: what `#decidePublic`
+    // counts from, so a fact refused as `quota` is counted again (and stays refused while still past
+    // a limit), never skipped as if the verifier had refused it
+    if (commit) this.#verifierDecisions.set(domain, result.decisions)
     let decisions = result.decisions
     if (excluded !== null && excluded.size > 0) {
       const marked = new Map(decisions)
@@ -2880,13 +2890,15 @@ export class LogSession {
   #guestQuotaActive(): boolean {
     const view = this.#authorityView
     if (view === null) return false
-    if (opensWrites(view.latest().registers) || view.everTookGuests()) return true
+    if (opensGuestWrites(view.latest().registers) || view.everTookGuests()) return true
     for (const base of this.#checkpointBases.values()) if ((base.guestQuota?.length ?? 0) > 0) return true
     return false
   }
 
   /** Guest facts refused as `quota` by the latest decision (log-guest-quota.ts). */
   #quotaRefused = new Set<string>()
+  /** Each public domain's latest committed decisions as its verifier made them, without the guest limits (`#decideRaw`). */
+  readonly #verifierDecisions = new Map<string, ReadonlyMap<string, FactDecision>>()
   readonly #guestItems = new Map<string, { readonly regs: object; readonly item: GuestQuotaItem | null }>()
 
   /** `fact` as the guest limits count it (log-guest-quota.ts), under the authority through its time. */
@@ -2896,8 +2908,7 @@ export class LogSession {
     const regs = view.registersAt(t)
     const cached = this.#guestItems.get(id)
     if (cached !== undefined && cached.regs === regs) return cached.item
-    const item = !opensWrites(regs) ? null
-      : guestQuotaItem(id, fact, authorityGenesisOf(this.#genesis!), regs, (author, topic) => view.can(author, 'write', topic, t))
+    const item = guestQuotaItem(id, fact, authorityGenesisOf(this.#genesis!), regs)
     if (this.#guestItems.size > 65_536) this.#guestItems.clear()
     this.#guestItems.set(id, { regs, item })
     return item
@@ -2912,7 +2923,7 @@ export class LogSession {
   #decidePublic(domain: string, authority: DomainDecisions | null): DomainDecisions | null {
     const publics = [...this.#domainSpecs.values()].filter(s => domainLabel(s) === 'public').map(s => s.domain)
     const view = this.#authorityView!
-    const itemsOf = (refused: (d: string) => ReadonlyMap<string, 'accepted' | 'refused'> | undefined): GuestQuotaItem[] => {
+    const itemsOf = (refused: (d: string) => ReadonlyMap<string, FactDecision> | undefined): GuestQuotaItem[] => {
       const items: GuestQuotaItem[] = []
       for (const d of publics) {
         const decisions = refused(d)
@@ -2926,15 +2937,17 @@ export class LogSession {
         // The guest facts a checkpoint stands in for that its window still counts
         for (const c of base?.guestQuota ?? []) {
           const regs = view.registersAt(c.t)
-          if (opensWrites(regs)) items.push({ ...c, limits: guestLimitsOf(regs.guestLimits) })
+          if (opensGuestWrites(regs)) items.push({ ...c, limits: guestLimitsOf(regs.guestLimits) })
         }
       }
       return items
     }
-    // A refused fact counts toward nothing. Refusals are never undone, so when nothing is past a
-    // limit counting the facts refused before this decision, nothing is past one counting those
-    // refused by it either (fewer facts, smaller counts): decide once, with nothing excluded
-    let excluded = guestQuotaExcluded(itemsOf(d => this.#decisions.get(d)?.decisions))
+    // A fact its verifier refused counts toward nothing (one refused as `quota` still counts here:
+    // the limits are counted afresh each time, from the verifier's decisions alone). The verifier's
+    // refusals are never undone, so when nothing is past a limit counting the facts it refused before
+    // this decision, nothing is past one counting those it refuses in it either (fewer facts, smaller
+    // counts): decide once, with nothing excluded
+    let excluded = guestQuotaExcluded(itemsOf(d => this.#verifierDecisions.get(d)))
     if (excluded.size > 0) {
       // Else decide each domain without exclusions first (a trial: its evidence is absorbed, its
       // decisions are not applied), then count without the facts that trial refused
@@ -2967,7 +2980,7 @@ export class LogSession {
     const out: GuestQuotaCarried[] = []
     const reaches = (t: number) => {
       const regs = view.registersAt(t)
-      return opensWrites(regs) && guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to > throughMs
+      return opensGuestWrites(regs) && guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to > throughMs
     }
     for (const c of base?.guestQuota ?? []) if (c.t <= throughMs && reaches(c.t)) out.push(c)
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
@@ -3046,7 +3059,7 @@ export class LogSession {
       const t = fact.authorTime ?? 0
       const regs = view.registersAt(t)
       // No guest writes any more: the refusal stands
-      if (!opensWrites(regs)) { settled(); continue }
+      if (!opensGuestWrites(regs)) { settled(); continue }
       const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to, this.#authorNow(domain))
       const { signature: _signature, nonce: _nonce, content: _content, ...rest } = fact
       // The current sign-in, or the one the write was signed under (a restart forgets the sign-in)
@@ -3099,7 +3112,7 @@ export class LogSession {
     if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
     if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
     const regs = this.#authorityView?.registersAt(fact.authorTime ?? 0)
-    return regs !== undefined && opensWrites(regs)
+    return regs !== undefined && opensGuestWrites(regs)
   }
 
   /** A fact of `domain` this device holds, by id. */

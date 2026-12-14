@@ -518,5 +518,13 @@
     "replace": "        checks.push({ envelope: env })",
     "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
     "test": "a private catch-up past a checkpoint floor prewarms no envelope behind it"
+  },
+  {
+    "id": "peers-fold-snapshot-unsaved-on-close",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      this.#saveFolds()\n      if (this.#online && this.#foreignSubscriptions.size > 0) {",
+    "replace": "      if (this.#online && this.#foreignSubscriptions.size > 0) {",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
   }
 ]

@@ -501,9 +501,10 @@ describe('finality program bodies from peers', () => {
     // Well inside one body timeout (10 s): neither the silent source nor the peer without `absent` was waited out
     expect(Date.now() - started).toBeLessThan(8_000)
     expect(b.finalityRecord('notes').segments.map(s => s.program)).toEqual([ANCHOR_QUORUM_PROGRAM_REF, ref])
-    // Decided by the build the peer gave (the public domains share one final cut, which 'other' holds back)
+    // Decided by the build the peer gave, and final: 'other' holds no one back (the log takes no guest
+    // writes, so its public domains keep their own cuts)
     expect(b.finalityRecord('notes').decisions.get(w)).toBe('accepted')
-    expect(b.factStatus('notes', w)).toBe('accepted')
+    expect(b.factStatus('notes', w)).toBe('final')
     expect(silentAsked).toBeGreaterThan(0)
     expect(asking.stats.bodyBytesReceived).toBe(variant.byteLength)
     expect(violations).toEqual([])

@@ -600,6 +600,8 @@ describe('guest limits in the fold', () => {
     const genesis = await createLog(host, {
       finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: owner,
+      // Closed to anyone who has not joined: a guest writes only the topic `openGuests` opens
+      grants: [],
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
