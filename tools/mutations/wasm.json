@@ -938,8 +938,8 @@
   {
     "id": "wasm-continuation-build-key-unbound-polls",
     "source": "packages/materializer/src/program-builds.ts",
-    "find": "    profile: { transform: WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },\n",
-    "replace": "    profile: { transform: WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, optimize, allowWasi, side },\n",
+    "find": "    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },\n",
+    "replace": "    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, optimize, allowWasi, side },\n",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
   },
@@ -1390,5 +1390,101 @@
     "replace": ")",
     "suite": "packages/verify/src/wasi-proc-v3-phase4.test.ts",
     "test": "runs WASI + Asyncify continuations inside chronolog/proc-tree with halt/permission specs, await_input, deliver, catchable signals, and O(1) CoW fork"
+  },
+  {
+    "id": "wasm-lazy-load-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "          if (!reachable(load.ptr)) return expression\n",
+    "replace": "          return expression\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-store-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "          if (!reachable(store.ptr, store.value)) return expression\n",
+    "replace": "          return expression\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-bulk-source-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "            residentRange(dest, size), residentRange(source, size), expression], binaryen.none)",
+    "replace": "            residentRange(dest, size), expression], binaryen.none)",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-miss-is-quantum-boundary",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    missing = absent\n    startUnwind()\n",
+    "replace": "    suspended = true\n    startUnwind()\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a miss under polls: fuel stops and goes on in the same instance: no quantum boundary, no fuel, no checkpoint"
+  },
+  {
+    "id": "wasm-lazy-miss-charges-fuel",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    missing = absent\n    startUnwind()\n",
+    "replace": "    missing = absent\n    globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value = (globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value as bigint) - 1n\n    startUnwind()\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a miss under polls: fuel stops and goes on in the same instance: no quantum boundary, no fuel, no checkpoint"
+  },
+  {
+    "id": "wasm-lazy-host-reads-untouched",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  const u8 = (): Uint8Array => residency === undefined ?",
+    "replace": "  const u8 = (): Uint8Array => true ?",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-untouched-page-written",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "            if (prevPage === undefined) continue\n",
+    "replace": "            if (prevPage === undefined) { pf.writeFrom(off, nextPage); dirty.push(off / CHECKPOINT_PAGE_SIZE); continue }\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-charges-pages-filled",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    pageReads: prevMemory !== null ? Math.ceil(prevMemory.byteLength / CHECKPOINT_PAGE_SIZE) : 0,",
+    "replace": "    pageReads: lazyAbsent !== undefined ? lazyAbsent.filter(flag => flag === 0).length : prevMemory !== null ? Math.ceil(prevMemory.byteLength / CHECKPOINT_PAGE_SIZE) : 0,",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-io-miss-unwinds",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    if (!missStops || nested > 0) throw new WasmContinuationPagesMissingError(absent)\n",
+    "replace": "    if (nested > 0) throw new WasmContinuationPagesMissingError(absent)\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: io) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-resume-eager",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {",
+    "replace": "    if (resident && options.memory === 'lazy' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-missing-node-restarts",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "  static override [Symbol.hasInstance](value: unknown): boolean {\n    return typeof value === 'object' && value !== null && PAGES_MISSING_BRAND in value\n  }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a page no device can supply stops the step as a missing node, never as an outcome"
+  },
+  {
+    "id": "wasm-lazy-reads-unrecorded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    lazyAbsent?.forEach((flag, page) => { if (flag === 0) pages.add(page) })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "records the pages a quantum filled or wrote as advice outside its output"
   }
 ]

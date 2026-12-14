@@ -6,7 +6,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   resolveContinuationCompileOptions, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
-import { WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
+import { WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 
 /** Every build format starts so; a claim whose runtime does not is no build claim. */
 export const BUILD_FORMAT_PREFIX = 'chronolog-build/'
@@ -46,10 +46,11 @@ export const WASM_CONTINUATION_BUILD_FORMAT = 'chronolog-build/wasm-continuation
 
 /** The key of the continuation program `compileWasmContinuation(source, options)` gives, for the source with hash `sourceHash`. */
 export function continuationBuildKey(sourceHash: string, options: WasmContinuationCompileOptions): string {
-  const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, side, polls, optimize } = resolveContinuationCompileOptions(options)
+  const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, side, polls, optimize, residency } = resolveContinuationCompileOptions(options)
   return buildKey({
     format: WASM_CONTINUATION_BUILD_FORMAT, source: sourceHash,
-    profile: { transform: WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },
+    // A resident build (docs/LAZY_MEMORY.md, B) is another program: its transform names it.
+    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },
     limits: { maxMemoryBytes, stackMemoryBytes, maxCounterBytes },
   })
 }
@@ -65,7 +66,7 @@ export function sideBuildKey(main: WasmContinuationProgram, sideHash: string): s
  */
 export function isContinuationBuildOf(program: WasmContinuationProgram, sourceHash: string, options: WasmContinuationCompileOptions): boolean {
   const o = resolveContinuationCompileOptions(options)
-  return program.sourceHash === sourceHash && program.format === WASM_CONTINUATION_TRANSFORM &&
+  return program.sourceHash === sourceHash && program.format === (o.residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM) &&
     program.maxMemoryBytes === o.maxMemoryBytes && program.stackMemoryBytes === o.stackMemoryBytes &&
     program.maxCounterBytes === o.maxCounterBytes && program.profile?.compiler === WASM_CONTINUATION_COMPILER &&
     program.profile.polls === o.polls && program.profile.optimize === o.optimize &&

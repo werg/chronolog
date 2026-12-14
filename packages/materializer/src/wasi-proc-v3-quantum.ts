@@ -10,6 +10,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   MerklePageFile,
+  prefetchMerklePages,
   openBlobDagSync,
   parseCasRef,
   putBlobDag,
@@ -30,16 +31,22 @@ import {
   chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import {
+  residentBytes,
+  residentDataView,
   runWasmContinuationQuantum,
   MAX_LINK_BYTES,
   WASM_CONTINUATION_CHECKPOINT,
+  WASM_CONTINUATION_RESIDENT_TRANSFORM,
   WasmContinuationExitSignal,
   WasmContinuationFailure,
+  WasmContinuationPagesMissingError,
   type ContinuationEntry,
   type ContinuationGlobal,
   type ContinuationProfile,
-  type WASM_CONTINUATION_TRANSFORM,
+  type ContinuationResidency,
+  type LazyContinuationMemory,
   type WasmContinuationProgram,
+  type WasmContinuationTransform,
 } from './wasm-continuation-prototype.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
@@ -72,7 +79,7 @@ const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22,
 
 interface StoredContinuationManifest {
   readonly format: typeof WASM_CONTINUATION_CAS_FORMAT
-  readonly transform: typeof WASM_CONTINUATION_TRANSFORM
+  readonly transform: WasmContinuationTransform
   readonly sourceHash: string
   readonly moduleHash: string
   readonly moduleRef: string
@@ -560,13 +567,67 @@ async function readMerkleMemory(
   }
 }
 
+/** A checkpoint's memory image as a quantum resumed from it: whole, or filled page by page. */
+interface PreviousMemory {
+  readonly byteLength: number
+  /**
+   * The image's bytes at `[offset, end)`, within one page, or `undefined` for a page the run never
+   * touched, which is therefore unchanged. Throws `MissingDependencyError` for a node not held.
+   */
+  readonly bytes: (offset: number, end: number) => Uint8Array | undefined
+}
+
+/**
+ * A resident program's image read page by page (docs/LAZY_MEMORY.md, B): `read` copies a page this
+ * device holds, `fetch` brings pages one request per tree level (`prefetchMerklePages`), and `page`
+ * reads one for comparing (throwing for a node not held, which `writeDirtyMerkleMemory` loads).
+ */
+function lazyMerkleMemory(
+  cas: ContentAddressedStore, memoryRootRef: string, memoryBytes: number, partition: CasPartition,
+  fetchNodes: ((hashes: readonly string[]) => Promise<unknown>) | undefined,
+): LazyContinuationMemory & { readonly page: (index: number) => Uint8Array } {
+  const rootHash = parseCasRef(memoryRootRef)
+  let file: MerklePageFile | null = null
+  const open = (): MerklePageFile => file ??= new MerklePageFile({
+    dbRoot: rootHash, cas, partition, pageSize: CHECKPOINT_PAGE_SIZE,
+    onMissingCas: h => { throw new MissingDependencyError(h, 'cas') },
+  })
+  return {
+    byteLength: memoryBytes,
+    read: (index, out) => {
+      try {
+        open().readInto(index * CHECKPOINT_PAGE_SIZE, out)
+        return true
+      } catch (error) {
+        if (error instanceof MissingDependencyError) return false
+        throw error
+      }
+    },
+    fetch: async indices => {
+      await prefetchMerklePages(cas, rootHash, indices, {
+        partition,
+        fetch: async hashes => {
+          // The store first, then the log for what it lacks, one request per tree level
+          const held = await Promise.all(hashes.map(h => cas.ensureLoaded(h, partition, { prefetch: false })))
+          const absent = hashes.filter((_, i) => !held[i])
+          if (absent.length > 0 && fetchNodes !== undefined) await fetchNodes(absent)
+        },
+      })
+    },
+    page: index => open().readRange(index * CHECKPOINT_PAGE_SIZE, CHECKPOINT_PAGE_SIZE),
+  }
+}
+
+/** A quantum stopped for absent pages this many times in one step loads its image whole from then on. */
+const MAX_LAZY_RESTARTS = 8
+
 async function writeDirtyMerkleMemory(
   cas: ContentAddressedStore,
   prevMemoryRootRef: string | null,
-  prevMemoryBytes: Uint8Array | null,
+  prevMemory: PreviousMemory | null,
   nextMemory: Uint8Array,
   partition: CasPartition,
-): Promise<{ readonly rootRef: string; readonly dirtyPages: number }> {
+): Promise<{ readonly rootRef: string; readonly dirty: readonly number[] }> {
   const prevRootHash = prevMemoryRootRef !== null ? parseCasRef(prevMemoryRootRef) : null
   const release = cas.retainReads()
   try {
@@ -579,24 +640,26 @@ async function writeDirtyMerkleMemory(
           pageSize: CHECKPOINT_PAGE_SIZE,
           onMissingCas: h => { throw new MissingDependencyError(h, 'cas') },
         })
-        let dirtyPages = 0
-        if (prevMemoryBytes === null || prevRootHash === null) {
+        const dirty: number[] = []
+        if (prevMemory === null || prevRootHash === null) {
           pf.writeFrom(0, nextMemory)
-          dirtyPages = Math.ceil(nextMemory.byteLength / CHECKPOINT_PAGE_SIZE)
+          for (let page = 0; page < Math.ceil(nextMemory.byteLength / CHECKPOINT_PAGE_SIZE); page++) dirty.push(page)
         } else {
           for (let off = 0; off < nextMemory.byteLength; off += CHECKPOINT_PAGE_SIZE) {
             const end = Math.min(off + CHECKPOINT_PAGE_SIZE, nextMemory.byteLength)
             const nextPage = nextMemory.subarray(off, end)
-            const prevPage = off < prevMemoryBytes.byteLength
-              ? prevMemoryBytes.subarray(off, Math.min(end, prevMemoryBytes.byteLength))
+            const prevPage = off < prevMemory.byteLength
+              ? prevMemory.bytes(off, Math.min(end, prevMemory.byteLength))
               : null
+            // A page a lazily resumed run never touched still holds the image's bytes
+            if (prevPage === undefined) continue
             if (prevPage === null || prevPage.byteLength !== nextPage.byteLength || !equalBytes(prevPage, nextPage)) {
               pf.writeFrom(off, nextPage)
-              dirtyPages++
+              dirty.push(off / CHECKPOINT_PAGE_SIZE)
             }
           }
         }
-        return { rootRef: casRef(pf.commit()), dirtyPages }
+        return { rootRef: casRef(pf.commit()), dirty }
       } catch (err) {
         if (err instanceof MissingDependencyError) {
           const loaded = await cas.ensureLoaded(err.hash, partition)
@@ -764,7 +827,7 @@ function buildQuantumWasiHost(init: {
   readonly procIds?: QuantumProcIds
 }): {
   readonly imports: WebAssembly.Imports
-  readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global) => void
+  readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global, residency?: ContinuationResidency) => void
   readonly shouldYield: () => boolean
   readonly boundarySignal: () => number
   readonly readFile: (path: string) => Uint8Array | null
@@ -792,8 +855,10 @@ function buildQuantumWasiHost(init: {
   readonly ttyMode: () => { readonly raw?: true; readonly echo?: true } | undefined
 } {
   let memory: WebAssembly.Memory | null = null
-  const dv = () => new DataView(memory!.buffer)
-  const u8 = () => new Uint8Array(memory!.buffer)
+  // A lazily resumed process: every host read or write of its memory makes those pages resident first
+  let residency: ContinuationResidency | undefined
+  const dv = (): DataView => residency === undefined ? new DataView(memory!.buffer) : residentDataView(new DataView(memory!.buffer), residency)
+  const u8 = (): Uint8Array => residency === undefined ? new Uint8Array(memory!.buffer) : residentBytes(new Uint8Array(memory!.buffer), residency)
   const readMem = (ptr: number, len: number): Uint8Array => u8().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))
   const readStr = (ptr: number, len: number): string => decodeUtf8(readMem(ptr, len))
 
@@ -1136,7 +1201,7 @@ function buildQuantumWasiHost(init: {
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     return new WasiExt(table, {
-      memory: u8, charge, flush, nextSignal,
+      memory: u8, dataView: dv, charge, flush, nextSignal,
       terminal: file => tty !== undefined && isStdio(file) ? terminal : undefined,
       childEnded(pid) {
         const i = inbox.findIndex(d => d.kind === 'child' && d.pid === pid)
@@ -1994,7 +2059,7 @@ function buildQuantumWasiHost(init: {
 
   return {
     imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
-    bindMemory: (m, counter) => { memory = m; fuel = counter },
+    bindMemory: (m, counter, resident) => { memory = m; fuel = counter; residency = resident },
     shouldYield: () => wantInputYield || httpRequest !== null,
     boundarySignal,
     readFile,
@@ -2133,6 +2198,28 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
   /** Side module builds kept beyond this run (`ProgramBuilds`). */
   readonly builds?: ProgramBuilds
+  /**
+   * How a resident program (`residency: true`) resumes from its checkpoint's memory: `lazy` (the
+   * default) fills each page when the run first touches it, `eager` loads the whole image first.
+   * The host's choice, never the run's: outputs, reads and fuel are the same either way.
+   */
+  readonly memory?: 'lazy' | 'eager'
+  /**
+   * Fetch content nodes this device lacks (the log's `fetchClaimNodes`): a lazy resume brings the
+   * pages it misses through it, one request per tree level, without ending the attempt.
+   */
+  readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
+}
+
+/**
+ * The 4 KiB pages of its memory a resident program's quantum touched (filled or written), between
+ * the memory root it resumed from and the one it checkpointed: advice for prefetching a later resume
+ * (docs/LAZY_MEMORY.md, D), in the shape of a machine's working set. Never part of the output.
+ */
+export interface QuantumWorkingSet {
+  readonly from: string | null
+  readonly to: readonly string[]
+  readonly pages: readonly number[]
 }
 
 interface QuantumResult {
@@ -2140,6 +2227,7 @@ interface QuantumResult {
   readonly reads: QuantumVfsReads
   /** Why a run failed, in the engine's words: for a person reading logs, never in the output or any digest. */
   readonly diagnostic?: string
+  readonly workingSet?: QuantumWorkingSet
 }
 
 /**
@@ -2157,18 +2245,26 @@ export function continuationRejection(err: unknown): string {
   return 'wasi:run_failed'
 }
 
+/** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
+interface QuantumAttempts {
+  lazyRestarts: number
+}
+
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
   const { cas, partition } = options
   const treeRoot = wasiDriveRoot(options.context)
   const release = cas.retainReads({ wholeTrees: true })
   const hydrated = new Set<string>()
   const answers = new Map<string, TopicAnswer>()
+  const attempts: QuantumAttempts = { lazyRestarts: 0 }
   try {
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
-        return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers)
+        return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers, attempts)
       } catch (error) {
         if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }
+        // runQuantum fetched the pages already: run the quantum again from its checkpoint
+        if (error instanceof WasmContinuationPagesMissingError) { attempts.lazyRestarts++; continue }
         if (error instanceof PendingProcQueryError) {
           if (options.queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
           answers.set(canonicalJson([error.topic, error.query]), await options.queryTopic(error.topic, error.query))
@@ -2256,7 +2352,9 @@ function processOutput(host: { readonly spawned: readonly WasiProcV3QuantumSpawn
   }
 }
 
-async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, answers: ReadonlyMap<string, TopicAnswer>): Promise<QuantumResult> {
+async function runQuantum(
+  options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, answers: ReadonlyMap<string, TopicAnswer>, attempts: QuantumAttempts,
+): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
   const { reads } = vfs
   const timeMs = options.timeMs ?? 0
@@ -2285,11 +2383,16 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   const useWasi = quantum.wasi === true || entryName === '_start'
 
   let prevCheckpointCbor: Uint8Array | undefined
+  let prevCheckpointMemory: Uint8Array | undefined
+  /** After a lazy resume: the pages the run never touched (`absent` of the runtime's result). */
+  const untouched: { pages?: Uint8Array | undefined } = {}
   const storedLibraries = new Map<string, WasmContinuationProgram>()
   /** Side modules this run compiled, by build key: kept (`ProgramBuilds.built`) once the run ends. */
   const compiledSides = new Map<string, WasmContinuationProgram>()
   let prevMemoryRoot: string | null = null
-  let prevMemoryBytes: Uint8Array | null = null
+  let prevMemory: PreviousMemory | null = null
+  let lazyMemory: ReturnType<typeof lazyMerkleMemory> | undefined
+  const resident = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM
   let prevStepIndex = 0
   let prevFuelUsed = 0n
   let prevWasiState: StoredWasiHostState | undefined
@@ -2303,7 +2406,16 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     prevMemoryRoot = ckpt.memoryRoot
-    prevMemoryBytes = await readMerkleMemory(cas, ckpt.memoryRoot, ckpt.memoryBytes as number, partition)
+    const memoryBytes = ckpt.memoryBytes as number
+    if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {
+      lazyMemory = lazyMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition, options.fetchNodes)
+      const lazy = lazyMemory
+      prevMemory = { byteLength: memoryBytes, bytes: (offset, end) => untouched.pages?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 ? undefined : lazy.page(offset / CHECKPOINT_PAGE_SIZE).subarray(0, end - offset) }
+    } else {
+      const image = await readMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition)
+      prevMemory = { byteLength: image.byteLength, bytes: (offset, end) => image.subarray(offset, end) }
+      prevCheckpointMemory = image
+    }
     const stackHash = parseCasRef(ckpt.stackRoot)
     const stackNode = await cas.get(stackHash, partition)
     if (stackNode === null) throw new MissingDependencyError(stackHash, 'cas')
@@ -2346,7 +2458,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       BigInt(ckpt.quantumFuel!),
       BigInt(ckpt.index!),
       BigInt(ckpt.cumulativeFuelUsed),
-      prevMemoryBytes,
+      // A lazy resume fills memory from `lazyMemory` instead
+      prevCheckpointMemory ?? new Uint8Array(0),
       stackNode.bytes,
       base64ToBytes(ckpt.globalsBase64!),
       ...(link !== undefined ? [link] : []),
@@ -2437,6 +2550,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
         fuelPolicy,
         maxFuel,
         quantumFuel,
+        ...(lazyMemory !== undefined ? { lazyMemory } : {}),
         ...(wasiHost !== null ? {
           extraImports: wasiHost.imports,
           onMemory: wasiHost.bindMemory,
@@ -2454,6 +2568,16 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevCheckpointCbor,
     )
   } catch (err) {
+    if (err instanceof WasmContinuationPagesMissingError && lazyMemory !== undefined) {
+      // Met where the run could not stop and go on: fetch them (and the rest of their 64 KiB
+      // blocks) for the next attempt (docs/LAZY_MEMORY.md, A).
+      const pages = new Set<number>()
+      for (const page of err.pages) for (let p = page - page % 16; p < page - page % 16 + 16; p++) pages.add(p)
+      await lazyMemory.fetch([...pages])
+      // A node nobody brought is a fault of its own, which the caller fetches
+      for (const page of err.pages) lazyMemory.page(page)
+      throw err
+    }
     if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError || err instanceof PendingWasmCompileError) throw err
     if (err instanceof QuantumPipeRewind) {
       const used = err.used < 0n ? 0n : err.used
@@ -2483,7 +2607,11 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     return { output: { rejected: continuationRejection(err) }, reads, diagnostic: err instanceof Error ? `${err.name}: ${err.message}` : String(err) }
   }
 
-  const { rootRef: memoryRoot, dirtyPages } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemoryBytes, res.memory, partition)
+  const lazyAbsent = res.absent
+  untouched.pages = lazyAbsent
+  if (lazyMemory !== undefined && lazyAbsent === undefined) throw new Error('WASI_PROC_V3_LAZY_MEMORY_RESULT')
+  const { rootRef: memoryRoot, dirty } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemory, res.memory, partition)
+  const dirtyPages = dirty.length
   // What it compiled outlives the run: the next dlopen of the same build, here or elsewhere, takes it
   if (options.builds !== undefined) {
     for (const [key, side] of compiledSides) {
@@ -2491,11 +2619,20 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       unkept.delete(key)
     }
   }
+  // What a resident program touched, for prefetching a later resume: pages filled, then pages written
+  let workingSet: QuantumWorkingSet | undefined
+  if (resident) {
+    const pages = new Set<number>()
+    lazyAbsent?.forEach((flag, page) => { if (flag === 0) pages.add(page) })
+    for (const page of dirty) pages.add(page)
+    workingSet = { from: prevMemoryRoot === null ? null : parseCasRef(prevMemoryRoot), to: [parseCasRef(memoryRoot)], pages: [...pages] }
+  }
   const usage: UsageVector = {
     wasmOps: res.quantumFuelUsed,
     jsTicks: 0,
     sqlSteps: 0,
-    pageReads: prevMemoryBytes !== null ? Math.ceil(prevMemoryBytes.byteLength / CHECKPOINT_PAGE_SIZE) : 0,
+    // The whole image, as for an eager resume: never what this device happened to fetch
+    pageReads: prevMemory !== null ? Math.ceil(prevMemory.byteLength / CHECKPOINT_PAGE_SIZE) : 0,
     pageWrites: dirtyPages,
     casBytes: dirtyPages * CHECKPOINT_PAGE_SIZE,
     bytesHashed: 0,
@@ -2569,6 +2706,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     return {
       output: output as unknown as JsonValue,
       reads,
+      ...(workingSet !== undefined ? { workingSet } : {}),
     }
   }
 
@@ -2599,5 +2737,6 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   return {
     output: output as unknown as JsonValue,
     reads,
+    ...(workingSet !== undefined ? { workingSet } : {}),
   }
 }

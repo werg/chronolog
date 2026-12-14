@@ -6,7 +6,7 @@
  * Both hosts use the linker below. It keeps the loaded set as plain data (`DynamicLinkState`), so a
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, instantiateWasm, sha256Sync } from '@chronolog/canonical'
 import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
@@ -348,6 +348,11 @@ export interface DynamicLinkHost {
   readonly extraImports?: WebAssembly.Imports
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
+  /**
+   * A lazily resumed process (docs/LAZY_MEMORY.md, B): make a range of memory resident before the
+   * linker reads or writes it.
+   */
+  readonly touch?: (ptr: number, length: number) => void
 }
 
 type GuestFunction = (...args: number[]) => number
@@ -444,8 +449,19 @@ export class DynamicLinker {
   }
 
   #cString(ptr: number): string | null {
-    const bytes = new Uint8Array(this.#memory.buffer)
     const start = ptr >>> 0
+    const touch = this.#host.touch
+    if (touch !== undefined) {
+      // Page by page up to the terminator, so a name never brings in the pages after it
+      const limit = Math.min(start + MAX_NAME_BYTES + 1, this.#memory.buffer.byteLength)
+      for (let at = start; at < limit;) {
+        const next = Math.min(limit, (Math.floor(at / 4096) + 1) * 4096)
+        touch(at, next - at)
+        if (new Uint8Array(this.#memory.buffer, at, next - at).includes(0)) break
+        at = next
+      }
+    }
+    const bytes = new Uint8Array(this.#memory.buffer)
     const end = bytes.indexOf(0, start)
     if (end < 0 || end - start > MAX_NAME_BYTES) return null
     return new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(start, end))
@@ -594,6 +610,7 @@ export class DynamicLinker {
       const tableBase = this.state.tableSize + pad
       if (tableBase + tableSize - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError(`${p.path}: table over the limit`)
       this.#grow(tableBase + tableSize)
+      this.#host.touch?.(memoryBase, memSize)
       const memory = new Uint8Array(this.#memory.buffer)
       memory.fill(0, memoryBase, memoryBase + memSize)
       for (const segment of p.side.data) memory.set(segment.bytes, memoryBase + segment.offset)
@@ -670,7 +687,7 @@ export class DynamicLinker {
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
     try {
-      return new WebAssembly.Instance(module, imports)
+      return instantiateWasm(module, imports)
     } catch (error) {
       if (error instanceof WebAssembly.LinkError) throw new DynamicLinkError(`${record.path}: an import has the wrong type`)
       throw error
@@ -785,6 +802,7 @@ export class DynamicLinker {
       if (this.state.errorBuffer === 0) return 0
     }
     const encoded = new TextEncoder().encode(message).subarray(0, ERROR_BUFFER_BYTES - 1)
+    this.#host.touch?.(this.state.errorBuffer, encoded.length + 1)
     const memory = new Uint8Array(this.#memory.buffer)
     memory.set(encoded, this.state.errorBuffer)
     memory[this.state.errorBuffer + encoded.length] = 0
