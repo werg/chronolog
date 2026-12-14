@@ -6,9 +6,13 @@
 //! (`p3_air::check_all_constraints`) and every bus balances (`p3_lookup::check_lookups`), which
 //! is the statement a proof establishes, minus FRI. That verdict must equal `ml-dsa`'s.
 //! `tests/prove.rs` and `tests/vectors.rs` cover the FRI side on accepted vectors.
+//!
+//! Single-key batches of three signatures, one of them mutated (or replaced by another key's
+//! signature), go through the single-key shape: the AIR's verdict must equal the AND of the
+//! reference verdicts and of "every check is under the group's key".
 
 use chronolog_mldsa_air::common::{EF, F};
-use chronolog_mldsa_air::layout::Batch;
+use chronolog_mldsa_air::layout::{Batch, Shape};
 use chronolog_mldsa_air::mldsa;
 use chronolog_mldsa_air::prover::{self, SPONGE};
 use ml_dsa::{signature::Keypair, MlDsa65, Seed, SigningKey};
@@ -21,12 +25,17 @@ const CTX: &[u8] = b"chronolog/ML-DSA-65/v1";
 
 /// The AIR's verdict on one triple (no proof).
 fn air_accepts(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> bool {
-    let Ok(w) = mldsa::witness_unchecked(pk, mu, sig) else {
+    air_accepts_batch(Shape::distinct(1), &[(pk.to_vec(), *mu, sig.to_vec())])
+}
+
+/// The AIR's verdict on a batch of `shape` (no proof).
+fn air_accepts_batch(shape: Shape, triples: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> bool {
+    let Ok(wits) = triples.iter().map(|(pk, mu, sig)| mldsa::witness_unchecked(pk, mu, sig)).collect::<Result<Vec<_>, _>>() else {
         // Structurally unprovable (ExpandA or SampleInBall beyond the fixed budget).
         return false;
     };
-    let batch = Batch::new(vec![w]);
-    let (layout, airs) = prover::tables_for(1);
+    let batch = Batch::new(wits);
+    let (layout, airs) = prover::tables_for(shape);
     let ts = prover::traces_for(&layout, &airs, &batch);
     let pv = prover::public_values(&batch.digest);
     let empty: Vec<F> = vec![];
@@ -151,15 +160,19 @@ fn noble_cases() -> Vec<Case> {
         .collect()
 }
 
-#[test]
-fn air_matches_reference() {
-    // Bus mismatches are reported by panicking inside check_lookups; keep them off stderr.
+/// Bus mismatches are reported by panicking inside check_lookups; keep them off stderr.
+fn quiet_lookup_panics() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if !info.to_string().contains("Lookup mismatch") {
             hook(info)
         }
     }));
+}
+
+#[test]
+fn air_matches_reference() {
+    quiet_lookup_panics();
     let mut cases = random_cases(48);
     cases.extend(acvp_cases());
     cases.extend(noble_cases());
@@ -175,5 +188,93 @@ fn air_matches_reference() {
         })
         .collect();
     eprintln!("{} cases, {} accepted by the reference", cases.len(), accepted);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+struct BatchCase {
+    name: String,
+    triples: Vec<(Vec<u8>, [u8; 64], Vec<u8>)>,
+    /// The reference verdict per triple.
+    oks: Vec<bool>,
+}
+
+/// Three signatures by one key per batch; one (the victim, at a random index) gets one of the
+/// mutations of [`random_cases`], or is replaced by a valid signature under another key.
+fn single_key_cases(keys: usize) -> Vec<BatchCase> {
+    let mut rng = Rng(0xD1B54A32D192ED03);
+    let signer = |rng: &mut Rng| {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&rng.next().to_le_bytes());
+        SigningKey::<MlDsa65>::from_seed(&Seed::from(seed))
+    };
+    let mut out = Vec::new();
+    for k in 0..keys {
+        let sk = signer(&mut rng);
+        let vk = sk.verifying_key();
+        let pk = vk.encode().to_vec();
+        let msgs: Vec<Vec<u8>> = (0..3).map(|i| format!("chronolog/fact/v1 {k}.{i} {}", rng.next()).into_bytes()).collect();
+        let sigs: Vec<Vec<u8>> =
+            msgs.iter().map(|m| sk.expanded_key().sign_deterministic(m, CTX).unwrap().encode().to_vec()).collect();
+        let honest: Vec<_> = (0..3).map(|i| (pk.clone(), mldsa::mu_for(&pk, CTX, &msgs[i]), sigs[i].clone())).collect();
+        let oks: Vec<bool> = (0..3).map(|i| reference(&vk, &msgs[i], &sigs[i])).collect();
+        out.push(BatchCase { name: format!("k{k} valid"), triples: honest.clone(), oks: oks.clone() });
+        let mut mutated = |name: String, v: usize, triple: (Vec<u8>, [u8; 64], Vec<u8>), ok: bool| {
+            let mut triples = honest.clone();
+            let mut o = oks.clone();
+            triples[v] = triple;
+            o[v] = ok;
+            out.push(BatchCase { name: format!("k{k} #{v} {name}"), triples, oks: o });
+        };
+        for (region, lo, hi) in [("ctilde", 0, 48), ("z", 48, 3248), ("hint", 3248, 3303), ("cuts", 3303, 3309)] {
+            let v = rng.below(3);
+            let mut bad = sigs[v].clone();
+            let at = lo + rng.below(hi - lo);
+            bad[at] ^= 1 << rng.below(8);
+            let ok = reference(&vk, &msgs[v], &bad);
+            mutated(format!("{region}@{at}"), v, (pk.clone(), honest[v].1, bad), ok);
+        }
+        let v = rng.below(3);
+        let mut bad_pk = pk.clone();
+        let at = rng.below(bad_pk.len());
+        bad_pk[at] ^= 1 << rng.below(8);
+        let bad_vk = ml_dsa::VerifyingKey::<MlDsa65>::decode(bad_pk.as_slice().try_into().unwrap());
+        let ok = reference(&bad_vk, &msgs[v], &sigs[v]);
+        mutated(format!("pk@{at}"), v, (bad_pk.clone(), mldsa::mu_for(&bad_pk, CTX, &msgs[v]), sigs[v].clone()), ok);
+        let v = rng.below(3);
+        let other = b"chronolog/fact/v1 other".to_vec();
+        let ok = reference(&vk, &other, &sigs[v]);
+        mutated("message".into(), v, (pk.clone(), mldsa::mu_for(&pk, CTX, &other), sigs[v].clone()), ok);
+        // A valid signature under another key: every reference verdict is true, but the batch is
+        // not single-key.
+        let v = rng.below(3);
+        let sk2 = signer(&mut rng);
+        let vk2 = sk2.verifying_key();
+        let pk2 = vk2.encode().to_vec();
+        let sig2 = sk2.expanded_key().sign_deterministic(&msgs[v], CTX).unwrap().encode().to_vec();
+        let ok = reference(&vk2, &msgs[v], &sig2);
+        mutated("foreign key".into(), v, (pk2.clone(), mldsa::mu_for(&pk2, CTX, &msgs[v]), sig2), ok);
+    }
+    out
+}
+
+#[test]
+fn single_key_air_matches_reference() {
+    quiet_lookup_panics();
+    let cases = single_key_cases(12);
+    let expected = |c: &BatchCase| c.oks.iter().all(|&ok| ok) && c.triples.iter().all(|t| t.0 == c.triples[0].0);
+    let accepted = cases.iter().filter(|c| expected(c)).count();
+    assert!(accepted >= 12 && accepted < cases.len(), "both verdicts are exercised");
+    assert!(cases.iter().any(|c| c.oks.iter().all(|&ok| ok) && !expected(c)), "a foreign-key batch is exercised");
+    let mismatches: Vec<String> = cases
+        .par_iter()
+        .filter_map(|c| {
+            for (i, (pk, mu, sig)) in c.triples.iter().enumerate() {
+                assert_eq!(mldsa::verify(pk, mu, sig), c.oks[i], "{} #{i}: reference modules disagree", c.name);
+            }
+            let air = air_accepts_batch(Shape::single_key(3), &c.triples);
+            (air != expected(c)).then(|| format!("{}: expected {} AIR {}", c.name, expected(c), air))
+        })
+        .collect();
+    eprintln!("{} single-key batches, {} accepted", cases.len(), accepted);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
