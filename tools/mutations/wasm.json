@@ -170,8 +170,8 @@
   {
     "id": "wasm-v3-output-limit-unchecked",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "          if (!fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }\n",
-    "replace": "",
+    "find": "          if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }\n",
+    "replace": "          if (res.overflow) return { output: { rejected: 'wasi:output_too_large' }, reads }\n",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
     "test": "refuses a run whose output is over the limit, and a write over the memory ceiling"
   },

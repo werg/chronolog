@@ -90,8 +90,8 @@
   {
     "id": "guests-deny-native-vfs",
     "source": "packages/materializer/src/std-programs.generated.ts",
-    "find": "const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;\\n\\nfunction canWrite(ctx, tx) {\\n  if (tx.guest !== undefined) return true;",
-    "replace": "const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;\\n\\nfunction canWrite(ctx, tx) {",
+    "find": "const REF_COPY_BYTES = 1024 * 1024;\\n\\nfunction canWrite(ctx, tx) {\\n  if (tx.guest !== undefined) return true;",
+    "replace": "const REF_COPY_BYTES = 1024 * 1024;\\n\\nfunction canWrite(ctx, tx) {",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing"
   },
