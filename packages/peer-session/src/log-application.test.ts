@@ -745,17 +745,16 @@ describe('keyrings', () => {
     expect(await d.unlockWith(createLogIdentity())).toBe(0)
     await d.close()
   }, 60_000)
-  // TODO(keyring-migrate): delete with the `keyring_migrate` relation
   // Home recovery as Tendriller runs it (session/log-home.mjs): on an open Home the owner's new device
   // joins on its sign-in and takes the keys sealed to the code's keyring; on an approval-required Home
   // (every device waits, the owner's too) the keyring, an owner there, approves the device first. The
-  // keyring signs nothing but that approval, through its own owner grant: it never needed what its
-  // old account or @signed-in gave it.
+  // keyring signs nothing but that approval, through its own owner grant (a keyring holds nothing
+  // through an account or @signed-in).
   for (const mode of ['open', 'approval'] as const) {
-    it(`brings a new device of the owner into a Home ${mode === 'open' ? 'open to its account' : 'requiring approval'} with a recovery code after its keyring moved to its scope, and the device writes`, async () => {
+    it(`brings a new device of the owner into a Home ${mode === 'open' ? 'open to its account' : 'requiring approval'} with a recovery code, and the device writes`, async () => {
       const { QuickJsSandbox } = await import('@chronolog/materializer')
       const { utf8, hexToBytes } = await import('@chronolog/canonical')
-      const { generateEpochKey, groupEpoch, sealGroupLockbox, deriveLogPrincipal } = await import('./log-session.js')
+      const { generateEpochKey, groupEpoch, deriveLogPrincipal } = await import('./log-session.js')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity({ accountId: 'acct:owner' })
       const group = 'f'.repeat(64)
@@ -769,18 +768,14 @@ describe('keyrings', () => {
       await setup.bootFromHost()
       const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
       expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-      const recovery = () => deriveLogPrincipal(new Uint8Array(32).fill(mode === 'open' ? 4 : 5), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId), accountId: 'keyring:recovery' })
+      const recovery = () => deriveLogPrincipal(new Uint8Array(32).fill(mode === 'open' ? 4 : 5), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId) })
       const k = recovery()
-      // Enrolled the old way: a device of account keyring:recovery, an owner on an approval-required Home
-      expect((await setup.submitAuthority([
-        ...admitAs(k.publicKeyHex, mode === 'approval' ? 'owner' : 'reader', 'keyring:recovery'),
-        { relation: 'member_wrap_key', principalHex: k.publicKeyHex, wrapKeyHex: bytesToHex(k.wrapPublicKey) },
-      ])).ok).toBe(true)
-      await setup.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: k.publicKeyHex, recipientWrapPublicKey: k.wrapPublicKey })])
       const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       const a = await open(owner)
       a.session.setGroupKey(group, 1, key)
       await a.sync()
+      // As session/log-home.mjs enrolls it: an owner on an approval-required Home
+      await a.enrollKeyring(k, { scope: 'recovery', ...(mode === 'approval' ? { role: 'owner' } : {}) })
       expect(a.keyrings({ scope: 'recovery' })).toMatchObject([{ principalHex: k.publicKeyHex, role: mode === 'approval' ? 'owner' : 'reader' }])
       if (mode === 'approval') {
         await a.setAdmissionMode('approval')
@@ -809,63 +804,6 @@ describe('keyrings', () => {
     }, 60_000)
   }
 
-  // TODO(keyring-migrate): delete with the `keyring_migrate` relation
-  it('keeps a keyring enrolled under a keyring:recovery account opening the page, and moves it to its scope when an owner opens the page', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
-    const { utf8, hexToBytes } = await import('@chronolog/canonical')
-    const { generateEpochKey, groupEpoch, sealGroupLockbox, deriveLogPrincipal } = await import('./log-session.js')
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity(), dave = createLogIdentity(), erin = createLogIdentity()
-    const group = 'e'.repeat(64)
-    const key = generateEpochKey()
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    await setup.bootFromHost()
-    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-    // A recovery code's keyring, as Tendriller derives it (the account label does not change its keys)
-    const code = new Uint8Array(32).fill(3)
-    const recovery = () => deriveLogPrincipal(code, 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId), accountId: 'keyring:recovery' })
-    const k = recovery()
-    // The old enrollment, as a client before keyring scopes wrote it: a device of account
-    // keyring:recovery, with its wrap key and a lockbox of the epoch
-    expect((await setup.submitAuthority([
-      ...admitAs(k.publicKeyHex, 'reader', 'keyring:recovery'),
-      { relation: 'member_wrap_key', principalHex: k.publicKeyHex, wrapKeyHex: bytesToHex(k.wrapPublicKey) },
-      ...admitAs(dave.publicKeyHex, 'reader'),
-      ...admitAs(erin.publicKeyHex, 'reader'),
-    ])).ok).toBe(true)
-    await setup.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: k.publicKeyHex, recipientWrapPublicKey: k.wrapPublicKey })])
-    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    // A device that cannot admit leaves it as it is, and the code opens the page there
-    const d = await open(dave)
-    await d.sync()
-    expect(d.members().find(m => m.principalHex === k.publicKeyHex)?.accountId).toBe('keyring:recovery')
-    expect(d.keyrings()).toEqual([])
-    expect(await d.unlockWith(recovery())).toBe(1)
-    await d.close()
-    // The owner opens the page: one fact moves it to its scope, with nothing for the owner to do
-    const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
-    await a.sync()
-    expect(a.keyrings({ scope: 'recovery' }).map(m => m.principalHex)).toEqual([k.publicKeyHex])
-    expect(a.members().find(m => m.principalHex === k.publicKeyHex)).toMatchObject({ role: 'reader', keyringScope: 'recovery', wrapKey: true })
-    expect(a.members().find(m => m.principalHex === k.publicKeyHex)?.accountId).toBeUndefined()
-    // Opening again changes nothing more
-    const facts = a.session.authority!.latest().registers.timeMs
-    await a.sync()
-    expect(a.session.authority!.latest().registers.timeMs).toBe(facts)
-    await (await a.write('notes', 'add', { text: 'after the move' })).finalized()
-    await a.close()
-    // The recovery code still opens the page on another device
-    const e = await open(erin)
-    await e.sync()
-    expect(e.keyrings({ scope: 'recovery' }).map(m => m.principalHex)).toEqual([k.publicKeyHex])
-    expect(await e.unlockWith(recovery())).toBe(1)
-    expect(e.topic('notes')).toEqual([{ text: 'after the move' }])
-    await e.close()
-  }, 60_000)
 })
 
 describe('enrolling a keyring again', () => {
@@ -997,6 +935,11 @@ describe('enrolling a keyring again', () => {
     await a.admitMember({ principalHex: k5.publicKeyHex, role: 'reader' })
     await expect(a.enrollKeyring(k5, { scope: 'recovery' })).rejects.toMatchObject({ code: 'KEYRING_SCOPE_CONFLICT' })
     await expect(a.enrollKeyring(k5, { scope: 'Not A Scope' })).rejects.toMatchObject({ code: 'KEYRING_SCOPE_INVALID' })
+    // The account form keyrings once had is refused, by the call and by the log
+    const k6 = createLogIdentity(seeds(19))
+    await expect(a.enrollKeyring(k6, 'keyring:recovery' as never)).rejects.toMatchObject({ code: 'KEYRING_SCOPE_REQUIRED' })
+    await expect(a.admitMember({ principalHex: k6.publicKeyHex, role: 'reader', accountId: 'keyring:recovery' })).rejects.toMatchObject({ code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    expect(a.members().some(m => m.principalHex === k6.publicKeyHex)).toBe(false)
     // A key that is a member signed in as an account is a device of that account, not a keyring
     const k3 = createLogIdentity(seeds(15))
     await a.admitMember({ principalHex: k3.publicKeyHex, role: 'reader', accountId: 'acct:someone' })

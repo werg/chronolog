@@ -1575,36 +1575,20 @@ describe('keyrings', () => {
     expectReplayAgrees(s)
   })
 
-  // TODO(keyring-migrate): delete with the `keyring_migrate` relation
-  it('keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact', () => {
+  it('refuses keyrings in the account form: no keyring:<scope> account, and no keyring_migrate relation', () => {
     const s = setup()
-    const [legacy, gone] = [keyring, admin]
-    expect(s.submit(s.owner, [
-      { relation: 'target_policy', target: KEYS, inherit: false },
-      grant('acct:keyring:recovery', 'reader', KEYS),
-      { relation: 'group_member', group: 'grp:backups', member: 'acct:keyring:recovery' },
-      ...admitAs(legacy.publicKeyHex, 'reader', 'keyring:recovery'),
-      ...admitAs(gone.publicKeyHex, 'reader', 'keyring:recovery'),
-      ...admitAs(device.publicKeyHex, 'writer', 'acct:dev'),
-    ]).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: gone.publicKeyHex }]).ok).toBe(true)
-    // Before the move, the old keyring is a member with its old grants (writer through @signed-in, as it signed in as an account)
-    expect([s.member(legacy), s.role(legacy), s.can(legacy, 'read', KEYS)]).toEqual([true, 'writer', true])
-    // Only an admitter moves them
-    expect(s.submit(device, [{ relation: 'keyring_migrate', scope: 'recovery' }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(s.owner, [{ relation: 'keyring_migrate', scope: 'recovery' }]).ok).toBe(true)
-    const regs = s.regs()
-    expect(regs.keyringScopes.get(legacy.publicKeyHex)).toBe('recovery')
-    expect(regs.keyringScopes.has(gone.publicKeyHex)).toBe(false)
-    expect([regs.accounts.has(legacy.publicKeyHex), regs.accounts.has(gone.publicKeyHex)]).toEqual([false, false])
-    expect([...regs.grants.values()].some(g => g.subject === 'acct:keyring:recovery')).toBe(false)
-    expect(regs.grants.has(grantKey('keyring:recovery', 'reader', KEYS))).toBe(true)
-    expect([...regs.groupMembers.values()].map(m => m.member)).toEqual(['keyring:recovery'])
-    // The same key holds its own role and key group, now as a keyring of its scope: no longer what @signed-in holds
-    expect([s.member(legacy), s.role(legacy), s.can(legacy, 'read', KEYS)]).toEqual([true, 'reader', true])
-    // Done once: a second device's move finds nothing, and the log refuses it
-    expect(s.submit(s.owner, [{ relation: 'keyring_migrate', scope: 'recovery' }])).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_SCOPE' })
-    expectReplayAgrees(s)
+    // `keyring:` names no account: a keyring is admitted under its scope
+    expect(s.submit(s.owner, admitAs(keyring.publicKeyHex, 'reader', 'keyring:recovery'))).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    expect(s.regs().devices.has(deviceSubjectOf(keyring.publicKeyHex))).toBe(false)
+    // A fact naming the relation that once moved such keyrings does not decode
+    const raw = signFact({
+      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
+      parts: [{ kind: 'assertion', relation: 'keyring_migrate', tuple: ['recovery'] }],
+      nonce: new Uint8Array(16),
+    }, s.owner.signingSeed)
+    expect(applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    // The scoped form is admitted
+    expect(s.submit(s.owner, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
   })
 
   it('derives the same keyring from a recovery code whatever account label the identity carries, pinned', () => {
