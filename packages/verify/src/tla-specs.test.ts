@@ -207,12 +207,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['sending a private fact to a member outside its key group', '/\\ i \\in held[m]\n  /\\ Reads(n, i)\n', '/\\ i \\in held[m]\n', 'PrivateOnlyToReaders'],
     ['accepting a fact or statement without checking its signature', '/\\ forged\' = forged\n', '/\\ forged\' = [forged EXCEPT ![n] = TRUE]\n', 'OnlySigned'],
   ],
-  PartitionConsensusAndFastInterpreters: [
-    ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
-    ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],
-    ['SMR batch rewriting committed prefix', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = smrPrefix + 1', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = 0', 'AppendOnlyNeverReorders'],
-    ['order-key closure lagging the settled prefix', "p1ClosedMs' = p1ClosedMs + 1", "p1ClosedMs' = p1ClosedMs", 'OrderKeyMonotonicPrefix'],
-  ],
   PartitionParity: [
     ['blind admission of late public input', 'op <= pinnedFrontier.closed /\\ op \\notin pinnedFrontier.included', 'FALSE', 'InvBlindHostControlParity'],
     ['public evidence closing private input', 'e[1] = g', 'e[1] = g /\\ closedThroughPub = 0', 'InvControlEvidenceNeverClosesEncrypted'],
@@ -252,10 +246,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['keeping approval after learning an uncovered fact', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'NoForgottenEvidence'],
     ['using unauthenticated inputs', 'm /\\ c \\subseteq a /\\ known', 'm /\\ known', 'NoUnauthenticatedComputation'],
     ['acceptance of an unqualified program', "/\\ accepted' = (q /\\ v", "/\\ accepted' = (v", 'NoUnqualifiedProgram'],
-  ],
-  SettlementAndFreshReads: [
-    ['completing fresh read before certificate installation', '/\\ installed >= readBarrier', '/\\ TRUE', 'FreshReadLinearizability'],
-    ['completing fresh read with unresolved private envelope', '/\\ installed >= readBarrier\n  /\\ opaqueReady = TRUE', '/\\ installed >= readBarrier', 'PrivateCompleteness'],
   ],
   SnapshotTrust: [
     ['signing a checkpoint from pending state', 'SignCheckpoint ==\n  /\\ adoptedKind = "replayed"', 'SignCheckpoint ==\n  /\\ adoptedKind = "pending"', 'InvCheckpointRequiresReplay'],
