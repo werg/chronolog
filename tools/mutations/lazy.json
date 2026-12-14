@@ -46,5 +46,93 @@
     "replace": "        return",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica shows a false claim until forced, then overturns it and reaches the eager state, also after reopening"
+  },
+  {
+    "id": "lazy-has-fetches-closure",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        await this.session.fetchContent([rootOf(target)], undefined, { links: false }).catch(() => 0)",
+    "replace": "        await this.session.fetchContent([rootOf(target)]).catch(() => 0)",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read"
+  },
+  {
+    "id": "lazy-range-fetches-closure",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await this.fetchContent([hash], undefined, { links: false })\n    }\n  }",
+    "replace": "      await this.fetchContent([hash])\n    }\n  }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read"
+  },
+  {
+    "id": "lazy-change-hashes-state",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "get revision() { return (revision ??= revisionAt()) } }",
+    "replace": "revision: revisionAt() }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-paused-view-derives",
+    "source": "packages/peer-session/src/live-view.ts",
+    "find": "const changed = (): void => { if (paused) missed = true; else invalidate() }",
+    "replace": "const changed = (): void => { invalidate() }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-tail-from-start",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "for (let i = last ? end - count : start; out.length < count; i++)",
+    "replace": "for (let i = start; out.length < count; i++)",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-hints-import-map",
+    "source": "packages/peer-session/src/log-builtin-hints.ts",
+    "find": "hash => this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }))",
+    "replace": "hash => this.#o.session.fetchContent([hash]))",
+    "suite": "packages/peer-session/src/log-builtin-hints.test.ts",
+    "test": "declared: the scan fetches only the modules the program imports, each alone, never the rest of its import map"
+  },
+  {
+    "id": "lazy-hints-trust-declared",
+    "source": "packages/peer-session/src/log-builtin-hints.ts",
+    "find": "builtins.provider('chronolog:machine') !== undefined && policy.mode === 'execute' && builtins.prefetching",
+    "replace": "builtins.provider('chronolog:machine') !== undefined && policy.mode !== 'claims-only' && builtins.prefetching",
+    "suite": "packages/peer-session/src/log-builtin-hints.test.ts",
+    "test": "a run in the boot tail fetches the images when this device executes, not under trust even when it attests"
+  },
+  {
+    "id": "lazy-hints-attest-runs",
+    "source": "packages/peer-session/src/log-builtin-hints.ts",
+    "find": "    const runsHere = policy.mode === 'execute'\n",
+    "replace": "    const runsHere = policy.mode === 'execute' || this.#o.derive?.attest === true\n",
+    "suite": "packages/peer-session/src/log-builtin-hints.test.ts",
+    "test": "a run in the boot tail fetches the images when this device executes, not under trust even when it attests"
+  },
+  {
+    "id": "lazy-save-data-2g",
+    "source": "packages/materializer/src/builtin-runtime.ts",
+    "find": "connection?.saveData === true || connection?.effectiveType === '2g' || connection?.effectiveType === 'slow-2g'",
+    "replace": "connection?.saveData === true",
+    "suite": "packages/materializer/src/builtin-runtime.test.ts",
+    "test": "saves data by default when the device asks to, or on a 2G connection"
+  },
+  {
+    "id": "lazy-proof-reads-module",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (named.bytes === undefined && !named.packaged) {",
+    "replace": "if (named.bytes === undefined) {",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "names a program's module from its package node alone, and reads at most a raw module's first chunk"
+  },
+  {
+    "id": "lazy-bisect-inclusive-after",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (c > 0 || (inclusive && c === 0)) hi = mid",
+    "replace": "if (c >= 0) hi = mid",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
   }
 ]

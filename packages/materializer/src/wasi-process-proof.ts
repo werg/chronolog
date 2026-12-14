@@ -12,7 +12,7 @@ import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
 import {
   executeWasiProcV3,
   isInlineWasiProcV3Output,
-  resolveExecutableWasm,
+  resolveExecutableIdentity,
   WASI_PROC_V3_PROFILE,
   type ExecuteWasiProcV3Options,
   type ProcTopicQueryFn,
@@ -721,7 +721,8 @@ export async function adoptWasiProcessProof(
   if (proof.outputRef === undefined || proof.readsRef === undefined) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {
-    const exec = resolveExecutableWasm(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
+    // The package node names the module; its bytes are not needed to bind the proof
+    const exec = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
     if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
   }
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''

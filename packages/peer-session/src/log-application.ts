@@ -353,6 +353,7 @@ export interface LogChange {
   readonly changedTopics: readonly string[]
   /** `store`: taken from the device store another session (a sibling tab) wrote. */
   readonly source: LogChangeSource
+  /** The revision the change made; computed (a hash of the state) when first read, so read it in the listener. */
   readonly revision: LogRevision
 }
 
@@ -804,10 +805,23 @@ const keyringError = (code: string, reason: string): Error => Object.assign(new 
 
 const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : isPrivateContentReference(ref) ? ref.id : ref.hash)
 
+export interface LogContentGetOptions extends ContentGetOptions {
+  /** First byte to read (public blobs). */
+  readonly offset?: number
+  /** Bytes to read from `offset` (public blobs). */
+  readonly length?: number
+}
+
 /** Content of a log: put here and on the log service (ciphertext for private content), read from either. */
 export interface LogContent {
   put(input: ContentPutInput, options?: ContentPutOptions): Promise<BlobReference>
-  get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
+  /**
+   * The bytes of public or private content. With `offset` or `length` (public blobs only), just
+   * those bytes, fetching only the nodes on their path: a file's header costs a few small nodes,
+   * not the file. A range past the end returns fewer bytes.
+   */
+  get(target: BlobReference | string, options?: LogContentGetOptions): Promise<Uint8Array | null>
+  /** Whether the content is here or on the log service; asks the service for its root node only. */
   has(target: BlobReference | string): Promise<boolean>
   pin(target: BlobReference | string): Promise<void>
   unpin(target: BlobReference | string): Promise<void>
@@ -926,13 +940,26 @@ export class LogApplicationSession {
         return ref
       },
       get: async (target, getOptions) => {
+        if (getOptions?.offset !== undefined || getOptions?.length !== undefined) {
+          if (isPrivateContentReference(target)) throw new Error('CONTENT_RANGE_PUBLIC_ONLY')
+          const offset = getOptions.offset ?? 0
+          // Without `length`, to the end (at most `maxBytes`)
+          const length = getOptions.length ?? getOptions.maxBytes ?? Number.MAX_SAFE_INTEGER
+          return this.session.readContentRange(rootOf(target), offset, length)
+        }
         const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true }).catch(() => null)
         if (local !== null) return local
         // Fetch the content's nodes (and everything they link) from the log service, then read here
         await this.session.fetchContent([rootOf(target)]).catch(() => 0)
         return store.get(target, getOptions ?? {})
       },
-      has: async target => (await store.has(target)) || (await this.session.fetchContent([rootOf(target)]).then(() => store.has(target), () => false)),
+      // Whether the log holds it: its root node alone answers, never what the root links
+      has: async target => {
+        if (await store.has(target)) return true
+        await this.session.fetchContent([rootOf(target)], undefined, { links: false }).catch(() => 0)
+        // A private manifest is read here to answer; a public blob's root is enough
+        return isPrivateContentReference(target) ? store.has(target) : (await cas.get(rootOf(target), 'public')) !== null
+      },
       pin: target => store.pin(target),
       unpin: target => store.unpin(target),
       isPinned: target => store.isPinned(target),
@@ -958,7 +985,11 @@ export class LogApplicationSession {
       for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
       this.#idleStreak = 0
       this.#revision += 1
-      const change: LogChange = { kind: 'materialized', changedTopics: [...topics], source, revision: this.revision }
+      // The revision hashes the whole state: only a listener that reads it pays for it
+      const counter = this.#revision
+      let revision: LogRevision | undefined
+      const revisionAt = () => this.#revisionAt(counter)
+      const change: LogChange = { kind: 'materialized', changedTopics: [...topics], source, get revision() { return (revision ??= revisionAt()) } }
       for (const l of this.#changeListeners) {
         try {
           l(change)
@@ -1147,9 +1178,13 @@ export class LogApplicationSession {
 
   /** The current state's revision. */
   get revision(): LogRevision {
+    return this.#revisionAt(this.#revision)
+  }
+
+  #revisionAt(counter: number): LogRevision {
     const stateRoot = this.session.computeStateRoot()
     return {
-      digest: `${this.logId.slice(0, 16)}:${stateRoot.slice(0, 16)}:${this.#revision}`,
+      digest: `${this.logId.slice(0, 16)}:${stateRoot.slice(0, 16)}:${counter}`,
       stateRoot,
       basis: { state: this.session.pendingCount > 0 ? 'provisional' : 'settled' },
     }
@@ -1258,9 +1293,15 @@ export class LogApplicationSession {
     return (await this.session.query(domain, topic, input)) as T
   }
 
-  onChange(listener: (change: LogChange) => void): () => void {
-    this.#changeListeners.add(listener)
-    return () => this.#changeListeners.delete(listener)
+  /**
+   * Called on each change of the application's state; with `topics`, only on changes that touch
+   * one of them (a feed sharing a domain with other traffic wakes for its own topics alone).
+   */
+  onChange(listener: (change: LogChange) => void, options: { readonly topics?: readonly string[] } = {}): () => void {
+    const topics = options.topics === undefined || options.topics.length === 0 ? null : new Set(options.topics)
+    const call = topics === null ? listener : (change: LogChange) => { if (change.changedTopics.some(t => topics.has(t))) listener(change) }
+    this.#changeListeners.add(call)
+    return () => this.#changeListeners.delete(call)
   }
 
   // --- writes ---
@@ -1456,11 +1497,17 @@ export class LogApplicationSession {
    * arrives behind a cursor is not on later pages, so a UI rereads from its last final place).
    * `final: true` lists final commands only, whose outcomes never change. Facts this device cannot
    * read yet are not listed until it can.
+   *
+   * `tail: true` gives the last `limit` matching commands instead, with `next` past everything held
+   * now and `more` when older ones exist: a chat shows its tail, then on each change reads
+   * `history({ topics, cursor: next })` for only what is new. Both cost the commands they return
+   * and the ones the filter skips on the way, never the history before the cursor.
    */
-  history({ topics, cursor, limit = 50, final: finalOnly = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean } = {}): LogHistoryPage {
+  history({ topics, cursor, limit = 50, final: finalOnly = false, tail = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean; readonly tail?: boolean } = {}): LogHistoryPage {
     const max = Math.max(1, Math.min(256, Math.floor(limit)))
-    const places = decodeHistoryCursor(cursor)
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
+    if (tail) return this.#historyTail(wanted, max, finalOnly)
+    const places = decodeHistoryCursor(cursor)
     const merged: LogHistoryCommand[] = []
     /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
     const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
@@ -1501,6 +1548,36 @@ export class LogApplicationSession {
     for (const [domain, place] of Object.entries(scanned)) if (!cut.has(domain)) next[domain] = place
     for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId }
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
+  }
+
+  /** The last `max` commands matching `wanted`, and a cursor past everything held now. */
+  #historyTail(wanted: ReadonlySet<string> | null, max: number, finalOnly: boolean): LogHistoryPage {
+    const placeOf = (c: SettledCommand) => ({ authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId })
+    const matches = (c: SettledCommand) => wanted === null || c.parts.some(part => wanted.has(part.topic))
+    const found: LogHistoryCommand[] = []
+    const ends: HistoryPlaces = {}
+    for (const { domain } of this.genesis.domains) {
+      // Newest first: provisional commands sort after the final ones of their domain
+      const mine: LogHistoryCommand[] = []
+      if (!finalOnly) {
+        const provisional = this.session.provisionalCommands(domain)
+        if (provisional.length > 0) ends[domain] = placeOf(provisional[provisional.length - 1]!)
+        for (let i = provisional.length - 1; i >= 0 && mine.length <= max; i--) if (matches(provisional[i]!)) mine.push({ ...provisional[i]!, final: false })
+      }
+      let before: { authorTimeMs: number; factId: string } | undefined
+      while (mine.length <= max) {
+        const page = this.session.finalCommands(domain, { ...(before !== undefined ? { before } : {}), limit: 256, last: true })
+        if (page.length === 0) break
+        ends[domain] ??= placeOf(page[page.length - 1]!)
+        for (let i = page.length - 1; i >= 0 && mine.length <= max; i--) if (matches(page[i]!)) mine.push({ ...page[i]!, final: true })
+        if (page.length < 256) break
+        before = placeOf(page[0]!)
+      }
+      found.push(...mine)
+    }
+    found.sort((a, b) => (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0) ||
+      (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0))
+    return { commands: found.slice(-max), next: encodeHistoryCursor(ends), more: found.length > max }
   }
 
   /** A domain's finality here (docs/FINALITY.md); by default the default domain's. */

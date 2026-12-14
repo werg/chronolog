@@ -175,6 +175,27 @@ claim, fetches the output and checks it (hash, profile, limits) instead of compi
 It compiles only when no claim exists, or when its policy selects the build for verification.
 Compiling CPython takes about seven minutes, so this matters more than any single fetch.
 
+### Previews
+
+A peer's window on the Desktop shows as a summary until the visitor opens it. The summary wants a
+small picture of the window without folding its domain, running its program or fetching its
+state. This fits the model as an observation, with no new machinery:
+
+- The actor attaches a preview to a point it writes: a content reference to at most 16 KiB (a
+  thumbnail), as an observation part of the fact, signed like the rest of it.
+- Folding the fact checks the signature and the size bound and records the reference. It fetches
+  nothing.
+- A visible summary holds an `observe` lease on the preview, not on the window's topic. That
+  fetches the one bounded node. A summary scrolled away or hidden releases it, and nothing is
+  fetched.
+- A preview is never state. No reducer reads it, no derivation takes it as input, and it is in no
+  state root, output or read set. Two replicas agree on everything whether or not they fetched it.
+- Opening the window takes an `observe` (or `act`) lease on the topic itself, and the usual rules
+  apply from there.
+
+It is evidence of what the actor saw, not of what the state is: a stale or false preview misleads
+only until the window opens, and the actor signed it.
+
 ## Verification
 
 - **Bounded model.** `specs/tla/LazyReplicas.tla` folds one step on an eager and a lazy replica:
@@ -223,9 +244,9 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `materializer/src/derivation-table.ts:394-405` | A `wasm-continuation-v1` step runs under every policy except `claims-only`; continuation claims are provenance only (U10) | planned (step 5): needs `ContinuationConsent`/`ContinuationPrefixes` changes so a claimed step and its checkpoint can be taken, and the next step resumes from it |
 | `peer-session/src/log-session-derivations.ts:195-206` `verifyForRelease` | `queryFinal` and `exportCheckpoint` re-execute every claimed answer of the domain (U3) | DX14j (`verify` option); then per-topic policy |
 | `peer-session/src/log-session.ts:422-476` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | planned (step 4): a `proof` part or claim context carries the certificate; the table's `#fromProofs` takes it |
-| `materializer/src/wasi-process-proof.ts:723-726` | Adopting a proof reads each package's whole entry Wasm, though the binding check needs only the package node | fix now |
-| `materializer/src/wasi-proc-v3.ts:1879-1892`, `wasi-process-runner.ts:205-215` | A run reads the whole program before looking up the compile cache, which is keyed by hash | fix now |
-| `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | fix now |
+| `materializer/src/wasi-process-proof.ts:723-726` | Adopting a proof reads each package's whole entry Wasm, though the binding check needs only the package node | fixed: `resolveExecutableIdentity` reads the package node, and a raw module's first chunk at most |
+| `materializer/src/wasi-proc-v3.ts:1879-1892`, `wasi-process-runner.ts:205-215` | A run reads the whole program before looking up the compile cache, which is keyed by hash | kept: reading the program proves this log holds it. The compile cache is shared across logs, so a hit there must not skip the read. The bytes are local after the first run |
+| `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 5 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
 | `materializer/src/wasi-proc-v3.ts:1894`, `zkDeriveOptions` in the OS | The zk verifier compiles before every run that may call `zk_verify`, and is read at open (U9) | fix now: compile on the first `zk_verify`, accept a loader |
 | `simulate` then `submit` (OS `os-browser.mjs`, `notebook-kernel.mjs`) | The step runs twice (U9) | fix now: `submit` reuses the simulation's executed answer when the request matches (the session already does for `attest`) |
 | `peer-session/src/log-session.ts:3409-3478`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
@@ -240,19 +261,21 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | Site | What happens | Status |
 |---|---|---|
 | `peer-session/src/log-session-checkpoints.ts:74-137` `contentClosure` | A public checkpoint inlines up to 2 MiB of content its state names: process checkpoints, memory, programs (U1) | DX14j: public checkpoints carry references only |
-| `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | DX14j for the fetch path. Page-level restore needs a lazy-memory protocol in the continuation runtime: later |
+| `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | DX14j for the fetches; page-level hydration follows [lazy memory](LAZY_MEMORY.md): Wasm that polls fuel unwinds at poll sites (option B) with recent dirty pages prefetched, Wasm that polls I/O restarts (option A), behind a measured gate |
 | `materializer/src/derivation-table.ts` `#descriptor` | A trusting replica missing a step's descriptor faulted it in through the fold, which fetches all it links: the program too | fixed: the table fetches the descriptor node alone |
 | `peer-session/src/log-session-derivations.ts` `verifyForRelease` | Verifying a claimed answer outside a fold had no way to fetch the program or state the run reads; it worked only because the fold had fetched them already | fixed: verification faults content in as the fold does |
 | Disproved claims | A replica that overturned a claim trusts it again after a reopen, until it verifies again | later: keep disproved claims in the store, as rejected snapshots are |
 | `peer-session/src/log-session.ts:1170-1241` | Concurrent folds fetch the same nodes twice (U2) | DX14j (one in-flight map); every request then goes through it and is counted |
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
-| `peer-session/src/log-application.ts:931` `content.has` | Fetches the target's whole linked closure to answer yes or no | fix now: fetch the root alone |
-| `peer-session/src/log-application.ts:925-930` `content.get` | Fetches the whole closure before reading | fix now: fault nodes in as the reader reads |
-| `peer-session/src/log-builtin-hints.ts:217-233` `#scan` | Fetches every module the import map names, for every binding, observed or not (U5) | fix now: fault only modules reachable from the entry, `links: false` |
-| `peer-session/src/log-builtin-hints.ts:217-221` | Prefetches the machine emulator for every machine binding under `trust` (U6) | fix now: only for `act` targets or a recent local run |
-| `peer-session/src/log-builtin-hints.ts:142-160` `afterSync` | Treats `attest` as "runs machines" and prefetches images for others' tail commands (U7) | fix now: own commands, or ones with no claim, under `act` |
-| Machine checkpoints (`materializer/src/machine-bridge.ts`) | Name no working set, so a lazy resume cannot prefetch the right pages (U8) | later: record the pages a run touched as `hotPages` |
-| `defaultSaveData` | Ignores `2g` and `slow-2g` (U11) | fix now |
+| `peer-session/src/log-application.ts:931` `content.has` | Fetches the target's whole linked closure to answer yes or no | fixed: the root node alone answers |
+| `peer-session/src/log-application.ts:925-930` `content.get` | Fetches the whole closure before reading | fixed for ranges (U14): `content.get(ref, { offset, length })` fetches only the nodes on the path to those bytes (`LogSession.readContentRange`). A whole read still fetches the closure in one batch, since it reads every node |
+| `peer-session/src/log-builtin-hints.ts:217-233` `#scan` | Fetches every module the import map names, for every binding, observed or not (U5) | fixed: each module the walk reaches is fetched alone |
+| `peer-session/src/log-builtin-hints.ts:217-221` | Prefetches the machine emulator for every machine binding under `trust` (U6) | fixed: only under `execute`. A trusting replica fetches images for its own recent runs, or when the service asks |
+| `peer-session/src/log-builtin-hints.ts:142-160` `afterSync` | Treats `attest` as "runs machines" and prefetches images for others' tail commands (U7) | fixed: only `execute` fetches images for others' tail commands |
+| Machine checkpoints (`materializer/src/machine-bridge.ts`) | Name no working set, so a lazy resume cannot prefetch the right pages (U8) | planned: recorded `hotPages` (option D in [lazy memory](LAZY_MEMORY.md)), after leases and stored disproved claims |
+| Shared feeds (U12) | A chat or agent feed that shares a topic with other traffic reads its whole history on every change | fixed: `finalCommands` bisects to its place, `history` has `tail` and a cursor, so a change costs only what is new |
+| `peer-session/src/log-application.ts` `onChange` | `changedTopics` names every topic of a changed domain, not only those whose state changed | later: per-topic change from the fold |
+| `defaultSaveData` | Ignores `2g` and `slow-2g` (U11) | fixed |
 | `peer-session/src/log-application.ts:3202-3215` `#startFromCheckpointsNow` | Downloads the checkpoint of every empty domain at boot | later: per domain on first observation |
 | `peer-session/src/log-session.ts:911-945` `#applyNewBindings` | Fetches every bound program as soon as the binding is known | later: on the first fold that runs the topic |
 | `peer-session/src/log-session.ts:1646-1658` fold read-ahead | Up to 24 sibling nodes, 512 KiB, 16 windows per fold | kept: bounded, and it saves round trips |
@@ -263,9 +286,9 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 
 | Site | What happens | Status |
 |---|---|---|
-| `peer-session/src/log-application.ts:958-972` `onChange` | Computes the state root of every domain on every change, with or without listeners | fix now: compute the revision when read |
+| `peer-session/src/log-application.ts:958-972` `onChange` | Computes the state root of every domain on every change, with or without listeners | fixed: `change.revision` is computed when a listener reads it |
 | `peer-session/src/log-application.ts:1159` `readView` | Clones every topic of every domain | later: views read through leases |
-| `peer-session/src/live-view.ts:104` | A live view re-derives on every change and cannot pause (U12) | fix now: `pause()`/`resume()`, re-deriving once on resume; topic filter on changes |
+| `peer-session/src/live-view.ts:104` | A live view re-derives on every change and cannot pause (U12) | fixed: `pause()`/`resume()` re-derive once on resume, `onChange(listener, { topics })`, and `history({ topics, tail: true })` with a cursor for only what is new (U12) |
 | `peer-session/src/log-session-persistence.ts:79,92` | Reopen checks every fold snapshot and rebuilds every domain | later: restore the observed domains first |
 | `peer-session/src/log-application.ts:3311` `#checkpointIfDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy (DX14j U3) |
 | No counters or attestation API (U13) | Apps and tests instrument `WebAssembly` globally | fixed: `costs()`, `attestation()`, `verify()` (`peer-session/src/log-costs.ts`) |
@@ -276,9 +299,15 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 2. After DX14j's U1 to U4 land: leases (`session.demand`), the `act` trigger for pending steps,
    per-topic verification policy and explicit verify, built on DX14j's `verify` and
    `deferUnclaimedMs`.
-3. The fix-now items above, each with a test and, for a guard, a mutation.
-4. Proofs carried by facts and given to the derivation tables.
-5. Claimed continuation steps (`ContinuationConsent` and `ContinuationPrefixes` change, with
+3. Store disproved claims, so an overturn survives a reopen (like rejected snapshots).
+4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
+   U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.
+   Still open: the lazy zk verifier and simulation reuse (U9).
+5. Machine working sets (`hotPages`, option D in [lazy memory](LAZY_MEMORY.md)), then the Wasm
+   options behind a measured gate: one notebook cell with and without, comparing run time, code
+   size and nodes fetched.
+6. Proofs carried by facts and given to the derivation tables.
+7. Claimed continuation steps (`ContinuationConsent` and `ContinuationPrefixes` change, with
    mutations).
-6. Later: builds as claimed derivations (DX14), domains folded on observation, an on-log
+8. Later: builds as claimed derivations (DX14), domains folded on observation, an on-log
    verification floor.

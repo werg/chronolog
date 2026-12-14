@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { HostFaultError } from './sandbox-errors.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { casRef, putBlobDag } from '@chronolog/records'
+import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { CAS_BLOB_CHUNK_BYTES, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -222,6 +222,29 @@ describe('a proved drive, pipe and child-process run', () => {
       }
     }
   }, 120_000)
+
+  it('names a program\'s module from its package node alone, and reads at most a raw module\'s first chunk', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // The package names a module this replica does not hold: binding a proof needs only its name
+    const absent = 'ab'.repeat(32)
+    const pkg = await putPackageDag(cas, { runtime: 'wasi-proc-v3', fileRefs: { 'bin/tool.wasm': casRef(absent) }, tool: { bin: { tool: 'bin/tool.wasm' }, env: { MODE: 'x' } } }, 'public')
+    expect(resolveExecutableIdentity(cas, pkg.ref, 'public', 'tool')).toEqual({ wasmHash: absent, toolEnv: { MODE: 'x' } })
+    expect(() => resolveExecutableWasm(cas, pkg.ref, 'public', 'tool')).toThrow()
+    // A raw module of three chunks with only its root and first chunk here
+    const wasm = new Uint8Array(3 * CAS_BLOB_CHUNK_BYTES)
+    wasm.set([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
+    const blob = await putBlobDag(cas, wasm, 'public')
+    const root = (await cas.get(blob.hash, 'public'))!
+    const partial = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    partial.putSync(root.bytes, root.links, 'public')
+    const first = (await cas.get(root.links[0]!, 'public'))!
+    partial.putSync(first.bytes, first.links, 'public')
+    expect(resolveExecutableIdentity(partial, casRef(blob.hash), 'public')).toEqual({ wasmHash: blob.hash })
+    expect(() => resolveExecutableWasm(partial, casRef(blob.hash), 'public')).toThrow()
+    // Not Wasm: refused, as running it would refuse it
+    const text = await putBlobDag(cas, utf8('not wasm'), 'public')
+    expect(() => resolveExecutableIdentity(cas, casRef(text.hash), 'public')).toThrow('PKG_NODE_INVALID')
+  })
 
   it('answers a derivation that verifies a proof in-process with the same verdict on every replica', async () => {
     const st = await scenarioStore(scenario('pipeline'))

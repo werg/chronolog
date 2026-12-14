@@ -7,6 +7,7 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { compareLazyEager } from './lazy-replica-harness.js'
+import { createLiveView } from './live-view.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -155,5 +156,124 @@ describe('lazy against eager replicas', () => {
     expect(run.forced).toEqual({ verified: 2, overturned: 1 })
     expect(run.mismatch).toBeNull()
     expect(JSON.parse(run.lazy.domains['os']!)).toMatchObject({ topics: [['process', expect.any(String), [1, 2]]] })
+  }, 60_000)
+
+  it('a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['files'] },
+    ] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    // 5 MiB: 80 chunks of 64 KiB under a root and two branches
+    const file = new Uint8Array(5 * 1024 * 1024)
+    for (let i = 0; i < file.length; i++) file[i] = (i * 31 + (i >>> 16)) & 0xff
+    const ref = await app.content.put(file, { visibility: 'public' })
+    const other = await app.content.put(file.subarray(0, 3 * 65_536), { visibility: 'public' })
+    await app.sync()
+
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    const before = reader.costs()
+    expect(await reader.content.get(ref, { offset: 0, length: 258 })).toEqual(file.subarray(0, 258))
+    const header = reader.costs().since(before)
+    expect(header.nodes).toBe(3)
+    expect(header.bytes).toBeLessThan(2 * 65_536)
+    // Across a chunk boundary and in the second branch; past the end it returns what there is
+    expect(await reader.content.get(ref, { offset: 65_530, length: 20 })).toEqual(file.subarray(65_530, 65_550))
+    expect(await reader.content.get(ref, { offset: 70 * 65_536 + 5, length: 9 })).toEqual(file.subarray(70 * 65_536 + 5, 70 * 65_536 + 14))
+    expect(await reader.content.get(ref, { offset: file.length - 4, length: 100 })).toEqual(file.subarray(file.length - 4))
+    expect(await reader.content.get(ref, { offset: file.length + 1, length: 1 })).toEqual(new Uint8Array(0))
+    await expect(reader.content.get('0'.repeat(64), { offset: 0, length: 1 })).rejects.toThrow('CONTENT_MISSING')
+
+    const beforeHas = reader.costs()
+    expect(await reader.content.has(other)).toBe(true)
+    expect(reader.costs().since(beforeHas).nodes).toBe(1)
+    expect(await reader.content.has('1'.repeat(64))).toBe(false)
+    // A full read afterwards is the same file
+    expect(Buffer.from((await reader.content.get(ref))!).equals(file)).toBe(true)
+  }, 60_000)
+
+  it('a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['chat', 'pipe'] },
+      { domain: 'misc', label: 'public', isDefaultDomain: false, topics: ['other'] },
+    ] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+    for (const [domain, topic] of [['os', 'chat'], ['os', 'pipe'], ['misc', 'other']] as const) {
+      expect((await app.session.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+    }
+    await app.sync()
+    const write = async (topic: string, n: number) => {
+      expect(await (await app.submit({ updates: [{ topic, command: 'add', input: { n } }] })).materialized()).toMatchObject({ outcome: 'accepted' })
+    }
+    for (let n = 1; n <= 5; n++) { await write('chat', n); await write('pipe', n); await write('other', n) }
+
+    // The tail: the last three chat messages, whatever else shares their domain
+    const tail = app.history({ topics: ['chat'], tail: true, limit: 3 })
+    expect(tail.commands.map(c => (c.parts[0]!.input as { n: number }).n)).toEqual([3, 4, 5])
+    expect(tail.more).toBe(true)
+    expect(app.history({ topics: ['chat'], tail: true, limit: 50 })).toMatchObject({ more: false, commands: { length: 5 } })
+    expect(app.history({ topics: ['chat'], cursor: tail.next }).commands).toEqual([])
+    // Final commands are found by bisection: a page past a place, before one, or the last few
+    await app.whenFinal('os')
+    const finals = app.session.finalCommands('os', { limit: 100 })
+    expect(finals).toHaveLength(10)
+    const place = (i: number) => ({ authorTimeMs: finals[i]!.authorTimeMs ?? 0, factId: finals[i]!.factId })
+    const ids = (commands: readonly { readonly factId: string }[]) => commands.map(c => c.factId)
+    expect(ids(app.session.finalCommands('os', { last: true, limit: 2 }))).toEqual(ids(finals.slice(8)))
+    expect(ids(app.session.finalCommands('os', { after: place(3), limit: 2 }))).toEqual(ids(finals.slice(4, 6)))
+    expect(ids(app.session.finalCommands('os', { after: place(3), before: place(7), last: true, limit: 2 }))).toEqual(ids(finals.slice(5, 7)))
+    expect(ids(app.session.finalCommands('os', { after: place(9) }))).toEqual([])
+
+    // A change wakes a listener for its own topics only, and hashes the state only when read
+    const woke: string[][] = []
+    const stopChat = app.onChange(change => woke.push([...change.changedTopics]), { topics: ['chat'] })
+    const roots = vi.spyOn(app.session, 'computeStateRoot')
+    const atChange: number[] = []
+    let read: unknown = null
+    const stopAll = app.onChange(change => { atChange.push(roots.mock.calls.length); if (atChange.length === 1) read = change.revision })
+    const live = createLiveView(app, view => view.topic<unknown[]>('chat')?.length ?? 0, { watchTopics: ['chat'] })
+    context.onTestFinished(() => live.close())
+    expect((await live.ready()).value).toBe(5)
+    const derived = vi.fn()
+    live.subscribe(derived)
+    derived.mockClear()
+
+    await write('other', 6)
+    expect(woke).toEqual([])
+    expect(atChange[0]).toBe(0)
+    expect(read).toMatchObject({ stateRoot: app.session.computeStateRoot() })
+    expect(roots.mock.calls.length).toBeGreaterThanOrEqual(2)
+
+    live.pause()
+    expect(live.paused).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    derived.mockClear()
+    const shown = live.snapshot?.value
+    await write('chat', 6)
+    await write('chat', 7)
+    expect(woke.length).toBe(2)
+    expect(woke[0]).toContain('chat')
+    expect(derived).not.toHaveBeenCalled()
+    expect(shown).toBe(5)
+    expect(live.snapshot?.value).toBe(5)
+    // Only what is new since the tail's cursor
+    const fresh = app.history({ topics: ['chat'], cursor: tail.next })
+    expect(fresh.commands.map(c => (c.parts[0]!.input as { n: number }).n)).toEqual([6, 7])
+    expect(app.history({ topics: ['chat'], cursor: fresh.next }).commands).toEqual([])
+
+    live.resume()
+    await vi.waitFor(() => expect(live.snapshot?.value).toBe(7))
+    // Resuming rederives once, straight to the newest state (later calls are settlement moving on)
+    expect(derived.mock.calls[0]![0]).toMatchObject({ value: 7 })
+    stopChat(); stopAll()
   }, 60_000)
 })

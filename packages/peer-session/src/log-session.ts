@@ -12,7 +12,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
+import { contentResourceHashes, decodeCasNode, openBlobDagSync, plainCasTransferBody } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, guestLimitsOf, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type SignedInGuest, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -662,22 +662,40 @@ export class LogSession {
   }
 
   /**
-   * A domain's final commands in authored order, after `after` (an `(authorTimeMs, factId)` place),
-   * at most `limit`: who wrote each, when, its command parts (decrypted, for a private domain this
-   * session holds the key of) and each part's outcome in the final fold (absent until folded).
+   * A domain's final commands in authored order, after `after` and before `before` (`(authorTimeMs,
+   * factId)` places), at most `limit`: who wrote each, when, its command parts (decrypted, for a
+   * private domain this session holds the key of) and each part's outcome in the final fold (absent
+   * until folded). `last`: the last `limit` of them rather than the first (a tail). Places are found
+   * by bisection, so a page costs its own commands, not the history before it.
    */
   finalCommands(
     domain: string,
-    { after, limit = 100 }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
+    { after, before, limit = 100, last = false }: {
+      readonly after?: { readonly authorTimeMs: number; readonly factId: string }
+      readonly before?: { readonly authorTimeMs: number; readonly factId: string }
+      readonly limit?: number
+      readonly last?: boolean
+    } = {},
   ): readonly SettledCommand[] {
     const history = this.#settledHistory.get(domain)
     if (history === undefined) return []
-    const out: SettledCommand[] = []
-    for (let i = 0; i < history.length && out.length < limit; i++) {
-      const rec = history[i]!
-      if (after !== undefined && compareAuthored({ t: rec.fact.authorTime ?? 0, id: rec.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
-      out.push(this.#describeSettled(domain, history, i))
+    /** The first index whose command sorts after `place` (or at it, with `inclusive`). */
+    const bisect = (place: { readonly authorTimeMs: number; readonly factId: string }, inclusive: boolean): number => {
+      let lo = 0, hi = history.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        const rec = history[mid]!
+        const c = compareAuthored({ t: rec.fact.authorTime ?? 0, id: rec.factId }, { t: place.authorTimeMs, id: place.factId })
+        if (c > 0 || (inclusive && c === 0)) hi = mid
+        else lo = mid + 1
+      }
+      return lo
     }
+    const start = after === undefined ? 0 : bisect(after, false)
+    const end = before === undefined ? history.length : bisect(before, true)
+    const count = Math.max(0, Math.min(limit, end - start))
+    const out: SettledCommand[] = []
+    for (let i = last ? end - count : start; out.length < count; i++) out.push(this.#describeSettled(domain, history, i))
     return out
   }
 
@@ -1334,6 +1352,37 @@ export class LogSession {
       for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
     }
     return fetched
+  }
+
+  /**
+   * Read `length` bytes at `offset` of a public blob (`cas:sha256-…` or its hash), fetching from the
+   * log only the nodes on the paths to those bytes, one node at a time: a 258-byte header of a
+   * 16 MiB file costs its root, one branch per level and one chunk. Past the end it returns fewer
+   * bytes. Throws `CONTENT_MISSING:<hash>` when the log does not hold a node it needs.
+   */
+  async readContentRange(ref: string, offset: number, length: number): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) throw new Error('CONTENT_RANGE_INVALID')
+    const root = ref.startsWith('cas:sha256-') ? ref.slice('cas:sha256-'.length) : ref
+    if (!/^[0-9a-f]{64}$/u.test(root)) throw new Error('CONTENT_REF_INVALID')
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
+    const tried = new Set<string>()
+    const MISSING = new Error('CONTENT_RANGE_MISSING')
+    for (;;) {
+      let missing: string | null = null
+      try {
+        const reader = openBlobDagSync(cas, root, 'public', hash => { missing = hash; throw MISSING })
+        const out = new Uint8Array(Math.min(length, Math.max(0, reader.byteLength - offset)))
+        reader.readInto(offset, out)
+        return out
+      } catch (err) {
+        if (err !== MISSING || missing === null) throw err
+      }
+      const hash: string = missing
+      if (tried.has(hash)) throw new Error(`CONTENT_MISSING:${hash}`)
+      tried.add(hash)
+      await this.fetchContent([hash], undefined, { links: false })
+    }
   }
 
   /** Put public content (each root and everything it links) on the host for the log. */
