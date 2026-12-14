@@ -188,9 +188,11 @@ Implemented:
 - **The log declares k** in its signed outbox consent (`consent(name, to, { quorum })`). This is
   interim: it moves to the verifier's `registry_entry` once the ledger's registry step lands, and
   then there is one declaration, never both.
-- **Who may attest** is one function, `attestersAt`: principals who may read the log and hold the
-  domain's key group, at the finality cut when the certificate names one. It becomes
-  `holders(cap, domain, cut)` of the shared authority model once that step lands.
+- **Who may attest** is one function, `holdersAt(view, genesis, 'read', domain, at)`, shaped as
+  the ledger's `holders(state, cap, 'domain:<d>', at)`: the enumerated device keys that may read
+  the log and hold the domain's key group, at the finality cut when the certificate names one.
+  Unbounded holders (`@anyone`) attest nothing. Its body becomes a call to `holders` once ledger
+  step 5 lands.
 - **`page-attested/v1` certificates** carry the statement, the authority facts, the attestations
   and the consent. With a finality certificate, the authority facts must be exactly what its
   authority certificate accepted, so no fact that revokes an attester can be left out.
@@ -235,13 +237,16 @@ volunteer prover, a GPU host. The existing code is its starting point and stays 
   about 0.52 M cycles).
 - **Committed signature statements.** Both guests commit, per batch, `signatures: { chunk: 13,
   count, digests }`: one SHAKE256 digest of `tr ‖ µ ‖ SHAKE256(sig)` per 13 checks, in witness
-  order (13 fills the circuit's Keccak trace; the circuit has keys for any chunk up to 16). This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
+  order. The chunk is the prover's per batch (`PageBatch.chunk`, 1 to 16, committed in the
+  journal; `CHRONOLOG_SIGNATURE_CHUNK` in the tool): 13 by default, which fills the circuit's
+  Keccak trace, and smaller for a circuit prover with less memory (6 at about 6 GB, 3 at about
+  3.6 GB in zk mode). The circuit has a verifying key for every chunk up to 16. This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
   its vectors are checked here). `verify_signatures` is the one function that checks signatures,
   so the circuit can replace it without changing what is committed. Computing the entries costs
   about 0.1 M cycles per fact, in both guests.
 - **Authentication receipts cached by batch** (`tools/prove-page-observation.mjs`). Facts are cut
-  into batches of 26 (two whole digests of 13 each, so no batch pays a circuit proof for a
-  short chunk; 10 batches cover the 256-fact limit). Each batch's receipt is kept, keyed by its fact ids, in a
+  into batches of whole chunks of at least 16 facts (26 at chunk 13, so no batch pays a circuit
+  proof for a short chunk, and at most 16 batches cover the 256-fact limit). Each batch's receipt is kept, keyed by its fact ids, in a
   cache of receipts, journals and salts, never facts. A later proof reuses every full batch it
   still covers, so a new ballot re-proves at most one batch of 16 plus the projection. One
   receipt per fact, composed as assumptions in the projection, remains the next step: with a

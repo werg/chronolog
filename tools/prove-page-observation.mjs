@@ -11,8 +11,8 @@
  * The witnesses and the work directory hold the private facts and traces: keep them on this
  * device and delete them when done. The bundle holds receipts and public journals only.
  *
- * Authentication is incremental: the facts are cut into batches of 26 (10 batches cover the
- * 256-fact limit; each full batch commits two signature-statement digests of SIGNATURE_CHUNK = 13), and each batch's authentication receipt is kept in a cache keyed
+ * Authentication is incremental: the facts are cut into batches of whole signature chunks
+ * (`CHRONOLOG_SIGNATURE_CHUNK`, default 13: batches of 26, two digests each), and each batch's authentication receipt is kept in a cache keyed
  * by its fact ids (CHRONOLOG_PAGE_PROOF_CACHE, default ~/.cache/chronolog/page-auth; `off` disables
  * it). A later proof reuses every full cached batch whose facts it still covers and proves only the
  * rest, then the projection. The cache holds receipts, public journals and batch salts, no fact.
@@ -47,10 +47,15 @@ async function prove(stage, name, witness) {
   return { receipt: (await readFile(`${work}/${name}.receipt`)).toString('base64'), journal: (await readFile(`${work}/${name}.journal`)).toString('base64') }
 }
 
-/** Facts per authentication batch, the cache unit: two whole signature chunks (13 each), so no
- * batch pays a circuit proof for a short chunk; 10 batches cover `PAGE_PROOF_MAX_FACTS`. */
-const BATCH = 26
-const MAX_BATCHES = 10
+/** Signature checks per committed digest (`CHRONOLOG_SIGNATURE_CHUNK`, 1 to 16, default 13): one
+ * ML-DSA circuit proof each, so a smaller chunk suits a prover with less memory. */
+const CHUNK = Number(process.env.CHRONOLOG_SIGNATURE_CHUNK ?? 13)
+if (!Number.isSafeInteger(CHUNK) || CHUNK < 1 || CHUNK > 16) throw new Error('CHRONOLOG_SIGNATURE_CHUNK is 1 to 16')
+/** Facts per authentication batch, the cache unit: whole signature chunks, so no batch pays a circuit
+ * proof for a short chunk, and at least 16 facts, so the guest's 16 batches cover
+ * `PAGE_PROOF_MAX_FACTS` (26 at the default chunk: 10 batches). */
+const BATCH = CHUNK * Math.ceil(16 / CHUNK)
+const MAX_BATCHES = Math.ceil(256 / BATCH)
 const sha256 = (...parts) => { const h = createHash('sha256'); for (const p of parts) h.update(p); return h.digest('hex') }
 const facts = witnesses.project.batches.flatMap(b => b.facts).map(f => ({ ...f, id: sha256(Buffer.from(f.payload), Buffer.from(f.signature)) }))
 const covered = new Map(facts.map(f => [f.id, f]))
@@ -80,7 +85,7 @@ for (const [i, batch] of fresh.entries()) {
   const part = [...batch].sort((x, y) => (x.id < y.id ? -1 : 1))
   // From the witnesses' private salt and the batch's ids: a run of the same witnesses resumes
   const salt = [...createHash('sha256').update(Buffer.from(witnesses.authenticate.batches[0].salt)).update(part.map(f => f.id).join(',')).digest()]
-  const proved = await prove('page-authenticate', `authenticate-${i}`, { ...base, batches: [{ salt, facts: part.map(({ payload, signature }) => ({ payload, signature })) }] })
+  const proved = await prove('page-authenticate', `authenticate-${i}`, { ...base, batches: [{ salt, chunk: CHUNK, facts: part.map(({ payload, signature }) => ({ payload, signature })) }] })
   const entry = { ids: part.map(f => f.id).sort(), salt, ...proved }
   if (cache !== null) {
     const file = join(cache, `${sha256(entry.ids.join(','))}.json`)
@@ -91,7 +96,9 @@ for (const [i, batch] of fresh.entries()) {
 }
 const projection = await prove('page-project', 'project', {
   ...witnesses.project,
-  batches: batches.map(b => ({ salt: b.salt, facts: b.ids.map(id => covered.get(id)).map(({ payload, signature }) => ({ payload, signature })) })),
+  // Each batch with the chunk its receipt committed (a cached batch may have used another)
+  batches: batches.map(b => ({ salt: b.salt, chunk: JSON.parse(Buffer.from(b.journal, 'base64').toString('utf8')).signatures.chunk,
+    facts: b.ids.map(id => covered.get(id)).map(({ payload, signature }) => ({ payload, signature })) })),
 })
 await writeFile(bundleFile, `${JSON.stringify({ format: 'chronolog-page-proof-bundle/v1', projection, authentication: batches.map(({ receipt, journal }) => ({ receipt, journal })) })}\n`)
 console.log(`Wrote ${bundleFile}. Attach it with observations.attachProof(name, { bundle }); delete ${work} and the witnesses when done.`)

@@ -37,10 +37,16 @@ const PROOF: Limits = Limits { facts: MAX_FACTS, journal: 32768, work: 1_000_000
 const REPLAY: Limits = Limits { facts: REPLAY_MAX_FACTS, journal: 1 << 20, work: 32_000_000 };
 const SIGNATURE_BYTES: usize = mldsa65::SIGNATURE_BYTES;
 const KEY_BYTES: usize = mldsa65::PUBLIC_KEY_BYTES;
-/// Signature checks per committed digest (`SignatureStatement`): one ML-DSA circuit proof each, once
-/// the checks move behind that circuit (docs/VERIFIABLE_SHARING.md, Tier Z). 13 fills the circuit's
-/// Keccak trace (about 200 permutations per check, 24 rows each: 95% of 2¹⁶ rows; 16 would need 2¹⁷).
+/// Signature checks per committed digest (`SignatureStatement`) when a batch names none: one ML-DSA
+/// circuit proof each, once the checks move behind that circuit (docs/VERIFIABLE_SHARING.md, Tier Z).
+/// 13 fills the circuit's Keccak trace (about 200 permutations per check, 24 rows each: 95% of 2¹⁶
+/// rows; 16 would need 2¹⁷). A prover with less memory picks a smaller chunk per batch (`PageBatch::chunk`).
 pub const SIGNATURE_CHUNK: usize = 13;
+/// The largest chunk: the circuit pins a verifying key for every size in `1..=MAX_SIGNATURE_CHUNK`.
+pub const MAX_SIGNATURE_CHUNK: usize = 16;
+fn default_chunk() -> u32 {
+    SIGNATURE_CHUNK as u32
+}
 
 /// One signed page fact: the signed payload (`encodeUnsignedFactPayload`) and its signature.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,6 +62,10 @@ pub struct PageFact {
 pub struct PageBatch {
     #[serde(with = "serde_bytes")]
     pub salt: Vec<u8>,
+    /// Signature checks per committed digest, `1..=MAX_SIGNATURE_CHUNK`: the prover's choice (the
+    /// journal commits it), sized to the memory of whoever proves the circuit.
+    #[serde(default = "default_chunk")]
+    pub chunk: u32,
     pub facts: Vec<PageFact>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -240,12 +250,12 @@ pub fn signature_entries(checks: &[SignatureCheck]) -> Result<Vec<StatementEntry
         .collect()
 }
 
-/// The digests a batch commits for its entries (`SIGNATURE_CHUNK` checks each, the last chunk shorter).
-pub fn signature_statement(entries: &[StatementEntry]) -> SignatureStatement {
+/// The digests a batch commits for its entries (`chunk` checks each, the last chunk shorter).
+pub fn signature_statement(entries: &[StatementEntry], chunk: usize) -> SignatureStatement {
     SignatureStatement {
-        chunk: SIGNATURE_CHUNK as u32,
+        chunk: chunk as u32,
         count: entries.len() as u32,
-        digests: mldsa65::chunk_digests(entries, SIGNATURE_CHUNK).iter().map(hex::encode).collect(),
+        digests: mldsa65::chunk_digests(entries, chunk).iter().map(hex::encode).collect(),
     }
 }
 
@@ -344,6 +354,7 @@ fn authored(facts: &mut [Fact]) {
 
 fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: Limits) -> Result<(PageAuthentication, Vec<Fact>)> {
     need(b.salt.len() == 32 && b.facts.len() <= limits.facts, "batch_limit")?;
+    need((1..=MAX_SIGNATURE_CHUNK as u32).contains(&b.chunk), "signature_chunk")?;
     let (mut facts, checks): (Vec<_>, Vec<_>) = b.facts.iter().map(|f| parse_fact(f, source, label)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
     let entries = signature_entries(&checks)?;
     if authenticate {
@@ -366,7 +377,7 @@ fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: L
             label: label.into(),
             commitment,
             coverage: coverage.into_iter().collect(),
-            signatures: signature_statement(&entries),
+            signatures: signature_statement(&entries, b.chunk as usize),
         },
         facts,
     ))
@@ -619,6 +630,25 @@ mod tests {
         assert_eq!(p.coverage, a.coverage);
         let expected: Value = serde_json::from_str(include_str!("../../fixtures/page-tally.expected.json")).unwrap();
         assert_eq!(p.output, expected);
+    }
+    #[test]
+    fn the_batch_names_its_signature_chunk_within_the_circuit_sizes() {
+        let auth = |w: &PageWitness| serde_json::from_slice::<PageAuthentication>(&replay(w).unwrap()).unwrap().signatures;
+        let w = fixture("auth");
+        let n = w.batches[0].facts.len() as u32;
+        assert_eq!(w.batches[0].chunk as usize, SIGNATURE_CHUNK);
+        assert_eq!((auth(&w).chunk, auth(&w).count, auth(&w).digests.len()), (SIGNATURE_CHUNK as u32, n, 1));
+        let mut one = w.clone();
+        one.batches[0].chunk = 1;
+        let s = auth(&one);
+        assert_eq!((s.chunk, s.digests.len()), (1, n as usize));
+        // The same checks in other chunks: other digests, the same coverage
+        assert_ne!(s.digests[0], auth(&w).digests[0]);
+        for chunk in [0, MAX_SIGNATURE_CHUNK as u32 + 1] {
+            let mut bad = w.clone();
+            bad.batches[0].chunk = chunk;
+            assert_eq!(replay(&bad).unwrap_err(), "signature_chunk");
+        }
     }
     #[test]
     fn the_replay_form_states_what_the_projection_guest_commits_and_checks_signatures() {

@@ -808,17 +808,19 @@ async function checkFinality(cas: ContentAddressedStore, genesisRef: string, dom
 }
 
 /**
- * Who may attest a result of `domain` at `position`: principals who may read the log and hold the
- * domain's key group (any reader, for a public domain).
- * TODO(ledger step 5): holders(cap, domain, cut) of the shared authority model (`read` on the domain,
- * or a capability such as `observe.attest` the log grants); no key-group logic here then.
+ * Who holds `cap` on `domain` at `at` (author time), as device keys (hex, sorted), and the unbounded
+ * subjects that hold it, which no one enumerates: the attestation-quorum verifier's eligible set is
+ * `principals`. The shape of the ledger's `holders(state, cap, 'domain:<d>', at)`.
+ * TODO(ledger step 5): call `holders` of @chronolog/authority (feat/ledger-cr1-cr8, evaluator.ts)
+ * here, with `observe.attest` or `read` as the log grants it; until then `read` is `read` on the log
+ * plus the domain's key group, and a public domain's readers are `@anyone`.
  */
-export function attestersAt(view: LogAuthorityView, genesis: DomainLogGenesis, domain: string, position: number): Uint8Array[] {
+export function holdersAt(view: LogAuthorityView, genesis: DomainLogGenesis, cap: 'read', domain: string, at: number): { readonly principals: readonly string[]; readonly unbounded: readonly string[] } {
   const label = domainSpecOf(genesis, domain).label
-  const regs = view.atTime(position).registers
-  return [...authorityPrincipals(regs)].sort()
-    .filter(p => view.can(p, 'read', genesis.logId, position) && (label === 'public' || groupAdmits(regs, genesis, label, p)))
-    .map(p => hexToBytes(p))
+  const regs = view.atTime(at).registers
+  const principals = [...authorityPrincipals(regs)].sort()
+    .filter(p => view.can(p, cap, genesis.logId, at) && (label === 'public' || groupAdmits(regs, genesis, label, p)))
+  return { principals, unbounded: label === 'public' ? ['@anyone'] : [] }
 }
 
 /** What members attest: the export's program over exactly these fact ids of the domain, and its result. */
@@ -963,7 +965,8 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     const finality = certificate.page.finality === undefined ? null : await checkFinality(cas, certificate.page.genesisRef, certificate.page.domain, certificate.page.finality, s.coverage, authority)
     const view = new LogAuthorityView(genesis)
     view.ingest(authority)
-    const eligible = attestersAt(view, genesis, certificate.page.domain, finality?.cut ?? Number.MAX_SAFE_INTEGER)
+    // Only enumerated holders attest: an unbounded subject (`@anyone`) admits no one by itself
+    const eligible = holdersAt(view, genesis, 'read', certificate.page.domain, finality?.cut ?? Number.MAX_SAFE_INTEGER).principals.map(p => hexToBytes(p))
     await verifyAttestationQuorum({ statement, k: consent.quorum, eligible, attestations: await readAttestations(cas, certificate) },
       options.attestWasm === undefined ? {} : { wasm: options.attestWasm })
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
