@@ -82,6 +82,12 @@
       "@chronolog/materializer/reducer-types": [
         "packages/materializer/src/reducer-types.ts"
       ],
+      "@chronolog/materializer/pinned-wasm": [
+        "packages/materializer/src/pinned-wasm.ts"
+      ],
+      "@chronolog/materializer/page-sequence-proof": [
+        "packages/materializer/src/page-sequence-proof.ts"
+      ],
       "chronolog-db": [
         "packages/sqlite-cas/src/index.ts"
       ],
