@@ -31,8 +31,13 @@ export interface SequenceReceiptRefs { readonly receiptRef: string; readonly jou
 export interface PageSequenceProgram {
   /** `signed-updates`: command parts of signed facts, no claim the page's programs accepted them. `records`: the bounded records fold of one topic. */
   readonly profile: { readonly kind: 'signed-updates' } | { readonly kind: 'records'; readonly topic: string }
-  /** Only facts by these authors (SHA-256 of the key, 64 hex, ascending) make rows. */
+  /** Only facts by these authors (SHA-256 of the key, 64 hex, ascending) make rows; an import's author is its command's. */
   readonly authors?: readonly string[]
+  /**
+   * Only imports by these importers (as `authors`) make rows: the keys the receiver takes as members
+   * writing the program's topics. Absent, `authors` stands for it (any key when neither is given).
+   */
+  readonly importers?: readonly string[]
   readonly filter: SequenceExpression
   /** Keep the last selected row (authored order) per value of this expression. */
   readonly distinct?: SequenceExpression
@@ -102,16 +107,15 @@ export function normalizePageSequenceProgram(raw: unknown): PageSequenceProgram 
     (typeof v === 'string' && v.length <= 8192 && /^[\x20-\x7e]*$/u.test(v))
   const p = obj(normalizeJsonValue(raw))
   if (new TextEncoder().encode(canonicalJson(p as JsonValue)).length > 16384) invalid()
-  keys(p, ['profile', 'filter', 'output'], ['authors', 'distinct', 'result'])
+  keys(p, ['profile', 'filter', 'output'], ['authors', 'importers', 'distinct', 'result'])
   const profile = obj(p.profile)
   if (profile.kind === 'signed-updates') keys(profile, ['kind'])
   else if (profile.kind === 'records') {
     keys(profile, ['kind', 'topic'])
     if (typeof profile.topic !== 'string' || profile.topic.length === 0 || new TextEncoder().encode(profile.topic).length > 256) invalid()
   } else invalid()
-  if (p.authors !== undefined) {
-    const a = p.authors
-    if (!Array.isArray(a) || a.length > 128 || a.some((x, i) => typeof x !== 'string' || !HEX.test(x) || (i > 0 && (a[i - 1] as string) >= x))) invalid()
+  for (const a of [p.authors, p.importers]) {
+    if (a !== undefined && (!Array.isArray(a) || a.length > 128 || a.some((x, i) => typeof x !== 'string' || !HEX.test(x) || (i > 0 && (a[i - 1] as string) >= x)))) invalid()
   }
   let budget = 128
   const expr = (raw: unknown, depth = 0): void => {
@@ -145,11 +149,17 @@ export function normalizePageSequenceProgram(raw: unknown): PageSequenceProgram 
 }
 
 const DIGEST = /^[0-9a-f]{128}$/u
-/** A batch's signature statement: chunks tiling its `count` (= covered facts) checks, a digest each. */
-function signatureStatement(value: unknown, count: number): boolean {
+/**
+ * A batch's signature statement: chunks tiling its `count` checks, a digest each. Each covered fact
+ * is one check, an import two (its own and the imported command's): `facts` to `2 × facts`, and
+ * at most 256, as a batch holds.
+ */
+function signatureStatement(value: unknown, facts: number): boolean {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const s = value as Record<string, unknown>
-  if (Object.keys(s).sort().join() !== 'caps,chunks,count,digests' || (s.caps !== 'zk' && s.caps !== 'public') || s.count !== count) return false
+  if (Object.keys(s).sort().join() !== 'caps,chunks,count,digests' || (s.caps !== 'zk' && s.caps !== 'public') ||
+      !Number.isSafeInteger(s.count) || (s.count as number) < facts || (s.count as number) > Math.min(2 * facts, 256)) return false
+  const count = s.count as number
   const { chunks, digests } = s
   if (!Array.isArray(chunks) || !Array.isArray(digests) || digests.length !== chunks.length || !digests.every(d => typeof d === 'string' && DIGEST.test(d))) return false
   let total = 0

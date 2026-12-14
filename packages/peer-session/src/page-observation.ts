@@ -6,7 +6,7 @@
  */
 import { domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, encodeUnsignedFactPayload, verifySignedFact,
+import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, encodeUnsignedFactPayload, importedFactOf, verifySignedFact,
   type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
@@ -502,10 +502,12 @@ function sequenceFacts(genesis: DomainLogGenesis, domain: string, facts: readonl
   const spec = domainSpecOf(genesis, domain)
   const ordered = authoredOrder(facts)
   checkFacts(genesis, spec, ordered)
-  // The page core takes this log's own facts and its family's when this log is the family root
-  if (ordered.some(f => !(f.target.kind === 'log' || (f.target.kind === 'family' && f.target.rootLogId === genesis.logId)))) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:fact-target')
+  // The page core takes this log's own facts, its family's written here and imports (judged by the
+  // genesis node it is given), never a lineage target
+  if (ordered.some(f => f.target.kind === 'lineage')) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:fact-target')
   if (ordered.length === 0) throw new Error('PAGE_OBSERVATION_PROOF_EMPTY')
-  if (ordered.length > max) throw new Error(max === PAGE_PROOF_MAX_FACTS ? 'PAGE_OBSERVATION_PROOF_TOO_MANY_FACTS' : 'PAGE_OBSERVATION_TOO_MANY_FACTS')
+  // A run is bounded by its signature checks: an import is two (its own and its command's)
+  if (ordered.length + ordered.filter(f => importedFactOf(f) !== null).length > max) throw new Error(max === PAGE_PROOF_MAX_FACTS ? 'PAGE_OBSERVATION_PROOF_TOO_MANY_FACTS' : 'PAGE_OBSERVATION_TOO_MANY_FACTS')
   return { label: domainLabel(spec), facts: ordered }
 }
 
@@ -545,7 +547,7 @@ export function pageProofWitnesses(input: {
   const salt = input.salt ?? globalThis.crypto.getRandomValues(new Uint8Array(32))
   if (salt.length !== 32) throw new Error('PAGE_OBSERVATION_PROOF_SALT_INVALID')
   const batch = { salt: [...salt], facts: facts.map(f => ({ payload: [...encodeUnsignedFactPayload(f)], signature: [...f.signature] })) }
-  const base = { source: input.genesis.logId, label, batches: [batch], snapshot_salt: [] as number[] }
+  const base = { source: input.genesis.logId, label, batches: [batch], snapshot_salt: [] as number[], genesis: [...encodeKernelCbor(input.genesis)] }
   let snapshotSalt: number[] = []
   if (program.output.kind === 'snapshot') {
     const salted = input.snapshotSalt ?? globalThis.crypto.getRandomValues(new Uint8Array(32))
@@ -635,7 +637,7 @@ export async function createPageSequenceReplayObservation(input: {
 }): Promise<PageObservationPacket> {
   const program = normalizePageSequenceProgram(input.program)
   const { label, facts } = sequenceFacts(input.genesis, input.domain, input.facts, PAGE_OBSERVATION_MAX_FACTS)
-  const statement = await replayPageSequence({ source: input.genesis.logId, label, program,
+  const statement = await replayPageSequence({ source: input.genesis.logId, label, program, genesis: encodeKernelCbor(input.genesis),
     facts: facts.map(f => ({ payload: encodeUnsignedFactPayload(f), signature: f.signature })) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const genesisHash = await cas.put(encodeKernelCbor(input.genesis), [], 'public')
@@ -914,7 +916,8 @@ export async function attestPageSequence(input: {
 }): Promise<Uint8Array> {
   const program = normalizePageSequenceProgram(input.program)
   const { label, facts } = sequenceFacts(input.genesis, input.domain, input.facts, PAGE_OBSERVATION_MAX_FACTS)
-  const replayed = await replayPageSequence({ source: input.genesis.logId, label, program, facts: facts.map(f => ({ payload: encodeUnsignedFactPayload(f), signature: f.signature })) })
+  const replayed = await replayPageSequence({ source: input.genesis.logId, label, program, genesis: encodeKernelCbor(input.genesis),
+    facts: facts.map(f => ({ payload: encodeUnsignedFactPayload(f), signature: f.signature })) })
   return pageAttestationStatement({ source: input.genesis.logId, domain: input.domain, projection: { kind: 'page-sequence', program },
     coverage: replayed.coverage, finality: input.finality ?? null, result: normalizeJsonValue(replayed.output) })
 }
@@ -1045,7 +1048,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     const facts = await readSequenceFacts(cas, certificate)
     if (facts.length !== certificate.coverage.count) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     const statement = await replayPageSequence({
-      source: certificate.source, label, program: certificate.projection.program,
+      source: certificate.source, label, program: certificate.projection.program, genesis: encodeKernelCbor(genesis),
       facts: facts.map(f => ({ payload: encodeUnsignedFactPayload(f), signature: f.signature })),
     }, { ...(options.replayWasm === undefined ? {} : { wasm: options.replayWasm }), ...(options.replayModule === undefined ? {} : { module: options.replayModule }) })
     const digest = coverageDigest(statement.coverage)

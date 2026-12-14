@@ -141,7 +141,7 @@ image by the journal's format.
 | --- | --- | --- |
 | Input | `SignedOperation` core (8-key CBOR) | each fact's signed payload (`encodeUnsignedFactPayload`, canonical kernel CBOR) and signature |
 | Signature | ML-DSA-65 over `chronolog/op/v1\0` + core | ML-DSA-65 over `chronolog/fact/v1` + payload, context `chronolog/ML-DSA-65/v1` |
-| Source | `hash("chronolog/genesis/v1", genesis)` | the log id every fact targets (`target: { kind: 'log', logId }`) |
+| Source | `hash("chronolog/genesis/v1", genesis)` | the log id every fact targets (`target: { kind: 'log', logId }`, or its family with this log as the command's home) |
 | Domain | none | the label every fact carries (`public`, `default` or a key group) |
 | Coverage id | `hash("chronolog/op/v1", core)` | `computeFactId(fact)`: SHA-256 of payload and signature |
 | Order | `(time, author, id)` | `(authorTime, factId)`, the authored order |
@@ -165,6 +165,7 @@ statement:
 {
   profile: { kind: 'signed-updates' } | { kind: 'records', topic },
   authors?: string[],      // SHA-256 of author keys (64 hex, ascending): only their facts make rows
+  importers?: string[],    // as authors: only imports by these keys make rows (absent: authors)
   filter: Expression,       // the v2 expression grammar (field, literal, eq, lt, le, add, sub, mul, and, or, not, contains, exists)
   distinct?: Expression,    // keep the last selected row, in authored order, per value
   output: { kind: 'count' | 'any' | 'all' | 'snapshot' } | { kind: 'sum' | 'min' | 'max' | 'last', value } | { kind: 'tally', key },
@@ -173,7 +174,25 @@ statement:
 ```
 
 `signed-updates` rows are the command parts of the covered facts: `{ id, author, time, commandId,
-part, topic, command, input }`, `author` being the SHA-256 of the key. `records` folds one topic's
+part, topic, command, input }`, `author` being the SHA-256 of the key.
+
+**Family commands and imports** ([forks](FORKS.md#fork-families-following-and-merging)). A fact
+targeting the source's fork family is taken as itself only in its home (a copy names itself in the
+target; a copy made before imports also takes untagged ones), else the run is refused
+(`family_not_home`). A family command written in another log enters as an import: the core checks
+the import's signature and the imported command's (two signature checks in the batch's statement),
+that the command is a public family command of the source's family (`import_target`), written in
+another log (`import_own`), dated at or after the source's creation (`import_before_genesis`).
+It folds at the import's place, as its author's command: `id` and `time` are the import's,
+`author`, `commandId` and the parts the command's, and its rows carry `imported: { id, importer,
+time }` (the command's fact id, the importer's key hash, the command's own author time). A command
+applies once: the first import of it, in authored order, whose importer the program takes
+(`importers`, else `authors`) and whose author it takes; a later import of it, or the command taken
+as itself after it, makes no rows but stays in coverage, as the log's fold refuses it
+(`DomainFoldState.imported`). The source's family root and creation time come from its genesis
+node, which the witness carries (`genesis`, the node's kernel CBOR) and the core checks against
+`source` by the genesis hash rule. A family target naming a home, or an import, needs it
+(`genesis_required`); without one the source is judged as a family root. `records` folds one topic's
 `put { key, value }` and `remove { key }` commands with the v2 records rules (a retried request,
 same author and `commandId`, applies once); rows are `{ key, value }` and `snapshot` commits to the
 whole state. `tally` counts selected rows per string value of `key` (at most 64 values). Inputs must
@@ -189,7 +208,11 @@ give this output under this program." `signed-updates` does not claim the page's
 the facts, and the guests do not fold the authority domain: a fact by a key that was never admitted
 counts unless the program's `authors` excludes it. A receiver that must rule out ballot stuffing by
 the prover (minting keys) checks `authors` against the source's public authority domain; binding
-that check into verification is a follow-up.
+that check into verification is a follow-up. The log's import rules that need authority state are
+the program's committed lists in the same way: `importers` stands for "the importer writes the
+topics as a member" and `authors` for "the command's author writes here, as a member or as a guest
+counted in the import's window". Neither is judged per topic or per time, nor are guest limits
+counted: those need the authority registers and the guest-limit state at each position.
 
 **Verification** resolves the proof verifier through the source's registry (`risc0-sequence`,
 docs/SOVEREIGN_DOMAINS.md §4): an outsider takes the entry the genesis seeds, the source's own page

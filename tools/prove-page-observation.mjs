@@ -78,7 +78,8 @@ if (cache !== null) {
 const plan = planAuthenticationBatches(facts, cached, { size: BATCH, maxBatches: MAX_BATCHES })
 const batches = [...plan.reuse], fresh = plan.fresh, rest = fresh.flat()
 console.log(`Authentication: ${batches.length} cached batch(es), ${fresh.length} to prove (${rest.length} facts)`)
-const base = { mode: 'authenticate', source: witnesses.authenticate.source, label: witnesses.authenticate.label, program: '', snapshot_salt: [] }
+// The genesis node judges a copy's family commands and imports (the page core's `genesis`)
+const base = { mode: 'authenticate', source: witnesses.authenticate.source, label: witnesses.authenticate.label, program: '', snapshot_salt: [], genesis: witnesses.authenticate.genesis ?? [] }
 for (const [i, batch] of fresh.entries()) {
   // In id order, as the projection lists each batch's facts (the signature statement itself sorts)
   const part = [...batch].sort((x, y) => (x.id < y.id ? -1 : 1))

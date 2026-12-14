@@ -33,6 +33,8 @@ export function encodePageReplayWitness(input: {
   readonly facts: readonly PageSequenceReplayFact[]
   /** The salt of a `snapshot` output's commitment (32 bytes); none for other outputs. */
   readonly snapshotSalt?: Uint8Array
+  /** The source's genesis node (`encodeKernelCbor(genesis)`): the core judges a copy's family commands and imports by it. */
+  readonly genesis?: Uint8Array
 }): Uint8Array {
   const map = (entries: readonly (readonly [string, CborValue])[]): ReadonlyMap<string, CborValue> => new Map(entries)
   return encodeCanonicalCbor(map([
@@ -43,6 +45,7 @@ export function encodePageReplayWitness(input: {
     ['batches', [map([['salt', new Uint8Array(32)], ['facts', input.facts.map(f => map([['payload', f.payload], ['signature', f.signature]]))]])]],
     ['program', JSON.stringify(input.program)],
     ['snapshot_salt', input.snapshotSalt ?? new Uint8Array(0)],
+    ...(input.genesis === undefined ? [] : [['genesis', input.genesis] as const]),
   ]))
 }
 
@@ -50,6 +53,7 @@ export function encodePageReplayWitness(input: {
  * Evaluate `program` over exactly these facts of the page log `source` (all carrying `label`) with
  * the pinned replay module. Throws `PAGE_SEQUENCE_REPLAY_REFUSED:<code>` with the core's refusal
  * code (`invalid_signature`, `source_mismatch`, `fact_limit`, ...), or `PAGE_SEQUENCE_REPLAY_TRAP`.
+ * `genesis` (the source's genesis node) is needed for a copy's family commands and for imports.
  */
 export async function replayPageSequence(input: {
   readonly source: string
@@ -57,6 +61,7 @@ export async function replayPageSequence(input: {
   readonly program: PageSequenceProgram
   readonly facts: readonly PageSequenceReplayFact[]
   readonly snapshotSalt?: Uint8Array
+  readonly genesis?: Uint8Array
 }, options: PageSequenceReplayOptions = {}): Promise<PageSequenceProjection> {
   const program = normalizePageSequenceProgram(input.program)
   if (input.facts.length > PAGE_SEQUENCE_REPLAY_MAX_FACTS) throw new Error('PAGE_SEQUENCE_REPLAY_REFUSED:fact_limit')

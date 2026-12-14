@@ -3,6 +3,11 @@
 //! batch; a projection receipt recomputes the same fact ids from the same bytes (no signature
 //! checks), orders them as authored `(authorTime, factId)` and evaluates a public program.
 //! No state supplied by the prover is ever a starting point.
+//!
+//! A family command written in another log of the source's fork family enters the source as an
+//! import (docs/FORKS.md): a public, log-targeted fact whose one part carries the original signed
+//! command. It folds at the import's place, as its author's command, once per log. Which family the
+//! source belongs to and when it was created come from its genesis node, checked against `source`.
 pub mod mldsa65;
 mod shared;
 use chronolog_mldsa_plan::{chunk_plan, Caps};
@@ -12,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_cbor::Value as Cbor;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -83,6 +89,12 @@ pub struct PageWitness {
     pub program: String,
     #[serde(with = "serde_bytes")]
     pub snapshot_salt: Vec<u8>,
+    /// The source's genesis node (`encodeKernelCbor(genesis)`), checked against `source` by the
+    /// genesis hash rule (`genesisLogId`). Only a family fact naming a copy as its home and an import
+    /// need it (`genesis_required`): it names the source's family and its creation time. Without it
+    /// the source is judged as a family root.
+    #[serde(default, with = "serde_bytes")]
+    pub genesis: Vec<u8>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -132,9 +144,14 @@ pub struct PageProjection {
 #[serde(deny_unknown_fields)]
 pub struct PageProgram {
     pub profile: PageProfile,
-    /// Only facts by these authors (SHA-256 of the ML-DSA-65 key, 64 hex, ascending) make rows.
+    /// Only facts by these authors (SHA-256 of the ML-DSA-65 key, 64 hex, ascending) make rows. An
+    /// import's author is the imported command's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authors: Option<Vec<String>>,
+    /// Only imports by these importers (as `authors`) make rows: the keys the receiver takes as
+    /// members writing the program's topics. Absent, `authors` stands for it (any key without either).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importers: Option<Vec<String>>,
     pub filter: Expr,
     /// Keep only the last selected row (authored order) per value of this expression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,11 +197,41 @@ pub enum PageOutput {
 
 struct Fact {
     id: String,
-    /// SHA-256 of the author's key, 64 hex.
+    /// SHA-256 of the author's key, 64 hex. An import's is the imported command's author.
     author: String,
+    /// The fact's own author time: an import folds at its own place, not at its command's.
     time: i64,
     command_id: Option<String>,
     commands: Vec<(String, String, Value)>,
+    /// Taken as itself through a `family` target (an import of it, taken first, refuses it).
+    family: bool,
+    import: Option<Import>,
+}
+
+/// The family command an import carries (`SettledCommand.imported`).
+struct Import {
+    /// The imported fact's id: a log applies it once, however many imports carry it.
+    id: String,
+    /// SHA-256 of the importer's key.
+    importer: String,
+    /// The imported fact's own author time.
+    time: i64,
+}
+
+/// What the source's genesis says about its fork family (`familyRootOf`, `familyAdmission`).
+struct Family {
+    root: String,
+    /// `createdAtMs`: a log never imports a command dated before it.
+    created: i64,
+    /// A copy made before imports (`origin.imports` absent) still takes an untagged family command
+    /// as itself (`targetMatchesLog`).
+    untagged: bool,
+}
+
+/// A fact's target: this log, or the fork family rooted at `root`, written in `home` (absent: the root).
+enum Target<'a> {
+    Log(&'a str),
+    Family { root: &'a str, home: Option<&'a str> },
 }
 
 fn need(ok: bool, code: &str) -> Result<()> {
@@ -241,10 +288,11 @@ pub const SIGNATURE_CONTEXT: &[u8] = b"chronolog/ML-DSA-65/v1";
 pub struct SignatureCheck<'a> {
     /// The encoded ML-DSA-65 key (`KEY_BYTES`); the fact's `author` is its SHA-256.
     pub key: Vec<u8>,
-    /// The signed payload; the message is `FACT_DOMAIN ‖ payload`, under `SIGNATURE_CONTEXT`.
-    pub payload: &'a [u8],
+    /// The signed payload; the message is `FACT_DOMAIN ‖ payload`, under `SIGNATURE_CONTEXT`. An
+    /// imported fact's is rebuilt from the import's payload (`encodeUnsignedFactPayload`).
+    pub payload: Cow<'a, [u8]>,
     /// `SIGNATURE_BYTES`; the fact id is SHA-256 of `payload ‖ signature`.
-    pub signature: &'a [u8],
+    pub signature: Cow<'a, [u8]>,
 }
 
 /// Decoded verifying keys by encoded key: decoding expands the matrix `A` from `rho`, about a third
@@ -259,8 +307,8 @@ pub fn signature_entries(checks: &[SignatureCheck]) -> Result<Vec<StatementEntry
         .iter()
         .map(|c| {
             let tr = *trs.entry(c.key.as_slice()).or_insert_with(|| mldsa65::h64(&[&c.key]));
-            let mu = mldsa65::message_representative(&tr, SIGNATURE_CONTEXT, &[FACT_DOMAIN, c.payload]).ok_or("signature_context")?;
-            Ok(mldsa65::statement_entry(&tr, &mu, c.signature))
+            let mu = mldsa65::message_representative(&tr, SIGNATURE_CONTEXT, &[FACT_DOMAIN, &c.payload]).ok_or("signature_context")?;
+            Ok(mldsa65::statement_entry(&tr, &mu, &c.signature))
         })
         .collect()
 }
@@ -300,19 +348,29 @@ pub fn verify_signatures(checks: &[SignatureCheck], entries: &[StatementEntry]) 
             }
         };
         need(public.tr[..] == e[..64], "signature_entries")?;
-        need(public.verify_mu(e[64..128].try_into().unwrap(), c.signature), "invalid_signature")?;
+        need(public.verify_mu(e[64..128].try_into().unwrap(), &c.signature), "invalid_signature")?;
     }
     Ok(())
 }
 
-/// Parse and check one fact's payload; its signature is left to `verify_signatures`.
-fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str) -> Result<(Fact, SignatureCheck<'a>)> {
-    need(f.payload.len() <= MAX_PAYLOAD_BYTES, "payload_limit")?;
-    need(f.signature.len() == SIGNATURE_BYTES, "signature_length")?;
-    let c = decode_canonical(&f.payload)?;
-    let m = fields(&c)?;
-    only(&m, &["v", "author", "authorTime", "target", "label", "parts", "epoch", "crossLinks", "nonce", "commandId", "assumes", "content"],
-        &["v", "author", "authorTime", "target", "label", "parts"])?;
+/// The fields of a signed fact payload (or of an imported fact, its signature taken out), checked
+/// for shape: the caller judges its target and label.
+struct Body<'a> {
+    key: &'a [u8],
+    time: i64,
+    target: Target<'a>,
+    label: &'a str,
+    command_id: Option<String>,
+    parts: &'a [Cbor],
+    m: BTreeMap<&'a str, &'a Cbor>,
+}
+
+/// `signed`: the fields of a signed fact (an imported one), its `signature` among them.
+fn body(c: &Cbor, signed: bool) -> Result<Body<'_>> {
+    let m = fields(c)?;
+    const FIELDS: [&str; 13] = ["v", "author", "authorTime", "target", "label", "parts", "epoch", "crossLinks", "nonce", "commandId", "assumes", "content", "signature"];
+    only(&m, &FIELDS[..if signed { 13 } else { 12 }], &["v", "author", "authorTime", "target", "label", "parts"][..])?;
+    if signed { need(m.contains_key("signature"), "import_invalid")?; }
     need(m["v"] == &Cbor::Integer(1), "unsupported_fact_version")?;
     let key = bytes_of(m["author"])?;
     need(key.len() == KEY_BYTES, "author_length")?;
@@ -321,20 +379,23 @@ fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str) -> Result<(Fact, S
         Cbor::Integer(n) if (0..=MAX_SAFE_INTEGER as i128).contains(n) => *n as i64,
         _ => return Err("author_time_range".into()),
     };
-    // `log` this log, or `family` with this log as the family's root: both admit the fact to it
-    let target = fields(m["target"])?;
-    match text_of(target.get("kind").ok_or("unsupported_target")?)? {
+    let t = fields(m["target"])?;
+    let target = match text_of(t.get("kind").ok_or("unsupported_target")?)? {
         "log" => {
-            only(&target, &["kind", "logId"], &["kind", "logId"])?;
-            need(text_of(target["logId"])? == source, "source_mismatch")?;
+            only(&t, &["kind", "logId"], &["kind", "logId"])?;
+            Target::Log(text_of(t["logId"])?)
         }
         "family" => {
-            only(&target, &["kind", "rootLogId"], &["kind", "rootLogId"])?;
-            need(text_of(target["rootLogId"])? == source, "source_mismatch")?;
+            only(&t, &["kind", "rootLogId", "logId"], &["kind", "rootLogId"])?;
+            let root = text_of(t["rootLogId"])?;
+            let home = t.get("logId").map(|v| text_of(v)).transpose()?;
+            // One form per home: the root's own commands name no `logId`
+            need(home != Some(root), "unsupported_target")?;
+            Target::Family { root, home }
         }
         _ => return Err("unsupported_target".into()),
-    }
-    need(text_of(m["label"])? == label, "label_mismatch")?;
+    };
+    let label = text_of(m["label"])?;
     if let Some(e) = m.get("epoch") { need(matches!(e, Cbor::Integer(n) if *n >= 0), "epoch_invalid")?; }
     if let Some(n) = m.get("nonce") { bytes_of(n)?; }
     let command_id = match m.get("commandId") {
@@ -347,6 +408,15 @@ fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str) -> Result<(Fact, S
     };
     let Cbor::Array(parts) = m["parts"] else { return Err("parts_required".into()) };
     need(!parts.is_empty() && parts.len() <= MAX_PARTS, "part_limit")?;
+    Ok(Body { key, time, target, label, command_id, parts, m })
+}
+
+fn part_kind(part: &Cbor) -> Result<&str> {
+    text_of(fields(part)?.get("kind").ok_or("part_kind")?)
+}
+
+/// The command parts, in order; other parts are skipped.
+fn commands(parts: &[Cbor]) -> Result<Vec<(String, String, Value)>> {
     let mut commands = Vec::new();
     let mut budget = 4096;
     for part in parts {
@@ -361,25 +431,143 @@ fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str) -> Result<(Fact, S
         integers_only(p["input"], 0)?;
         commands.push((topic.to_string(), command.to_string(), shared::json_value(p["input"], 0, &mut budget)?));
     }
-    let fact = Fact {
-        // `computeFactId`: SHA-256 of the signed payload and the signature
-        id: sha256_hex(&[&f.payload, &f.signature]),
-        author: sha256_hex(&[key]),
-        time,
-        command_id,
-        commands,
+    Ok(commands)
+}
+
+/// The source's family, from its genesis node (`familyRootOf`): the node must hash to `source`
+/// (`genesisLogId`: SHA-256 of `chronolog/genesis/v3:` and the node's kernel CBOR without `logId`).
+fn family_of(genesis: &[u8], source: &str) -> Result<Option<Family>> {
+    if genesis.is_empty() {
+        return Ok(None);
+    }
+    let Cbor::Map(mut m) = decode_canonical(genesis)? else { return Err("genesis_invalid".into()) };
+    if let Some(id) = m.remove(&Cbor::Text("logId".into())) {
+        need(text_of(&id)? == source, "genesis_mismatch")?;
+    }
+    let node = Cbor::Map(m);
+    let bytes = serde_cbor::to_vec(&node).map_err(|_| "genesis_invalid")?;
+    need(sha256_hex(&[b"chronolog/genesis/v3:", &bytes]) == source, "genesis_mismatch")?;
+    let g = fields(&node)?;
+    let created = match g.get("createdAtMs") {
+        Some(Cbor::Integer(n)) if (0..=MAX_SAFE_INTEGER as i128).contains(n) => *n as i64,
+        _ => return Err("genesis_invalid".into()),
     };
-    Ok((fact, SignatureCheck { key: key.to_vec(), payload: &f.payload, signature: &f.signature }))
+    let (root, untagged) = match g.get("origin") {
+        None => (source.to_string(), false),
+        Some(origin) => {
+            let o = fields(origin)?;
+            let named = |k: &str| o.get(k).copied().filter(|v| **v != Cbor::Null);
+            let root = match named("familyRootLogId").or_else(|| named("parentLogId")) {
+                Some(v) => text_of(v)?.to_string(),
+                None => source.to_string(),
+            };
+            (root, !o.contains_key("imports"))
+        }
+    };
+    need(hex64(&root), "genesis_invalid")?;
+    Ok(Some(Family { root, created, untagged }))
+}
+
+/// Whether the source takes a fact as itself (`targetMatchesLog`): its own log, or its family when
+/// the source is the command's home (an untagged command's home is the root).
+fn admit(target: &Target, source: &str, family: Option<&Family>) -> Result<()> {
+    match (target, family) {
+        (Target::Log(id), _) => need(*id == source, "source_mismatch"),
+        (Target::Family { home: Some(_), .. }, None) => Err("genesis_required".into()),
+        (Target::Family { root, home: None }, None) => need(*root == source, "source_mismatch"),
+        (Target::Family { root, home }, Some(f)) => {
+            need(*root == f.root, "source_mismatch")?;
+            need(home.unwrap_or(root) == source || (home.is_none() && f.untagged), "family_not_home")
+        }
+    }
+}
+
+/// An import's one part: the family fact it carries, as its author signed it (`validateImportPart`,
+/// `familyAdmission`). Returns the imported fact's body, its payload and its signature.
+fn imported<'a>(outer: &Body, part: &'a Cbor, source: &str, family: Option<&Family>) -> Result<(Body<'a>, Vec<u8>, &'a [u8])> {
+    // The only part of a public, log-targeted fact that names nothing but the imported fact
+    need(outer.parts.len() == 1 && matches!(outer.target, Target::Log(_)) && outer.label == "public", "import_invalid")?;
+    need(["assumes", "content", "commandId", "crossLinks", "epoch"].iter().all(|k| !outer.m.contains_key(k)), "import_invalid")?;
+    let p = fields(part)?;
+    need(p.len() == 2 && p.contains_key("fact"), "import_invalid")?;
+    // No other field (an outer notice header) and no import in an import
+    let b = body(p["fact"], true).map_err(|e| if e == "unsupported_fact_fields" { "import_invalid".to_string() } else { e })?;
+    let signature = bytes_of(b.m["signature"])?;
+    need(signature.len() == SIGNATURE_BYTES, "signature_length")?;
+    // Its signed payload: the same fields without the signature (an empty `crossLinks` is no part
+    // of a payload, `encodeUnsignedFactPayload`), canonical as the import's payload is
+    let Cbor::Map(inner) = p["fact"] else { return Err("import_invalid".into()) };
+    let mut unsigned = inner.clone();
+    unsigned.remove(&Cbor::Text("signature".into()));
+    if unsigned.get(&Cbor::Text("crossLinks".into())) == Some(&Cbor::Array(vec![])) {
+        unsigned.remove(&Cbor::Text("crossLinks".into()));
+    }
+    let payload = serde_cbor::to_vec(&Cbor::Map(unsigned)).map_err(|_| "import_invalid")?;
+    // Only public family facts of command parts are imported
+    need(b.label == "public" && matches!(b.target, Target::Family { .. }), "import_invalid")?;
+    for part in b.parts {
+        need(part_kind(part)? == "command", "import_invalid")?;
+    }
+    let family = family.ok_or("genesis_required")?;
+    let Target::Family { root, home } = b.target else { unreachable!() };
+    need(root == family.root, "import_target")?;
+    need(home.unwrap_or(root) != source, "import_own")?;
+    need(b.time >= family.created, "import_before_genesis")?;
+    Ok((b, payload, signature))
+}
+
+/// Parse and check one fact's payload; its signatures (an import's and the imported fact's) are
+/// left to `verify_signatures`.
+fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str, family: Option<&Family>) -> Result<(Fact, Vec<SignatureCheck<'a>>)> {
+    need(f.payload.len() <= MAX_PAYLOAD_BYTES, "payload_limit")?;
+    need(f.signature.len() == SIGNATURE_BYTES, "signature_length")?;
+    let c = decode_canonical(&f.payload)?;
+    let b = body(&c, false)?;
+    admit(&b.target, source, family)?;
+    need(b.label == label, "label_mismatch")?;
+    // `computeFactId`: SHA-256 of the signed payload and the signature
+    let id = sha256_hex(&[&f.payload, &f.signature]);
+    let mut checks = vec![SignatureCheck { key: b.key.to_vec(), payload: Cow::Borrowed(&f.payload), signature: Cow::Borrowed(&f.signature) }];
+    let import = b.parts.iter().map(part_kind).collect::<Result<Vec<_>>>()?.into_iter().any(|k| k == "import");
+    let fact = if import {
+        let (inner, payload, signature) = imported(&b, &b.parts[0], source, family)?;
+        let fact = Fact {
+            id,
+            author: sha256_hex(&[inner.key]),
+            time: b.time,
+            command_id: inner.command_id.clone(),
+            commands: commands(inner.parts)?,
+            family: false,
+            import: Some(Import { id: sha256_hex(&[&payload, signature]), importer: sha256_hex(&[b.key]), time: inner.time }),
+        };
+        // An import vouches for no one: the imported fact holds by its own author's signature
+        checks.push(SignatureCheck { key: inner.key.to_vec(), payload: Cow::Owned(payload), signature: Cow::Owned(signature.to_vec()) });
+        fact
+    } else {
+        Fact {
+            id,
+            author: sha256_hex(&[b.key]),
+            time: b.time,
+            command_id: b.command_id.clone(),
+            commands: commands(b.parts)?,
+            family: matches!(b.target, Target::Family { .. }),
+            import: None,
+        }
+    };
+    Ok((fact, checks))
 }
 
 fn authored(facts: &mut [Fact]) {
     facts.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
 }
 
-fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: Limits) -> Result<(PageAuthentication, Vec<Fact>)> {
+fn batch(b: &PageBatch, source: &str, label: &str, family: Option<&Family>, authenticate: bool, limits: Limits) -> Result<(PageAuthentication, Vec<Fact>)> {
     need(b.salt.len() == 32 && b.facts.len() <= limits.facts, "batch_limit")?;
     caps_of(&b.caps)?;
-    let (mut facts, checks): (Vec<_>, Vec<_>) = b.facts.iter().map(|f| parse_fact(f, source, label)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    let (mut facts, checks): (Vec<_>, Vec<Vec<_>>) = b.facts.iter().map(|f| parse_fact(f, source, label, family)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    // A batch states at most as many signature checks as it may hold facts: an import is two
+    let checks: Vec<SignatureCheck> = checks.into_iter().flatten().collect();
+    need(checks.len() <= limits.facts, "batch_limit")?;
     let entries = signature_entries(&checks)?;
     if authenticate {
         verify_signatures(&checks, &entries)?;
@@ -458,7 +646,7 @@ fn validate_program(program: &PageProgram) -> Result<()> {
     if let PageProfile::Records { topic } = &program.profile {
         need(!topic.is_empty() && topic.len() <= 256, "topic_limit")?;
     }
-    if let Some(authors) = &program.authors {
+    for authors in [&program.authors, &program.importers].into_iter().flatten() {
         need(authors.len() <= MAX_AUTHORS && authors.iter().all(|a| hex64(a)) && authors.windows(2).all(|p| p[0] < p[1]), "authors_invalid")?;
     }
     Ok(())
@@ -470,11 +658,12 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
     need(w.program.len() <= 16384, "program_bytes_limit")?;
     let program: PageProgram = serde_json::from_str(&w.program).map_err(|_| "program_encoding")?;
     validate_program(&program)?;
+    let family = family_of(&w.genesis, &w.source)?;
     let mut authentication = Vec::new();
     let mut facts = Vec::new();
     let mut coverage = BTreeSet::new();
     for b in &w.batches {
-        let (a, mut items) = batch(b, &w.source, &w.label, authenticate, limits)?;
+        let (a, mut items) = batch(b, &w.source, &w.label, family.as_ref(), authenticate, limits)?;
         for id in &a.coverage {
             need(coverage.insert(id.clone()), "overlapping_batches")?;
         }
@@ -486,16 +675,45 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
     need(authentication.windows(2).all(|p| p[0].commitment != p[1].commitment), "duplicate_batch")?;
     authored(&mut facts);
     let coverage: Vec<_> = coverage.into_iter().collect();
-    // Facts by other authors stay in coverage and make no rows: an ineligible write changes nothing
-    let eligible: Vec<&Fact> = facts.iter().filter(|f| program.authors.as_ref().map_or(true, |a| a.binary_search(&f.author).is_ok())).collect();
+    // Facts by other authors stay in coverage and make no rows: an ineligible write changes nothing.
+    // An imported command applies once per log (`DomainFoldState.imported`): its first import, in
+    // authored order, whose importer may write it and whose author is eligible; any later import of
+    // it, or the command taken as itself after it, makes no rows
+    let listed = |list: Option<&Vec<String>>, key: &String| list.map_or(true, |a| a.binary_search(key).is_ok());
+    let importers = program.importers.as_ref().or(program.authors.as_ref());
+    let mut imported = BTreeSet::new();
+    let mut eligible: Vec<&Fact> = Vec::new();
+    for f in &facts {
+        if !listed(program.authors.as_ref(), &f.author) {
+            continue;
+        }
+        match &f.import {
+            Some(i) => {
+                if !listed(importers, &i.importer) || !imported.insert(&i.id) {
+                    continue;
+                }
+            }
+            None => {
+                if f.family && imported.contains(&f.id) {
+                    continue;
+                }
+            }
+        }
+        eligible.push(f);
+    }
     let mut state = Value::Null;
     let rows: Vec<Value> = match &program.profile {
         PageProfile::SignedUpdates => eligible
             .iter()
             .flat_map(|f| {
                 f.commands.iter().enumerate().map(move |(i, (topic, command, input))| {
-                    json!({"id": f.id, "author": f.author, "time": f.time, "commandId": f.command_id, "part": i,
-                        "topic": topic, "command": command, "input": input})
+                    let mut row = json!({"id": f.id, "author": f.author, "time": f.time, "commandId": f.command_id, "part": i,
+                        "topic": topic, "command": command, "input": input});
+                    // An import's row names the command it carries and who imported it
+                    if let Some(m) = &f.import {
+                        row["imported"] = json!({"id": m.id, "importer": m.importer, "time": m.time});
+                    }
+                    row
                 })
             })
             .collect(),
@@ -605,7 +823,8 @@ fn journal<T: Serialize>(v: &T, limits: Limits) -> Result<Vec<u8>> {
 pub fn authenticate(w: &PageWitness) -> Result<Vec<u8>> {
     check_shape(w)?;
     need(w.mode == "authenticate" && w.batches.len() == 1 && w.program.is_empty() && w.snapshot_salt.is_empty(), "authentication_shape")?;
-    journal(&batch(&w.batches[0], &w.source, &w.label, true, PROOF)?.0, PROOF)
+    let family = family_of(&w.genesis, &w.source)?;
+    journal(&batch(&w.batches[0], &w.source, &w.label, family.as_ref(), true, PROOF)?.0, PROOF)
 }
 pub fn projection(w: &PageWitness) -> Result<Vec<u8>> {
     check_shape(w)?;
@@ -680,8 +899,8 @@ mod tests {
         assert_eq!(zk.chunks.iter().map(|c| c.len).sum::<u32>(), n);
         assert_eq!(zk.chunks.len(), zk.digests.len());
         // Recomputed from the entries: sorted by key, cut by the plan, one digest per chunk
-        let keys: Vec<Vec<u8>> = w.batches[0].facts.iter().map(|f| parse_fact(f, &w.source, &w.label).unwrap().1.key).collect();
-        let checks: Vec<SignatureCheck> = w.batches[0].facts.iter().map(|f| parse_fact(f, &w.source, &w.label).unwrap().1).collect();
+        let keys: Vec<Vec<u8>> = w.batches[0].facts.iter().map(|f| parse_fact(f, &w.source, &w.label, None).unwrap().1[0].key.clone()).collect();
+        let checks: Vec<SignatureCheck> = w.batches[0].facts.iter().flat_map(|f| parse_fact(f, &w.source, &w.label, None).unwrap().1).collect();
         let mut entries = signature_entries(&checks).unwrap();
         entries.sort();
         let trs: Vec<[u8; 64]> = entries.iter().map(|e| e[..64].try_into().unwrap()).collect();
@@ -778,6 +997,132 @@ mod tests {
         let mut w = fixture("tally");
         change_program(&mut w, |p| p.output = PageOutput::Snapshot);
         assert_eq!(replay(&w).unwrap_err(), "snapshot_requires_complete_state");
+    }
+    /// Imports as the TypeScript reference states them (`packages/verify/src/page-sequence-reference.ts`,
+    /// written by `page-sequence-differential.test.ts`): signed facts, programs and outcomes.
+    #[derive(Deserialize)]
+    struct Vectors {
+        #[serde(rename = "genesisNodes")]
+        genesis_nodes: Vec<GenesisNode>,
+        facts: BTreeMap<String, HexFact>,
+        cases: Vec<Vector>,
+    }
+    #[derive(Deserialize)]
+    struct GenesisNode {
+        source: String,
+        genesis: String,
+    }
+    #[derive(Deserialize)]
+    struct HexFact {
+        payload: String,
+        signature: String,
+    }
+    #[derive(Deserialize)]
+    struct Vector {
+        name: String,
+        source: String,
+        label: String,
+        program: Value,
+        genesis: String,
+        facts: Vec<String>,
+        expected: Value,
+    }
+    fn vectors() -> Vectors {
+        serde_json::from_str(include_str!("../tests/fixtures/page-imports.json")).unwrap()
+    }
+    fn vector<'a>(v: &'a Vectors, name: &str) -> &'a Vector {
+        v.cases.iter().find(|c| c.name == name).unwrap()
+    }
+    fn witness_of(v: &Vectors, c: &Vector, mode: &str) -> PageWitness {
+        let facts = c.facts.iter().map(|id| PageFact { payload: hex::decode(&v.facts[id].payload).unwrap(), signature: hex::decode(&v.facts[id].signature).unwrap() }).collect();
+        PageWitness {
+            mode: mode.into(),
+            source: c.source.clone(),
+            label: c.label.clone(),
+            batches: vec![PageBatch { salt: vec![0; 32], caps: "zk".into(), facts }],
+            program: if mode == "authenticate" { String::new() } else { c.program.to_string() },
+            snapshot_salt: vec![],
+            genesis: hex::decode(&c.genesis).unwrap(),
+        }
+    }
+    fn statement(w: &PageWitness) -> Value {
+        match replay_projection(w) {
+            Ok(j) => {
+                let p: PageProjection = serde_json::from_slice(&j).unwrap();
+                json!({"coverage": p.coverage, "output": p.output})
+            }
+            Err(code) => json!({ "refused": code }),
+        }
+    }
+    #[test]
+    fn imported_commands_fold_as_the_reference_states() {
+        let v = vectors();
+        assert_eq!(v.cases.len(), 20);
+        for c in &v.cases {
+            let w = witness_of(&v, c, "replay");
+            assert_eq!(statement(&w), c.expected, "{}", c.name);
+            // The projection guest states the same journal (it leaves signatures to authentication)
+            if c.expected.get("refused").is_none() {
+                assert_eq!(projection(&witness_of(&v, c, "project")).unwrap(), replay_projection(&w).unwrap(), "{}", c.name);
+            }
+        }
+        // A real page's genesis node reads as a family root
+        for n in &v.genesis_nodes {
+            let f = family_of(&hex::decode(&n.genesis).unwrap(), &n.source).unwrap().unwrap();
+            assert_eq!((f.root.as_str(), f.untagged), (n.source.as_str(), false));
+        }
+    }
+    #[test]
+    fn an_import_is_two_signature_checks() {
+        let v = vectors();
+        let c = vector(&v, "merged back");
+        let a: PageAuthentication = serde_json::from_slice(&authenticate(&witness_of(&v, c, "authenticate")).unwrap()).unwrap();
+        assert_eq!((a.coverage.len(), a.signatures.count), (2, 3));
+        // The authentication guest checks the imported command's signature too
+        let forged = vector(&v, "forged command");
+        assert_eq!(authenticate(&witness_of(&v, forged, "authenticate")).unwrap_err(), "invalid_signature");
+        let p: PageProjection = serde_json::from_slice(&projection(&witness_of(&v, c, "project")).unwrap()).unwrap();
+        assert_eq!(p.authentication, vec![a]);
+    }
+    #[test]
+    fn the_genesis_node_must_be_the_sources() {
+        let v = vectors();
+        let c = vector(&v, "merged back");
+        let mut w = witness_of(&v, c, "replay");
+        assert_eq!(statement(&w), c.expected);
+        w.genesis = hex::decode(&vector(&v, "copy").genesis).unwrap();
+        assert_eq!(statement(&w), json!({"refused": "genesis_mismatch"}));
+        // Another body under this log's id
+        let Cbor::Map(mut m) = decode_canonical(&hex::decode(&c.genesis).unwrap()).unwrap() else { panic!() };
+        m.insert(Cbor::Text("createdAtMs".into()), Cbor::Integer(0));
+        w.genesis = serde_cbor::to_vec(&Cbor::Map(m)).unwrap();
+        assert_eq!(statement(&w), json!({"refused": "genesis_mismatch"}));
+        w.genesis = vec![];
+        assert_eq!(statement(&w), json!({"refused": "genesis_required"}));
+    }
+    #[test]
+    fn importers_default_to_authors() {
+        let v = vectors();
+        let c = vector(&v, "merged back");
+        let w = witness_of(&v, c, "replay");
+        let facts: Vec<Fact> = w.batches[0].facts.iter().map(|f| parse_fact(f, &w.source, &w.label, family_of(&w.genesis, &w.source).unwrap().as_ref()).unwrap().0).collect();
+        let (own, import) = (&facts[0], facts.iter().find_map(|f| f.import.as_ref().map(|i| (f, i))).unwrap());
+        assert_eq!(import.1.importer, own.author);
+        let run = |authors: Vec<&String>, importers: Option<Vec<&String>>| {
+            let mut w = w.clone();
+            change_program(&mut w, |p| {
+                let sorted = |mut l: Vec<&String>| { l.sort(); l.dedup(); l.into_iter().cloned().collect::<Vec<_>>() };
+                p.authors = Some(sorted(authors));
+                p.importers = importers.map(sorted);
+            });
+            result(&{ let mut w = w; w.mode = "project".into(); w }).output
+        };
+        // The imported command's author and its importer both listed: it counts
+        assert_eq!(run(vec![&own.author, &import.0.author], None), json!({"yes": 1, "no": 1}));
+        // Its importer not taken: the command makes no row, its author's own writes still do
+        assert_eq!(run(vec![&import.0.author], None), json!({}));
+        assert_eq!(run(vec![&own.author, &import.0.author], Some(vec![&import.0.author])), json!({"yes": 1}));
+        assert_eq!(run(vec![&import.0.author], Some(vec![&own.author])), json!({"no": 1}));
     }
     #[test]
     fn records_profile_folds_puts_and_removes() {
