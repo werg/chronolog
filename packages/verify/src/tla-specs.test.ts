@@ -130,6 +130,15 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
     ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
   ],
+  LazyReplicas: [
+    ['executing a step a claim answers', '  /\\ ~claimed\n  /\\ (demand = "act" \\/ graceOver)', '  /\\ (demand = "act" \\/ graceOver)', 'NoExecutionOverAcceptableClaim'],
+    ['running an unclaimed step nobody needs', '  /\\ (demand = "act" \\/ graceOver)\n  /\\ out\'', '  /\\ out\'', 'UnclaimedRunsOnNeed'],
+    ['verifying a claim the policy did not select', '/\\ basis["lazy"] = "claimed" /\\ Selected', '/\\ basis["lazy"] = "claimed"', 'VerifiesOnlySelected'],
+    ['fetching content nobody observes', '  /\\ demand # "none"\n  /\\ fetched\'', '  /\\ fetched\'', 'FetchOnlyOnDemand'],
+    ['releasing a pending step', '/\\ ~released[r] /\\ basis[r] \\in {"claimed", "executed"}', '/\\ ~released[r] /\\ basis[r] # "none"', 'PendingNeverReleased'],
+    ['releasing a claimed answer under always', '  /\\ (policy = "always" => basis[r] = "executed")\n', '', 'AlwaysReleasesExecuted'],
+    ['keeping a contradicted claim after verifying it', '/\\ basis["lazy"] = "claimed" /\\ Selected\n  /\\ out\' = [out EXCEPT !["lazy"] = Truth]', '/\\ basis["lazy"] = "claimed" /\\ Selected\n  /\\ out\' = out', 'ExecutedAgree'],
+  ],
   ProcCheckpointHistory: [
     ['retaining expired checkpoints', "retained' = Window(step')", "retained' = retained \\cup {step'}", 'BoundedHistory'],
     ['forking from an unrecorded checkpoint', '/\\ i \\in retained', '/\\ TRUE', 'RecordedAtFork'],
@@ -294,6 +303,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
+  LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
