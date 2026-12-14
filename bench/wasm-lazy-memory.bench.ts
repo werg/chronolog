@@ -147,7 +147,18 @@ console.log(`# notebook-like cell: ${IMAGE_MIB} MiB image, ${STEPS} steps, a hea
 const source = wasm(WAT)
 const results: Record<string, unknown>[] = []
 let reference: { stdout: string; usage: string } | undefined
+let workingSet: readonly number[] = []
 
+type Run = Awaited<ReturnType<typeof executeWasiProcV3>>
+interface Built {
+  readonly build: Build
+  readonly origin: ContentAddressedStore
+  readonly codeBytes: number
+  readonly compileMs: number
+  readonly checkpoint: string
+  readonly run: (cas: ContentAddressedStore, checkpointRoot?: string, options?: { fetchNodes?: (hashes: readonly string[]) => Promise<void>; memory?: 'lazy' | 'eager' }) => Promise<Run>
+}
+const built: Built[] = []
 for (const build of BUILDS) {
   const origin = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const { compiled, compileMs } = await compile(source, build, MAX_MEMORY)
@@ -159,79 +170,100 @@ for (const build of BUILDS) {
       ...(checkpointRoot !== undefined ? { checkpointRoot, deliveries: [{ kind: 'stdin', data: 'run' }] } : {}),
     },
   }) as unknown as JsonValue
-  const run = (cas: ContentAddressedStore, checkpointRoot?: string, fetchNodes?: (hashes: readonly string[]) => Promise<void>) =>
-    executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: quantum(checkpointRoot), ...(fetchNodes !== undefined ? { fetchNodes } : {}) })
-
+  const run: Built['run'] = (cas, checkpointRoot, options = {}) =>
+    executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: quantum(checkpointRoot), ...options })
   const imports = await run(origin)
-  const checkpoint = (imports.output as { checkpointRoot: string }).checkpointRoot
-  let warm = Infinity
-  let cell: Awaited<ReturnType<typeof run>> | undefined
-  for (let round = 0; round < ROUNDS; round++) {
-    const start = performance.now()
-    cell = await run(origin, checkpoint)
-    warm = Math.min(warm, performance.now() - start)
-  }
-  const out = cell!.output as unknown as Cell
-  if (out.status !== 'exited') throw new Error(`${build}: the cell ended ${JSON.stringify(cell!.output).slice(0, 400)}`)
-  const usage = charged(out)
-  if (reference === undefined) reference = { stdout: out.stdout ?? '', usage }
-  if (out.stdout !== reference.stdout || usage !== reference.usage) {
-    throw new Error(`${build}: the cell printed ${JSON.stringify(out.stdout)} with usage ${usage}, not ${JSON.stringify(reference.stdout)} with ${reference.usage}`)
-  }
+  built.push({ build, origin, codeBytes: compiled.bytes.byteLength, compileMs, checkpoint: (imports.output as { checkpointRoot: string }).checkpointRoot, run })
+}
 
-  const variants: { label: string; advice: readonly number[] | 'all' | null }[] = build === 'plain'
-    ? [{ label: 'plain', advice: 'all' }]
-    : build === 'fuel'
-      ? [{ label: 'fuel', advice: null }, { label: 'fuel+advice', advice: cell!.workingSet?.pages ?? [] }]
-      : [{ label: 'io', advice: null }]
-  for (const variant of variants) {
-    const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const counts = { requests: 0, nodes: 0, bytes: 0 }
-    const fetch = async (hashes: readonly string[]): Promise<void> => {
-      counts.requests++
-      for (const hash of hashes) {
-        const node = await origin.get(hash, 'public')
-        if (node === null) continue
-        counts.nodes++
-        counts.bytes += node.bytes.byteLength
-        await cold.put(node.bytes, node.links, 'public')
-      }
-    }
+// Warm: every node held. Rounds interleave the variants, each round starting at the next one, so
+// neither order nor the engine's warm-up favours any; each figure is the minimum over the rounds.
+// `fuel/eager` is the resident build resumed from the whole image: against `plain` it is the cost
+// of the check itself, against `fuel` the saving of a resume that reads only what it touches.
+const warmVariants = [
+  { label: 'plain', of: built[0]!, memory: undefined },
+  { label: 'fuel', of: built[1]!, memory: 'lazy' as const },
+  { label: 'fuel/eager', of: built[1]!, memory: 'eager' as const },
+  { label: 'io', of: built[2]!, memory: 'lazy' as const },
+]
+const warm = new Map<string, number>(warmVariants.map(v => [v.label, Infinity]))
+const cells = new Map<string, Cell>()
+for (let round = 0; round < ROUNDS; round++) {
+  for (let i = 0; i < warmVariants.length; i++) {
+    const variant = warmVariants[(round + i) % warmVariants.length]!
     const start = performance.now()
-    if (variant.advice !== null) {
-      // The checkpoint node names the memory root; the advice (or, for an eager resume, every page)
-      // is fetched under it one tree level a request
-      const hash = checkpoint.slice('cas:sha256-'.length)
-      await fetch([hash])
-      const node = (await cold.get(hash, 'public'))!
-      const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { format: string; memoryRoot: string; memoryBytes: number }
-      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT) throw new Error('unexpected checkpoint format')
-      const pages = variant.advice === 'all' ? Array.from({ length: Math.ceil(parsed.memoryBytes / PAGE) }, (_, i) => i) : variant.advice
-      if (variant.advice !== 'all') counts.requests++ // the advice node
-      await prefetchMerklePages(cold, parsed.memoryRoot.slice('cas:sha256-'.length), pages, { partition: 'public', fetch })
+    const cell = await variant.of.run(variant.of.origin, variant.of.checkpoint, variant.memory === undefined ? {} : { memory: variant.memory })
+    warm.set(variant.label, Math.min(warm.get(variant.label)!, performance.now() - start))
+    const out = cell.output as unknown as Cell
+    if (out.status !== 'exited') throw new Error(`${variant.label}: the cell ended ${JSON.stringify(cell.output).slice(0, 400)}`)
+    const usage = charged(out)
+    reference ??= { stdout: out.stdout ?? '', usage }
+    if (out.stdout !== reference.stdout || usage !== reference.usage) {
+      throw new Error(`${variant.label}: the cell printed ${JSON.stringify(out.stdout)} with usage ${usage}, not ${JSON.stringify(reference.stdout)} with ${reference.usage}`)
     }
-    let result: Awaited<ReturnType<typeof run>> | undefined
-    for (let fault = 0; result === undefined; fault++) {
-      if (fault > 100_000) throw new Error(`${variant.label}: too many faults`)
-      try {
-        result = await run(cold, checkpoint, fetch)
-      } catch (err) {
-        if (!(err instanceof MissingDependencyError)) throw err
-        await fetch([err.hash])
-      }
-    }
-    const coldMs = performance.now() - start
-    // The whole charge, the first quantum's included (whose polls differ under `io`), as the warm resume of this build
-    const got = result.output as unknown as Cell
-    if (got.stdout !== reference.stdout || charged(got) !== reference.usage || got.cumulativeFuelUsed !== out.cumulativeFuelUsed) {
-      throw new Error(`${variant.label}: a cold resume reached another output or usage than a warm one`)
-    }
-    results.push({
-      build: variant.label, codeBytes: compiled.bytes.byteLength, compileMs: Math.round(compileMs), warmMs: Math.round(warm),
-      coldRequests: counts.requests, coldNodes: counts.nodes, coldKiB: Math.round(counts.bytes / 1024),
-      coldMs: Math.round(coldMs), coldWithRttMs: Math.round(coldMs + counts.requests * RTT),
-    })
+    cells.set(variant.label, out)
+    if (variant.label === 'fuel') workingSet = cell.workingSet?.pages ?? []
   }
 }
+
+// Cold: a replica that holds nothing fetches every node from the origin
+const coldVariants: { label: string; of: Built; advice: readonly number[] | 'all' | null }[] = [
+  { label: 'plain', of: built[0]!, advice: 'all' },
+  { label: 'fuel', of: built[1]!, advice: null },
+  { label: 'fuel+advice', of: built[1]!, advice: workingSet },
+  { label: 'io', of: built[2]!, advice: null },
+]
+for (const variant of coldVariants) {
+  const { origin, checkpoint, run } = variant.of
+  const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const counts = { requests: 0, nodes: 0, bytes: 0 }
+  const fetch = async (hashes: readonly string[]): Promise<void> => {
+    counts.requests++
+    for (const hash of hashes) {
+      const node = await origin.get(hash, 'public')
+      if (node === null) continue
+      counts.nodes++
+      counts.bytes += node.bytes.byteLength
+      await cold.put(node.bytes, node.links, 'public')
+    }
+  }
+  const start = performance.now()
+  if (variant.advice !== null) {
+    // The checkpoint node names the memory root; the advice (or, for an eager resume, every page)
+    // is fetched under it one tree level a request
+    const hash = checkpoint.slice('cas:sha256-'.length)
+    await fetch([hash])
+    const node = (await cold.get(hash, 'public'))!
+    const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { format: string; memoryRoot: string; memoryBytes: number }
+    if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT) throw new Error('unexpected checkpoint format')
+    const pages = variant.advice === 'all' ? Array.from({ length: Math.ceil(parsed.memoryBytes / PAGE) }, (_, i) => i) : variant.advice
+    if (variant.advice !== 'all') counts.requests++ // the advice node
+    await prefetchMerklePages(cold, parsed.memoryRoot.slice('cas:sha256-'.length), pages, { partition: 'public', fetch })
+  }
+  let result: Run | undefined
+  for (let fault = 0; result === undefined; fault++) {
+    if (fault > 100_000) throw new Error(`${variant.label}: too many faults`)
+    try {
+      result = await run(cold, checkpoint, { fetchNodes: fetch })
+    } catch (err) {
+      if (!(err instanceof MissingDependencyError)) throw err
+      await fetch([err.hash])
+    }
+  }
+  const coldMs = performance.now() - start
+  // The whole charge, the first quantum's included (whose polls differ under `io`), as the warm resume of this build
+  const got = result.output as unknown as Cell
+  const warmCell = cells.get(variant.of.build)!
+  if (got.stdout !== reference!.stdout || charged(got) !== reference!.usage || got.cumulativeFuelUsed !== warmCell.cumulativeFuelUsed) {
+    throw new Error(`${variant.label}: a cold resume reached another output or usage than a warm one`)
+  }
+  results.push({
+    build: variant.label, codeBytes: variant.of.codeBytes, compileMs: Math.round(variant.of.compileMs),
+    warmMs: Math.round(warm.get(variant.label) ?? warm.get(variant.of.build)!),
+    coldRequests: counts.requests, coldNodes: counts.nodes, coldKiB: Math.round(counts.bytes / 1024),
+    coldMs: Math.round(coldMs), coldWithRttMs: Math.round(coldMs + counts.requests * RTT),
+  })
+}
+results.push({ build: 'fuel/eager', codeBytes: built[1]!.codeBytes, compileMs: Math.round(built[1]!.compileMs), warmMs: Math.round(warm.get('fuel/eager')!) })
 console.table(results)
 console.log(`stdout ${JSON.stringify(reference!.stdout)}, usage ${reference!.usage}`)

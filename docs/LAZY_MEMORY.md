@@ -128,12 +128,12 @@ Option D is in place for machines.
 
 ## Wasm continuations: residency check
 
-Option B, with A's restart under `polls: 'io'` and D's prefetch, is in place for programs compiled
-with `compileWasmContinuation(bytes, { residency: true })`. It is **off by default** until the
-gate below says it pays.
+A residency check with A's restart, speculative attempts and D's prefetch is in place for programs
+compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off by default** until
+a real interpreter compiles within budget with it (see [the gate](#gate)).
 
 - **A new transform version.** A program built with the check has the format
-  `chronolog-asyncify-secondary-memory-prototype/v2+residency`
+  `chronolog-asyncify-secondary-memory-prototype/v2+residency-2`
   (`WASM_CONTINUATION_RESIDENT_TRANSFORM`). Its code, and so its module hash and program identity,
   differ from a build without the check. Existing programs keep their keys and load whole images. A
   side module is built with the check exactly when its main is, and a main refuses a stored side
@@ -141,19 +141,31 @@ gate below says it pays.
   its key, so a resident build and a plain one of the same source are never taken for each other.
 - **The check.** The main module defines a second memory, the residency map: one byte per 4 KiB
   page of the 32-bit address space (1 MiB, `__chronolog_continuation_resident`; side modules import
-  it). Zero means present, so a fresh instance and the pages `memory.grow` adds start present. Each
-  load and store checks the first and last page it touches; `memory.copy` and `memory.fill` check
-  every page of each range. Operands are evaluated before the check, so a quantum stopped in the
-  middle of one never skips it. The checks come after fuel metering and charge nothing.
-- **A miss under `polls: 'fuel'`** calls `chronolog_continuation.miss(first, last)`, which stops
-  through Asyncify. The host fetches the missed pages' 64 KiB blocks, fills them and rewinds the
-  same instance. The stop is not a quantum boundary: the fuel global, the quantum's counters and the
-  checkpoint never see it.
-- **A miss under `polls: 'io'`**, or inside a call that cannot unwind (a host import running guest
-  code), restarts the quantum (A): the attempt is discarded, the pages are fetched, and the quantum
-  runs again from its checkpoint. After 8 restarts it resumes eagerly.
+  it). A page's byte is set while that page or the next one is absent, so each load and store looks
+  up one byte, that of the page its first byte is on, and an access that crosses into the next page
+  is still caught. Zero means present, so a fresh instance and the pages `memory.grow` adds start
+  present. `memory.copy` and `memory.fill` check every page of each range. Operands are evaluated
+  before the check, so a quantum stopped in the middle of one never skips it. The checks come after
+  fuel metering and charge nothing.
+- **A miss never stops through Asyncify.** It calls `chronolog_continuation.miss(address)`, which
+  fills the page and the next from what the device holds, or ends the attempt; the quantum then runs
+  again from its checkpoint with the pages fetched (A). The first version stopped through Asyncify
+  under `polls: 'fuel'`, which made every memory access a stop site: on CPython that multiplied
+  Binaryen's memory past its 4 GiB heap, and the compile failed (`std::bad_alloc`, thrown as a bare
+  number). Without stop sites the check adds about a fifth to the code and nothing to Asyncify.
+- **Speculation.** After a miss in guest code, the attempt goes on as if the absent pages held
+  zeros, to learn the other pages it needs, and ends at the first host call that touches memory, at
+  its end (an outcome, a trap or a stop alike), or after `WASM_CONTINUATION_SPECULATION_PAGES`
+  (4096) missed pages. It ends with every page it missed, and the host fetches them all at once.
+  Nothing it computed is ever used: no outcome, no checkpoint, no host call past the first miss.
+  Misses that do not depend on each other cost one restart; a chain of misses, each behind the last,
+  costs one restart per link.
+- **Read-ahead.** Each missed page is fetched with the rest of its 64 KiB block for the first four
+  restarts of a step; then the blocks double, to 1 MiB (`lazyBlockPages`). After 8 restarts the step
+  loads its image whole.
 - **The host side.** WASI calls and the dynamic linker read and write guest memory through views
-  that fill the pages they touch first, so the host never sees an absent page as zeros.
+  that fill the pages they touch first, so the host never sees an absent page as zeros. Guest code a
+  host call runs (a constructor in `dlopen`) does not speculate: a miss there ends the attempt.
 - **Resume.** A lazy resume does not call `readMerkleMemory`. It opens the image's page file and
   fills pages as the run touches them. A page no device can supply stops the step as a missing node
   (`MISSING_DEPENDENCY:cas/<hash>`), never as an outcome. The next checkpoint is written over the
@@ -164,38 +176,48 @@ gate below says it pays.
   to). `DerivationTable` keeps them as machines' advice (`chronolog-machine-hot-pages/v1`), names
   them in the claim beside its read set, and before a quantum runs prefetches the advised pages of
   the memory root it resumes from, one request per tree level. A run with this advice starts with
-  its pages present and stops for none of them.
+  its pages present and misses none of them.
 - **Determinism.** The output, read set, usage vector and fuel of a quantum are identical whether
   memory is lazy or eager, warm or cold, advised or not. Tests in
   `materializer/src/wasm-lazy-memory.test.ts` compare them under both poll policies, with a lost
-  page, and through a derivation table on a trusting and an executing replica.
+  page, through speculation, and through a derivation table on a trusting and an executing replica.
 
 ### Gate
 
 `pnpm tsx bench/wasm-lazy-memory.bench.ts` runs a notebook-like cell: a 64 MiB image whose first
 quantum builds a heap, then an interpreter loop with scattered heap reads and a bulk copy. It
-reports code size, compile time, warm run time, and a cold resume's requests, nodes, bytes and
-time (plus `requests × --rtt`) for a build without the check, with it under each poll policy, and
-with it plus advice. `--wasm python3.wasm` adds code size and compile time for a real program. The
-check stays opt-in until those numbers show that it costs less than the fetch it saves on a
-typical cell.
+reports code size, compile time, warm run time (rounds interleaved across builds; `fuel/eager` is a
+resident build resumed from the whole image, so the check's own cost shows apart from what a lazy
+resume saves), and a cold resume's requests, nodes, bytes and time (plus `requests × --rtt`) for a
+build without the check, with it under each poll policy, and with it plus advice. `--wasm
+python3.wasm` adds code size and compile time for a real program.
+
+With the first version (Asyncify stops), at 64 MiB and 50 ms per request: an eager cold resume made
+9 requests for 16,361 nodes (9.4 s); a blind lazy one 545 requests (28.6 s); one with advice 10
+requests for 607 nodes (1.3 s). CPython did not compile. With speculation, at 16 MiB: the check adds
+21% to the code; a blind lazy resume makes 8 requests for half the image's nodes (one restart), one
+with advice 9 requests for a tenth; warm, a lazy resume is the fastest and an eager resident one
+costs what an eager plain one does. The check stays opt-in until CPython's build with it is
+measured.
 
 ## Recommendation
 
 - **Machines: D, done** (above).
-- **Wasm continuations: B, with D's prefetch, implemented and opt-in** (above).
-  - Add the residency check in the compiler pass that already inserts fuel guards. Bulk
+- **Wasm continuations: A with speculation, and D's prefetch, implemented and opt-in** (above).
+  - The residency check sits in the compiler pass that already inserts fuel guards. Bulk
     operations (`memory.copy`, `memory.fill`) check every page of their range, and pages added by
-    `memory.grow` start resident.
-  - Stop through the existing Asyncify unwind on a miss. Keep the `pageReads` charge for the whole
-    image, so fuel does not change.
-  - Under `polls: 'io'`, take A's restart path instead of instrumenting every function. Those
-    quanta run until the program waits, so restarts are rare.
-  - Not C: it would split the runtime by browser for a gain B already gets.
-  - Not A alone: re-execution on every miss is what B avoids at almost no extra code under
-    `polls: 'fuel'`.
+    `memory.grow` start resident. The `pageReads` charge stays the whole image, so fuel does not
+    change.
+  - Not B: stopping through Asyncify at every access is what made CPython's build run out of
+    compiler memory. Speculation gets most of what B saved (independent misses cost one restart in
+    all), and advice gets the rest.
+  - Not C: it would split the runtime by browser.
+- **Policy.** Resume lazily whenever the program has the check. With advice, the pages are
+  prefetched before the run and it misses none. Without it, speculation batches what one attempt
+  can see, blocks grow from the fifth restart, and the step loads its image whole after the eighth.
 - **Gate.** The check is a compiler change, so it changes the program's hash and its profile: it
   is a new transform version, and existing programs keep loading whole images. Before turning it
   on, compare one notebook cell with the check against one without
-  ([the gate](#gate)): run time, code size, and nodes fetched on a cold resume. The check must
-  not cost more than the fetch it saves on a typical cell.
+  ([the gate](#gate)): run time, code size, and nodes fetched on a cold resume. On the synthetic
+  cell it pays at every setting; it turns on by default once CPython builds with it within the
+  compiler's memory.

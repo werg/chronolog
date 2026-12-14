@@ -5,15 +5,15 @@ import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { continuationBuildKey, isContinuationBuildOf } from './program-builds.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { lazyBlockPages, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import { parseMachineHotPages } from './machine-hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
-  runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
-  type LazyContinuationMemory, type WasmContinuationProgram,
+  runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_SPECULATION_PAGES, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
+  type ContinuationResidency, type LazyContinuationMemory, type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
 
 /** A store that remembers which keys a reader loaded from it, and can lose some. */
@@ -187,8 +187,10 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect('error' in failed && failed.error.message).toBe(`MISSING_DEPENDENCY:cas/${missing}`)
   })
 
-  it('a miss under polls: fuel stops and goes on in the same instance: no quantum boundary, no fuel, no checkpoint', async () => {
-    // Writes the first word of 32 pages, burns fuel (the first quantum stops there), then sums the words
+  it('an attempt goes on past a miss as if the page held zeros and ends naming every page it missed: one restart brings them all', async () => {
+    // Writes the first word of 32 pages, burns fuel (the first quantum stops there), then sums the
+    // words and traps unless the sum is right: an attempt that read zeros traps
+    const expected = Array.from({ length: 32 }, (_, i) => i * PAGE + 1).reduce((a, b) => a + b)
     const program = await compileWasmContinuation(wasm(`(module (memory (export "memory") 2 2)
       (func (export "run") (result i32) (local $p i32) (local $s i32) (local $i i32)
         (loop $w (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 1)))
@@ -200,17 +202,17 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
         (loop $r (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
           (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
           (br_if $r (i32.lt_u (local.get $p) (i32.const 131072))))
+        (if (i32.ne (local.get $s) (i32.const ${expected})) (then (unreachable)))
         (local.get $s)))`), { maxMemoryBytes: 131072, residency: true })
     const options = { entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 1_000_000, quantumFuel: 2000 }
     const first = await runWasmContinuationQuantum(program, options)
     if (first.status !== 'suspended') throw new Error('expected a checkpoint')
     const eager = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000 }, first.checkpoint)
-    expect(eager).toMatchObject({ status: 'returned', value: Array.from({ length: 32 }, (_, i) => i * PAGE + 1).reduce((a, b) => a + b) })
-    // The same checkpoint without its memory, and an image this device holds none of until it fetches
+    expect(eager).toMatchObject({ status: 'returned', value: expected })
+    // The same checkpoint without its memory, and an image this device holds none of
     const row = assertCanonicalCbor(first.checkpoint, { ...DEFAULT_DECODE_LIMITS, maxBytes: 1 << 20, maxBlobBytes: 1 << 20 }) as CborValue[]
     const bare = encodeCanonicalCbor([...row.slice(0, 9), new Uint8Array(0), ...row.slice(10)])
     const held = new Set<number>()
-    const fetched: number[][] = []
     const lazyMemory: LazyContinuationMemory = {
       byteLength: first.memory.byteLength,
       read: (index, out) => {
@@ -218,23 +220,130 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
         out.set(first.memory.subarray(index * PAGE, (index + 1) * PAGE))
         return true
       },
-      fetch: async pages => { fetched.push([...pages]); for (const page of pages) held.add(page) },
     }
+    // The first attempt traps on the zeros it read: that is never the outcome, the pages are
+    const attempt = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory }, bare).then(() => null, (e: unknown) => e)
+    expect(attempt).toBeInstanceOf(WasmContinuationPagesMissingError)
+    expect((attempt as WasmContinuationPagesMissingError).pages).toEqual(Array.from({ length: 32 }, (_, i) => i))
+    for (const page of (attempt as WasmContinuationPagesMissingError).pages) held.add(page)
     const lazy = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory }, bare)
-    // One instance ran it to its end: same value, fuel and memory
-    expect(lazy).toMatchObject({ status: 'returned', value: (eager as { value: unknown }).value })
+    expect(lazy).toMatchObject({ status: 'returned', value: expected })
     expect(lazy.fuelUsed).toBe(eager.fuelUsed)
     expect(lazy.quantumFuelUsed).toBe(eager.quantumFuelUsed)
     expect(lazy.cumulativeFuelUsed).toBe(eager.cumulativeFuelUsed)
     expect(lazy.globals).toEqual(eager.globals)
     expect(lazy.memory).toEqual(eager.memory)
     expect(lazy.absent).toEqual(new Uint8Array(32))
-    // Two stops, each fetching one 64 KiB block of pages
-    expect(fetched).toEqual([Array.from({ length: 16 }, (_, i) => i), Array.from({ length: 16 }, (_, i) => 16 + i)])
-    // A device that cannot fetch them ends the attempt (the caller fetches and runs it again), never an outcome
-    const none: LazyContinuationMemory = { ...lazyMemory, read: () => false, fetch: async () => {} }
-    await expect(runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory: none }, bare))
-      .rejects.toBeInstanceOf(WasmContinuationPagesMissingError)
+  })
+
+  it('an access that crosses into an absent page misses, even when its first page is resident', async () => {
+    // Writes a word across pages 3 and 4, burns fuel (the first quantum stops there), reads page 2
+    // (whose miss also fills page 3), then returns the word
+    const at = 4 * PAGE - 2
+    const program = await compileWasmContinuation(wasm(`(module (memory (export "memory") 1 1)
+      (func (export "run") (result i32) (local $i i32)
+        (i32.store (i32.const ${at}) (i32.const 0x11223344))
+        (local.set $i (i32.const 2000))
+        (loop $b (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $b (local.get $i)))
+        (drop (i32.load (i32.const ${2 * PAGE + 8})))
+        (i32.load (i32.const ${at}))))`), { maxMemoryBytes: 65536, residency: true })
+    const options = { entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 1_000_000, quantumFuel: 2000 }
+    const first = await runWasmContinuationQuantum(program, options)
+    if (first.status !== 'suspended') throw new Error('expected a checkpoint')
+    const row = assertCanonicalCbor(first.checkpoint, { ...DEFAULT_DECODE_LIMITS, maxBytes: 1 << 20, maxBlobBytes: 1 << 20 }) as CborValue[]
+    const bare = encodeCanonicalCbor([...row.slice(0, 9), new Uint8Array(0), ...row.slice(10)])
+    const held = new Set([0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    const lazyMemory: LazyContinuationMemory = {
+      byteLength: first.memory.byteLength,
+      read: (index, out) => {
+        if (!held.has(index)) return false
+        out.set(first.memory.subarray(index * PAGE, (index + 1) * PAGE))
+        return true
+      },
+    }
+    const options2 = { ...options, quantumFuel: 1_000_000, lazyMemory }
+    const attempt = await runWasmContinuationQuantum(program, options2, bare).then(r => r, (e: unknown) => e)
+    expect(attempt).toBeInstanceOf(WasmContinuationPagesMissingError)
+    expect((attempt as WasmContinuationPagesMissingError).pages).toEqual([4])
+    held.add(4)
+    expect(await runWasmContinuationQuantum(program, options2, bare)).toMatchObject({ status: 'returned', value: 0x11223344 })
+  })
+
+  it('a speculative attempt ends at the first host call: the host never runs on what it computed', async () => {
+    // Reads page 5, burns fuel (the first quantum stops there), then hands the host a buffer on page 0
+    const program = await compileWasmContinuation(wasm(`(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1 1)
+      (func (export "run") (result i32) (local $i i32) (local $v i32)
+        (i32.store (i32.const ${5 * PAGE}) (i32.const 9))
+        (local.set $i (i32.const 2000))
+        (loop $b (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $b (local.get $i)))
+        (local.set $v (i32.load (i32.const ${5 * PAGE})))
+        (drop (call $write (i32.const 1) (i32.const 64) (local.get $v) (i32.const 128)))
+        (local.get $v)))`), { maxMemoryBytes: 65536, residency: true, allowWasi: true })
+    let residency: ContinuationResidency | undefined
+    let calls = 0
+    const options = {
+      entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 1_000_000, quantumFuel: 2000,
+      onMemory: (_memory: WebAssembly.Memory, _fuel: WebAssembly.Global, r?: ContinuationResidency) => { residency = r },
+      extraImports: { wasi_snapshot_preview1: { fd_write: (_fd: number, iovs: number) => { residency?.touch(iovs, 8); calls++; return 0 } } },
+    }
+    const first = await runWasmContinuationQuantum(program, options)
+    if (first.status !== 'suspended') throw new Error('expected a checkpoint')
+    const row = assertCanonicalCbor(first.checkpoint, { ...DEFAULT_DECODE_LIMITS, maxBytes: 1 << 20, maxBlobBytes: 1 << 20 }) as CborValue[]
+    const bare = encodeCanonicalCbor([...row.slice(0, 9), new Uint8Array(0), ...row.slice(10)])
+    const held = new Set([0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    const lazyMemory: LazyContinuationMemory = {
+      byteLength: first.memory.byteLength,
+      read: (index, out) => {
+        if (!held.has(index)) return false
+        out.set(first.memory.subarray(index * PAGE, (index + 1) * PAGE))
+        return true
+      },
+    }
+    const attempt = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory }, bare).then(r => r, (e: unknown) => e)
+    expect(attempt).toBeInstanceOf(WasmContinuationPagesMissingError)
+    expect((attempt as WasmContinuationPagesMissingError).pages).toEqual([5, 6])
+    expect(calls).toBe(0)
+    held.add(5); held.add(6)
+    expect(await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory }, bare)).toMatchObject({ status: 'returned', value: 9 })
+    expect(calls).toBe(1)
+  })
+
+  it('fetches 64 KiB around each missed page for the first four restarts of a step, then doubles', () => {
+    expect([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(lazyBlockPages)).toEqual([16, 16, 16, 16, 32, 64, 128, 256, 256, 256])
+  })
+
+  it('a speculative attempt ends once it has gone past the bound of missed pages', async () => {
+    // Writes the first word of 4,160 pages (16.25 MiB), burns fuel (the first quantum stops there),
+    // then sums the words and traps unless the sum is right
+    const pages = 4160
+    const program = await compileWasmContinuation(wasm(`(module (memory (export "memory") ${pages / 16} ${pages / 16})
+      (func (export "run") (result i32) (local $p i32) (local $i i32) (local $s i32)
+        (loop $w (i32.store (local.get $p) (i32.const 1))
+          (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
+          (br_if $w (i32.lt_u (local.get $p) (i32.const ${pages * PAGE}))))
+        (local.set $i (i32.const 100000))
+        (loop $b (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $b (local.get $i)))
+        (local.set $p (i32.const 0))
+        (loop $r (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+          (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
+          (br_if $r (i32.lt_u (local.get $p) (i32.const ${pages * PAGE}))))
+        (if (i32.ne (local.get $s) (i32.const ${pages})) (then (unreachable)))
+        (local.get $s)))`), { maxMemoryBytes: pages * PAGE, residency: true })
+    const options = { entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 10_000_000, quantumFuel: 100_000 }
+    const first = await runWasmContinuationQuantum(program, options)
+    if (first.status !== 'suspended') throw new Error('expected a checkpoint')
+    const row = assertCanonicalCbor(first.checkpoint, { ...DEFAULT_DECODE_LIMITS, maxBytes: 1 << 26, maxBlobBytes: 1 << 26 }) as CborValue[]
+    const bare = encodeCanonicalCbor([...row.slice(0, 9), new Uint8Array(0), ...row.slice(10)])
+    const none: LazyContinuationMemory = { byteLength: first.memory.byteLength, read: () => false }
+    const attempt = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 10_000_000, lazyMemory: none }, bare).then(() => null, (e: unknown) => e)
+    expect(attempt).toBeInstanceOf(WasmContinuationPagesMissingError)
+    // Each miss names its page and the next: the attempt stops at the bound, before the trap past it
+    const missed = (attempt as WasmContinuationPagesMissingError).pages
+    expect(missed.length).toBeGreaterThanOrEqual(WASM_CONTINUATION_SPECULATION_PAGES)
+    expect(missed.length).toBeLessThan(WASM_CONTINUATION_SPECULATION_PAGES + 2)
+    expect(missed.at(-1)).toBeLessThan(pages - 1)
   })
 
   it('refuses lazy memory for a program built without the check, and for a run with no checkpoint', async () => {

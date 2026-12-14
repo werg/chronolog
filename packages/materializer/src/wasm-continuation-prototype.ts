@@ -16,16 +16,20 @@ import {
 
 export const WASM_CONTINUATION_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v1' as const
 /**
- * The same transform with a residency check before every memory access (docs/LAZY_MEMORY.md, B):
+ * The same transform with a residency check before every memory access (docs/LAZY_MEMORY.md):
  * a resume may then start with pages of its image absent and fill each when the program first
  * touches it. Opt-in (`residency: true`); programs built without it keep their keys and behaviour.
+ * Version 2: one map lookup per access, and a miss never stops through Asyncify.
  */
-export const WASM_CONTINUATION_RESIDENT_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v2+residency' as const
+export const WASM_CONTINUATION_RESIDENT_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v2+residency-2' as const
 export type WasmContinuationTransform = typeof WASM_CONTINUATION_TRANSFORM | typeof WASM_CONTINUATION_RESIDENT_TRANSFORM
 export const WASM_CONTINUATION_CHECKPOINT = 'chronolog-wasm-continuation-prototype/v1' as const
 export const WASM_CONTINUATION_IMPORT_MODULE = 'chronolog_continuation'
 export const WASM_CONTINUATION_IMPORT_NAME = 'poll'
-/** `miss(first, last)`: pages `first..last` (4 KiB) are to be made resident before the access goes on. */
+/**
+ * `miss(address)`: the 4 KiB page of `address` or the next one is absent. Returns once both are
+ * resident, or when the attempt goes on speculatively; otherwise ends the attempt.
+ */
 export const WASM_CONTINUATION_MISS_NAME = 'miss'
 /**
  * The residency map of a resident program: one byte per 4 KiB page of the 32-bit address space
@@ -126,8 +130,6 @@ export interface LazyContinuationMemory {
   readonly byteLength: number
   /** Copy 4 KiB page `index` of the image into `out`; false when this device does not hold it yet. */
   readonly read: (index: number, out: Uint8Array) => boolean
-  /** Bring pages into the device, best effort: a page still absent stops the run again. */
-  readonly fetch: (indices: readonly number[]) => Promise<void>
 }
 /** What a host that reads or writes a lazily resumed program's memory must do first. */
 export interface ContinuationResidency {
@@ -136,10 +138,9 @@ export interface ContinuationResidency {
 }
 const PAGES_MISSING_BRAND = Symbol.for('chronolog.wasmContinuationPagesMissing')
 /**
- * Pages of a lazily resumed image this device does not hold, met where the program cannot stop and
- * go on (in a host call, in guest code a host call runs, or anywhere under `polls: 'io'`): the attempt
- * ends, the host fetches them and runs the quantum again from its checkpoint (docs/LAZY_MEMORY.md, A).
- * Never an outcome.
+ * Pages of a lazily resumed image this device does not hold: the attempt ends, the host fetches
+ * them and runs the quantum again from its checkpoint (docs/LAZY_MEMORY.md). `pages` are all the
+ * pages the attempt missed, the speculative ones included. Never an outcome.
  */
 export class WasmContinuationPagesMissingError extends MissingDependencyError {
   readonly [PAGES_MISSING_BRAND] = true
@@ -226,8 +227,12 @@ export function residentDataView(view: DataView, residency: ContinuationResidenc
   })
 }
 
-/** The pages one fetch brings besides those missed: the rest of their 64 KiB block. */
-const READ_AHEAD_PAGES = 16
+/**
+ * After a miss in guest code, an attempt goes on as if the absent pages held zeros, to learn the
+ * other pages it needs before it ends: this many pages at most. What it computes there is never
+ * used (docs/LAZY_MEMORY.md, speculation).
+ */
+export const WASM_CONTINUATION_SPECULATION_PAGES = 4096
 
 export interface ContinuationLinking {
   /** A whole file of the process's view, or null. The host records the read. */
@@ -568,54 +573,54 @@ export async function runWasmContinuationQuantum(
     functionExport(instance, 'asyncify_start_unwind')(0)
   }
 
-  // A lazily resumed image (docs/LAZY_MEMORY.md, B): pages of the image start absent in the
-  // residency map and are filled from `lazy` when the program (`miss`) or the host (`touch`) first
-  // touches them. Filling is invisible to the program: no fuel, no quantum boundary, no checkpoint.
+  // A lazily resumed image (docs/LAZY_MEMORY.md): pages of the image start absent and are filled
+  // from `lazy` when the program (`miss`) or the host (`touch`) first touches them. Filling is
+  // invisible to the program: no fuel, no quantum boundary, no checkpoint.
   const imageBytes = lazy?.byteLength ?? previous?.memory.length ?? 0
   const imagePages = Math.ceil(imageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
-  /** Under `polls: 'fuel'` a miss stops through Asyncify, as a poll does, and the run goes on. */
-  const missStops = program.profile?.polls === 'fuel'
-  /** Pages a miss stopped for, until the host has filled them and rewinds. */
-  let missing: readonly number[] | null = null
-  /** Fill each absent page of `first..last` (or of the two, when the range wraps) this device holds; return the rest. */
+  /** Per page of the image: 0 filled, 1 absent, 2 absent but gone on past speculatively. */
+  const absentPages = new Uint8Array(lazy === undefined ? 0 : imagePages)
+  /** Pages this attempt went on past as zeros: it ends with all of them missing. */
+  const speculated = new Set<number>()
+  const missingSpeculated = (more: readonly number[] = []): WasmContinuationPagesMissingError =>
+    new WasmContinuationPagesMissingError([...new Set([...speculated, ...more])].sort((a, b) => a - b))
+  /** The map byte of a page is set while it or the next one is absent: one lookup covers an access that crosses. */
+  const setMap = (map: Uint8Array, page: number): void => {
+    if (page < 0 || page >= imagePages) return
+    map[page] = absentPages[page] === 1 || (page + 1 < imagePages && absentPages[page + 1] === 1) ? 1 : 0
+  }
+  /** Fill each absent page of `first..last` this device holds; return the rest. */
   const fillHeld = (first: number, last: number): number[] => {
     const map = new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer)
     const bytes = new Uint8Array(memory.buffer)
     const absent: number[] = []
-    const fill = (page: number): void => {
-      if (page >= imagePages || map[page] === 0) return
+    for (let page = first; page <= Math.min(last, imagePages - 1); page++) {
+      if (absentPages[page] !== 1) continue
       const at = page * WASM_CONTINUATION_RESIDENT_PAGE
-      if (lazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) map[page] = 0
-      else absent.push(page)
+      if (!lazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
+      absentPages[page] = 0
+      setMap(map, page - 1)
+      setMap(map, page)
     }
-    if (first <= last) for (let page = first; page <= Math.min(last, imagePages - 1); page++) fill(page)
-    else { fill(first); fill(last) }
     return absent
   }
-  /** The pages to fetch for `absent`: each with the rest of its 64 KiB block that is still absent. */
-  const readAhead = (absent: readonly number[]): number[] => {
-    const map = new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer)
-    const pages = new Set<number>()
-    for (const page of absent) {
-      const block = page - page % READ_AHEAD_PAGES
-      for (let p = block; p < Math.min(block + READ_AHEAD_PAGES, imagePages); p++) if (map[p] !== 0) pages.add(p)
-    }
-    return [...pages]
-  }
-  const miss = (first: number, last: number): void => {
-    if (missStops) {
-      const state = functionExport(instance, 'asyncify_get_state')()
-      if (state === 2) { functionExport(instance, 'asyncify_stop_rewind')(); return }
-      if (state !== 0) return fail('ASYNCIFY_STATE')
-    }
+  const miss = (address: number): void => {
     if (lazy === undefined) return fail('RESIDENCY_MAP')
-    const absent = fillHeld(first >>> 0, last >>> 0)
+    const page = Math.floor((address >>> 0) / WASM_CONTINUATION_RESIDENT_PAGE)
+    const absent = fillHeld(page, page + 1)
     if (absent.length === 0) return
-    if (!missStops || nested > 0) throw new WasmContinuationPagesMissingError(absent)
-    // Not a quantum boundary: the fuel and the step index stay as they are and nothing is
-    // checkpointed. The host fetches the pages and rewinds into this call.
-    missing = absent
-    startUnwind()
+    // Guest code a host call runs cannot go on past it: the host would see what it computes
+    if (nested > 0) throw missingSpeculated(absent)
+    // Go on as if the pages held zeros, to learn what else the attempt needs; it ends at the
+    // first host call that touches memory, at its end or past the bound, never with an outcome.
+    const map = new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer)
+    for (const p of absent) {
+      speculated.add(p)
+      absentPages[p] = 2
+      setMap(map, p - 1)
+      setMap(map, p)
+    }
+    if (speculated.size >= WASM_CONTINUATION_SPECULATION_PAGES) throw missingSpeculated()
   }
   const residency: ContinuationResidency | undefined = lazy === undefined ? undefined : {
     touch: (ptr, length) => {
@@ -623,7 +628,7 @@ export async function runWasmContinuationQuantum(
       const start = ptr >>> 0
       const absent = fillHeld(Math.floor(start / WASM_CONTINUATION_RESIDENT_PAGE),
         Math.floor(Math.min(start + length - 1, 2 ** 32 - 1) / WASM_CONTINUATION_RESIDENT_PAGE))
-      if (absent.length > 0) throw new WasmContinuationPagesMissingError(absent)
+      if (absent.length > 0 || speculated.size > 0) throw missingSpeculated(absent)
     },
   }
   const continuationImports = { [WASM_CONTINUATION_IMPORT_NAME]: poll, ...(residentProgram ? { [WASM_CONTINUATION_MISS_NAME]: miss } : {}) }
@@ -649,7 +654,10 @@ export async function runWasmContinuationQuantum(
       catch { return fail('CHECKPOINT_MEMORY') }
     }
     // Pages past the image, and those `memory.grow` adds later, are resident from the start.
-    if (lazy !== undefined) new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer).fill(1, 0, imagePages)
+    if (lazy !== undefined) {
+      absentPages.fill(1)
+      new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer).fill(1, 0, imagePages)
+    }
     else new Uint8Array(memory.buffer).set(previous.memory)
     new Uint8Array(stack.buffer).set(previous.stack)
     restoreGlobals(instance, program.globals, previous.globals)
@@ -733,20 +741,11 @@ export async function runWasmContinuationQuantum(
   let signal: number | undefined
   try {
     if (previous !== undefined) functionExport(instance, 'asyncify_start_rewind')(0)
-    for (;;) {
-      value = functionExport(instance, entryName)(...decodeArgs(entry.params, argsImage))
-      if (missing === null) break
-      // Stopped for absent pages: fetch them, fill them and go on from the same instruction.
-      functionExport(instance, 'asyncify_stop_unwind')()
-      const pages: readonly number[] = missing
-      missing = null
-      await lazy!.fetch(readAhead(pages))
-      const still = pages.flatMap(page => fillHeld(page, page))
-      if (still.length > 0) throw new WasmContinuationPagesMissingError(still)
-      functionExport(instance, 'asyncify_start_rewind')(0)
-    }
+    value = functionExport(instance, entryName)(...decodeArgs(entry.params, argsImage))
     if (suspended) functionExport(instance, 'asyncify_stop_unwind')()
   } catch (error) {
+    // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have
+    if (speculated.size > 0) throw missingSpeculated()
     if (error instanceof WasmContinuationExitSignal) {
       value = error.code
       signal = error.signal
@@ -760,12 +759,13 @@ export async function runWasmContinuationQuantum(
       return fail('GUEST_TRAP')
     }
   }
+  if (speculated.size > 0) throw missingSpeculated()
   if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('ASYNCIFY_STATE')
   const memoryImage = new Uint8Array(memory.buffer).slice()
   let absent: Uint8Array | undefined
   if (lazy !== undefined) {
     // What an absent page holds here is not the image (a data segment, or zeros): leave it out.
-    absent = new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer).slice(0, imagePages)
+    absent = absentPages.slice()
     absent.forEach((flag, page) => {
       if (flag !== 0) memoryImage.fill(0, page * WASM_CONTINUATION_RESIDENT_PAGE, (page + 1) * WASM_CONTINUATION_RESIDENT_PAGE)
     })

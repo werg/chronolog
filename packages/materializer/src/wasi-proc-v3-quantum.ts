@@ -585,7 +585,10 @@ interface PreviousMemory {
 function lazyMerkleMemory(
   cas: ContentAddressedStore, memoryRootRef: string, memoryBytes: number, partition: CasPartition,
   fetchNodes: ((hashes: readonly string[]) => Promise<unknown>) | undefined,
-): LazyContinuationMemory & { readonly page: (index: number) => Uint8Array } {
+): LazyContinuationMemory & {
+  readonly fetch: (indices: readonly number[]) => Promise<void>
+  readonly page: (index: number) => Uint8Array
+} {
   const rootHash = parseCasRef(memoryRootRef)
   let file: MerklePageFile | null = null
   const open = (): MerklePageFile => file ??= new MerklePageFile({
@@ -620,6 +623,15 @@ function lazyMerkleMemory(
 
 /** A quantum stopped for absent pages this many times in one step loads its image whole from then on. */
 const MAX_LAZY_RESTARTS = 8
+/**
+ * The pages fetched around each missed page after `restarts` restarts of a step: 64 KiB for the
+ * first four, then doubling (at most 1 MiB before the eager fallback). Speculation already batches
+ * the misses an attempt can see; what is left are chains, each miss behind the last, and a chain
+ * that keeps going is better served by bigger blocks than by more restarts.
+ */
+export function lazyBlockPages(restarts: number): number {
+  return 16 * 2 ** Math.min(Math.max(restarts - 3, 0), 4)
+}
 
 async function writeDirtyMerkleMemory(
   cas: ContentAddressedStore,
@@ -2569,10 +2581,16 @@ async function runQuantum(
     )
   } catch (err) {
     if (err instanceof WasmContinuationPagesMissingError && lazyMemory !== undefined) {
-      // Met where the run could not stop and go on: fetch them (and the rest of their 64 KiB
-      // blocks) for the next attempt (docs/LAZY_MEMORY.md, A).
+      // Fetch every page the attempt missed, with the rest of its block, for the next attempt
+      // (docs/LAZY_MEMORY.md). Blocks start at 64 KiB and double with each restart of the step,
+      // so a run that keeps missing reaches the whole image in a few requests.
+      const block = lazyBlockPages(attempts.lazyRestarts)
       const pages = new Set<number>()
-      for (const page of err.pages) for (let p = page - page % 16; p < page - page % 16 + 16; p++) pages.add(p)
+      const imagePages = Math.ceil(lazyMemory.byteLength / CHECKPOINT_PAGE_SIZE)
+      for (const page of err.pages) {
+        const first = page - page % block
+        for (let p = first; p < Math.min(first + block, imagePages); p++) pages.add(p)
+      }
       await lazyMemory.fetch([...pages])
       // A node nobody brought is a fault of its own, which the caller fetches
       for (const page of err.pages) lazyMemory.page(page)

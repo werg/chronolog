@@ -380,11 +380,13 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     const poll = (): binaryen.ExpressionRef => module.call(POLL, [], binaryen.none)
 
     /**
-     * The residency check (docs/LAZY_MEMORY.md, B). Each load and store looks up the map byte of
-     * the first and last page it touches; a set byte calls `miss(first, last)`, which returns once
-     * the pages are resident. A bulk operation checks every page of its ranges first. The checks
-     * are added after metering, so they charge no fuel: a program runs and is charged the same
-     * whichever pages it found resident.
+     * The residency check (docs/LAZY_MEMORY.md). Each load and store looks up the map byte of the
+     * page its first byte is on. That byte is set while the page or the next one is absent, so one
+     * lookup also covers an access that crosses into the next page. A set byte calls
+     * `miss(address)`, which returns once both pages are resident or ends the attempt; it never
+     * stops through Asyncify, so the check adds no stop sites. A bulk operation checks every page of
+     * its ranges first. The checks are added after metering, so they charge no fuel: a program runs
+     * and is charged the same whichever pages it found resident.
      *
      * The operands are evaluated into locals first, in their order, so every call an operand makes
      * (a poll that ends the quantum, say) comes before the check: a resumed quantum never continues
@@ -400,12 +402,11 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       if (index === undefined) scope.locals.set(key, index = api('FunctionAddVar', scope.fn, type))
       return index
     }
-    const residentCheck = (address: number, offset: number, bytes: number): binaryen.ExpressionRef => {
-      const page = (extra: number): binaryen.ExpressionRef => module.i32.shr_u(
-        module.i32.add(module.local.get(address, binaryen.i32), module.i32.const((offset + extra) | 0)), module.i32.const(RESIDENT_SHIFT))
-      const flag = (extra: number): binaryen.ExpressionRef => module.i32.load8_u(0, 1, page(extra), resident!)
-      return module.if(bytes > 1 ? module.i32.or(flag(0), flag(bytes - 1)) : flag(0),
-        module.call(MISS, [page(0), page(bytes - 1)], binaryen.none))
+    const residentCheck = (address: number, offset: number): binaryen.ExpressionRef => {
+      const at = (): binaryen.ExpressionRef => offset === 0 ? module.local.get(address, binaryen.i32)
+        : module.i32.add(module.local.get(address, binaryen.i32), module.i32.const(offset | 0))
+      return module.if(module.i32.load8_u(0, 1, module.i32.shr_u(at(), module.i32.const(RESIDENT_SHIFT)), resident!),
+        module.call(MISS, [at()], binaryen.none))
     }
     const residentRange = (start: number, size: number): binaryen.ExpressionRef =>
       module.call(RESIDENT_RANGE, [module.local.get(start, binaryen.i32), module.local.get(size, binaryen.i32)], binaryen.none)
@@ -420,7 +421,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
           if (!reachable(load.ptr)) return expression
           const address = residentLocal('load', binaryen.i32)
           api('LoadSetPtr', expression, module.local.get(address, binaryen.i32))
-          return module.block(null, [module.local.set(address, load.ptr), residentCheck(address, load.offset >>> 0, load.bytes), expression], info.type)
+          return module.block(null, [module.local.set(address, load.ptr), residentCheck(address, load.offset >>> 0), expression], info.type)
         }
         case binaryen.StoreId: {
           const store = info as binaryen.StoreInfo
@@ -430,7 +431,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
           api('StoreSetPtr', expression, module.local.get(address, binaryen.i32))
           api('StoreSetValue', expression, module.local.get(value, type))
           return module.block(null, [module.local.set(address, store.ptr), module.local.set(value, store.value),
-            residentCheck(address, store.offset >>> 0, store.bytes), expression], binaryen.none)
+            residentCheck(address, store.offset >>> 0), expression], binaryen.none)
         }
         case binaryen.MemoryCopyId: {
           const copy = info as binaryen.MemoryCopyInfo
@@ -456,10 +457,10 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       }
     }
     if (resident !== null) {
-      module.addFunctionImport(MISS, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_MISS_NAME,
-        binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.none)
-      // resident_range(start, size): every page of [start, start + size) resident. A range past the
-      // address space checks up to its end; the operation traps there anyway.
+      module.addFunctionImport(MISS, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_MISS_NAME, binaryen.i32, binaryen.none)
+      // resident_range(start, size): every page of [start, start + size) resident, each absent one
+      // missed in turn. A range past the address space checks up to its end; the operation traps
+      // there anyway.
       const [start, size, end, at, last] = [0, 1, 2, 3, 4]
       const i32 = (index: number): binaryen.ExpressionRef => module.local.get(index, binaryen.i32)
       const top = WASM_CONTINUATION_RESIDENT_BYTES - 1
@@ -471,10 +472,8 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
           module.if(module.i32.gt_u(i32(last), module.i32.const(top)), module.local.set(last, module.i32.const(top))),
           module.local.set(at, module.i32.shr_u(i32(start), module.i32.const(RESIDENT_SHIFT))),
           module.loop('scan', module.block(null, [
-            module.if(module.i32.load8_u(0, 1, i32(at), resident), module.block(null, [
-              module.call(MISS, [module.i32.shr_u(i32(start), module.i32.const(RESIDENT_SHIFT)), i32(last)], binaryen.none),
-              module.return(),
-            ])),
+            module.if(module.i32.load8_u(0, 1, i32(at), resident),
+              module.call(MISS, [module.i32.shl(i32(at), module.i32.const(RESIDENT_SHIFT))], binaryen.none)),
             module.local.set(at, module.i32.add(i32(at), module.i32.const(1))),
             module.br('scan', module.i32.le_u(i32(at), i32(last))),
           ])),
@@ -715,11 +714,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     const saved = PASS_KEYS.map(key => [key, binaryen.getPassArgument(key)] as const)
     try {
       for (const key of PASS_KEYS) binaryen.setPassArgument(key, null)
-      // A side module's calls into the other modules may stop, like its polls.
-      // Under `polls: 'fuel'` a residency miss stops like a poll (and the host goes on in the same
-      // instance); under `polls: 'io'` it ends the attempt, so Asyncify instruments no more functions.
-      const stops = [WASM_CONTINUATION_IMPORT_NAME, ...(resident !== null && polls === 'fuel' ? [WASM_CONTINUATION_MISS_NAME] : [])]
-      binaryen.setPassArgument('asyncify-imports', `${stops.map(name => `${WASM_CONTINUATION_IMPORT_MODULE}.${name}`).join(',')}${side ? ',env.*' : ''}`)
+      // A side module's calls into the other modules may stop, like its polls. A residency miss
+      // never stops: it ends the attempt, so the check adds no stop sites for Asyncify to unwind.
+      binaryen.setPassArgument('asyncify-imports', `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_IMPORT_NAME}${side ? ',env.*' : ''}`)
       binaryen.setPassArgument('asyncify-in-secondary-memory', '1')
       binaryen.setPassArgument('asyncify-secondary-memory-size', String(stackMemoryBytes / PAGE))
       if (side) binaryen.setPassArgument('asyncify-relocatable', '1')
