@@ -3,7 +3,7 @@ import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef, computeCasHash, parseCasRef, putBlobDag, readMerklePageGraph,
-  type CasPartition, type ContentAddressedStore,
+  type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
@@ -381,7 +381,9 @@ export async function runWasiProcessForProof(
   if (descriptor.exceptions !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined } & ImportWatch = { bytes: undefined, fuel: undefined, active: 0, violations: [] }
-  const programs = new Map<string, { ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>> }>()
+  const programs = new Map<string, {
+    ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
+  }>()
   let observed: WasiProcV3Reads = EMPTY_READS
   const answers = new Map<string, JsonValue>()
   const queryTopic: ProcTopicQueryFn | undefined = options.queryTopic === undefined ? undefined : async (topic, query) => {
@@ -433,6 +435,8 @@ export async function runWasiProcessForProof(
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
+  // The posix/v1 statement names each program's module and environment, not its package's limits.
+  if ([...programs.values()].some(p => p.limits !== undefined)) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_limits')
   // posix/v1 records every write inline: a run whose output the runtime records otherwise
   // (files by reference, or refused as too large) is not provable under it.
   if ((result.output as { rejected?: string }).rejected === 'wasi:output_too_large' ||
@@ -722,6 +726,8 @@ export async function adoptWasiProcessProof(
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {
     const exec = resolveExecutableWasm(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
+    // A proof cannot show that a program ran within its package's limits.
+    if (exec.limits !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_limits')
     if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
   }
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''

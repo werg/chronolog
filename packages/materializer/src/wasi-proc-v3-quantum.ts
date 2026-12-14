@@ -1,6 +1,8 @@
-import { ExtDescriptors, packageCommand, WasiExt, type StoredWasiExt } from './wasi-ext.js'
+import { ExtDescriptors, packageCommand, SIGXCPU, WasiExt, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
-import { HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
+import {
+  HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
+} from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   assertCanonicalCbor,
@@ -902,6 +904,9 @@ function buildQuantumWasiHost(init: {
   }
 
   let fuel: WebAssembly.Global
+  // A child's counter holds what is left of its own budget; `fuelFloor` is the fuel the processes
+  // above it keep back, so their sum is what is left of the process's fuel.
+  let fuelFloor = 0n
   let depth = 0
   const charge = (bytes = 0): void => {
     extUsed = true
@@ -923,7 +928,7 @@ function buildQuantumWasiHost(init: {
   const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
   let clockRead = init.state.clockMs !== undefined
   const cpuNs = (): bigint => {
-    const left = fuel.value as bigint
+    const left = (fuel.value as bigint) + fuelFloor
     return (init.fuel.used + startFuel - (left < 0n ? 0n : left)) * 1_000n
   }
   const clockNs = (id: number): bigint => {
@@ -949,9 +954,13 @@ function buildQuantumWasiHost(init: {
         const program = name !== null ? init.resolveChild(name) : fileProgram(path)
         if (typeof program === 'number') return program
         if (!program) return 44
-        // The synchronous child gets its own execution frame but the same scoped drive,
-        // open descriptions, output streams and remaining continuation fuel.
+        // The synchronous child gets its own execution frame but the same scoped drive, open
+        // descriptions and output streams. Its fuel is its package's budget when that is less than
+        // what the parent has left, else the rest of the parent's.
         const parent = { memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
+        const left = parent.fuel.value as bigint
+        const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < left
+        const budget = own ? BigInt(program.maxFuel) : left
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
@@ -965,7 +974,8 @@ function buildQuantumWasiHost(init: {
         depth++
         memory = exports.memory as WebAssembly.Memory
         fuel = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
-        fuel.value = parent.fuel.value as bigint
+        fuel.value = budget
+        fuelFloor += left - budget
         fds = child.files
         nextFd = 4
         ext = childExt
@@ -990,13 +1000,20 @@ function buildQuantumWasiHost(init: {
           return { exitCode: 0 }
         } catch (error) {
           if (error instanceof WasmContinuationExitSignal) return { exitCode: error.code }
+          if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {
+            throw new HostFaultError('wasm continuation: the host refused to grow a child\'s memory below its maximum', { cause: error })
+          }
+          // The child used its own budget: it stops with SIGXCPU, and the parent pays that budget.
+          if (own && (fuel.value as bigint) < 0n) return { exitCode: 0, signal: SIGXCPU }
           if (Number((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value) > WASM_MAX_CALL_DEPTH) {
             throw new Error('WASM_CONTINUATION_DEPTH_EXHAUSTED', { cause: error })
           }
           throw error
         } finally {
           for (const file of fds.values()) flush(file)
-          parent.fuel.value = fuel.value as bigint
+          const rest = fuel.value as bigint
+          parent.fuel.value = left - budget + (own && rest < 0n ? 0n : rest)
+          fuelFloor -= left - budget
           ;({ memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult } = parent)
           depth--
         }
@@ -1812,6 +1829,8 @@ interface QuantumChild {
   readonly module: WebAssembly.Module
   readonly defaults: Readonly<Record<string, string>>
   readonly compileSide?: (side: SideModule) => WebAssembly.Module
+  /** Its package's `tool.limits.maxFuel`; its memory maximum is compiled into `module`. */
+  readonly maxFuel?: number
 }
 
 interface ExecuteWasiProcV3QuantumOptions {

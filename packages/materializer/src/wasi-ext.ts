@@ -147,11 +147,23 @@ export interface ExtTerminal {
   set(termios: Termios, flush: boolean): void
 }
 
+/** How a spawned child ended: its exit code, or the signal that stopped it. */
+export interface ExtSpawnResult {
+  readonly exitCode: number
+  readonly signal?: number
+}
+
+/** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
+export const SIGXCPU = 24
+
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
   readonly charge: (bytes?: number) => void
-  /** Run `path`: a package's command (`packageCommand`) or the program file at that absolute path. */
-  readonly spawn: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => { exitCode: number } | number
+  /**
+   * Run `path`: a package's command (`packageCommand`) or the program file at that absolute path.
+   * A child stopped by a signal (`SIGXCPU` when it used its program's fuel budget) reports it.
+   */
+  readonly spawn: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => ExtSpawnResult | number
   readonly write: (file: F, offset: number, bytes: Uint8Array) => number
   readonly flush?: (file: F) => void
   /** The terminal an open description refers to, if any. Without it every descriptor answers ENOTTY. */
@@ -373,7 +385,8 @@ export class WasiExt<F extends FileDescription> {
       this.net.nextPid++
       const result = this.host.spawn(path, args, child, options)
       if (typeof result === 'number') { this.net.nextPid--; return result }
-      this.children.set(pid, (result.exitCode & 255) << 8)
+      // A wait status as POSIX encodes it: the exit code in the second byte, or the signal.
+      this.children.set(pid, result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8)
       this.put(out, pid)
       return 0
     } finally {

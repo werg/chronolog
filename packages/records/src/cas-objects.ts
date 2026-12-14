@@ -60,6 +60,36 @@ export interface ChronologPackageToolMeta {
   readonly env?: Readonly<Record<string, string>>
   /** Short human/agent description. */
   readonly description?: string
+  /**
+   * What each run of one of this package's commands may use, at any spawn depth: its memory
+   * maximum (bytes, a multiple of 64 KiB, at most 4 GiB) and its fuel budget. The run's
+   * descriptor caps both: a larger request runs with the cap, and the budget comes out of the
+   * fuel the spawning process has left.
+   */
+  readonly limits?: ChronologProgramLimits
+}
+
+/** A package's per-program limits (`tool.limits`). */
+export interface ChronologProgramLimits {
+  readonly maxMemoryBytes?: number
+  readonly maxFuel?: number
+}
+
+const WASM_PAGE_BYTES = 65_536
+
+function normalizeProgramLimits(raw: unknown): ChronologProgramLimits {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('PKG_TOOL_LIMITS_INVALID')
+  const { maxMemoryBytes, maxFuel, ...rest } = raw as Record<string, unknown>
+  if (Object.keys(rest).length > 0 || (maxMemoryBytes === undefined && maxFuel === undefined)) throw new Error('PKG_TOOL_LIMITS_INVALID')
+  if (maxMemoryBytes !== undefined && (!Number.isSafeInteger(maxMemoryBytes) || (maxMemoryBytes as number) < WASM_PAGE_BYTES ||
+      (maxMemoryBytes as number) % WASM_PAGE_BYTES !== 0 || (maxMemoryBytes as number) > 2 ** 32)) {
+    throw new Error('PKG_TOOL_LIMITS_INVALID')
+  }
+  if (maxFuel !== undefined && (!Number.isSafeInteger(maxFuel) || (maxFuel as number) < 1)) throw new Error('PKG_TOOL_LIMITS_INVALID')
+  return {
+    ...(maxFuel === undefined ? {} : { maxFuel: maxFuel as number }),
+    ...(maxMemoryBytes === undefined ? {} : { maxMemoryBytes: maxMemoryBytes as number }),
+  }
 }
 
 export interface ChronologPackageNode {
@@ -920,12 +950,14 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       if (typeof raw.description !== 'string' || raw.description.length > 512) throw new Error('PKG_TOOL_DESCRIPTION_INVALID')
       description = raw.description
     }
+    const limits = raw.limits === undefined ? undefined : normalizeProgramLimits(raw.limits)
     tool = {
       ...(raw.schema === undefined ? {} : { schema: normalizeToolSchema(raw.schema) }),
       ...(bin !== undefined ? { bin } : {}),
       ...(libRoot !== undefined ? { libRoot } : {}),
       ...(env !== undefined ? { env } : {}),
       ...(description !== undefined ? { description } : {}),
+      ...(limits !== undefined ? { limits } : {}),
     }
   }
 
@@ -995,9 +1027,25 @@ export function encodePackageNode(pkg: ChronologPackageNode): {
       toolMap.set('libRoot', clean.tool.libRoot)
       linkSet.add(parseCasRef(clean.tool.libRoot))
     }
+    if (clean.tool.limits !== undefined) {
+      const limitsMap = new Map<CborMapKey, CborValue>()
+      if (clean.tool.limits.maxFuel !== undefined) limitsMap.set('maxFuel', BigInt(clean.tool.limits.maxFuel))
+      if (clean.tool.limits.maxMemoryBytes !== undefined) limitsMap.set('maxMemoryBytes', BigInt(clean.tool.limits.maxMemoryBytes))
+      toolMap.set('limits', limitsMap)
+    }
     map.set('tool', toolMap)
   }
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
+}
+
+/** Encoded limits as numbers; `assertValidPackageNode` then checks them. */
+function limitsRecord(m: ReadonlyMap<CborMapKey, CborValue>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [k, v] of m) {
+    if (typeof k !== 'string' || typeof v !== 'bigint' || v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('PKG_TOOL_LIMITS_INVALID')
+    out[k] = Number(v)
+  }
+  return out
 }
 
 export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode | null {
@@ -1056,7 +1104,9 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       const rawEnv = toolMap.get('env')
       const rawDesc = toolMap.get('description')
       const rawSchema = toolMap.get('schema')
+      const rawLimits = toolMap.get('limits')
       if (rawBin !== undefined && !(rawBin instanceof Map)) return null
+      if (rawLimits !== undefined && !(rawLimits instanceof Map)) return null
       if (rawLibRoot !== undefined && typeof rawLibRoot !== 'string') return null
       if (rawEnv !== undefined && !(rawEnv instanceof Map)) return null
       if (rawDesc !== undefined && typeof rawDesc !== 'string') return null
@@ -1066,6 +1116,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
         ...(typeof rawLibRoot === 'string' ? { libRoot: rawLibRoot } : {}),
         ...(rawEnv instanceof Map ? { env: toStringRecord(rawEnv as ReadonlyMap<CborMapKey, CborValue>) } : {}),
         ...(typeof rawDesc === 'string' ? { description: rawDesc } : {}),
+        ...(rawLimits instanceof Map ? { limits: limitsRecord(rawLimits as ReadonlyMap<CborMapKey, CborValue>) } : {}),
       }
     }
     return assertValidPackageNode({

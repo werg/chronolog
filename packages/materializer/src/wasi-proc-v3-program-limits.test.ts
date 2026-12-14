@@ -1,0 +1,200 @@
+import binaryen from 'binaryen'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { HostFaultError } from './sandbox-errors.js'
+import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import { adoptWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from './wasi-process-proof.js'
+
+// Per-program limits: a package's `tool.limits` bound each run of its commands, at any spawn
+// depth, within the descriptor's caps. Each case runs in a one-shot run and in a resident
+// process, which must answer the same.
+
+function wasm(wat: string): Uint8Array {
+  const module = binaryen.parseText(wat)
+  try {
+    module.setFeatures(binaryen.Features.All)
+    expect(module.validate()).toBe(1)
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
+
+const MEMORY = 4 * 1024 * 1024
+const PAGE = 65_536
+const RUN_FUEL = 50_000_000
+
+const fdWrite = '(import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))'
+
+/** Prints `n` (0..99) as two digits and a space. */
+const printer = `
+  (func $num (param $n i32)
+    (i32.store8 (i32.const 512) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 514) (i32.const 32))
+    (i32.store (i32.const 0) (i32.const 512)) (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))`
+
+/** Spawns each path in turn and prints its wait status: the signal, then the exit code. */
+function spawner(paths: readonly string[], exit?: number): string {
+  const data = paths.map((p, i) => `(data (i32.const ${1024 + i * 64}) "${p}")`).join('\n')
+  const calls = paths.map((p, i) => `
+    (drop (call $spawn (i32.const ${1024 + i * 64}) (i32.const ${utf8(p).length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+    (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+    (call $num (i32.and (i32.load (i32.const 36)) (i32.const 127)))
+    (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8)))`).join('\n')
+  return `(module
+    (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    ${fdWrite}
+    ${printer}
+    (memory (export "memory") 1)
+    ${data}
+    (func (export "_start") ${calls} ${exit === undefined ? '' : `(call $exit (i32.const ${exit}))`}))`
+}
+
+/** Runs until its fuel is gone. */
+const spin = wasm('(module (memory (export "memory") 1) (func (export "_start") (loop (br 0))))')
+
+/** Grows its memory by 3, 1 and 64 pages from one, printing `ok` or `no` for each. */
+const grow = wasm(`(module
+  ${fdWrite}
+  (memory (export "memory") 1)
+  (data (i32.const 16) "ok no ")
+  (func $say (param $r i32)
+    (i32.store (i32.const 0) (select (i32.const 16) (i32.const 19) (i32.ne (local.get $r) (i32.const -1))))
+    (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  (func (export "_start")
+    (call $say (memory.grow (i32.const 3)))
+    (call $say (memory.grow (i32.const 1)))
+    (call $say (memory.grow (i32.const 64)))))`)
+
+async function tool(cas: ContentAddressedStore, name: string, bytes: Uint8Array, limits?: ChronologProgramLimits): Promise<string> {
+  const pkg = await putPackageDag(cas, {
+    name, runtime: 'wasi-proc-v3', files: { 'bin/main.wasm': bytes },
+    tool: { bin: { [name]: 'bin/main.wasm' }, ...(limits === undefined ? {} : { limits }) },
+  }, 'public')
+  return pkg.ref
+}
+
+/** The parent run both ways: once, and as a resident process run to its exit. */
+async function both(cas: ContentAddressedStore, parent: Uint8Array, packages: Readonly<Record<string, string>>) {
+  const oneShot = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, parent, 'public')).hash),
+    maxMemoryBytes: MEMORY, maxFuel: RUN_FUEL, packages,
+  } as WasiProcV3Descriptor
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, {
+    allowWasi: true, maxMemoryBytes: MEMORY, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  const resident = { ...oneShot, program }
+  return {
+    once: () => executeWasiProcV3({ cas, descriptor: oneShot, partition: 'public', context: {}, inputs: { args: ['parent'] } }),
+    resident: () => executeWasiProcV3({ cas, descriptor: resident, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } }),
+  }
+}
+
+describe('per-program limits', () => {
+  it('gives each spawned program its own package\'s limits at any depth, clamped to the descriptor\'s caps', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const packages: Record<string, string> = {
+      spin: await tool(cas, 'spin', spin, { maxFuel: 200_000 }),
+      grow: await tool(cas, 'grow', grow, { maxMemoryBytes: 4 * PAGE }),
+      // Asks for 4 GiB in a tree that admits 4 MiB: it runs with 4 MiB.
+      big: await tool(cas, 'big', grow, { maxMemoryBytes: 2 ** 32 }),
+      // `make` calling `cc`: a program without limits whose children keep their own.
+      nest: await tool(cas, 'nest', wasm(spawner(['/pkg/grow', '/pkg/spin'], 7))),
+      // A child without a budget of its own uses its parent's: the parent stops.
+      hog: await tool(cas, 'hog', wasm(spawner(['/pkg/loop'])), { maxFuel: 300_000 }),
+      loop: await tool(cas, 'loop', spin),
+    }
+    const run = await both(cas, wasm(spawner(['/pkg/spin', '/pkg/grow', '/pkg/big', '/pkg/nest', '/pkg/hog'])), packages)
+    // spin: SIGXCPU (24). grow: 4 pages. big: the 64-page cap. nest: its children as at the top,
+    // then its own exit code 7. hog: SIGXCPU, its child's fuel being its own.
+    const stdout = '24 00 ok no no 00 00 ok ok no 00 00 ok no no 00 00 24 00 00 07 24 00 '
+    expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout })
+    expect((await run.resident()).output).toMatchObject({ status: 'exited', stdout })
+
+    // Without its budget, the same spinning child uses the run's fuel: the run ends.
+    const unlimited = await both(cas, wasm(spawner(['/pkg/spin'])), { spin: packages.loop! })
+    expect((await unlimited.once()).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
+    expect((await unlimited.resident()).output).toEqual({ rejected: 'wasi:wasm_continuation_fuel_exhausted' })
+  })
+
+  it('charges the parent exactly the budget of a child that used it', async () => {
+    const used = async (budget: number) => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const run = await both(cas, wasm(spawner(['/pkg/spin'])), { spin: await tool(cas, 'spin', spin, { maxFuel: budget }) })
+      const once = (await run.once()).output as { stdout: string; usage: { wasmOps: number } }
+      const resident = (await run.resident()).output as { stdout: string; cumulativeFuelUsed: string }
+      expect([once.stdout, resident.stdout]).toEqual(['24 00 ', '24 00 '])
+      return [once.usage.wasmOps, Number(resident.cumulativeFuelUsed)]
+    }
+    const [a, b] = await Promise.all([used(100_000), used(100_001)])
+    expect([b[0]! - a[0]!, b[1]! - a[1]!]).toEqual([1, 1])
+  })
+
+  it('bounds the program a one-shot run starts by its package\'s fuel budget', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const count = wasm(`(module (memory (export "memory") 1) (func (export "_start") (local $i i32)
+      (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 100000))))))`)
+    const run = async (limits?: ChronologProgramLimits) => (await executeWasiProcV3({
+      cas, partition: 'public', context: {}, inputs: { args: ['count'] },
+      descriptor: {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await tool(cas, 'count', count, limits),
+        maxMemoryBytes: MEMORY, maxFuel: RUN_FUEL,
+      },
+    })).output
+    expect(await run()).toMatchObject({ exitCode: 0 })
+    expect(await run({ maxFuel: 100_000 })).toEqual({ rejected: 'wasi:fuel_exhausted' })
+    // A budget above the run's fuel leaves the run's fuel as the bound.
+    expect(await run({ maxFuel: 10 * RUN_FUEL })).toMatchObject({ exitCode: 0 })
+  })
+
+  it('refuses to prove or adopt a proof of a run whose programs have limits', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const hello = wasm(`(module ${fdWrite} (memory (export "memory") 1) (data (i32.const 16) "hi")
+      (func (export "_start") (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const 2))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+    const descriptor = async (limits?: ChronologProgramLimits) => ({
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await tool(cas, 'hello', hello, limits),
+      maxMemoryBytes: MEMORY, maxFuel: RUN_FUEL,
+    }) as WasiProcV3Descriptor
+    const prove = async (limits?: ChronologProgramLimits) =>
+      runWasiProcessForProof({ cas, partition: 'public', context: {}, inputs: { args: ['hello'] }, descriptor: await descriptor(limits) })
+    expect((await prove()).output).toMatchObject({ exitCode: 0, stdout: 'hi' })
+    await expect(prove({ maxFuel: 1_000_000 })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:program_limits')
+    const limited = await descriptor({ maxMemoryBytes: PAGE })
+    const proof = {
+      outputRef: casRef('0'.repeat(64)), readsRef: casRef('0'.repeat(64)),
+      executables: [{ package: limited.program, bin: 'hello', module: casRef('0'.repeat(64)), env: {} }],
+    } as unknown as WasiProcessProof
+    await expect(adoptWasiProcessProof(cas, 'public', limited, { args: ['hello'] }, proof))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:program_limits')
+  })
+})
+
+describe('memory the host cannot give', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('is a host fault in both hosts, not the program\'s outcome', async () => {
+    // A program whose instance reports that the host refused to grow its memory below its
+    // maximum, then traps: the flag the instrumented `memory.grow` sets before it traps.
+    const refused = wasm('(module (memory (export "memory") 1) (func (export "refused")) (func (export "_start") (unreachable)))')
+    const Instance = WebAssembly.Instance
+    vi.spyOn(WebAssembly, 'Instance').mockImplementation(function (module: WebAssembly.Module, imports?: WebAssembly.Imports) {
+      const instance = new Instance(module, imports)
+      if ('refused' in instance.exports) (instance.exports.__chronolog_grow_refused as WebAssembly.Global).value = 1
+      return instance
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const run = await both(cas, wasm(spawner(['/pkg/refused'])), { refused: await tool(cas, 'refused', refused, { maxMemoryBytes: 2 * PAGE }) })
+    await expect(run.once()).rejects.toBeInstanceOf(HostFaultError)
+    await expect(run.resident()).rejects.toBeInstanceOf(HostFaultError)
+    // The same trap without the host's refusal is the program's own.
+    vi.restoreAllMocks()
+    await expect(run.once()).rejects.not.toBeInstanceOf(HostFaultError)
+  })
+})
