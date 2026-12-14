@@ -639,18 +639,14 @@ async function benchBootCatchupAndNegentropy() {
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
 
-  // Checkpoint the first 100 receipts, then write another 100 beyond that cut.
+  // Checkpoint the first 100 receipts, then write another 100 beyond that cut. Author times come
+  // from the session's clock: the service closes the first batch's window, so a second batch
+  // backdated before it would be refused as late (by Alice and Bob alike), not folded
   const REAL_ENTRIES = 200
   const CHECKPOINT_COUNT = 100
   const author = async (from: number, to: number) => {
     for (let i = from; i < to; i++) {
-      await aliceS.authorCommand({
-        domain: 'app',
-        topic: 'counter',
-        command: 'inc',
-        input: { delta: 1 },
-        authorTimeMs: 1_700_000_001_000 + i,
-      })
+      await aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: { delta: 1 } })
     }
     return (await aliceS.syncWithHost()).pushedCount
   }
@@ -683,7 +679,9 @@ async function benchBootCatchupAndNegentropy() {
   assert(bootRes.response.deltaEntries['app']?.length === REAL_ENTRIES - CHECKPOINT_COUNT, '1-RTT delta count mismatch')
   // A checkpoint claim is a candidate, not verified state: boot folds nothing past it, and the first
   // sync replays the original facts (CRDT_CONTRACT section 4), converging on the same state
+  assert(bobBootS.checkpointBaseOf('app') === undefined, '1-RTT installed a claim whose state it never loaded')
   await bobBootS.syncWithHost()
+  assert(aliceS.getEngine('app').getTopicState('counter') === REAL_ENTRIES, '1-RTT writer state mismatch')
   assert(bobBootS.getEngine('app').getTopicState('counter') === REAL_ENTRIES, '1-RTT converged state mismatch')
 
   // Benchmark full receipted pullAfter catch-up (200 entries)

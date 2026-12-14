@@ -159,11 +159,9 @@ export const STANDALONE_SPECS = {
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
-        import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE, CryptoSuiteRegistry } from '@chronolog/kernel'
+        import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
         const meter = new SovereignFuelMeter({ budget: 1000, schedule: DEFAULT_COST_SCHEDULE })
         assert.equal(meter.remaining, 1000)
-        const reg = new CryptoSuiteRegistry('worker')
-        assert.ok(reg)
       `)
     },
   },

@@ -30,10 +30,9 @@ const { values } = parseArgs({
 
 const buildFlags = values['allow-dirty'] ? ['--allow-dirty'] : ['--release']
 if (!values['skip-build']) {
-  process.stdout.write('Building all 12 package archives...\n')
+  process.stdout.write('Building all 11 package archives...\n')
   execFileSync(process.execPath, ['tools/package-peer-session.mjs', ...buildFlags, '--output', 'artifacts/peer-session'], { cwd: root, stdio: 'inherit' })
   execFileSync(process.execPath, ['tools/package-pack.mjs', ...buildFlags, '--output', 'artifacts/pack'], { cwd: root, stdio: 'inherit' })
-  execFileSync(process.execPath, ['tools/package-authority.mjs', ...buildFlags, '--output', 'artifacts/authority'], { cwd: root, stdio: 'inherit' })
   execFileSync(process.execPath, ['tools/package-standalone.mjs', '--all', ...buildFlags, '--output', 'artifacts/standalone'], { cwd: root, stdio: 'inherit' })
 }
 
@@ -45,7 +44,6 @@ const dirs = [
   'artifacts/standalone/prolly',
   'artifacts/standalone/datalog',
   'artifacts/standalone/kernel',
-  'artifacts/authority',
   'artifacts/standalone/sqlite-cas',
   'artifacts/standalone/materializer',
   'artifacts/standalone/derivations',

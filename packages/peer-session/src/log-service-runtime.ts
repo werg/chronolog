@@ -3,7 +3,7 @@ import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim,
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, encodeSignedFact, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
@@ -14,6 +14,8 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
+import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
@@ -88,6 +90,8 @@ const EntryKeys = {
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
+  /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
+  guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
 } as const
 
 /** What a `publish_export` request describes: the whole view, or `changes` to its latest cut (O(changed) for the service). */
@@ -211,7 +215,7 @@ export class LogService {
    */
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
-  /** Guests' writes in the current window, by log (`#countGuestWrite`). */
+  /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
   readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -340,11 +344,30 @@ export class LogService {
     return [...out.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, value]) => ({ key, value }))
   }
 
-  async #nextSeq(): Promise<number> {
-    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? 0
+  /** The next storage position, for a record of log `logId`. */
+  async #nextSeq(logId: string): Promise<number> {
+    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#firstPosition(logId))
     this.#seq += 1
     this.#put(LogStoreKeys.seq, this.#seq)
     return this.#seq
+  }
+
+  /**
+   * Where a store without the sequence record starts: 0, unless it already holds entries of the
+   * log. A store whose positions were counted per domain (each domain's entries from 1, no
+   * `service/seq`) is a layout this service does not read; counting from 0 would write new facts
+   * over its entries, so it is refused with nothing written (one bounded probe per domain).
+   */
+  async #firstPosition(logId: string): Promise<number> {
+    const stored = await this.store.get(LogStoreKeys.meta(logId))
+    if (stored === null || !this.store.iteratePrefix) return 0
+    const { genesis } = decodeRecord<StoredLogMeta>(stored)
+    for (const domain of [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)]) {
+      for await (const _ of this.store.iteratePrefix(EntryKeys.entries(logId, domain), { limit: 1 })) {
+        throw new Error(`LOG_STORE_LAYOUT_UNSUPPORTED: the store holds entries of log ${logId} but no ${LogStoreKeys.seq}; a store kept before positions were counted in one sequence is not read`)
+      }
+    }
+    return 0
   }
 
   #saveMeta(log: HostLogState): void {
@@ -398,16 +421,12 @@ export class LogService {
     const logs = [...this.#appended]
     this.#appended.clear()
     for (const logId of logs) this.#scheduleAnchor(logId, 0)
-    if (this.signalListener === null) return
+    if (this.signalListener === null && this.#watchers.size === 0) return
     for (const logId of logs) {
       const ring = this.#ring(logId)
       const log = this.#logs.get(logId)
       const payload = log === undefined ? null : { mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))) }
-      try {
-        this.signalListener(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
-      } catch {
-        // A host's push failure is its own
-      }
+      this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
     }
   }
 
@@ -842,7 +861,7 @@ export class LogService {
 
   /** Store an entry at the next storage position, indexed by fact id and by author time. */
   async #storeEntry(logId: string, entry: StoredLogEntry, maxFutureSkewMs: number): Promise<StoredLogEntry> {
-    const seq = await this.#nextSeq()
+    const seq = await this.#nextSeq(logId)
     const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
@@ -1040,6 +1059,10 @@ export class LogService {
       return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
     }
     const authorTime = fact.authorTime ?? 0
+    // Dated before the log existed: every replica refuses it (`before_genesis`), so it is never stored
+    if (authorTime < log.genesis.createdAtMs) {
+      return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${authorTime}, before the log was created at ${log.genesis.createdAtMs}` }
+    }
     const skew = this.#maxFutureSkewMs(log.genesis, AUTHORITY_DOMAIN)
     if (authorTime > this.#now() + skew) {
       // Held by replicas until due: the author retries then (nothing about it is wrong)
@@ -1051,15 +1074,25 @@ export class LogService {
     const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior), fact, authorTime)
     if (!res.ok) return res
     const before = log.authority
-    // The held facts were checked when admitted, and this one just now
-    const facts = [...(await this.#authorityFacts(logId)), fact]
-    const state = evaluateLogAuthority(log.genesis, facts, undefined, true)
-    const checked = await this.#checkLockboxes(log, state.registers, options?.lockboxes ?? [])
+    // A fact dated after every held one (the usual case) ends the authored order: the fold through
+    // it is the fold before it plus this fact, so nothing is replayed. One sorting inside the held
+    // facts is folded again from the start, taking the held facts on the store's word (they were
+    // checked when admitted, and this one just now)
+    const fold = await this.#authorityFold(log)
+    const atTip = authorTime > fold.latestTimeMs
+    const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
+    const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [])
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
-    log.authority = state.registers
-    log.authorityEval = evaluateAuthority(genesis, state.registers)
-    log.fold = null
+    log.authority = registers
+    log.authorityEval = evaluateAuthority(genesis, registers)
+    if (atTip) {
+      // A role a key never held may now be held: only the positive answers stay known
+      const signers = new Map([...fold.signers].filter(([, holds]) => holds))
+      log.fold = { times: [...fold.times, authorTime], registers: [...fold.registers, registers], latestTimeMs: authorTime, signers }
+    } else {
+      log.fold = null
+    }
     this.#saveAuthorityRoot(log)
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
     for (const lb of checked.fresh) this.#putLockbox(log, lb)
@@ -1381,23 +1414,81 @@ export class LogService {
   }
 
   /**
-   * Count a guest's write against the log's guest limits (`guest_limits`): its size, and how
-   * many facts its key, its account and all guests together sent in this window. Kept in memory: a
-   * restarted service starts the window over.
+   * Check a guest's fact against the log's guest limits as every replica counts them
+   * (log-guest-quota.ts): with the guest facts held in the window of its author time, in authored
+   * order. Refused for good (`quota`) when it would be excluded, or when the window already holds
+   * twice a limit's facts of its key, account or of all guests (an author dating facts ever earlier
+   * would otherwise have each stored while pushing a later one out). Kept with the log, so a
+   * restarted service counts the same. Taken: it joins the window's index.
    */
-  #countGuestWrite(log: HostLogState, fact: SignedFact, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
-    const limits = guestLimitsOf(log.authority.guestLimits)
-    if (encodeSignedFact(fact).byteLength > limits.maxFactBytes) {
-      return { ok: false, code: 'UNAUTHORIZED', reason: `GUEST_FACT_TOO_LARGE: a guest's fact is at most ${limits.maxFactBytes} bytes` }
+  async #checkGuestQuota(log: HostLogState, fact: SignedFact, factId: string): Promise<SubmitEntryResult | null> {
+    const logId = log.genesis.logId
+    const t = fact.authorTime ?? 0
+    const item = await this.#guestQuotaItemAt(log, factId, fact)
+    // A guest's deferred claims-only fact (`attest: 'deferred'`) is not counted: each of its claims
+    // names a command of the same guest, which was (`#guestOf`), so the commands bound them
+    if (item === null && !fact.parts.some(p => p.kind === 'command')) return null
+    if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the fact\'s author time' }
+    const { from, to } = guestQuotaWindow(t, item.limits)
+    const withdrawn = log.authority.withdrawn
+    const held: GuestQuotaItem[] = []
+    const prefix = EntryKeys.guests(logId)
+    for (const row of await this.#scanRange(prefix, logTimeKey(from), logTimeKey(to))) {
+      const c = decodeRecord<GuestQuotaCarried>(row.value)
+      if (c.id === factId || withdrawn.has(c.id)) continue
+      const regs = await this.#registersBefore(log, c.t)
+      if (opensWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits) })
     }
-    return this.#countGuestRequest(log, keyHex, guest, nowMs)
+    const l = item.limits
+    const crowded = held.length >= 2 * l.perLog || held.filter(h => h.key === item.key).length >= 2 * l.perKey ||
+      (item.account !== null && held.filter(h => h.account === item.account).length >= 2 * l.perAccount)
+    if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
+      return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
+    }
+    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+    return null
   }
 
+  /** `fact` as the guest limits count it, under the authority through its author time (as replicas fold it). */
+  async #guestQuotaItemAt(log: HostLogState, factId: string, fact: SignedFact): Promise<GuestQuotaItem | null> {
+    const t = fact.authorTime ?? 0
+    const regs = await this.#registersBefore(log, t)
+    if (!opensWrites(regs)) return null
+    const genesis = authorityGenesisOf(log.genesis)
+    let state: ReturnType<typeof authorityStateOf> | undefined
+    // As replicas judge it (`LogAuthorityView.can` at the fact's time)
+    return guestQuotaItem(factId, fact, genesis, regs, (author, topic) =>
+      canOn(state ??= authorityStateOf(genesis, regs, regs === log.authority ? log.authorityEval : undefined), deviceSubjectOf(author), 'write', resourceTarget(log.genesis.logId, topic), t))
+  }
+
+  /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
+  async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
+    const out = new Map<string, Uint8Array>()
+    for await (const row of this.store.iteratePrefix!(prefix, { after: prefix + from })) {
+      const rest = row.key.slice(prefix.length)
+      if (rest < from) continue
+      if (rest >= to) break
+      out.set(row.key, row.value)
+    }
+    for (const [key, value] of this.#tx ?? []) {
+      if (!key.startsWith(prefix)) continue
+      const rest = key.slice(prefix.length)
+      if (rest < from || rest >= to) continue
+      if (value === null) out.delete(key)
+      else out.set(key, value)
+    }
+    return [...out].map(([key, value]) => ({ key, value }))
+  }
+
+
   /**
-   * Count one guest request (a fact, or a `putContent` batch) in this window against the log's
-   * guest limits: its key's, its account's and all guests' together.
+   * Count a guest's content upload (`putContent` batch) against the log's guest limits, in the
+   * current window of this service's clock: with the guest facts the log holds in that window (by
+   * author time) and the uploads it took in it, per key, per account and for all guests. Uploads are
+   * no part of the log, so they never count against facts (replicas could not count them); facts
+   * count against uploads. Uploads are counted in memory.
    */
-  #countGuestRequest(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
+  async #countGuestUpload(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): Promise<SubmitEntryResult | null> {
     const limits = guestLimitsOf(log.authority.guestLimits)
     const bucket = Math.floor(nowMs / limits.windowMs)
     let w = this.#guestWindows.get(log.genesis.logId)
@@ -1405,10 +1496,16 @@ export class LogService {
       w = { bucket, windowMs: limits.windowMs, counts: new Map() }
       this.#guestWindows.set(log.genesis.logId, w)
     }
+    const facts = new Map<string, number>()
+    const from = bucket * limits.windowMs
+    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(from), logTimeKey(from + limits.windowMs))) {
+      const c = decodeRecord<GuestQuotaCarried>(row.value)
+      for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
+    }
     const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, limits.perKey]]
     if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
     for (const [who, max] of counted) {
-      if ((w.counts.get(who) ?? 0) >= max) {
+      if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
         return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket), expiredTuples: 0 }
       }
     }
@@ -1518,6 +1615,11 @@ export class LogService {
     // A fact dated further ahead than the domain's policy allows is held by replicas until due: the
     // author retries then. A hidden author time cannot be checked here; replicas hold it all the same.
     const shown = shownAuthorTime(params)
+    // Dated before the log existed: every replica refuses it (`before_genesis`). A hidden time is
+    // refused by the replicas that open it
+    if (shown !== null && shown < log.genesis.createdAtMs) {
+      return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${shown}, before the log was created at ${log.genesis.createdAtMs}` }
+    }
     const skew = this.#maxFutureSkewMs(log.genesis, params.domain)
     if (shown !== null && shown > this.#now() + skew) {
       return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: shown - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
@@ -1560,7 +1662,7 @@ export class LogService {
     const nowMs = this.#now()
 
     if (guest !== undefined) {
-      const refused = this.#countGuestWrite(log, params.publicFact!, senderHex, guest, nowMs)
+      const refused = await this.#checkGuestQuota(log, params.publicFact!, factId)
       if (refused !== null) return refused
     }
 
@@ -1776,7 +1878,7 @@ export class LogService {
     const held = (await this.#get<number>(slotKey)) ?? 0
     if (held >= 2) return 'ANCHOR_SLOT_FULL'
     const v: AnchorStatement = { v: 1, logId: s.logId, domain: s.domain, signer: s.signer, seq: s.seq, prev: s.prev, atMs: s.atMs, covers: s.covers, signature: s.signature }
-    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq()), v)
+    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq(logId)), v)
     this.#put(hashKey, 1)
     this.#put(slotKey, held + 1)
     this.#appended.add(logId)
@@ -2108,7 +2210,7 @@ export class LogService {
   }
 
   async #enqueueNotice(subscriberHex: string, notice: DeliveredNotice): Promise<void> {
-    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq()), notice)
+    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq(notice.logId)), notice)
   }
 
   async #dispatchNoticesForEntry(
@@ -2486,10 +2588,20 @@ export class LogService {
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
       this.#appended.add(logId)
-      if (anchors.length > 0) {
-        const log = await this.#getLog(logId)
-        for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
+      const log = await this.#getLog(logId)
+      // The guest facts the limits count, indexed again (log-guest-quota.ts)
+      for (const spec of genesis.domains) {
+        if (domainLabel(spec) !== 'public') continue
+        const domain = spec.domain
+        for (const row of await this.#scan(EntryKeys.entries(logId, domain))) {
+          const fact = decodeRecord<StoredLogEntry>(row.value).publicFact
+          if (fact === undefined) continue
+          const id = computeFactId(fact)
+          const item = await this.#guestQuotaItemAt(log, id, fact)
+          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+        }
       }
+      for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
       return genesis
     })
   }
@@ -2668,7 +2780,7 @@ export class LogService {
       // A guest's upload counts against the log's guest limits like a guest's fact: without it,
       // anyone a log lets write as a guest could store and retain content without bound
       if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
-        const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)
+        const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
         if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
       }
       if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
@@ -2815,12 +2927,53 @@ export class LogService {
     ring.seq += 1
     ring.items.push({ seq: ring.seq, from: author, to, topic, payload: { f: frame }, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
+    this.#emitSignal(logId, ring.items[ring.items.length - 1]!)
+    return { ring: ring.id, seq: ring.seq }
+  }
+
+  /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
+  readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: string; readonly push: (signal: RelayedSignal) => void }>()
+
+  #emitSignal(logId: string, signal: RelayedSignal): void {
     try {
-      this.signalListener?.(logId, ring.items[ring.items.length - 1]!)
+      this.signalListener?.(logId, signal)
     } catch {
       // A host's push failure is its own
     }
-    return { ring: ring.id, seq: ring.seq }
+    for (const w of this.#watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push(signal)
+  }
+
+  /**
+   * A signal stream in process (a host across a network serves one over a socket instead): checks
+   * the signed `signal_poll` request, answers the signals not yet heard, then pushes each signal
+   * relayed for the listener until `signal` aborts. A refusal rejects.
+   */
+  async watchSignals(
+    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
+    onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (signal.aborted) return
+    const first = await this.authorizeSignalWatch(request)
+    if (signal.aborted) return
+    let cursor = first.cursor
+    const watcher = {
+      logId: request.logId, signerHex: first.signerHex,
+      push: (item: RelayedSignal) => {
+        cursor = Math.max(cursor, item.seq)
+        const batch = { ring: first.ring, cursor, signals: [item] }
+        // Delivered after the relay call returns, as a socket would
+        queueMicrotask(() => { if (!signal.aborted) onSignals(batch) })
+      },
+    }
+    this.#watchers.add(watcher)
+    try {
+      onSignals({ ring: first.ring, cursor: first.cursor, signals: first.signals })
+      // The listener may stop on its first batch
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    } finally {
+      this.#watchers.delete(watcher)
+    }
   }
 
   /**
@@ -2843,20 +2996,6 @@ export class LogService {
     return this.#run(async () => this.#canUseSignals(await this.#getLog(logId), principalHex, 'signal_poll'))
   }
 
-  /**
-   * Signals after `after` in ring `ring` (a different or absent ring: everything held), addressed
-   * to everyone or to the caller, not sent by it, answered at once. A session reads this way only
-   * while it cannot keep the pushed stream (`watchSignals`) open: slowly, never holding a call.
-   */
-  async readSignals(
-    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
-  ): Promise<{ readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
-    const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal_poll'))
-    const body = (request.body ?? {}) as { ring?: unknown; after?: unknown }
-    const after = body.ring === ring.id && typeof body.after === 'number' && Number.isSafeInteger(body.after) ? body.after : 0
-    const got = ring.items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
-    return { ring: ring.id, cursor: Math.max(after, ring.seq), signals: got.map(({ seq, from, to, topic, payload, sentAtMs }) => ({ seq, from, to, topic, payload, sentAtMs })) }
-  }
 }
 
 /** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
@@ -2877,9 +3016,10 @@ export const SIGNAL_RING_SIZE = 512
 export const SIGNAL_TTL_MS = 120_000
 
 /**
- * The service methods a remote caller may use: each takes only public data and the caller's own
- * signed facts and requests. Service-internal methods (join attestations, retention, sweeping) are
- * left out; a host exposes them only to its own operator.
+ * The service methods a remote caller may use by request: each takes only public data and the
+ * caller's own signed facts and requests. Service-internal methods (join attestations, retention,
+ * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
+ * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
  */
 /**
  * The id of the notice subscription a device holds for `group` (`registerSubscription` with
@@ -2891,7 +3031,6 @@ export function deviceSubscriptionId(subscriberHex: string, logId: string, group
 
 export const LOG_SERVICE_METHODS = [
   'info',
-  'relaySignalFrame',
   'openLog',
   'boot',
   'submitAuthorityFact',
@@ -2930,7 +3069,6 @@ export const LOG_SERVICE_METHODS = [
   'hasCasNode',
   'putContent',
   'getContent',
-  'readSignals',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
@@ -2944,10 +3082,16 @@ export type LogServiceApi = {
     : never
 } & {
   /**
-   * A pushed signal stream (a WebSocket to the service), when the connection offers one: sends the
-   * signed `signal_poll` request, then calls `onSignals` for each batch until `signal` aborts or the
-   * stream ends (resolving) or fails (rejecting). Without it, or while it will not open, sessions
-   * read `readSignals` now and then.
+   * Relay a signed signal frame (`LogService.relaySignalFrame`). Across a network it goes on the
+   * open signal stream, never by request. A connection without signals has neither this nor
+   * `watchSignals`: its sessions sync facts only.
+   */
+  readonly relaySignalFrame?: (logId: string, frame: Uint8Array, to?: string | null) => Promise<{ readonly ring: string; readonly seq: number }>
+  /**
+   * The signal stream (a hibernating WebSocket to the service; in process, the service's own
+   * listener): sends the signed `signal_poll` request, then calls `onSignals` for each batch until
+   * `signal` aborts or the stream ends (resolving) or fails (rejecting). A session whose stream is
+   * down waits and opens another; its links carry signals among members meanwhile.
    */
   readonly watchSignals?: (
     request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,

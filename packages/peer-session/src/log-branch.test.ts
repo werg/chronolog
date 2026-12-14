@@ -6,6 +6,7 @@ import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { domainOptionsOf } from './domain-records.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -50,10 +51,12 @@ export default {
 };
 `
 
-async function setupCounter(context: TestContext) {
+async function setupCounter(context: TestContext, options: { readonly finality?: 'none' | 'host-notary' } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { finality: quickFinality(host),
+  // `host-notary`: a deployed page's notary window, so a write stays provisional for minutes
+  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().anchorKeyHex, { slackMs: 300_000 }) : quickFinality(host)
+  const genesis = await createLog(host, { finality,
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
@@ -219,10 +222,13 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => bobBranch.close())
 
     expect(await bobBranch.query('counter', null)).toBe(7)
+    // A submit answers from the branch fold; `rebase` syncs a shared branch both ways
     expect((await shared.write('counter', 'add', { delta: 3, tag: 'alice-shared' })).accepted).toBe(true)
+    await shared.rebase()
     await bobBranch.rebase()
     expect(await bobBranch.query('counter', null)).toBe(10)
     expect((await bobBranch.write('counter', 'add', { delta: 4, tag: 'bob-shared' })).accepted).toBe(true)
+    await bobBranch.rebase()
     await shared.rebase()
     expect(await shared.query('counter', null)).toBe(14)
 
@@ -236,6 +242,109 @@ describe('LogApplicationSession.branch', () => {
     expect((await promoted[0]!.finalized()).outcome).toBe('accepted')
     expect(await alice.query('counter', null)).toBe(10)
   }, 30_000)
+
+  it('answers a shared-branch submit from the branch fold, on a log whose writes never become final', async context => {
+    // Finality is opt-in: a shared branch inherits the parent's settlement, and with no signers
+    // (or a notary's minutes-long window) a submit that waited for it would never return
+    const { app } = await setupCounter(context, { finality: 'none' })
+    const shared = await app.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => shared.close())
+    // Resolves from the fold, well inside the deadline; a submit that waits for finality is still pending
+    const answered = await Promise.race([
+      shared.write('counter', 'add', { delta: 3, tag: 'shared' }),
+      new Promise<'pending'>(resolve => setTimeout(() => resolve('pending'), 8_000)),
+    ])
+    expect(answered).not.toBe('pending')
+    const step = answered as Exclude<typeof answered, 'pending'>
+    expect(step.accepted).toBe(true)
+    expect(step.outcomes).toEqual([{ topic: 'counter', command: 'add', outcome: 'accepted', reason: null, fuel: 0 }])
+    expect(step.states.counter).toEqual({ count: 3, log: ['shared'] })
+    expect(shared.pending.map(e => e.factId)).toEqual([step.factId])
+
+    // A refusal names its reason and stays off the pending list
+    const conflict = await shared.write('counter', 'set', { value: 1, expect: 99, tag: 'stale' })
+    expect(conflict.accepted).toBe(false)
+    expect(conflict.outcomes).toEqual([{ topic: 'counter', command: 'set', outcome: 'rejected', reason: 'counter:conflict', fuel: 0 }])
+    expect(shared.pending).toHaveLength(1)
+    expect(await shared.query('counter', null)).toBe(3)
+    expect(await app.query('counter', null)).toBe(0)
+  }, 30_000)
+
+  it('starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base', async context => {
+    const { host, owner, genesis, app: alice } = await setupCounter(context, { finality: 'host-notary' })
+    const bobId = createLogIdentity({ accountId: 'bob' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    // Bob's page gets no pushed notices, so it holds only what it pulled
+    const quiet = new Proxy(host, {
+      get: (target, key) => {
+        if (key === 'watchSignals') return undefined
+        const value = Reflect.get(target, key, target) as unknown
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    })
+    const bob = await LogApplicationSession.open({ genesis, identity: bobId, host: quiet, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => bob.close())
+    await bob.sync()
+
+    const recent = await alice.write('counter', 'add', { delta: 5, tag: 'recent' })
+    expect((await recent.materialized()).outcome).toBe('accepted')
+    expect(alice.factStatus(recent.id)).not.toBe('final')
+    expect(await bob.query('counter', null)).toBe(0)
+
+    const shared = await alice.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => shared.close())
+    expect(await shared.query('counter', null)).toBe(5)
+    expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', tailCount: 1, tailThrough: { factId: recent.id } })
+
+    // Bob lacks the base's write: joining fetches it, then forks from the same base
+    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    const bobBranch = await bob.joinBranch(shared.genesis!)
+    context.onTestFinished(() => bobBranch.close())
+    expect(await bob.query('counter', null)).toBe(5)
+    expect(await bobBranch.query('counter', null)).toBe(5)
+    expect(await alice.query('counter', null)).toBe(5)
+  }, 30_000)
+
+  it('starts a shared branch on a log whose writes never become final from everything its creator holds', async context => {
+    const { app } = await setupCounter(context, { finality: 'none' })
+    await app.write('counter', 'add', { delta: 2, tag: 'one' })
+    await app.write('counter', 'add', { delta: 3, tag: 'two' })
+    const shared = await app.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => shared.close())
+    expect(await shared.query('counter', null)).toBe(5)
+    expect(await shared.query('counter', 'log')).toEqual(['one', 'two'])
+    expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', finalThroughMs: null, tailCount: 2 })
+  }, 30_000)
+
+  it('never joins a branch from a base it cannot replay: a forged tail, another log\'s child or a child bound at another state is refused', async context => {
+    const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
+    await app.write('counter', 'add', { delta: 4, tag: 'base' })
+    const shared = await app.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => shared.close())
+    const origin = shared.genesis!.origin!
+    const child = (o: typeof origin) => createLog(host, { creator: owner, finality: 'none', domains: genesis.domains.map(domainOptionsOf), origin: o })
+
+    await expect(app.joinBranch(await child({ ...origin, base: { ...origin.base!, tailDigest: 'f'.repeat(64) } }))).rejects.toThrow('BRANCH_BASE_UNAVAILABLE')
+    await expect(app.joinBranch(await child({ ...origin, parentLogId: 'a'.repeat(64) }))).rejects.toThrow('BRANCH_BASE_MISSING')
+    const { base: _base, ...unnamed } = origin
+    await expect(app.joinBranch(await child(unnamed))).rejects.toThrow('BRANCH_BASE_MISSING')
+
+    // The base is right, but the child binds the counter at another state
+    const skewed = await child(origin)
+    const binding = app.session.authority!.latest().registers.bindings.get('counter')!
+    const skewer = await LogApplicationSession.open({ genesis: skewed, identity: owner, host, store: new MemoryBytesStore(), cas: app.cas, syncIntervalMs: 0 })
+    context.onTestFinished(() => skewer.close())
+    await skewer.sync()
+    expect((await skewer.session.bindTopic({ domain: 'app', topic: 'counter', module: binding.module, imports: binding.imports, initialState: { count: 99, log: [] } })).ok).toBe(true)
+    await skewer.sync()
+    await expect(app.joinBranch(skewed)).rejects.toThrow('BRANCH_BASE_MISMATCH:counter')
+    // ...or binds it nowhere
+    await expect(app.joinBranch(await child(origin))).rejects.toThrow('BRANCH_BASE_INCOMPLETE:counter')
+    // The real branch joins
+    const joined = await app.joinBranch(shared.genesis!)
+    context.onTestFinished(() => joined.close())
+    expect(await joined.query('counter', null)).toBe(4)
+  }, 60_000)
 
   it('forwards local branches over MessageChannel via serveLogApplication / connectLogApplication', async context => {
     const { app } = await setupCounter(context)

@@ -5,12 +5,12 @@ import {
   connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
 
-it('public guest signal writes, but not watches, follow policy changes over HTTP and on a cold relay without granting membership', async () => {
+it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership', async () => {
   const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
   const host = openLogServiceHost(options)
   const handler = createLogServiceHandler(host)
   const client = connectLogService('https://signals.test/log', {
-    webSocket: false, fetch: async (url, init) => (await handler(new Request(url, init)))!,
+    signals: false, fetch: async (url, init) => (await handler(new Request(url, init)))!,
   })
   const owner = createLogIdentity()
   const guest = createLogIdentity()
@@ -32,10 +32,12 @@ it('public guest signal writes, but not watches, follow policy changes over HTTP
     const cold = openLogServiceHost(options).service
     expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
     expect(await cold.canReadLog(logId, owner.publicKeyHex)).toBe(true)
-    await expect(client.readSignals(poll())).resolves.toMatchObject({ signals: [] })
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [] })
     await expect(cold.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex })
     const issuedAtMs = Date.now()
-    const send = client.relaySignalFrame(logId, signLogSignalFrame(guest.signingSeed, {
+    // Frames go on the signal stream, which the host serves (a connection by request has none)
+    expect(client.relaySignalFrame).toBeUndefined()
+    const send = host.relaySignalFrame(logId, signLogSignalFrame(guest.signingSeed, {
       logId, author: guest.publicKeyHex, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
       topic: 'ping', to: null, body: { kind: 'clear', text: '0' },
     }).bytes, null)

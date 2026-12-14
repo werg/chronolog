@@ -26,16 +26,16 @@
   {
     "id": "peers-group-frame-to-everyone",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "if (peer === from || peer === frame.author || (!presence && !recipients.has(peer))) continue",
-    "replace": "if (peer === from || peer === frame.author) continue",
+    "find": "if (member === from || route.peer === frame.author || (!presence && !recipients.has(member))) continue",
+    "replace": "if (member === from || route.peer === frame.author) continue",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "delivers group frames over the links to the group members only, and over the relay to a member no link reaches"
   },
   {
     "id": "peers-keeps-removed-member",
     "source": "packages/peer-session/src/log-peer-mesh.ts",
-    "find": "if (!this.#host.isReader(peer)) { this.#retire(peer, link); continue }",
-    "replace": "if (!this.#host.isReader(peer)) { continue }",
+    "find": "if (!this.#host.isReader(link.peer)) { this.#retire(peer, link); continue }",
+    "replace": "if (!this.#host.isReader(link.peer)) { continue }",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "drops the link to a member removed from the log at once"
   },
@@ -74,7 +74,7 @@
   {
     "id": "peers-no-reannounce-after-drop",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "              if (!this.#pushed && (reached || failures > 0)) this.#signalEngine?.presence.announce()",
+    "find": "          if (!this.#pushed && reached) this.#signalEngine?.presence.announce()",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "announces its presence again through the relay when the stream comes back after a drop, and not while it stays up"
@@ -106,7 +106,7 @@
   {
     "id": "peers-dial-without-backoff",
     "source": "packages/peer-session/src/log-peer-mesh.ts",
-    "find": "    const delay = Math.max(minimumMs, Math.min(this.#retryMax, this.#retryBase * 2 ** Math.min(failures - 1, 20)) * (1 + Math.random() / 4))",
+    "find": "    const delay = Math.max(minimumMs, backoffMs(failures - 1, { baseMs: this.#retryBase, maxMs: this.#retryMax, jitter: 0.25 }))",
     "replace": "    const delay = Math.max(minimumMs, this.#retryBase)",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "backs off dialing a peer it can never reach: dial attempts grow with the log of the time, and so do relayed bytes"
@@ -120,25 +120,17 @@
     "test": "a signer closes a window once it passes, though nothing is written after it"
   },
   {
-    "id": "peers-slow-reads-during-rendezvous",
-    "source": "packages/peer-session/src/log-application.ts",
-    "find": "    if (Date.now() < this.#relayActiveUntil) return SIGNAL_READ_ACTIVE_MS\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "reads the relay every second for a while after it relays a frame, when no pushed stream opens"
-  },
-  {
     "id": "peers-presence-links-uncoalesced",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    this.#routeDigests.set(linkDigest(route.peer), route.peer)\n    this.presence.linksChanged()",
-    "replace": "    this.#routeDigests.set(linkDigest(route.peer), route.peer)\n    this.presence.changed()",
+    "find": "    this.#routeDigests.set(digest, member)\n    this.presence.linksChanged()",
+    "replace": "    this.#routeDigests.set(digest, member)\n    this.presence.changed()",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
   },
   {
     "id": "peers-presence-forward-unpruned",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "      if (covered !== null && (this.presence.get(peer)?.links ?? []).some(d => covered.has(d))) continue\n",
+    "find": "      if (covered !== null && (this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))) continue\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
@@ -210,8 +202,8 @@
   {
     "id": "peers-service-submit-fold-checks-again",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "const state = evaluateLogAuthority(log.genesis, facts, undefined, true)",
-    "replace": "const state = evaluateLogAuthority(log.genesis, facts, undefined, false)",
+    "find": "const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers",
+    "replace": "const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, false).registers",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "checks an authority fact's signature once, when it arrives, not again on each later fold"
   },
@@ -246,5 +238,269 @@
     "replace": "  if (false) throw",
     "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
     "test": "refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one"
+  },
+  {
+    "id": "peers-presence-overpruned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "(this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))",
+    "replace": "(this.presence.member(route.peer, route.session)?.links ?? []).length > 0",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
+  },
+  {
+    "id": "peers-held-peer-answered-every-hello",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "      if (this.#answeredInHold.has(peer)) return\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-mesh-unlinkable.test.ts",
+    "test": "keeps rendezvous signals bounded by the redial backoff, and facts still arrive from the service"
+  },
+  {
+    "id": "peers-locked-domain-repulled",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (waiting !== undefined && this.#lockedAtAuthority.get(domain) === (this.#authorityView?.size ?? 0) &&",
+    "replace": "    if (waiting !== undefined && false &&",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "does not pull a domain again while it waits for the key the domain stopped at, and reads it once the key comes"
+  },
+  {
+    "id": "peers-service-authority-refolded",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const atTip = authorTime > fold.latestTimeMs",
+    "replace": "    const atTip = false",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "takes an authority fact at the tip without folding the authority again: the same registers, the same work at 5 and 45 members"
+  },
+  {
+    "id": "peers-authority-view-refolded",
+    "source": "packages/peer-session/src/log-authority-view.ts",
+    "find": "    if (fresh.length > 0 && !this.#extend(fresh)) this.#refold()",
+    "replace": "    if (fresh.length > 0) this.#refold()",
+    "suite": "packages/peer-session/src/log-authority-view.test.ts",
+    "test": "folds a fact dated after the others onto the end: the registers of a full fold, the same work at 5 and 45 facts"
+  },
+  {
+    "id": "peers-fold-snapshot-digest-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (authority === null || s.count > final.length || foldDigest(this.logId, domain, base, final.slice(0, s.count), s.count, authority) !== s.digest) {",
+    "replace": "    if (authority === null) {",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
+  },
+  {
+    "id": "peers-fold-snapshot-state-unchecked",
+    "source": "packages/peer-session/src/log-session-fold-snapshot.ts",
+    "find": "      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part.state) !== part.stateDigest) return false",
+    "replace": "      if (!Number.isSafeInteger(part.count) || part.count < 0) return false",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
+  },
+  {
+    "id": "peers-fold-snapshot-unused",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)",
+    "replace": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) void snapshot",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "reopens final facts without folding them again: the same state, outcomes and history as a refold"
+  },
+  {
+    "id": "peers-live-fold-append-rebuilds",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (resumed === null || !resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }",
+    "replace": "    if (resumed === null || resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final"
+  },
+  {
+    "id": "peers-live-fold-resume-ignored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const resumed = this.#resumeLive(domain, rows, applied)",
+    "replace": "      const resumed = null as ReturnType<typeof this.#resumeLive>",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final"
+  },
+  {
+    "id": "peers-live-fold-kept-copies-unused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const copy = standing.findLast(k => k.count >= atLeast)",
+    "replace": "    const copy = standing.findLast(k => k.count >= atLeast && false)",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a fact authored inside the live fold again from the nearest kept engine before it, as a refold folds it; one arriving after the tip folds onto it"
+  },
+  {
+    "id": "peers-live-fold-prefix-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    while (same < held.items.length && same < rows.length && held.items[same]!.id === rows[same]!.id) same++",
+    "replace": "    while (same < held.items.length && same < rows.length) same++",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a fact authored inside the live fold again from the nearest kept engine before it, as a refold folds it; one arriving after the tip folds onto it"
+  },
+  {
+    "id": "peers-live-fold-authority-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    while (valid > 0 && held.items[valid - 1]!.t >= earliest) valid--",
+    "replace": "    while (valid > 0 && held.items[valid - 1]!.t >= earliest && false) valid--",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it"
+  },
+  {
+    "id": "peers-live-fold-bindings-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    for (const [key, b] of view.bindings(Number.MAX_SAFE_INTEGER)) if (b.domain === domain && then.get(key) !== b) return false",
+    "replace": "    for (const [key, b] of view.bindings(Number.MAX_SAFE_INTEGER)) if (b.domain === domain && then.get(key) !== b) return true",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it"
+  },
+  {
+    "id": "peers-session-wanted-by-device",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "for (const member of wantedNeighbours(me, online.map(id), this.#maxNeighbours)) add(member, 'neighbour')",
+    "replace": "for (const member of wantedNeighbours(me, online.filter((e, i) => online.findIndex(o => o.device === e.device) === i).map(id), this.#maxNeighbours)) add(member, 'neighbour')",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "links each session of a device on its own: two sessions sharing one key both receive a third member's signals over their links"
+  },
+  {
+    "id": "peers-session-reach-by-device",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "for (const member of this.#routes.keys()) if (recipients.has(member)) { reached.add(member); queue.push(member) }",
+    "replace": "for (const member of recipients) if ([...this.#routes.keys()].some(r => signalMemberDevice(r) === signalMemberDevice(member))) { reached.add(member); queue.push(member) }",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
+  },
+  {
+    "id": "peers-session-addressed-one-link",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (sent.size > 0 && this.presence.members().every(e => e.device !== toKey || !e.online || sent.has(signalMember(e.device, e.session)))) return",
+    "replace": "if (sent.size > 0) return",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
+  },
+  {
+    "id": "peers-page-connections-by-device",
+    "source": "packages/peer-session/src/worker-transport.ts",
+    "find": "const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`",
+    "replace": "const peerKey = (peerId: string, _peerSession: string | null): string => peerId",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a page holding a Worker's connections lists each session of a device, and a link can be asked for one session"
+  },
+  {
+    "id": "peers-signal-stream-backoff-uncapped",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    return Math.min(SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16)) * (1 + random() / 4)",
+    "replace": "    return SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16) * (1 + random() / 4)",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "opens another signal stream soon after each failure, waiting at most 4 s (a quarter more at random), and never reads by request"
+  },
+  {
+    "id": "peers-signal-request-fallback",
+    "source": "packages/peer-session/src/log-service.ts",
+    "find": "    if (stream === null) throw new Error('SIGNAL_STREAM_UNAVAILABLE: no signal stream is open to send the frame on')",
+    "replace": "    if (stream === null) return call('relaySignalFrame' as LogServiceMethod, args) as Promise<RelayReceipt>",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "sends frames only on an answered signal stream: it waits for one opening, takes the refusal, and never sends one by request"
+  },
+  {
+    "id": "peers-visitor-publishes-presence",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    // A visitor's presence would only be refused: it publishes none (the refresh tries again once it may)\n    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a visitor on a page it only reads hears signals and sends none: no frame, no refusal"
+  },
+  {
+    "id": "peers-checkpoint-claim-cursor-adopted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (from !== 'cursor' && from !== null && !sameCheckpointBase(this.#checkpointBases.get(domain), from)) return",
+    "replace": "    void sameCheckpointBase",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a trusted claim over a state this device never loads never moves its fold cursor: sync replays every fact, cold and warm"
+  },
+  {
+    "id": "peers-checkpoint-sibling-cursor-adopted",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "      if (domain !== AUTHORITY_DOMAIN && (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain)))) return false",
+    "replace": "      void stored",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a sibling tab's cursor past a checkpoint this tab does not hold is not taken: the tab replays rather than fold the tail alone"
+  },
+  {
+    "id": "peers-checkpoint-stored-base-root-unchecked",
+    "source": "packages/peer-session/src/log-session-checkpoint-format.ts",
+    "find": "    if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null",
+    "replace": "    if (typeof stateRoot !== 'string' || typeof header !== 'string') return null",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a verified checkpoint installs its state and folds only the tail, cold and warm; a stored base that no longer matches its root is dropped with its cursor"
+  },
+  {
+    "id": "peers-checkpoint-held-domain-pulled",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (this.#heldForCheckpoint.has(domain)) return 0",
+    "replace": "    void this.#heldForCheckpoint",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-checkpoint-held-envelopes-taken",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)\n    if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }",
+    "replace": "    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-checkpoint-key-arrival-no-boot",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    const boot = this.#needsBoot || this.#checkpointDue()",
+    "replace": "    const boot = this.#needsBoot",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-checkpoint-history-behind-opened",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) { if (named !== undefined) accepted.push(named); continue }",
+    "replace": "        void named",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-content-json-accepted",
+    "source": "packages/peer-session/src/log-service.ts",
+    "find": "    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {\n",
+    "replace": "    if (method === 'getContent' && request.headers.get('accept') === 'none') {\n",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED"
+  },
+  {
+    "id": "peers-body-unverified",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "    if (programRef(bytes) !== message.ref) {",
+    "replace": "    if (false) {",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
+  },
+  {
+    "id": "peers-body-none-waits",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        request.done(null)\n        return",
+    "replace": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        return",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
+  },
+  {
+    "id": "peers-body-size-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "n < 1 || n > PEER_BODY_MAX_BYTES ||",
+    "replace": "n < 1 ||",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
+  },
+  {
+    "id": "peers-body-budget-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": " || this.#budgetUsed + bytes.byteLength > (this.#o.bodyBudgetBytes ?? PEER_BODY_BUDGET_BYTES)",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "a peer serves a body its registry names, checked against the ref, within the budget only"
   }
 ]

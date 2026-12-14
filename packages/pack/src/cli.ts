@@ -60,10 +60,9 @@ Usage:
       assert lockfile parity (when present), and run Tier-0 property checks.
 
   chronolog plan-upgrade --current <reducers.json> [--bundle <bundle.json>]
-                         [--config chronolog.config.json] [--seals <seals.json>]
-                         [--include-std] [--json]
+                         [--config chronolog.config.json] [--include-std] [--json]
       Compare a log's current topic bindings with packed imports, reporting
-      changed pins, affected topics and seal blockers for review.
+      changed pins and affected topics for review.
 
   chronolog pack-npm <tarball.tgz> [--entry <path>] [--name <pkg>]
                      [--version <ver>] [--integrity <sri>]
@@ -760,7 +759,6 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
       current: { type: 'string' },
       bundle: { type: 'string' },
       config: { type: 'string' },
-      seals: { type: 'string' },
       'include-std': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
@@ -774,8 +772,6 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
   const bindings = Array.isArray(current) ? current : []
   const maps = Array.isArray(current) ? bindings.map(binding => binding.imports) : [current.imports]
   if (maps.some(map => !map || typeof map !== 'object' || Array.isArray(map))) throw new Error('PLAN_UPGRADE_INVALID_IMPORTS')
-  const seals = parsed.values.seals === undefined ? {} :
-    JSON.parse(await readFile(resolve(cwd, parsed.values.seals), 'utf8')) as { readonly reducers?: Readonly<Record<string, boolean>> }
 
   let bundle: { readonly imports: Readonly<Record<string, string>>; readonly casNodes: readonly { readonly hash: string; readonly partition: 'public' | 'private'; readonly bytes: Uint8Array }[] } | undefined
   if (parsed.values.bundle !== undefined) {
@@ -804,14 +800,11 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
     return !existing.length || existing.some(map => map[alias] !== wanted.get(alias))
   }).sort()
   const changedTopics: string[] = []
-  const blockedBySeals: string[] = []
   for (const binding of bindings) {
-    if (!changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) continue
-    if (seals.reducers?.[binding.topic]) blockedBySeals.push(binding.topic)
-    else changedTopics.push(binding.topic)
+    if (changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) changedTopics.push(binding.topic)
   }
   const report = {
-    upToDate: changedImports.length === 0, changedImports, changedTopics, blockedBySeals,
+    upToDate: changedImports.length === 0, changedImports, changedTopics,
     casNodeCount: bundle?.casNodes.length ?? 0,
     pins: Object.fromEntries(changedImports.map(alias => [alias, wanted.get(alias)])),
   }
@@ -823,7 +816,6 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
     out(`Upgrade plan (${report.casNodeCount} CAS nodes)\n`)
     for (const alias of changedImports) out(`  ${alias} -> ${wanted.get(alias)}\n`)
     if (changedTopics.length) out(`  affected topics: ${changedTopics.join(', ')}\n`)
-    if (blockedBySeals.length) out(`  blocked by seals: ${blockedBySeals.join(', ')}\n`)
   }
   return 0
 }

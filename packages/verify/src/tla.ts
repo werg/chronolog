@@ -18,7 +18,7 @@ import {
   type VerifyObligationResult,
   type VerifyResultNode,
 } from '@chronolog/records'
-import type { WasiDerivationRunner } from '@chronolog/materializer'
+import type { DerivationRunner } from '@chronolog/materializer'
 import { check as tlaCheck, parseConfig, prove as tlaProve, type CheckResult, type ModelConfig, type ProveResult } from 'tla-ts'
 
 export const TLA_TS_VERSION = '0.0.10'
@@ -504,7 +504,7 @@ export function parseTlaCfgCheckedObligations(cfgSource: string): {
 }
 
 /**
- * Deterministic `WasiDerivationRunner` for `tla-ts` (`chronolog-drv/v2`).
+ * Deterministic `DerivationRunner` for `tla-ts` (`chronolog-drv/v2`).
  *
  * Expects inputs:
  * - `spec`: `chronolog-tree/v1` containing `<mainModule>.tla` and `<configFile>` (e.g. `spec.cfg`)
@@ -517,7 +517,7 @@ export function parseTlaCfgCheckedObligations(cfgSource: string): {
  * - `maxStates`, `maxDepth`, `checkDeadlock`, `obligations`, `bindingIdentity`
  * - `stateVars`, `constantsConfig`, `allowStuttering` (trace mode)
  */
-export function createTlaTsDerivationRunner(options?: { readonly engineRef?: string }): WasiDerivationRunner {
+export function createTlaTsDerivationRunner(options?: { readonly engineRef?: string }): DerivationRunner {
   return async (
     drv: ChronologDerivationNode,
     inputs: Readonly<Record<string, string>>,

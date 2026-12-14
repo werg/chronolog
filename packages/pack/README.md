@@ -9,7 +9,7 @@ npx chronolog init my-app --template counter     # or sql | private | worker
 npx chronolog check                              # CI determinism lint + capability check
 npx chronolog pack --watch                       # emits reducers.bundle.mjs + .d.ts + chronolog.lock.json
 npx chronolog verify                             # re-derives builds + asserts lockfile parity + Tier-0 props
-npx chronolog plan-upgrade --current state.json  # compare session.bindings() pins and seals
+npx chronolog plan-upgrade --current state.json  # compare session.bindings() pins
 npx chronolog pack-npm ./pkg.tgz --out pkg.mjs   # ingest an npm/JSR tarball into CAS
 npx chronolog inspect device.sqlite --log-id ... # inspect lockfiles, bundles, genesis or stored log facts
 ```

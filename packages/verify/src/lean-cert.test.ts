@@ -353,8 +353,8 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       const runner = createLeanCertDerivationRunner({ precompiledKernel: precompiled })
       const previousDriver = 'cas:sha256-011c65e7f43f945a416324bea04a4ef97e148155409d72b272215925a91f36dc'
       await expect(runner({ ...drvPub1.derivation, fn: previousDriver }, {}, cas, 'public')).rejects.toThrow(/NANODA_ENGINE_MISMATCH/u)
-      const ev1 = await evaluateDerivation({ drvRefOrHash: drvPub1.ref, cas, sandbox, partition: 'public', saltKeys, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
-      const ev2 = await evaluateDerivation({ drvRefOrHash: drvPub2.ref, cas, sandbox, partition: 'public', saltKeys, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
+      const ev1 = await evaluateDerivation({ drvRefOrHash: drvPub1.ref, cas, sandbox, partition: 'public', saltKeys, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
+      const ev2 = await evaluateDerivation({ drvRefOrHash: drvPub2.ref, cas, sandbox, partition: 'public', saltKeys, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
       const pubRes1 = decodeVerifyResultNode((await cas.get(ev1.outputHash, 'public'))!.bytes)
       const pubRes2 = decodeVerifyResultNode((await cas.get(ev2.outputHash, 'public'))!.bytes)
       expect(pubRes1.verdict).toBe('proved')
@@ -378,7 +378,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       })
       const rejected = await evaluateDerivation({
         drvRefOrHash: mismatched.ref, cas, sandbox, partition: 'public', saltKeys,
-        wasiRunners: { [NANODA_VERIFIER_REF]: runner },
+        runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } },
       })
       const result = decodeVerifyResultNode((await cas.get(rejected.outputHash, 'public'))!.bytes)
       expect(result).toMatchObject({
@@ -428,7 +428,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { [`cas:sha256-${wasmHash}`]: runner },
+        runners: { 'wasi-cas-v1': { [`cas:sha256-${wasmHash}`]: runner } },
       })).rejects.toThrow(/WASI_MEMORY_LIMIT_EXCEEDED/u)
     } finally {
       sandbox.dispose()

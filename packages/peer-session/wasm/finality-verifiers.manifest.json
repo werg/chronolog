@@ -7,13 +7,13 @@
     "rust/finality-verifiers/Cargo.toml",
     "rust/finality-verifiers/src/lib.rs"
   ],
-  "sourceSha256": "1ca06df1510d108e728c83d82f731bd59b8d524ebe34c6aee8c7090bda3d01ba",
+  "sourceSha256": "89fcbe9d5ccf60682602695ef00f5773781bc232fdcc2e8b27c5e159365dbc42",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
-      "bytes": 77747,
-      "wasmSha256": "fc01e3062d86d582e7d4e5939227adbf8eadca7f34f521e7722602de0282bad9",
-      "ref": "cas:sha256-75608f3e9d75784fb30954bab7926c72b71bdda5db40633a01e8c108e4b3f525"
+      "bytes": 89642,
+      "wasmSha256": "57b393f4073200918e06471b54af7e6b19715661cc8635a74a1ac110eda5b37f",
+      "ref": "cas:sha256-8c80b2d96b1e5966de0932dc378a953a2133f1eb7e8e7872045105d8120c07f8"
     }
   }
 }

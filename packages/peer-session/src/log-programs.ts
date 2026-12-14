@@ -45,7 +45,7 @@ export interface ProgramQueryOptions extends ProgramReadContext {
 
 export interface ModuleProgramOptions {
   /** The binding of a program hash, so a reducer's `ctx.query(topic)` runs that topic's program. */
-  readonly bindingOf?: (programHash: string, domain?: string) => BindRegister | undefined
+  readonly bindingOf?: (programHash: string, domain: string) => BindRegister | undefined
   readonly logId: string
   readonly cas: ContentAddressedStore
   readonly sandbox: ReducerSandbox
@@ -79,7 +79,6 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  * - `vm:invalid_output`, `vm:invalid_reducer_return`: what the program returned is not a valid answer.
  * - `vm:module_load_error`, `vm:module_rejected`, `vm:missing_method:*`: the pinned module does not
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
- * - `execution:external_dependency`: the program reached for something no on-log program has.
  * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
  *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
  * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
@@ -97,7 +96,6 @@ const DETERMINISTIC_SANDBOX_CODES: ReadonlySet<string> = new Set([
   'vm:invalid_reducer_return',
   'vm:module_load_error',
   'vm:module_rejected',
-  'execution:external_dependency',
   'content:undeclared',
 ])
 
@@ -141,6 +139,10 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
     else if (part.kind === 'assertion' && part.relation === 'bind') {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
+    }
+    else if (part.kind === 'assertion' && part.relation === 'rebind') {
+      const a = partToAssertion(part)
+      if (a?.relation === 'rebind') named.push(a.module, a.imports, a.config ?? null)
     }
   }
   return named
@@ -315,16 +317,9 @@ export class ModulePrograms {
     this.options = { ...options, bindingOf: (hash, domain) => this.get(hash, domain)?.binding }
   }
 
-  get(programHash: string, domain?: string): ModuleProgram | undefined {
-    if (domain !== undefined) return this.#programs.get(JSON.stringify([domain, programHash]))
-    // Legacy callers may omit the domain only when the program is unambiguous.
-    let found: ModuleProgram | undefined
-    for (const program of this.#programs.values()) {
-      if (program.hash !== programHash) continue
-      if (found !== undefined) return undefined
-      found = program
-    }
-    return found
+  /** A domain's program for `programHash` (a hash names code; derivation grants and claims belong to one domain). */
+  get(programHash: string, domain: string): ModuleProgram | undefined {
+    return this.#programs.get(JSON.stringify([domain, programHash]))
   }
 
   /** The program for `binding`, created on first use. */

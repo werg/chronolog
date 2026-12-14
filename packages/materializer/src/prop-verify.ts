@@ -80,8 +80,6 @@ function makeFakeCtx(author, logId, config, commandId) {
     },
     topic() { return null; },
     query() { return null; },
-    mount() { return null; },
-    mountQuery() { return null; },
     opOutcome() { return null; },
     topicLastOpId() { return null; },
     authorLastOpId() { return null; },

@@ -121,7 +121,8 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
       const author = members[0]![1].publicKeyHex
       const engine = session.getEngine('app')
       const recorded = new Map<string, unknown>()
-      let at = 1_000
+      // Explicit, increasing author times after the log and its members exist
+      let at = Date.now()
       for (const s of steps) {
         const before = engine.getTopicState('source')
         const res = await session.authorCommand({

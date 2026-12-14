@@ -38,12 +38,12 @@ describe('ML-DSA-65 signature and replay properties', () => {
     await fc.assert(fc.asyncProperty(fc.uint8Array({ maxLength: 128 }), async payload => {
       for (const source of domains) {
         const signature = await signDomain(source, payload, key.privateKey)
-        for (const target of domains) expect(await verifyDomain(target, payload, signature, key.publicKeyBytes)).toBe(source === target)
+        for (const target of domains) expect(verifyDomain(target, payload, signature, key.publicKeyBytes)).toBe(source === target)
       }
       const claim = await signClaim({ kind: 'state', drvRef: casRef('11'.repeat(32)), outputRef: casRef('22'.repeat(32)), runtime: 'chronolog/replay/v1' }, bytesToHex(key.publicKeyBytes), key.privateKey)
       expect(verifyClaim(claim, 'state')).toBe(true)
       expect(verifyClaim({ ...claim, payload: { ...claim.payload, kind: 'control' } })).toBe(false)
-      expect(await verifyDomain(DOMAINS.snapshotBundle, utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature), key.publicKeyBytes)).toBe(false)
+      expect(verifyDomain(DOMAINS.snapshotBundle, utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature), key.publicKeyBytes)).toBe(false)
     }), { seed: 20261204, numRuns: 8 })
   })
 

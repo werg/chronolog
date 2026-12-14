@@ -1,14 +1,42 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { checkpoint: 3, ecosystem: 13, engines: 1, finality: 11, guests: 14, hosts: 14, lean: 5, peers: 7, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, verifiers: 11, wasm: 8 }
+const minimum = { checkpoint: 3, ecosystem: 13, engines: 1, finality: 21, guests: 28, hosts: 14, lean: 5, peers: 7, proofs: 8, quickjs: 5, recovery: 7, reducer: 6, verifiers: 13, wasm: 8 }
 const rustSource = /^protocols\/(?:src|abi\/src)\/(?:[\w-]+\/)*[\w-]+\.rs$/u
 const rustSuite = /^protocols\/tests\/\w+\.rs$/u
 
 /** A case whose suite is a Rust integration test file runs through cargo, its test name the filter. */
 export const isCargoCase = c => typeof c.suite === 'string' && c.suite.endsWith('.rs')
+
+export const MUTATION_MIN_CAP_MS = 120_000
+export const MUTATION_BASELINE_CAP_MS = 600_000
+
+/**
+ * The time one mutant's process may take: `CHRONOLOG_MUTATION_TIMEOUT_MS` when set, else three times
+ * its unmodified baseline, never under two minutes. A loaded machine slows the baseline and the
+ * mutants alike, so a fixed cap turns slow mutants into timeouts. With no baseline yet (the baseline
+ * run itself) the cap is ten minutes.
+ */
+export function mutationCapMs(baselineMs, env = process.env) {
+  const configured = env.CHRONOLOG_MUTATION_TIMEOUT_MS
+  if (configured !== undefined && configured !== '') {
+    const ms = Number(configured)
+    if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error('CHRONOLOG_MUTATION_TIMEOUT_MS must be a positive integer')
+    return ms
+  }
+  return baselineMs === undefined ? MUTATION_BASELINE_CAP_MS : Math.max(MUTATION_MIN_CAP_MS, 3 * Math.ceil(baselineMs))
+}
+
+/** Why a finished process gives no verdict, or null: a timeout names its cap, distinct from a crash. */
+export function spawnFailure(result, capMs) {
+  if (result.error?.code === 'ETIMEDOUT') return 'Timed out after the ' + capMs + ' ms cap'
+  if (result.error) return result.error.message
+  if (result.signal || ![0, 1].includes(result.status)) return 'Abnormal exit: ' + (result.signal ?? result.status)
+  return null
+}
 
 export function applyMutation(code, { id, find, replace }) {
   const start = code.indexOf(find)

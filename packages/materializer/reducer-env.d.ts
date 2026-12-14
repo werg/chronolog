@@ -199,8 +199,6 @@ declare module 'chronolog/reducer' {
     query<T = unknown>(topic: string, input?: unknown): T
     can(capability: string, actor?: string): boolean
     reject(code: string, detail?: string): never
-    mount(name: string): unknown
-    mountQuery<T = unknown>(name: string, topic: string, input?: unknown): T
     /** A page log keeps no outcome per fact: there it throws `op_outcome:unavailable`. */
     opOutcome(opId: string): 'accepted' | 'rejected' | null
     /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
@@ -398,11 +396,6 @@ declare module 'chronolog/workflow' {
 declare module 'chronolog/source' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const sourceRepo: BuiltReducer
-}
-
-declare module 'chronolog/mounts' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const verifiedMounts: BuiltReducer
 }
 
 declare module 'chronolog/observations' {

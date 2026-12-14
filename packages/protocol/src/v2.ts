@@ -13,7 +13,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { ProtocolError, protocolInvariant } from './errors.js'
-import { domainSeparatedBytes, signDomain, verifyDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
+import { signingDomainBytes, signDomain, verifyDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
 import { bytesToHex, hexToBytes } from './bytes.js'
 import { forkLineageFromCbor, forkLineageToCbor, verifyForkLineage, type ForkLineage, type GenesisLineage } from './forks.js'
 
@@ -953,7 +953,7 @@ export async function signOperationCore(core: OperationCore, privateKey: Signing
 export async function verifySignedOperation(op: SignedOperation): Promise<{ readonly core: OperationCore; readonly opId: Uint8Array }> {
   const core = decodeOperationCore(op.coreBytes)
   protocolInvariant(op.signature instanceof Uint8Array && op.signature.length === MLDSA65_SIGNATURE_BYTES, 'INVALID_SIGNATURE', 'Signature must be a 3309-byte ML-DSA-65 signature')
-  const valid = await verifyDomain(V2_OP_DOMAIN, op.coreBytes, op.signature, core.author)
+  const valid = verifyDomain(V2_OP_DOMAIN, op.coreBytes, op.signature, core.author)
   protocolInvariant(valid, 'INVALID_SIGNATURE', 'Operation signature verification failed')
   verifyImportedOperation(core)
   return { core, opId: operationIdDigest(op.coreBytes) }
@@ -982,7 +982,7 @@ function importedOperationOf(core: OperationCore, verifySignature: boolean): Imp
   const updates = (value: OperationCore): Uint8Array => encodeCanonicalCbor(value.updates.map(u => [u.topic, jsonToCbor(normalizeJsonValue(u.input))]))
   protocolInvariant(equalBytes(updates(core), updates(original)), 'DIGEST_MISMATCH', 'Imported operation updates must be unchanged')
   if (verifySignature) {
-    protocolInvariant(verifyMLDSA65Sync(original.author, domainSeparatedBytes(V2_OP_DOMAIN, source.coreBytes), source.signature),
+    protocolInvariant(verifyMLDSA65Sync(original.author, signingDomainBytes(V2_OP_DOMAIN, source.coreBytes), source.signature),
       'INVALID_SIGNATURE', 'Imported operation signature verification failed')
   }
   return { core: original, opId: operationIdDigest(source.coreBytes) }

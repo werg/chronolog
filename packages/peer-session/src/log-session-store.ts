@@ -1,4 +1,5 @@
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
+import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
@@ -18,17 +19,33 @@ export interface StoredOutboxItem {
   readonly authoredEpoch?: number
 }
 
+/**
+ * A write of this device the service refused as past the guest limits (`quota`): kept until the
+ * session signed it again in a later window (`requeued`), and after, so the write's operation still
+ * finds the fact that replaced it.
+ */
+export interface StoredQuotaRefusal {
+  readonly domain: string
+  readonly factId: string
+  readonly fact: SignedFact
+  readonly requeued: boolean
+}
+
 export type { LogCheckpointBase }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
 export interface LoadedSessionState {
   readonly received: readonly StoredLogEntry[]
   readonly anchors: readonly AnchorStatement[]
-  readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase>
+  /** `null`: a stored base whose header no longer hashes to its root, or of another record format. */
+  readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase | null>
+  /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
+  readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly genesis: unknown
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
+  readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
 }
 
@@ -128,8 +145,12 @@ export class LogSessionStore {
     this.#del(`f/${seg(domain)}/${factId}`)
   }
 
-  putCheckpointBase(domain: string, base: LogCheckpointBase): void { this.#put(`cb/${seg(domain)}`, base) }
+  putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${seg(domain)}`, record) }
   dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
+
+  /** This device's own fold of a domain, replacing the one before. */
+  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
+  dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
 
   /** An entry as received (a private domain's envelope, an authority fact), keyed by its id. */
   putReceived(entry: StoredLogEntry): void {
@@ -154,6 +175,11 @@ export class LogSessionStore {
     return seq
   }
 
+  /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
+  putQuotaRefusal(item: StoredQuotaRefusal): void {
+    this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
+  }
+
   deleteOutbox(factId: string): void {
     this.#del(`o/${factId}`)
   }
@@ -169,9 +195,11 @@ export class LogSessionStore {
     const facts = new Map<string, Map<string, SignedFact>>()
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
-    const checkpointBases = new Map<string, LogCheckpointBase>()
+    const checkpointBases = new Map<string, LogCheckpointBase | null>()
+    const foldSnapshots = new Map<string, LogFoldSnapshot>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
+    const quotaRefusals: StoredQuotaRefusal[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
@@ -180,7 +208,8 @@ export class LogSessionStore {
       switch (parts[0]) {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
-        case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), value as LogCheckpointBase); break
+        case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
+        case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'f': {
           const domain = decodeURIComponent(parts[1]!)
@@ -192,6 +221,9 @@ export class LogSessionStore {
         case 'o':
           outbox.push({ ...(value as StoredOutboxItem), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
+        case 'q':
+          quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
+          break
         case 'k':
           groupKeys.push(value as LoadedSessionState['groupKeys'][number])
           break
@@ -202,10 +234,11 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, anchors, checkpointBases, serviceCursors,
+      received, anchors, checkpointBases, foldSnapshots, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,
+      quotaRefusals,
       groupKeys,
     }
   }

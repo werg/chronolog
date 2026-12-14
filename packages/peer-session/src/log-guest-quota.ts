@@ -1,0 +1,82 @@
+/**
+ * Guest write limits (`guest_limits`), decided from the facts themselves: every replica and
+ * the service count each guest's facts per key, per signed-in account and for all guests of the log
+ * together, in windows of the facts' author time (`floor(authorTime / windowMs)`), in authored order
+ * `(authorTime, factId)`. A fact past a limit is excluded (refused as `quota`) and counts toward
+ * nothing; so is a guest fact larger than `maxFactBytes`. The answer depends only on the facts held,
+ * not on when or how they arrived (service, peer link, restore), nor on any service clock.
+ */
+import { bytesToHex } from '@chronolog/canonical'
+import { encodeSignedFact, type SignedFact } from '@chronolog/kernel'
+import { guestLimitsOf, guestStanding, opensWrites, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
+
+/** One guest fact as the limits count it. */
+export interface GuestQuotaItem {
+  readonly id: string
+  readonly t: number
+  readonly key: string
+  readonly account: string | null
+  readonly bytes: number
+  readonly limits: Required<GuestLimits>
+}
+
+/** The rejection code of a fact excluded by the guest limits. */
+export const GUEST_QUOTA_CODE = 'quota'
+
+/**
+ * `fact` as the guest limits count it, or null when they do not: it carries no command, no grant
+ * opens writes to non-members at its time, its author may write there as a member, its write joins
+ * an open page (a member's write, `guestStanding`'s `joins`), or it lacks guest standing for one of
+ * its commands (the fold refuses it as unauthorized; it is not a guest write). `regs` are the
+ * authority registers through the fact's author time; `isWriter` whether its author may write a
+ * topic then.
+ */
+export function guestQuotaItem(
+  id: string,
+  fact: SignedFact,
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
+  isWriter: (authorHex: string, topic: string) => boolean,
+): GuestQuotaItem | null {
+  if (!opensWrites(regs)) return null
+  const topics = fact.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
+  if (topics.length === 0) return null
+  const key = bytesToHex(fact.author)
+  if (isWriter(key, topics[0]!)) return null
+  const t = fact.authorTime ?? 0
+  let account: string | null = null
+  for (const topic of topics) {
+    const standing = guestStanding(genesis, regs, fact, topic, t)
+    if (standing === undefined || standing.joins !== undefined) return null
+    account = standing.account
+  }
+  return { id, t, key, account, bytes: encodeSignedFact(fact).byteLength, limits: guestLimitsOf(regs.guestLimits) }
+}
+
+const compare = (a: GuestQuotaItem, b: GuestQuotaItem) => a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+
+/**
+ * The ids of the guest facts the limits exclude, among `items` (any order): in authored order, a
+ * fact is excluded when it is too large or when its key, its account or the log's guests together
+ * already reached their limit in its window; an excluded fact counts toward nothing.
+ */
+export function guestQuotaExcluded(items: readonly GuestQuotaItem[]): Set<string> {
+  const excluded = new Set<string>()
+  const counts = new Map<string, number>()
+  for (const item of [...items].sort(compare)) {
+    const l = item.limits
+    if (item.bytes > l.maxFactBytes) { excluded.add(item.id); continue }
+    const bucket = `${l.windowMs}:${Math.floor(item.t / l.windowMs)}`
+    const subjects: [string, number][] = [[`${bucket}:log`, l.perLog], [`${bucket}:key:${item.key}`, l.perKey]]
+    if (item.account !== null) subjects.push([`${bucket}:account:${item.account}`, l.perAccount])
+    if (subjects.some(([s, max]) => (counts.get(s) ?? 0) >= max)) { excluded.add(item.id); continue }
+    for (const [s] of subjects) counts.set(s, (counts.get(s) ?? 0) + 1)
+  }
+  return excluded
+}
+
+/** The author-time window `[from, to)` a fact dated `t` is counted in under `limits`. */
+export function guestQuotaWindow(t: number, limits: Required<GuestLimits>): { readonly from: number; readonly to: number } {
+  const from = Math.floor(t / limits.windowMs) * limits.windowMs
+  return { from, to: from + limits.windowMs }
+}

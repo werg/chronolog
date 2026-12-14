@@ -28,5 +28,7 @@ export {
   isSigningPublicKeyHex,
   isSignatureHex,
 } from '@chronolog/protocol/primitives'
+// A page's anchor-quorum finality policies, as `createLog`'s `finality` takes them (docs/FINALITY.md)
+export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
 export * from './application-binding.js'
 

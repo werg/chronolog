@@ -83,19 +83,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
     ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
   ],
-  BridgeExposureClosure: [
-    ['lost ancestor debt after revocation and rollback', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup {current}]", 'KnownKeyRequiresRotation'],
-    ['older keys exposed across a chain break', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup (0..current)]", 'NoInventedExposure'],
-  ],
-  BuildersAndSpecSeals: [
-    ['clearing a pinned refutation while the appeal is open', 'status \\in {"claim-refuted", "both-refuted", "appeal", "claim-upheld"}', 'status \\in {"claim-refuted", "both-refuted", "claim-upheld"}', 'InvAppealPreservesPinnedFreeze'],
-    ['a mutable quorum overturning a pinned verdict', 'Cardinality(vUp \\cap pinnedVerifiers) < Quorum', 'Cardinality(vUp) < Quorum', 'InvAppealPreservesPinnedFreeze'],
-    ['a fault permitting sealed engine migration', 'MigrateEngine ==\n  /\\ sealGovernance = "builders"', 'MigrateEngine ==\n  /\\ sealGovernance = "sealed"', 'InvConstitutionalEngineImmutable'],
-    ['migration without a fault', '/\\ claimStatus = "faulted"', '/\\ TRUE', 'InvMigrationRequiresFault'],
-    ['downgrading sealed governance', '(sealGovernance = "sealed" => gov = "sealed")', 'TRUE', 'InvConstitutionalEngineImmutable'],
-    ['weakening the freeze policy', '(sealOnRefuted = "freeze" => onRef = "freeze")', 'TRUE', 'InvFreezeMonotonic'],
-    ['unqualified refutation quorum', 'Cardinality(vRef \\cap pinnedVerifiers) >= Quorum', 'Cardinality(vRef) >= Quorum', 'InvFreezeRequiresPinnedQuorum'],
-  ],
   ContinuationConsent: [
     ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],
     ['a missing installation', 'granted /\\ installed /\\ public /\\ mayRun', 'granted /\\ public /\\ mayRun', 'LocalConsent'],
@@ -162,6 +149,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a full queue evicting the oldest request', 'EvictOnFull == FALSE', 'EvictOnFull == TRUE', 'NoAnsweredRequestDropped'],
     ['an answered request lapsing', 'LapseGuard == shares = {}', 'LapseGuard == TRUE', 'NoAnsweredRequestDropped'],
     ['requests from devices not signed in as the account', 'ForeignAllowed == ~accountBound', 'ForeignAllowed == TRUE', 'NoForeignRequestsForAccount'],
+  ],
+  GuestQuota: [
+    // A replica folding every fact it holds: the owner's device folds the write the service refused
+    ['a fold that ignores the guest limits', 'Folded(r) == Counted(Considered(r))', 'Folded(r) == Considered(r)', 'LimitHolds'],
+    // A fact the service refused as late, counted over a link, displaces one the service stored
+    ['a refused fact counted over a link', 'Vetoed(r) == {f \\in held[r] : AT[f] <= sealed /\\ f \\notin svc}', 'Vetoed(r) == {}', 'FinalIsServiceLog'],
+    // The service storing a fact past the limit (an in-memory meter that restarted)
+    ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
   ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
@@ -261,6 +256,13 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],
     ['reuse after a change of interpretation context', 'ReuseCachedPrefix == /\\ version = 0 /\\ context = 0', 'ReuseCachedPrefix == /\\ version = 0', 'NoStaleContextPermission'],
   ],
+  SealRatchet: [
+    ['the revision check dropped: a stale rebind applied once its program hash is current again', '  /\\ binding[t].rev = fr\n', '', 'FromFresh'],
+    ['a changed bind replacing a bound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB\n  /\\ binding[t] = NoBind', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'FromFresh'],
+    ['a rebind past the seal', 'Rebind(t, f, fr, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a bind past the seal of an unbound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'Bind(t, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a registry entry rotated past its seal', 'Entry(n, r) ==\n  /\\ n \\notin sealedR', 'Entry(n, r) ==\n  /\\ TRUE', 'SealedEntryFrozen'],
+  ],
   SequenceProofComposition: [
     ['keeping approval after learning an uncovered fact', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'NoForgottenEvidence'],
     ['using unauthenticated inputs', 'm /\\ c \\subseteq a /\\ known', 'm /\\ known', 'NoUnauthenticatedComputation'],
@@ -279,37 +281,44 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
   ],
   VerifierFinality: [
-    // The anchor-quorum instance (mode "aq"): today's safety properties, and the refinement
-    // (the guard never drops its proposal: part of FinalStable)
+    // The anchor-quorum instance (mode "aq"): AnchorFinality's mutations, with the same verdicts
+    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
     ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
-    ['refusal with fewer than V vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= V', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    ['refusal with fewer than R vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= R', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    // The refusal quorum n - q + 1 meets an accepting quorum in one signer: an equivocator decides both ways
+    ['a refusal quorum that ignores the tolerated equivocators', 'R == Cardinality(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1', 'DecisionAgreement'],
     ['a final cut past an undecided fact', '/\\ (Accepted(f, sn) \\/ Refused(f, sn) \\/ (~Listed(f, sn) /\\ f \\notin h))', '/\\ TRUE', 'FinalStable'],
-    ['a final cut sealed by fewer than V signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= V', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
-    ['a late listing of a refused fact not held moving the cut back', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'FinalStable'],
+    ['a final cut sealed by fewer than R signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= R', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
+    // A late minority listing of a refused fact the replica never fetched pulls the cut back
+    ['a refused fact\'s listing that holds the cut', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'CutMonotone'],
+    // The refinement: an evaluation whose acceptances are not applied leaves a record that is not the view
+    ['an evaluation that applies no acceptance', '      A == {f \\in h : Accepted(f, sn)} \\ racc\n', '      A == {}\n', 'RecordIsView'],
     // The guard against an adversarial verifier (mode "abs")
     ['the guard letting a cut move back', '  /\\ c >= c0\n', '  /\\ TRUE\n', 'CutMonotone'],
     ['the guard letting a cut pass the authority cut', '  /\\ c <= ceil\n', '  /\\ TRUE\n', 'BehindAuthority'],
     ['the guard letting an accepted fact be refused', '  /\\ Rf \\cap a0 = {}\n', '  /\\ TRUE\n', 'RefusedStaysRefused'],
     ['the guard letting a fact not held be decided', '  /\\ A \\cup Rf \\subseteq h \\cap range\n', '  /\\ A \\cup Rf \\subseteq range\n', 'DecidedHeld'],
     ['the old binding deciding past a rotation not final yet', '  /\\ \\A f \\in A \\cup Rf : at[f] <= ceil\n', '  /\\ TRUE\n', 'DecidedInGoverningSegment'],
-    ['a rotation applied ahead of the authority cut', "  /\\ applied' = (t >= R)\n", "  /\\ applied' = (t + 1 >= R)\n", 'RotationBehindCut'],
+    ['a rotation applied ahead of the authority cut', "  /\\ applied' = (t >= Rot)\n", "  /\\ applied' = (t + 1 >= Rot)\n", 'RotationBehindCut'],
   ],
 }
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
   AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
-  BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
+  GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 1_800 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
-  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
+  // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's
+  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },
 }
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -378,7 +387,7 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { [desc.ref]: createTlaTsDerivationRunner() },
+        runners: { 'wasi-cas-v1': { [desc.ref]: createTlaTsDerivationRunner() } },
       })
       const resultNode = decodeVerifyResultNode((await cas.get(evaluated.outputHash, 'public'))!.bytes)
       expect(resultNode.verdict).toBe('inconclusive')

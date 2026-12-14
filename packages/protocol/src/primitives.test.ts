@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import {
   DOMAINS, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
-  generateSigningKeyPair, exportSigningPrivateKey, hashDomain,
+  generateSigningKeyPair, exportSigningPrivateKey, signingDomainBytes,
   importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
   signDomain, signMLDSA65, signMLDSA65Sync, signingPublicKey, utf8,
   verifyDomain, verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
@@ -16,14 +16,15 @@ describe('ML-DSA-65 protocol signatures', () => {
     const signature = await signDomain(DOMAINS.transaction, payload, pair.privateKey)
     expect(pair.publicKeyBytes).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
     expect(signature).toHaveLength(MLDSA65_SIGNATURE_BYTES)
-    expect(await verifyDomain(DOMAINS.transaction, payload, signature, pair.publicKeyBytes)).toBe(true)
-    expect(await verifyDomain(DOMAINS.materializedLog, payload, signature, pair.publicKeyBytes)).toBe(false)
-    expect(await verifyDomain(DOMAINS.transaction, utf8('changed'), signature, pair.publicKeyBytes)).toBe(false)
+    expect(verifyDomain(DOMAINS.transaction, payload, signature, pair.publicKeyBytes)).toBe(true)
+    expect(verifyDomain(DOMAINS.materializedLog, payload, signature, pair.publicKeyBytes)).toBe(false)
+    expect(verifyDomain(DOMAINS.transaction, utf8('changed'), signature, pair.publicKeyBytes)).toBe(false)
   })
 
   it('separates hashes for identical bytes in different structures', async () => {
     const payload = utf8('same')
-    expect(await hashDomain(DOMAINS.materializedLog, payload)).not.toEqual(await hashDomain(DOMAINS.transaction, payload))
+    expect(signingDomainBytes(DOMAINS.materializedLog, payload)).not.toEqual(signingDomainBytes(DOMAINS.transaction, payload))
+    expect(signingDomainBytes(DOMAINS.transaction, Uint8Array.of(9))).toEqual(Uint8Array.of(...utf8(DOMAINS.transaction), 0, 9))
   })
 
   it('imports exact Buffer views, captures seeds and returns copies', async () => {
@@ -46,9 +47,9 @@ describe('ML-DSA-65 protocol signatures', () => {
     expect(await exportSigningPrivateKey(privateKey)).toEqual(originalSeed)
     const payload = view(utf8('exact signing bytes'))
     const signature = view(await signDomain(DOMAINS.transaction, payload, privateKey))
-    expect(await verifyDomain(DOMAINS.transaction, payload, signature, publicKey)).toBe(true)
+    expect(verifyDomain(DOMAINS.transaction, payload, signature, publicKey)).toBe(true)
     signature[0]! ^= 1
-    expect(await verifyDomain(DOMAINS.transaction, payload, signature, publicKeyBytes)).toBe(false)
+    expect(verifyDomain(DOMAINS.transaction, payload, signature, publicKeyBytes)).toBe(false)
   })
 
   it('uses the FIPS external context and hedged signing', async () => {

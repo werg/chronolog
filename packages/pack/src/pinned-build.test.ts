@@ -55,7 +55,7 @@ describe('pinned, reproducible packer builds', () => {
     try {
       const result = await evaluateDerivation({
         drvRefOrHash: a.entry.drvRef!, cas: b.cas, sandbox, skipMemo: true,
-        wasiRunners: { [ESBUILD_BUILDER_REF]: createPinnedBuildRunner() },
+        runners: { 'wasi-cas-v1': { [ESBUILD_BUILDER_REF]: createPinnedBuildRunner() } },
       })
       expect(result.outputRef).toBe(a.entry.pkgRef)
     } finally { sandbox.dispose() }

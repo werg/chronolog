@@ -10,7 +10,7 @@
   {
     "id": "finality-refusal-without-quorum",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "else if (n > 0 && vetoes >= r) decision = 'refused'",
+    "find": "else if (n > 0 && vetoes >= refuseQuorumOf(policy, n)) decision = 'refused'",
     "replace": "else if (n > 0 && vetoes >= 1) decision = 'refused'",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
@@ -18,34 +18,50 @@
   {
     "id": "finality-cut-past-undecided",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (firstUndecided === null) cut = Math.min(cut, f.t - 1)",
-    "replace": "if (firstUndecided === null) cut = Math.min(cut, cut)",
+    "find": "if (prefixDecided) cut = Math.min(cut, f.t - 1)",
+    "replace": "if (prefixDecided) cut = Math.min(cut, cut)",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
   },
   {
-    "id": "finality-refusal-ignores-equivocators",
+    "id": "finality-refused-listing-holds-cut",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "  const f = Math.min(n - q, Math.floor((q - 1) / 2))\n  return n + f - q + 1",
-    "replace": "  return n - q + 1",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "regression: one equivocating signer of four cannot have a fact accepted on one replica and refused on another"
-  },
-  {
-    "id": "finality-late-listing-blocks-cut",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "      if (determined && tally(seg, [id], t).vetoes >= refuseAt(seg)) continue\n",
+    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
     "replace": "",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "regression: a late listing of an entry not held never moves the cut back"
+    "test": "a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was"
+  },
+  {
+    "id": "finality-hidden-listing-holds-everything",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "cut = Math.min(cut, refusedThrough(id))",
+    "replace": "cut = Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time"
+  },
+  {
+    "id": "finality-refusal-ignores-equivocators",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)",
+    "replace": "return n - quorumOf(policy.quorum, n) + 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided"
+  },
+  {
+    "id": "finality-before-genesis-voted",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (beforeGenesis(f.t)) { decisions.set(f.id, 'refused'); continue }",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a fact dated before the genesis is refused whatever its votes, and a listing of one holds nothing; the nearest fact at the genesis is voted on"
   },
   {
     "id": "finality-cut-moves-back",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "  if (chains.cut !== null && !(cut >= chains.cut)) cut = chains.cut\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "the cut ratchets: a fork that shortens a sealing chain does not move it back"
+    "source": "packages/peer-session/src/finality-anchor-quorum.ts",
+    "find": "  const finalThroughMs = before !== null && !(r.finalThroughMs !== null && r.finalThroughMs >= before) ? before : r.finalThroughMs\n",
+    "replace": "  const finalThroughMs = r.finalThroughMs\n",
+    "suite": "packages/peer-session/src/finality-verifiers.test.ts",
+    "test": "the cut ratchets on the state: a fork that shortens the sealing chain leaves it, and the undo restores both"
   },
   {
     "id": "finality-unsigned-statement-taken",
@@ -114,9 +130,65 @@
   {
     "id": "finality-provisional-waits-for-final",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "materialized: options => this.#folded(record, options?.signal),",
-    "replace": "materialized: options => this.#settled(record, options?.signal),",
+    "find": "      materialized: () => this.#folded(operationId, first),",
+    "replace": "      materialized: () => this.#settled(operationId, first),",
     "suite": "packages/verify/src/proc-tree-http.test.ts",
     "test": "fences HTTP deliveries across a fork, preserves queued inputs and resumes with only the recorded bytes"
+  },
+  {
+    "id": "finality-before-genesis-stored",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (shown !== null && shown < log.genesis.createdAtMs) {",
+    "replace": "if (shown === -1) {",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis"
+  },
+  {
+    "id": "finality-shared-branch-submit-waits-final",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        const done = await op.materialized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "replace": "        const done = await op.finalized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "answers a shared-branch submit from the branch fold, on a log whose writes never become final"
+  },
+  {
+    "id": "finality-shared-branch-base-settled-only",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "  const rows = session.provisionalFacts(domain).map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)",
+    "replace": "  const rows = ([] as readonly SignedFact[]).map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base"
+  },
+  {
+    "id": "finality-shared-branch-join-unavailable-base",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "never joins a branch from a base it cannot replay: a forged tail, another log's child or a child bound at another state is refused"
+  },
+  {
+    "id": "finality-program-body-unchecked",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "      if (programRef(b) !== program.ref) throw new Error(",
+    "replace": "      if (false) throw new Error(",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a body that does not stand for the ref is reported and decides nothing; the body that does decides"
+  },
+  {
+    "id": "finality-unavailable-program-unreported",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "          this.#report({ code: 'FINALITY_PROGRAM_UNAVAILABLE',",
+    "replace": "          void ({ code: 'FINALITY_PROGRAM_UNAVAILABLE',",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a body that does not stand for the ref is reported and decides nothing; the body that does decides"
+  },
+  {
+    "id": "finality-segment-resolves-latest-entry",
+    "source": "packages/peer-session/src/log-session-finality.ts",
+    "find": "input.resolve(b.verifier.verifier, b.from))",
+    "replace": "input.resolve(b.verifier.verifier, Number.POSITIVE_INFINITY))",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write"
   }
 ]

@@ -70,5 +70,101 @@
     "replace": "n",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay"
+  },
+  {
+    "id": "domains-binding-equivocators-malformed",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "'intervalMs', 'maxFutureSkewMs', 'equivocators']",
+    "replace": "'intervalMs', 'maxFutureSkewMs']",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_finality: an admin rotates the verifier binding; a writer, a seal and a malformed policy are refused"
+  },
+  {
+    "id": "domains-finality-name-unresolved",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const named = registryNameRefusal(next, a.verifier.verifier, 'finality', nowMs + 1)\n",
+    "replace": "          const named = null\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-finality-name-unlisted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            ?? usesRefusal(domainUsesAt(next, a.domain, nowMs + 1), a.verifier.verifier, a.domain)\n",
+    "replace": "            ?? null\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-finality-name-wrong-kind",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if (entry.registry !== kind) return reject(",
+    "replace": "  if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-uses-name-unknown",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (registryAt(next, name, nowMs + 1) === undefined) return reject(",
+    "replace": "            if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-uses-drops-verifier",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (unlisted !== null) return unlisted\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-uses-ignores-seal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (next.isSealed('uses', a.domain)) return reject(",
+    "replace": "          if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-registry-entry-changes-kind",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (before !== undefined && before.registry !== a.registry) return reject(",
+    "replace": "          if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-registry-resolves-later-segment",
+    "source": "packages/peer-session/src/program-registry.ts",
+    "find": "    if (s.from > position) break\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-genesis-verifier-unknown",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  if (STANDARD_REGISTRY.get(binding.verifier)?.registry !== 'finality') return",
+    "replace": "  if (false) return",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check"
+  },
+  {
+    "id": "domains-genesis-verifier-unlisted",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  if (uses !== undefined && !uses.includes(binding.verifier)) return",
+    "replace": "  if (false) return",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check"
+  },
+  {
+    "id": "domains-uses-unordered",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "    if (!((uses[i - 1] as string) < (uses[i] as string))) return 'uses is ascending and distinct'",
+    "replace": "    if (false) return 'uses is ascending and distinct'",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
   }
 ]

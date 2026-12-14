@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
-import { encodePeerFactMessage, memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
+import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
+import { programRef } from './program-bodies.js'
 import { computeFactId } from '@chronolog/kernel'
 import { signAnchorStatement } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
@@ -79,6 +80,89 @@ describe('the fact protocol on a link', () => {
     stop.abort()
     void b
     void theirs
+  }, 120_000)
+})
+
+describe('program bodies on a link', () => {
+  /** A page whose owner registered a proof entry with an inline body (so it holds the bytes). */
+  async function pageWithBody() {
+    const page = await meshPage(2, { mesh: false })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const body = globalThis.crypto.getRandomValues(new Uint8Array(1000))
+    const ref = programRef(body)
+    expect(await a.session.submitAuthority([{ relation: 'registry_entry', registry: 'proof', name: 'test-verifier', ref, profile: 'test/v1', body }])).toMatchObject({ ok: true })
+    return { a, b, body, ref }
+  }
+  const link = (session: LogApplicationSession['session'], lane: ReturnType<typeof memoryFrameLanePair>[0], options: { bodyBudgetBytes?: number } = {}) => {
+    const stop = new AbortController()
+    const violations: string[] = []
+    const l = new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => violations.push(e.message), ...options })
+    l.start()
+    return { link: l, stop, violations }
+  }
+  /** Read the next message a hand-driven peer receives. */
+  const next = async (lane: ReturnType<typeof memoryFrameLanePair>[1], signal: AbortSignal) => {
+    for await (const frame of lane.frames(signal)) return decodePeerFactMessage(frame)
+    throw new Error('lane closed')
+  }
+
+  it('a peer serves a body its registry names, checked against the ref, within the budget only', async () => {
+    const { a, b, body, ref } = await pageWithBody()
+    const [left, right] = memoryFrameLanePair()
+    const server = link(a.session, left, { bodyBudgetBytes: 1500 })
+    const client = link(b.session, right)
+    expect(await client.link.fetchBody(ref)).toEqual(body)
+    expect(client.link.stats.bodyBytesReceived).toBe(1000)
+    expect(server.link.stats.bodyBytesSent).toBe(1000)
+    // The budget is spent: the peer answers that it has none, at once
+    expect(await client.link.fetchBody(ref, { timeoutMs: 600_000 })).toBeNull()
+    // A ref the registry does not name is not served
+    expect(await client.link.fetchBody(programRef(new Uint8Array([1, 2, 3])), { timeoutMs: 600_000 })).toBeNull()
+    expect([...server.violations, ...client.violations]).toEqual([])
+    server.stop.abort()
+    client.stop.abort()
+  }, 120_000)
+
+  it('refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once', async () => {
+    const { b, body, ref } = await pageWithBody()
+    const stop = new AbortController()
+    // A wrong body: the bytes do not hash to the ref asked for
+    {
+      const [mine, theirs] = memoryFrameLanePair()
+      const client = link(b.session, mine)
+      const fetched = client.link.fetchBody(ref)
+      expect(await next(theirs, stop.signal)).toEqual({ v: 2, t: 'body-want', ref })
+      const wrong = body.slice()
+      wrong[0] = wrong[0]! ^ 1
+      await theirs.send(encodePeerFactMessage({ v: 2, t: 'body', ref, at: 0, total: wrong.byteLength, bytes: wrong }))
+      expect(await fetched).toBeNull()
+      await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_BODY_MISMATCH'])
+      client.stop.abort()
+    }
+    // A body larger than a link carries
+    {
+      const [mine, theirs] = memoryFrameLanePair()
+      const client = link(b.session, mine)
+      const fetched = client.link.fetchBody(ref)
+      await next(theirs, stop.signal)
+      await theirs.send(encodePeerFactMessage({ v: 2, t: 'body', ref, at: 0, total: PEER_BODY_MAX_BYTES + 1, bytes: body }))
+      expect(await fetched).toBeNull()
+      await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_BODY_INVALID'])
+      client.stop.abort()
+    }
+    // A peer without the body: unavailable as soon as it says so (no wait for the timeout)
+    {
+      const [mine, theirs] = memoryFrameLanePair()
+      const client = link(b.session, mine)
+      const fetched = client.link.fetchBody(ref, { timeoutMs: 600_000 })
+      await next(theirs, stop.signal)
+      await theirs.send(encodePeerFactMessage({ v: 2, t: 'body-none', ref }))
+      const outcome = await Promise.race([fetched, new Promise(resolve => setTimeout(() => resolve('waiting'), 2_000))])
+      expect(outcome).toBeNull()
+      expect(client.violations).toEqual([])
+      client.stop.abort()
+    }
+    stop.abort()
   }, 120_000)
 })
 

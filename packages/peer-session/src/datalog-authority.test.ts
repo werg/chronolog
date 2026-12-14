@@ -678,7 +678,7 @@ describe('host actions need signed facts or signed requests', () => {
     const honest = session()
     expect((await honest.bootFromHost()).unwrappedLockboxCount).toBe(1)
     expect(honest.getGroupKey(group, 1)?.key).toEqual(key1)
-    await honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' }, authorTimeMs: 1 })
+    await honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' } })
     const synced = await honest.syncWithHost()
     expect(synced.rejected).toEqual([])
     expect(synced.pushedCount).toBe(1)
@@ -911,9 +911,9 @@ describe('open grants, organization groups and join requests', () => {
     const before = createLogIdentity()
     expect(s.join(before, 'acct:early', 1_000, 1_000).ok).toBe(true)
     expect(s.role(before)).toBe('writer')
-    // Unset, it is left out of the registers
+    // Unset, the register holds null
     expect(s.regs().defaultRole).toBe(null)
-    expect(Object.keys(s.regs().toRecord())).not.toContain('defaultRole')
+    expect(s.regs().toRecord().defaultRole).toBe(null)
 
     // Setting it is govern: an admin may not; an unknown role is malformed
     const admin = createLogIdentity()
@@ -1020,11 +1020,11 @@ describe('quorum governance', () => {
   const QUORUM: QuorumConfig = { gated: ['govern'], threshold: 2, approvers: 'holders:admit' }
   const route = (branch: string): AuthorityAssertion => ({ relation: 'route', key: 'default', branch })
 
-  it('is off by default: governors act alone and the registers commit as before', () => {
+  it('is off by default: governors act alone and the registers hold no quorum and no proposals', () => {
     const s = org()
     expect(s.regs().quorum).toBe(null)
-    expect(Object.keys(s.regs().toRecord())).not.toContain('quorum')
-    expect(Object.keys(s.regs().toRecord())).not.toContain('proposals')
+    expect(s.regs().toRecord().quorum).toBe(null)
+    expect(s.regs().toRecord().proposals.size).toBe(0)
     expect(s.submit(s.owner, [route('main')]).ok).toBe(true)
     // Proposing needs a quorum
     expect(s.propose(s.a1, [route('beta')], 1).res).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
@@ -1511,9 +1511,8 @@ describe('keyrings', () => {
     // The page gives @signed-in writer: the keyring signed in as nothing, so it only reads
     expect(s.role(keyring)).toBe('reader')
     expect(s.can(keyring, 'write')).toBe(false)
-    // The scope survives a restore from register rows, and a page with no keyring commits no such row
+    // The scope survives a restore from register rows
     expect(registersFromRows(registerRowChanges(null, regs).map(row => ({ row }))).keyringScopes.get(keyring.publicKeyHex)).toBe('recovery')
-    expect(registerRowChanges(null, setup().regs()).some(row => row.field === 'keyringScopes')).toBe(false)
     // Removing it drops its scope, and re-admitting it may give another
     expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: keyring.publicKeyHex }]).ok).toBe(true)
     expect(s.regs().keyringScopes.has(keyring.publicKeyHex)).toBe(false)
@@ -1575,36 +1574,54 @@ describe('keyrings', () => {
     expectReplayAgrees(s)
   })
 
-  // TODO(keyring-migrate): delete with the `keyring_migrate` relation
-  it('keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact', () => {
+  it('refuses keyrings in the account form: no keyring:<scope> account, and no keyring_migrate relation', () => {
     const s = setup()
-    const [legacy, gone] = [keyring, admin]
-    expect(s.submit(s.owner, [
-      { relation: 'target_policy', target: KEYS, inherit: false },
-      grant('acct:keyring:recovery', 'reader', KEYS),
-      { relation: 'group_member', group: 'grp:backups', member: 'acct:keyring:recovery' },
-      ...admitAs(legacy.publicKeyHex, 'reader', 'keyring:recovery'),
-      ...admitAs(gone.publicKeyHex, 'reader', 'keyring:recovery'),
-      ...admitAs(device.publicKeyHex, 'writer', 'acct:dev'),
-    ]).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: gone.publicKeyHex }]).ok).toBe(true)
-    // Before the move, the old keyring is a member with its old grants (writer through @signed-in, as it signed in as an account)
-    expect([s.member(legacy), s.role(legacy), s.can(legacy, 'read', KEYS)]).toEqual([true, 'writer', true])
-    // Only an admitter moves them
-    expect(s.submit(device, [{ relation: 'keyring_migrate', scope: 'recovery' }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(s.owner, [{ relation: 'keyring_migrate', scope: 'recovery' }]).ok).toBe(true)
-    const regs = s.regs()
-    expect(regs.keyringScopes.get(legacy.publicKeyHex)).toBe('recovery')
-    expect(regs.keyringScopes.has(gone.publicKeyHex)).toBe(false)
-    expect([regs.accounts.has(legacy.publicKeyHex), regs.accounts.has(gone.publicKeyHex)]).toEqual([false, false])
-    expect([...regs.grants.values()].some(g => g.subject === 'acct:keyring:recovery')).toBe(false)
-    expect(regs.grants.has(grantKey('keyring:recovery', 'reader', KEYS))).toBe(true)
-    expect([...regs.groupMembers.values()].map(m => m.member)).toEqual(['keyring:recovery'])
-    // The same key holds its own role and key group, now as a keyring of its scope: no longer what @signed-in holds
-    expect([s.member(legacy), s.role(legacy), s.can(legacy, 'read', KEYS)]).toEqual([true, 'reader', true])
-    // Done once: a second device's move finds nothing, and the log refuses it
-    expect(s.submit(s.owner, [{ relation: 'keyring_migrate', scope: 'recovery' }])).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_SCOPE' })
-    expectReplayAgrees(s)
+    // `keyring:` names no account: a keyring is admitted under its scope
+    expect(s.submit(s.owner, admitAs(keyring.publicKeyHex, 'reader', 'keyring:recovery'))).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    expect(s.regs().devices.has(deviceSubjectOf(keyring.publicKeyHex))).toBe(false)
+    // A fact naming the relation that once moved such keyrings does not decode
+    const raw = signFact({
+      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
+      parts: [{ kind: 'assertion', relation: 'keyring_migrate', tuple: ['recovery'] }],
+      nonce: new Uint8Array(16),
+    }, s.owner.signingSeed)
+    expect(applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    // The scoped form is admitted
+    expect(s.submit(s.owner, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
+  })
+
+  it('encodes admit in one form, [key, account | null, keyring scope | null], and decodes no other', () => {
+    const s = setup()
+    // admitAs's own parts, with the admit's tuple replaced
+    const admitOf = (tuple: unknown[], time: number) => {
+      const { signature: _signature, ...fact } = createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: time, assertions: admitAs(keyring.publicKeyHex, 'reader') })
+      return signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) } as never, s.owner.signingSeed)
+    }
+    const apply = (tuple: unknown[], time: number) => applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), admitOf(tuple, time), time)
+    // An ordinary admit and a keyring's admit both encode three elements
+    const [plain] = admitAs(keyring.publicKeyHex, 'reader')
+    const [scoped] = admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')
+    const partOf = (x: AuthorityAssertion) => createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: [x] }).parts[0]
+    expect(partOf(plain!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [keyring.publicKeyHex, null, null] })
+    expect(partOf(scoped!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [keyring.publicKeyHex, null, 'recovery'] })
+    // The two-element form, a fourth element, both an account and a scope, or a bad scope: malformed
+    for (const tuple of [[keyring.publicKeyHex, null], [keyring.publicKeyHex, 'acct:a'], [keyring.publicKeyHex, null, null, null], [keyring.publicKeyHex, 'acct:a', 'recovery'], [keyring.publicKeyHex, null, 'Bad Scope']]) {
+      expect(apply(tuple, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    }
+    expect(s.regs().devices.has(deviceSubjectOf(keyring.publicKeyHex))).toBe(false)
+    expect(apply([keyring.publicKeyHex, null, null], 1_000).ok).toBe(true)
+  })
+
+  it('commits every register, empty or not: one record shape and one row set per state', () => {
+    const fresh = new AuthorityRegisters()
+    const used = setup()
+    expect(used.submit(used.owner, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
+    const keys = Object.keys(fresh.toRecord())
+    expect(keys).toEqual(Object.keys(used.regs().toRecord()))
+    expect(keys).toEqual(expect.arrayContaining(['keyringScopes', 'capabilities', 'groupMembers', 'cuts', 'defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'proposals', 'delegations', 'guardians', 'recoveryRequests', 'historyRetention', 'banned', 'withdrawn', 'displayNames', 'domainUses', 'registry']))
+    // An unset scalar register still takes its row, so its root does not depend on whether it was ever set
+    const scalars = registerRowChanges(null, fresh).filter(row => row.kind === 'v').map(row => row.field)
+    expect(scalars).toEqual(expect.arrayContaining(['defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'guardians', 'historyRetention']))
   })
 
   it('derives the same keyring from a recovery code whatever account label the identity carries, pinned', () => {
@@ -1790,7 +1807,7 @@ describe('guardian recovery', () => {
     expect(s.regs().guardians).toBe(null)
     expect(s.regs().revoked.has(current)).toBe(true)
     expect(s.request(device)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NOT_SET' })
-    expect(Object.keys(s.regs().toRecord())).not.toContain('guardians')
+    expect(s.regs().toRecord().guardians).toBe(null)
   })
 
   it('takes requests for an account only from devices signed in as it, so other accounts cannot flood them out', async () => {

@@ -271,7 +271,7 @@ describe('fuel usage is a function of the call alone', () => {
       const logId = 'cd'.repeat(32)
       const bind = (topic: string, module: string): BindRegister => {
         const b = { topic, domain: 'app', module, exportName: 'default', imports, builtins: CRYPTO, initialState: null }
-        return { ...b, programHash: bindingProgramHash(b) }
+        return { ...b, programHash: bindingProgramHash(b), revision: 0 }
       }
       const w = bind('w', 'app/w')
       const other = bind('other', 'app/o')

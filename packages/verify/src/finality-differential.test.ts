@@ -16,7 +16,8 @@ import type { AnchorEvidence } from '../../peer-session/src/log-anchors.js'
 /**
  * The anchor-quorum verifier two ways (docs/SOVEREIGN_DOMAINS.md §3, Jets): the pinned wasm program
  * (rust/finality-verifiers) against its jet (`decideDomain`), call for call, over random statement
- * books, held-fact sets, signer segments, late injections and forks. Both must answer the same
+ * books, held-fact sets, signer segments, declared equivocators, genesis times, late injections,
+ * hidden times and forks. Both must answer the same
  * bytes: the same decision and the same verifier state.
  */
 
@@ -43,7 +44,8 @@ interface Scenario {
   readonly ceiling: number
   readonly selfDetermined: boolean
   readonly floor: number | null
-  readonly rangeFrom: number | null
+  readonly equivocators: number | null
+  readonly genesisMs: number | null
   readonly times: readonly number[]
   readonly steps: readonly Step[]
   /** Decide on every evidence item, or only on a batch's last. */
@@ -60,7 +62,8 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
   ceiling: fc.oneof(fc.constant(Number.POSITIVE_INFINITY), fc.integer({ min: 0, max: 80 })),
   selfDetermined: fc.boolean(),
   floor: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
-  rangeFrom: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
+  equivocators: fc.option(fc.integer({ min: 0, max: 3 }), { nil: null }),
+  genesisMs: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
   times: fc.array(fc.integer({ min: 0, max: 60 }), { minLength: FACTS, maxLength: FACTS }),
   steps: fc.array(fc.oneof(
     { weight: 8, arbitrary: fc.record({
@@ -83,14 +86,14 @@ function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
   const segments = [{ from: Number.NEGATIVE_INFINITY, signers }]
   if (s.rotation !== null) segments.push({ from: s.rotation.at, signers: signers.filter((_, i) => (s.rotation!.mask >> i) & 1) })
   const context: AnchorQuorumCallContext = {
-    quorum: s.quorum, slackMs: s.slackMs, segments, signersKnownThrough: s.knownThrough, selfDetermined: s.selfDetermined,
-    ...(s.floor !== null ? { floor: s.floor } : {}), ...(s.rangeFrom !== null ? { rangeFrom: s.rangeFrom } : {}),
+    quorum: s.quorum, equivocators: s.equivocators, slackMs: s.slackMs, segments, signersKnownThrough: s.knownThrough, selfDetermined: s.selfDetermined,
+    ...(s.floor !== null ? { floor: s.floor } : {}), ...(s.genesisMs !== null ? { genesisMs: s.genesisMs } : {}),
   }
   const contextBytes = encodeAnchorContext(context)
   const chains = new Map<number, { seq: number; at: number }>()
   const held = new Map<number, VerifierHeldFact>()
   const decided = new Set<string>()
-  let state = new Uint8Array()
+  let state: Uint8Array = new Uint8Array()
   let calls = 0
   const call = (evidence: AnchorEvidence | null, decide: boolean) => {
     const heldList = [...held.values()]
@@ -185,17 +188,17 @@ describe('anchor-quorum: the pinned program against its jet', () => {
       ...(ANCHOR_QUORUM_JET as unknown as VerifierJet),
       jetId: 'test/divergent-anchor-quorum',
       invoke: (call, ctx) => {
-        const out = (ANCHOR_QUORUM_JET as unknown as VerifierJet).invoke(call, ctx) as ReturnType<VerifierJet['invoke']> & { value: { decision: { finalThroughMs: number | null } | null } }
+        const out = (ANCHOR_QUORUM_JET as unknown as VerifierJet).invoke(call, ctx) as Extract<ReturnType<VerifierJet['invoke']>, { readonly value: unknown }>
         const d = out.value.decision
-        return d === null || d.finalThroughMs === null ? out : { ...out, value: { ...out.value, decision: { ...out.value.decision!, finalThroughMs: d.finalThroughMs - 1 } } }
+        return d === null || d.finalThroughMs === null ? out : { ...out, value: { ...out.value, decision: { ...d, finalThroughMs: d.finalThroughMs - 1 } } }
       },
     }
     registry.register(divergent)
     const runtime = new FinalityRuntime({ jets: registry, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]) })
     const a = signerId(0)
     const binding: BindingSegmentInput = {
-      from: Number.NEGATIVE_INFINITY, bindingRef: hex('binding', 0), program: ANCHOR_QUORUM_PROGRAM as unknown as BindingSegmentInput['program'],
-      context: () => ({ quorum: 1, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
+      from: Number.NEGATIVE_INFINITY, bindingRef: hex('binding', 0), program: ANCHOR_QUORUM_PROGRAM,
+      context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
     }
     const held = [{ id: factId(1), t: 5, aliases: [factId(1)] }]
     const evidence: AnchorEvidence[] = [

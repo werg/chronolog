@@ -18,6 +18,7 @@
     "./proofs": "./src/proofs.ts",
     "./canonical": "./src/canonical.ts",
     "./log-service": "./src/log-service.ts",
+    "./signing": "./src/signing.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./reducer-env": "./reducer-env.d.ts"
   },

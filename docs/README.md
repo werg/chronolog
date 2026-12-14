@@ -49,7 +49,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`ApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.
 - [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite with full-text and vector search, and its deterministic profile.
-- [`@chronolog/authority`](../packages/authority/README.md): signed records, application descriptions, admission evidence and host attestations.
+- [`@chronolog/authority`](../packages/authority/README.md) (internal, not published): signed records, application descriptions, admission evidence and host attestations. A host that only signs or verifies loads `@chronolog/peer-session/signing`.
 - [`@chronolog/crypto`](../packages/crypto/README.md): signatures, key encapsulation, TreeKEM, envelope encryption and secret sharing.
 - [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
 - [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.

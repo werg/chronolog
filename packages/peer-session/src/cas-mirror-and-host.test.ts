@@ -206,7 +206,7 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots
     } finally { await srv.close() }
   })
 
-  it('walks only public execution and control references, including transitive links', async () => {
+  it('walks only public execution and control references, including transitive links, and no bare casRoots hash', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const leaf = await cas.put(utf8('leaf'), [], 'public')
     const root = await cas.put(utf8('root'), [leaf], 'public')
@@ -214,8 +214,9 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots
     const other = await cas.put(utf8('private'), [], 'private')
     const kept = await collectControlReferencedCasHashes({
       cas, executionState: { public: casRef(root), default: casRef(other) },
-      topics: { $mounts: { casRoots: [mounted] }, other: casRef(other) },
+      // A bare hash in a casRoots array (the removed `$mounts` form) is no reference
+      topics: { $publications: { casRoots: [mounted] }, other: casRef(other) },
     })
-    expect(kept).toEqual(new Set<string>([leaf, root, mounted]))
+    expect(kept).toEqual(new Set<string>([leaf, root]))
   })
 })

@@ -15,14 +15,7 @@ function collectCasStringsFromJson(value: unknown, out: Set<string>, depth = 0):
     return
   }
   if (typeof value === 'object') {
-    const rec = value as Record<string, unknown>
-    // Also retain explicit casRoots arrays (e.g. $mounts.<name>.casRoots)
-    if (Array.isArray(rec.casRoots)) {
-      for (const h of rec.casRoots) {
-        if (typeof h === 'string' && HEX32.test(h)) out.add(h)
-      }
-    }
-    for (const v of Object.values(rec)) collectCasStringsFromJson(v, out, depth + 1)
+    for (const v of Object.values(value as Record<string, unknown>)) collectCasStringsFromJson(v, out, depth + 1)
   }
 }
 
