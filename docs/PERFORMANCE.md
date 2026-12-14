@@ -114,10 +114,9 @@ removed most of that term (below).
 
 **Signature verification after the PQ cutover.** Every runtime signs and verifies ML-DSA-65 with one module, `packages/protocol/wasm/mldsa65.wasm` (RustCrypto `ml-dsa` 0.1.2, built by `tools/build-mldsa-wasm.mjs`), synchronously, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. It holds expanded signing keys and verifying keys (the matrix Â) in bounded caches. `mldsa65-noble.test.ts` checks it against noble and `pnpm test:mldsa65-differential` against native OpenSSL. Costs and the signature census of a page are in [PQC at scale](PQC_AT_SCALE.md); `bench/mldsa.bench.ts` re-measures them.
 
-**Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
-`{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; one
-implementation, `protocol/src/keyed-map.ts`, used by host code and bundled into `chronolog/admission`
-and `chronolog/groups` so no extra module loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
+**Bucketed keyed maps.** Each flat epoch's `boxes` is stored as
+`{ [pk.slice(0, 2)]: { [pk]: record } }` (one implementation, `protocol/src/keyed-map.ts`, used by
+host code and bundled into `chronolog/groups` so no extra module loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
 index (at most 256 entries) instead of the N-entry map. Lookups try the bucket and then the flat
 key, both O(1). The write path reads only the bucket index's keys to decide whether a map still
 holds flat keys. `admission.bench.ts --pq` (fresh device merging N admissions, each with its

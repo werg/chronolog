@@ -69,7 +69,7 @@ if (plan.input) {
 `planReducerSync` compares the template's refs and bindings with the log's current
 `$reducers` and returns only what differs; `input` is `null` when the log already runs the
 template. Pass `includeStandardModules: true` (or a list of `chronolog/*` specifiers) to also
-upgrade pinned standard modules (`chronolog/admission`, `chronolog/groups`, etc.) to the
+upgrade pinned standard modules (`chronolog/groups`, `chronolog/seals`, etc.) to the
 installed Chronolog version, and pass `seals` (`session.topic('$seals')`) so sealed topics and
 their pinned imports are excluded from `input` and reported in `plan.blockedBySeals` rather than
 failing at commit time. It never removes an import or a binding and does not sign. Upgrades are
@@ -83,8 +83,6 @@ once bound on a private log.
 
 A log can choose its upgrade posture per topic:
 
-- **Admin-managed (default):** `chronolog/admission:adminOnlyReducers` lets administrators apply
-  template and standard-module upgrades.
 - **Trusted-authority-only (per topic or whole log):** configure `builders.topicPolicies` on
   `$builders` (`chronolog/builders:attestedReducers`). Listing a topic (or `'*'`) with
   `allowAdminBypass: false` (the default for listed entries) requires valid ML-DSA-65 build (and

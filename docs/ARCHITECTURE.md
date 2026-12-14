@@ -2,7 +2,7 @@
 
 Chronolog is a **local-first, programmable interpretation and deterministic execution runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
 
-- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), `$admission` (membership, authorization and history admission), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
+- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), the authority domain (membership and authorization), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
 - **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
 - **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
 - **Challengeable derivations:** builds, page publications, state and control snapshots and notary checkpoints are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by signed claims. Clients independently verify the computation and use their own output on a mismatch, and a quorum-confirmed `$builders` challenge sanctions the dishonest signer or the false challenger. See [Derivations, claims, challenges and sanctions](DERIVATIONS.md).
@@ -113,17 +113,11 @@ The runtime gives this fact set an explicit meaning in three steps:
 | `ExecutionPlan` | Exact command sequence, execution definition, semantic base, immutable context and limits. | Local cache layout or checkpoint frequency. |
 | `TopicRevision` | Input and plan identities, complete state, outcome and effect commitments, and visibility. | Additional equivalent evidence or where that computation is accepted. |
 
-`genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. The default `chronological` program orders by `(authorTimestampMs, author, opId)`. `proposalOrder` takes an explicit sequence from proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
+`genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
 
 The current kernel represents one application owner as topic `application`; its named state components retain their existing reducer bindings and privacy partitions. This is not a claim that independently governed topic owners or a validator network are already created automatically by `ApplicationSession`.
 
 `ctx.views` is an immutable part of the execution plan. The same production candidate pipeline serves replay, simulations and conflict alternatives, and copy-on-write storage keeps simulation effects isolated. A complete revision exists only when the exact plan has finished; missing inputs remain resumable dependencies rather than rejected commands. Checkpoints bind the exact plan, so a changed selection or context cannot silently reuse a different computation's prefix.
-
-### Authority and Messaging Are Pinned Programs
-
-The qualified `authorityChronological` interpretation derives one immutable public authority context using the same logical-request classifier as execution. Its canonical command/query component reads that context without maintaining a second authority state. Public ordinary facts remain part of the authority cut because they can consume a later endorsement's request identity. Private facts cannot alter public authority. Missing verified facts leave explicit history requirements; an unavailable interpreter blocks new reads of its stale context.
-
-The sealed outbox sender program uses ordinary admission, request binding, SQL state and named queries. A receiver verifies the source's executed `message` query and a ciphertext inclusion path. Delivery identity is the canonical logical effect ID, so a nonce alias cannot duplicate a message. The source and receiver have no native authority/outbox prepass, alternate retry ledger, contributor eligibility exception or history-filtering bypass. Genesis helpers compose the pinned programs while retaining friendly session APIs. See [verified sharing](VERIFIED_SHARING.md).
 
 ### Consensus Engines
 
@@ -161,7 +155,7 @@ State is a map of named **topics**. The control topic `$reducers` maps specifier
 - **Reducer context:** reducers see deep-frozen inputs and a `ctx` with immutable plan `ctx.views`, `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (on a log with Datalog authority, the grammar's words as `LOG_PROGRAM_CAPABILITIES` defines them: `reader` and `member` hold `read`, `writer` holds `write`, `publisher` holds `bind` (binds programs, publishes releases), `administrator` holds `bind` or `admin`, and `agent` is an agent account's device; `guardian`, `scope:<name>`, authority action names and any other name throw `capability:unknown`), `ctx.reject()`, `ctx.effectId(slot, generation = 0)`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@5`: SHA-256, HMAC-SHA256, canonical application-effect identity, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
 - **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. Unmetered execution requires the module hash in the signed `$reducers.unmetered` allowlist. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
-- **Evolving or frozen rules:** binding `$reducers` to `adminOnlyReducers` or `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
+- **Evolving or frozen rules:** binding `$reducers` to `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
 
 ### 4. Derivations, `$builders` & Trusted Mirror Caching
 
@@ -222,23 +216,13 @@ Rollback-and-replay works for any deterministic reducer over CAS, so a relationa
 
 ## Admission, Seals, Encryption & Blind Hosting
 
-### Unified `$admission`
+### Authority
 
-One state-defined topic (`chronolog/admission`) holds membership, roles, scopes, invites, guardians, signal rules, per-topic access and the history schedule. Its module provides:
-
-- `authorizeLogTarget(state, tx, ctx)`: a target precondition on every operation, including admission-only operations; `tx.logId` is the signed target and `ctx.logId` is this destination;
-- `authorize(state, tx, ctx)`: a fail-closed role gate before operations that update non-admission topics (topic reducers can only tighten it);
-- `verify(before, after, tx, ctx)`: optional cross-topic post-conditions;
-- `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: history admission over candidate operations and external evidence;
-- signal rules for the live lane, and `query` with `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'guardians' }`.
-
-Presets, all from `chronolog/admission`, are built by `defineAdmission(model)` from one shared core: `attestedAdmission` (the default: host-attested membership plus guardian M-of-N recovery), `openAdmission` (public logs with blocking and vouching), and `multisigAdmission` (M-of-N governance without a host). `createAdmission({ base, reduce?, authorizeLogTarget?, authorize?, verify?, admit?, query? })` overlays custom hooks on any preset. The target hook is replaceable; the role overlay only tightens the base decision. Standard `$admission.logTargets` rules configure allowed sources, topics, timestamps and exact operation hashes, with optional `$forks` registry grants. Every member record carries `admittedBy`. Host attestations use `chronolog/host-attestation/v2`: the payload names the `logId` and an `expiresAtMs`, and attested wrap keys must match the member record.
-
-The **history schedule** (`$admission.schedule`) is a list of time-scoped policies. `open` is the default; the other kinds are `signed-frontier`, `threshold-quorum`, `member-quorum` (`{ threshold, scope? }`; by convention the scope is `admission:attest`, and without one administrators sign), `optimistic-challenge`, `merkle-anchor` and `pinned-checkpoint`. History admission never assigns order, and missing checkpoints never block local authoring. `session.admission` exposes `status`, `opStatus`, `equivocations`, `schedulePolicy`, `pinCheckpoint`, `pinFrontier`, `createCheckpoint`, `bootstrapFromCheckpoint` and `submitEvidence`.
+A page log's permissions live in its `authority` domain: one rule set (`authority_rules`) derives each principal's capabilities, and one evaluator answers the fold, `ctx.can`, SQL `chronolog_can()` and the hosting service. Domains, registries and seals are authority facts as well. See [the interpretation and state contract](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals) and [the authority model](AUTHORITY_MODEL.md).
 
 ### `$seals`
 
-A plain-data ratchet (`chronolog/seals`) that the kernel checks before every commit. `reducers[topic]: true` pins a topic's reducer binding forever, and `paths[topic][path]: 'frozen' | 'append-only'` locks JSON subtrees (for example `$admission.schedule` frozen while `$admission.members` stays mutable). Seals can never be removed or weakened, and a path seal also pins its topic's reducer unless `allowMutableReducer: true`. Because a reducer pin covers the full import map, sealing any reducer freezes the import map. On private logs, public `$seals.paths` may name only `$*` topics; application paths are sealed in the encrypted `chronolog.seals.<group>` topic of their key group and enforced inside that partition, so the blind host never sees private paths (`session.privateSeals(group)`).
+A plain-data ratchet (`chronolog/seals`) that the kernel checks before every commit. `reducers[topic]: true` pins a topic's reducer binding forever, and `paths[topic][path]: 'frozen' | 'append-only'` locks JSON subtrees (for example `$builders.builders` frozen while `$builders.auditors` stays mutable). Seals can never be removed or weakened, and a path seal also pins its topic's reducer unless `allowMutableReducer: true`. Because a reducer pin covers the full import map, sealing any reducer freezes the import map. On private logs, public `$seals.paths` may name only `$*` topics; application paths are sealed in the encrypted `chronolog.seals.<group>` topic of their key group and enforced inside that partition, so the blind host never sees private paths (`session.privateSeals(group)`).
 
 ### Key groups (`$keys`, `chronolog/groups`)
 
@@ -267,7 +251,7 @@ See [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md) for the threat ass
 
 ### Blind hosting
 
-On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `executionState`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
+On `privateLog: true`, the control topics (`$reducers`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `executionState`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
 
 ### Snapshots, views and signals
 
@@ -280,12 +264,11 @@ On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, 
 
 ## Standard Modules
 
-Chronolog pins 24 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade under its own `$reducers` governance and `$seals`.
+Chronolog pins 25 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade under its own `$reducers` governance and `$seals`.
 
 | Category | Module | Purpose |
 | --- | --- | --- |
-| **Control plane** | `chronolog/admission` | `$admission`: `defineAdmission`, `attestedAdmission`, `openAdmission`, `multisigAdmission`, `createAdmission`, and `adminOnlyReducers`. |
-| | `chronolog/forks` | `registeredForks` (`$forks`): cooperative notices, selective operation grants, inclusion and closure. |
+| **Control plane** | `chronolog/forks` | `registeredForks` (`$forks`): cooperative notices, selective operation grants, inclusion and closure. |
 | | `chronolog/seals` | `monotonicSeals` (`$seals`) and `privateSeals` (encrypted `chronolog.seals.<group>`): reducer pins and `frozen` / `append-only` paths. |
 | | `chronolog/groups` | `keyGroups` (`$keys`: flat or TreeKEM envelope groups, per-group policy, recovery vault, `needsRotation`) and `privateGroups` (sealed private groups). |
 | | `chronolog/keybox` | Shared lockbox rules: suites, suite ranking, `minSuite` checks and box validation. |

@@ -149,7 +149,7 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/pack` | Node >= 22.15 | `chronolog` CLI, deterministic `esbuild-wasm` reducer packer, determinism linter, npm/JSR tarball ingester, bundle emitters, ambient reducer TS types (`./reducer-env`). |
 | `@chronolog/authority` | Yes | Signed records, application descriptions, admission-evidence verification, Datalog authority, Prolly trees, and kernel codecs without QuickJS or SQLite. |
 | `@chronolog/protocol` | Yes | Deterministic CBOR, ML-DSA-65 signing/verification, wire codecs for genesis, operations, encrypted envelopes, and claims. |
-| `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, Key-Tagged TreeKEM, Shamir secret sharing, and outbox sealing. |
+| `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, Key-Tagged TreeKEM, and Shamir secret sharing. |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
 | `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
 | `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, and all 7 presets. |
@@ -164,6 +164,6 @@ Every package below is built as a standalone, zero-native-build ESM package with
 
 - **Custom storage:** Implement `BytesStore` (`@chronolog/records`) and pass it into `openApplicationDevice({ store })` or `new ContentAddressedStore({ store })`.
 - **Custom transport:** Implement `FramedPeerConnection` or exchange facts directly with `session.exportFacts()` / `session.mergeFacts()`, or back an HTTP sync server with `createHttpSyncHandler({ store })` over any `BlindSyncStore`.
-- **Custom governance & admission:** Standard control modules (`chronolog/admission`, `chronolog/seals`, `chronolog/groups`, `chronolog/builders`) are pinned on-log modules, not hardcoded rules. Override them at genesis, seal selected rules permanently with `$seals`, or plug in custom `order-key` / `append-only` / `derive` interpretation programs.
+- **Custom governance & admission:** Standard control modules (`chronolog/seals`, `chronolog/groups`, `chronolog/builders`) are pinned on-log modules, not hardcoded rules. Override them at genesis, seal selected rules permanently with `$seals`, or plug in custom `order-key` / `append-only` / `derive` interpretation programs.
 - **Zero-key blind hosting & mirrors:** Use `@chronolog/peer-session/kernel` (`openBlindHostControl`) and `@chronolog/peer-session/mirror` (`createCasMirrorHandler`) on Cloudflare Workers, Deno, Bun, or Node without ever touching application decryption keys.
 - **Custom runtime without `ApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `TopicKernel` or `LogService`.

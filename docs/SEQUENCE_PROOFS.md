@@ -432,7 +432,6 @@ Tests reject an `authority` program at the typed sequence verification boundary 
 authority projection as an observation even when genuine current receipts back it. A profile name
 cannot authorize a different program.
 
-The supported proof profiles remain `signed-updates` and `records`. Authority and outbox queries use
-`operation-sequence/v1` and the same pinned runtime as source execution. General QuickJS/SQLite
+The supported proof profiles remain `signed-updates` and `records`. General QuickJS/SQLite
 execution proofs would require a separately qualified guest and fresh real receipts; no current
 fixture establishes that capability.

@@ -12,24 +12,18 @@ covers enrollment, transfer handles, disclosure, key exposure, invitations and r
 
 ## One semantic path
 
-Authority and outboxes are pinned programs. Their convenient session APIs produce ordinary named
-command envelopes and query the ordinary kernel. They have no reserved host execution branch,
-second retry ledger or history-admission exemption.
+Every component a recipient relies on is computed by a pinned program or a pinned proof profile,
+with no reserved host execution branch.
 
 | Component | Semantic source | Evidence used by a recipient |
 | --- | --- | --- |
 | Application command/query | Pinned interpreter and program under the source runtime | Independently authenticated replay of the exact source cut |
-| Authority | Pinned `authorityChronological` composition and authority queries | The same complete public replay, including ordinary facts that can bind requests |
-| Outbox | Pinned `sender` command/query program and declared authority dependency | An ordinary verified `message` query plus the selected ciphertext's inclusion path |
 | Narrow private computation | Qualified `signed-updates` or `records` sequence-proof profile | Pinned transparent STARK receipts with linked operation authentication |
 | Local state checkpoint | Previously computed complete execution state | A process-local verified capability, or independent replay of original facts |
 
 A Merkle path proves inclusion in a committed batch. It does not prove that the source accepted the
 batch. An original signature authenticates a fact. Its acceptance still depends on the pinned
-program, shared request ledger and source history admission. The outbox wrapper therefore adds
-framing and a selected ciphertext opening to a query certificate; it adds no second acceptance rule.
-The ordinary replay witness includes the full public verification closure, which may contain other
-batch ciphertexts as well as their commitments.
+program, shared request ledger and source history admission.
 
 ## Exact inputs, requests and knowledge
 
@@ -59,73 +53,6 @@ A witness holder can union disclosed original facts, refresh dependencies, repla
 and issue a new query certificate. Previously accepted facts do not receive a host eligibility bypass.
 All facts undergo ordinary history admission and execution under the new cut. Transport anti-abuse
 policy and storage quotas remain availability controls rather than another computation semantics.
-
-## Authority composition
-
-`createLogGenesis({ authority })` installs the exact closed authority interpretation and command/query
-programs, their normalized policy, and a sealed admission composition. Closed builtin-only bundles
-pin their behavior without freezing unrelated application imports. A custom interpreter or admission
-policy must explicitly compose these requirements; the helper rejects ambiguous combinations.
-
-The interpreter selects the public chronological facts, binds logical requests with the shared
-classifier, and folds valid controller endorsements through the common authority model inside the
-metered sandbox. Its immutable context contains the derived view and endorsement outcomes. The
-`$authority` component's state is inert; named queries expose the context instead of maintaining a
-second materialized authority snapshot. Private application facts do not change this public context,
-so full peers and blind hosts derive the same control result.
-
-Grants bind complete ML-DSA-65 signing and ML-KEM-768 wrapping keys, capabilities, audiences and explicit
-outbox rights. Grant generations commit to their complete issuance commands. Threshold endorsements,
-epoch-scoped revocation, explicit carry and controller rotation are interpreted by that pinned model.
-Revocation can precede issuance on the applicable epoch path. Unknown carry descriptors confer no
-rights. Conflicting approved successors make grants unavailable rather than selecting a hash winner.
-This provisional governance model does not promise cryptographic erasure of old controller keys.
-
-The `view` query includes the complete public cut as coverage. The separate `contributors` query
-returns eligible endorsement operation IDs for transport admission, including eligible inert
-endorsements. These are different questions and never share an implicit allowlist.
-
-Local programs query the authority component directly. Foreign authority uses independently verified
-observations. Self-certificates are unnecessary and cannot create circular authority. The session
-facade preserves `endorse`, `view`, `query`, `prepare`, `export`, target-local `trust`, and conditional
-`join` workflows; callers need no host-side authority evaluator.
-
-## Outbox commands and stable delivery
-
-A genesis outbox option installs the exact closed `sender` program and policy, with a pinned admission
-composition. A valid grant can authorize the exact isolated send without granting generic application
-writer access. Other commands continue through ordinary admission. The program itself checks channel,
-source, destination, authority generation and sender constraints.
-
-A send binds an ordered encrypted batch with a recipient epoch, nonce, leaf count and Merkle root.
-Each leaf has independent framing and authentication. The current batch permits up to 256 leaves and
-24,528 plaintext bytes per leaf; larger content belongs in encrypted CAS referenced by a message.
-The source command records its canonical request key, semantic intent and stable effect identities.
-Its `message` query is addressed by logical request key and leaf index.
-
-A recipient verifies all of the following through one evidence graph:
-
-1. The source genesis and exact sealed sender program/configuration.
-2. The ordinary source replay and the result of its pinned `message` query.
-3. The declared authority observations and their coverage against current knowledge.
-4. The selected ciphertext leaf and path against the query's accepted batch commitment.
-5. The expected recipient, channel and target policy before dependent application effects.
-
-The wrapper uses the `outbox-opening/v2` observation profile; there is no signature-plus-grant fallback. Source fact
-IDs retain provenance but do not identify a logical message. The certified effect ID derives from the
-canonical request and leaf slot. Re-signing with another nonce, or later discovering an equivalent
-attempt earlier in canonical order, cannot create a second logical delivery.
-
-The SDK persists ciphertext retention and its local retry record before authoring. `outbox.retry`
-resumes the same batch and request after a lost acknowledgment or restart. The receiver deduplicates
-by the certified logical effect ID. A local same-source inbox queries the pinned sender directly;
-foreign delivery uses the verified query certificate. Revocation or changed dependency knowledge
-can retract provisional messages through normal replay.
-
-The inbox requires reader authority; installations that permit reader relays also set the inbox's
-`topicAccess.requiredCapability` to `reader`. Browser attachments decrypt through the owning Worker,
-which retains device secret material. A verified transport message proves its source send, not an
-unrelated payment, business condition or assertion carried as encrypted text.
 
 ## Encryption and group recipients
 

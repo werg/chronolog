@@ -14,54 +14,20 @@ pnpm install --frozen-lockfile
 pnpm tsx examples/interpretation.mjs
 ```
 
-The [complete executable example](../examples/interpretation.mjs) pins two modules into genesis.
-Its interpretation module composes the standard chronological program and adds an immutable context:
-
-```js
-import { chronological } from 'chronolog/interpretation';
-export const withFactCount = {
-  derive(input) {
-    const plan = chronological.derive(input);
-    return {
-      commands: plan.commands,
-      context: { ...plan.context, factCount: input.facts.length },
-    };
-  },
-};
-```
-
-Select it when creating the log:
-
-```js
-const created = await createLogGenesis({
-  creator,
-  privateLog: false,
-  imports: {
-    'app/interpretation': interpretationSource,
-    'app/counter': applicationSource,
-  },
-  interpretation: { module: 'app/interpretation', export: 'withFactCount' },
-  topics: { counter: { module: 'app/counter', initialState: 0 } },
-});
-```
-
-An application query reads `ctx.views.factCount` from the exact derived plan. The example uses
-`defineReducer` to declare its `add` command and `total` query, then calls
-`session.command('counter.add', { delta: 2 })` and `session.query('counter.total', {})`.
-Their schemas execute inside the pinned program and in the SDK. There is no host-side command
-handler or query projection with independent application meaning.
+The [complete executable example](../examples/interpretation.mjs) binds a `defineReducer` program
+on a page log and reads a total and the commands that produced it from the same immutable view.
+Its `add` command and `total` query schemas execute inside the pinned program and in the SDK.
+There is no host-side command handler or query projection with independent application meaning.
 
 ## Interpreter modes: fast-path incremental and full-cut derivation
 
-Every pinned interpreter declares one of three algebraic modes on `InterpretationBinding` (defaulting to `'derive'`, or `'order-key'` with `primary: 'authorTimestampMs'` for the standard `chronological` program):
+Every pinned interpreter declares one of three algebraic modes on `InterpretationBinding` (defaulting to `'derive'`):
 
 | Mode | Exported hook | Execution & scaling | Prefix stability (`on-log`) |
 | --- | --- | --- | --- |
 | `'order-key'` | `orderKey(fact, ctx)` → canonical sort-key tuple or `null` (omit) | Pure per-fact key cached O(1) by `opId` into `SortedInputIndex`; incremental binary insertion, suffix-only rewinds, checkpoint folding. | `'prefix'` when `primary: 'authorTimestampMs'` (first tuple element equals `fact.authorTimestampMs` decimal); `'membership'` otherwise (e.g., Lamport/priority ordering). |
-| `'append-only'` | `orderBatch(facts, ctx)` (optional; built-in `settlementOrder` uses canonical chronological order within each settled batch) | Height-monotonic SMR execution: each accepted settlement height strictly appends after earlier heights with zero rewinds of settled heights, O(1) incremental per batch, and checkpoint folding. | `'prefix'` (every settled height is an immutable prefix regardless of later timestamps). |
+| `'append-only'` | `orderBatch(facts, ctx)` (optional) | Height-monotonic SMR execution: each accepted settlement height strictly appends after earlier heights with zero rewinds of settled heights, O(1) incremental per batch, and checkpoint folding. | `'prefix'` (every settled height is an immutable prefix regardless of later timestamps). |
 | `'derive'` | `derive(input, ctx)` → `{ commands, context, requirements? }` | General full-cut retrospective program evaluated over the complete visible input cut. | `'membership'` (new inputs can retroactively revise earlier ordering or context). |
-
-The supplied programs in `chronolog/interpretation` are `chronological` (`order-key` with `primary: 'authorTimestampMs'`), `settlementOrder` (`append-only` SMR), `authorityChronological` (`derive`), and `proposalOrder` (`derive`).
 
 ## The interpretation contract
 
@@ -84,19 +50,8 @@ they arrive. It still installs the interpreter's conservative provisional contex
 revocation cannot leave previously materialized rights active. Invalid results fail before an
 authoritative state is installed.
 
-The supplied programs are `chronological`, `authorityChronological` and `proposalOrder` in
-`chronolog/interpretation`. Chronological order sorts timestamp, author and fact ID; `proposalOrder` validates the exact sequence in
-`proposalContext.commands`. A proposal sequence supplies an input, not its own authority: the
+A proposal sequence (`proposalContext.commands`) supplies an input, not its own authority: the
 selected program, command admission and evidence policy still apply.
-
-`authorityChronological` composes chronological selection with the shared authority model inside
-the metered sandbox. It binds the first public fact for every logical request before interpreting
-controller endorsements. An earlier ordinary command, even a rejected one, can therefore prevent
-a conflicting authority command from taking that request identity. Its immutable authority view
-comes from the complete selected public cut. Private application facts do not alter public authority.
-The `$authority` component exposes that context through named queries; it does not keep a second
-materialized authority snapshot. `createLogGenesis({ authority })` pins this exact closed composition,
-its policy, the command/query component and its admission wrapper.
 
 A committed dependency value establishes exactly which bytes were used. Authorization additionally
 requires an authenticated authority relationship. Use the supported observation verifier for

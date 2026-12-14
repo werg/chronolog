@@ -231,7 +231,7 @@ The retired device-specific proof backend, its Ed25519-era routes and its separa
 ML-DSA prototype have been removed. The unified backend verifies original
 ML-DSA-65 operation sequences with reusable private authentication or disclosed
 external-mu authentication, then computes bounded attributes or closed-profile records
-snapshot commitments. Authority and outbox queries use ordinary pinned-program replay. See [sequence proofs](SEQUENCE_PROOFS.md)
+snapshot commitments. See [sequence proofs](SEQUENCE_PROOFS.md)
 and the [current qualification status](../proofs/sequence/README.md).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,

@@ -6,8 +6,8 @@ This guide follows an operation from local authoring through replication, suffix
 
 `createLogGenesis()` from `@chronolog/peer-session`:
 
-- pins the standard modules (`chronolog/admission`, `chronolog/seals`, `chronolog/groups`, `chronolog/keybox`, `chronolog/publications`, `chronolog/sql`, `chronolog/rls`, ...) and your modules or packages (`imports`, `privateImports`, `packages`, `bundle`) into CAS;
-- binds `$reducers`, `$admission` (`attestedAdmission` by default), `$seals` (`monotonicSeals`), `$keys` (`chronolog/groups:keyGroups`), `$publications`, and optionally `$mounts` and `$builders`, plus your application topics;
+- pins the standard modules (`chronolog/seals`, `chronolog/groups`, `chronolog/keybox`, `chronolog/publications`, `chronolog/sql`, `chronolog/rls`, ...) and your modules or packages (`imports`, `privateImports`, `packages`, `bundle`) into CAS;
+- binds `$reducers`, `$seals` (`monotonicSeals`), `$keys` (`chronolog/groups:keyGroups`), `$publications`, and optionally `$mounts` and `$builders`, plus your application topics;
 - writes the signed `limits` (`maxMemoryBytes`, `maxTopicStateBytes`, `maxUpdatesPerOp`, `maxFuel`; omitted fields take `DEFAULT_GENESIS_LIMITS`);
 - returns `genesisBytes`, the deterministic `logId`, `casNodes`, and on private logs the `default` group's `epoch0Key`.
 
