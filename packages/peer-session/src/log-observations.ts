@@ -10,7 +10,7 @@ import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 
 import { computeFactId } from '@chronolog/kernel'
 import { canonicalJson, signMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
-import type { PageSequenceProofBundle, ReducerSandbox } from '@chronolog/materializer'
+import { isDisclosedAuthentication, type PageDisclosedAuthentication, type PageSequenceProofBundle, type ReducerSandbox } from '@chronolog/materializer'
 import { SEQUENCE_VERIFIER_CAS_REF } from '../../materializer/src/sequence-proof-artifact.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSession } from './log-session.js'
@@ -87,15 +87,16 @@ const keyOf = (logId: string, part: string) => `v1/${logId}/page-observations/${
 interface StoredProof {
   readonly domain: string
   readonly program: unknown
-  readonly bundle: { readonly projection: readonly [string, string]; readonly authentication: readonly (readonly [string, string])[] }
+  /** Per batch: receipt and journal (base64), or disclosed signature rows for its commitment. */
+  readonly bundle: { readonly projection: readonly [string, string]; readonly authentication: readonly (readonly [string, string] | PageDisclosedAuthentication)[] }
 }
 const encodeBundle = (b: PageSequenceProofBundle): StoredProof['bundle'] => ({
   projection: [bytesToBase64(b.projection.receipt), bytesToBase64(b.projection.journal)],
-  authentication: b.authentication.map(a => [bytesToBase64(a.receipt), bytesToBase64(a.journal)] as const),
+  authentication: b.authentication.map(a => (isDisclosedAuthentication(a) ? a : [bytesToBase64(a.receipt), bytesToBase64(a.journal)] as const)),
 })
 const decodeBundle = (b: StoredProof['bundle']): PageSequenceProofBundle => ({
   projection: { receipt: base64ToBytes(b.projection[0]), journal: base64ToBytes(b.projection[1]) },
-  authentication: b.authentication.map(a => ({ receipt: base64ToBytes(a[0]), journal: base64ToBytes(a[1]) })),
+  authentication: b.authentication.map(a => ('commitment' in a ? a : { receipt: base64ToBytes(a[0]), journal: base64ToBytes(a[1]) })),
 })
 
 /** Verified observations of this page and of others. */
