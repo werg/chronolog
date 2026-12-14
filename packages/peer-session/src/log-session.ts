@@ -3623,7 +3623,7 @@ export class LogSession {
    * Take a peer's statements for `domain`: `accepted` are the hashes now held, `rejected` counts
    * malformed and forged ones. A copy of a statement held is not checked again (`AnchorBook.add`).
    */
-  async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[]): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
+  async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[], from?: object): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
     this.#assertOpen()
     const accepted: string[] = []
     let rejected = 0
@@ -3638,7 +3638,7 @@ export class LogSession {
       // A statement not taken for its signature (the check just made is remembered) is the peer's forgery
       if ((result === 'invalid' || result === 'future') && !verifyAnchorStatement(s)) rejected++
       else accepted.push(anchorStatementHash(s))
-    })
+    }, from)
     await this.#refold(changed)
     if (changed.size > 0) this.#linkNewsAt = Date.now()
     return { accepted, rejected }
@@ -3648,7 +3648,7 @@ export class LogSession {
    * Take statements into their books (no fold); returns the domains that took any.
    * `signatureChecked`: they come from this device's own store, which holds only statements it verified.
    */
-  #takeAnchors(statements: readonly AnchorStatement[], signatureChecked = false, report?: (s: AnchorStatement, result: AnchorAddResult | 'future') => void): Set<string> {
+  #takeAnchors(statements: readonly AnchorStatement[], signatureChecked = false, report?: (s: AnchorStatement, result: AnchorAddResult | 'future') => void, from?: object): Set<string> {
     const changed = new Set<string>()
     for (const s of statements) {
       if (s === null || typeof s !== 'object' || s.logId !== this.logId || this.#specOf(s.domain) === undefined) continue
@@ -3661,7 +3661,7 @@ export class LogSession {
         this.#store?.putAnchor(s)
       } else if (result === 'waiting') this.#store?.putAnchor(s)
     }
-    if (changed.size > 0) this.#emitAnchors([...changed])
+    if (changed.size > 0) this.#emitAnchors([...changed], from)
     return changed
   }
 
@@ -3694,18 +3694,21 @@ export class LogSession {
     for (const d of domains) if (this.#domainSpecs.has(d)) await this.#rebuildDomainEngine(d)
   }
 
-  readonly #anchorListeners = new Set<(domains: readonly string[]) => void>()
+  readonly #anchorListeners = new Set<(domains: readonly string[], from?: object) => void>()
 
-  /** Call `listener` when this device takes or signs anchor statements (the peer fabric passes them on). */
-  onAnchors(listener: (domains: readonly string[]) => void): () => void {
+  /**
+   * Call `listener` when this device takes or signs anchor statements (the peer fabric passes them
+   * on), with the link they came by when a link brought them (`ingestPeerAnchors`).
+   */
+  onAnchors(listener: (domains: readonly string[], from?: object) => void): () => void {
     this.#assertOpen()
     this.#anchorListeners.add(listener)
     return () => this.#anchorListeners.delete(listener)
   }
 
-  #emitAnchors(domains: readonly string[]): void {
+  #emitAnchors(domains: readonly string[], from?: object): void {
     for (const l of this.#anchorListeners) {
-      try { l(domains) } catch { /* A listener's failure is its own */ }
+      try { l(domains, from) } catch { /* A listener's failure is its own */ }
     }
   }
 
@@ -4451,9 +4454,10 @@ export class LogSession {
    * valid signature and target this log under the domain's label. They fold provisionally until
    * the domain's signers decide them. A fact this device already holds (its id hashes the fact with
    * its signature) is accepted as held without checking its signature again; several neighbours
-   * pass on each new fact.
+   * pass on each new fact. `from` names the link they came by (`PeerFactEvent.from`): the facts
+   * are not sent back over it.
    */
-  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
+  async ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object): Promise<PeerIngestResult> {
     this.#assertOpen()
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
@@ -4507,12 +4511,12 @@ export class LogSession {
       // Their signatures were checked above
       await this.#ingestEntriesNow(domain, entries, [], true)
       await this.#refold([AUTHORITY_DOMAIN])
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
       // A lockbox a link brought before the epoch it keys was on this device's authority
       await this.#openHeldPeerLockboxes()
     } else if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
     }
     return { accepted, added, rejected }
   }
@@ -4522,8 +4526,9 @@ export class LogSession {
    * envelope of an epoch this device holds no key for is skipped), and the inner fact must carry
    * its author's signature and target this log under the domain's label. An envelope whose outer
    * header names a fact this device holds, with an envelope for it, is accepted as held unopened.
+   * `from` as for `ingestPeerFacts`.
    */
-  async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[]): Promise<PeerIngestResult> {
+  async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[], from?: object): Promise<PeerIngestResult> {
     this.#assertOpen()
     const spec = this.peerDomain(domain)
     const known = this.#knownFacts.get(domain)
@@ -4578,7 +4583,7 @@ export class LogSession {
     }
     if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
     }
     return { accepted, added, rejected }
   }
