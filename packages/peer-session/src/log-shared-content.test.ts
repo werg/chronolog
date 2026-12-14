@@ -4,6 +4,7 @@ import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PR
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
+import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import {
   LogService,
   LogSession,
@@ -11,6 +12,7 @@ import {
   createLogIdentity,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
+  type ContentFallback,
   type LogServiceApi,
 } from './log-session.js'
 
@@ -325,3 +327,152 @@ describe('a run of a descriptor that names an image', () => {
   }, 120_000)
 })
 
+
+/** A host whose content answers go wrong: a node's bytes changed in transit, or every read failing. */
+function faulty(host: LogServiceApi, fault: { tamper?: string; down?: boolean }): LogServiceApi {
+  return new Proxy(host, {
+    get(target, prop) {
+      if (prop === 'getContent') return async (...args: Parameters<LogServiceApi['getContent']>) => {
+        if (fault.down === true) throw new Error('HOST_DOWN')
+        const got = await target.getContent(...args)
+        return { ...got, nodes: got.nodes.map(n => n.hash !== fault.tamper ? n : { ...n, encoded: Uint8Array.from(n.encoded, (b, i) => i === n.encoded.length - 1 ? b ^ 1 : b) }) }
+      }
+      const value = Reflect.get(target, prop, target) as unknown
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+    },
+  })
+}
+
+async function reader(host: LogServiceApi, genesis: DomainLogGenesis, who: LogPrincipalIdentity, contentSources?: readonly ContentFallback[]) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...(contentSources ? { contentSources } : {}) })
+  return { session, cas }
+}
+
+/** Link two sessions' peer lanes, as two linked members of the page are. */
+function link(a: LogSession, b: LogSession, budget?: number) {
+  const [left, right] = memoryFrameLanePair()
+  const stop = new AbortController()
+  const violations: string[] = []
+  const serving = new PeerFactLink({ session: a, lane: left, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => violations.push(e.message), ...(budget !== undefined ? { bodyBudgetBytes: budget } : {}) })
+  const asking = new PeerFactLink({ session: b, lane: right, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => violations.push(e.message) })
+  serving.start()
+  asking.start()
+  return { serving, asking, violations, stop: () => stop.abort() }
+}
+
+/** Another host's shared store of the image, as a fallback source (its public node route). */
+function otherHost(store: MemoryBytesStore, asked: string[][], tamper: string | null = null): ContentFallback {
+  const cas = new ContentAddressedStore({ store })
+  return {
+    async getNodes(hashes) {
+      asked.push([...hashes])
+      const out = []
+      for (const hash of hashes) {
+        const raw = await cas.getRaw(hash, 'public')
+        if (raw !== null) out.push({ hash, encoded: hash === tamper ? Uint8Array.from(raw, (b, i) => i === 0 ? b ^ 1 : b) : raw })
+      }
+      return out
+    },
+  }
+}
+
+describe('a content read the host fails', () => {
+  it('a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails', async () => {
+    const shared = await sharedImage()
+    const { img } = shared
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const owner = createLogIdentity()
+    const genesis = await page(service, owner)
+    const bad = [...img.nanoNodes].find(h => h !== img.nano)!
+    const host = faulty(service, { tamper: bad })
+
+    // Alone: the read refuses the node and has nowhere else to ask
+    const alone = await reader(host, genesis, owner)
+    await expect(alone.session.fetchContent([img.nano])).rejects.toThrow(`CAS_NODE_HASH_MISMATCH:${bad}`)
+    expect(await alone.cas.getRaw(bad, 'public')).toBeNull()
+
+    // With a linked peer that ran nano before: the peer gives the one node, checked against its name
+    const peer = await reader(service, genesis, owner)
+    await peer.session.fetchContent([img.nano])
+    const r = await reader(host, genesis, owner)
+    const linked = link(peer.session, r.session)
+    try {
+      await expect(r.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
+      const sharedCas = new ContentAddressedStore({ store: shared.store })
+      for (const hash of img.nanoNodes) expect(await r.cas.getRaw(hash, 'public'), 'every node the read took hashes to its name').toEqual(await sharedCas.getRaw(hash, 'public'))
+      expect(linked.serving.stats.bodyBytesSent, 'the peer served only the refused node').toBe((await sharedCas.getRaw(bad, 'public'))!.byteLength)
+      expect(linked.violations).toEqual([])
+      // The peer serves only what it holds: bc, which it never ran, comes from nowhere but the host
+      expect(await peer.session.peerContentNode(img.bc)).toBeNull()
+    } finally { linked.stop() }
+  }, 120_000)
+
+  it('with the host down, the read takes the nodes from another host, skipping a source whose bytes do not hash', async () => {
+    const shared = await sharedImage()
+    const { img } = shared
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const owner = createLogIdentity()
+    const genesis = await page(service, owner)
+    const fault = { down: true }
+    const host = faulty(service, fault)
+
+    await expect((await reader(host, genesis, owner)).session.fetchContent([img.nano])).rejects.toThrow('HOST_DOWN')
+
+    const askedBad: string[][] = [], askedGood: string[][] = []
+    const r = await reader(host, genesis, owner, [otherHost(shared.store, askedBad, img.nano), otherHost(shared.store, askedGood)])
+    await expect(r.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
+    const sharedCas = new ContentAddressedStore({ store: shared.store })
+    for (const hash of img.nanoNodes) expect(await r.cas.getRaw(hash, 'public'), 'every node the read took hashes to its name').toEqual(await sharedCas.getRaw(hash, 'public'))
+    // The first source's wrong root was refused, and only it was asked of the second
+    expect(askedBad[0]).toEqual([img.nano])
+    expect(askedGood[0], 'a refused node is asked of the next source').toEqual([img.nano])
+    // Only the nodes nano reads, never bc's
+    expect(new Set([...askedBad, ...askedGood].flat().filter(h => !img.nanoNodes.has(h)))).toEqual(new Set())
+    // Nothing anywhere: the host's error stands
+    const none = await reader(host, genesis, owner, [{ getNodes: async () => [] }])
+    await expect(none.session.fetchContent([img.bc])).rejects.toThrow('HOST_DOWN')
+  }, 120_000)
+
+  it('a peer answering a node with other bytes, or one it was not asked for, breaks the link', async () => {
+    const shared = await sharedImage()
+    const { img } = shared
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const owner = createLogIdentity()
+    const genesis = await page(service, owner)
+    const peer = await reader(service, genesis, owner)
+    await peer.session.fetchContent([img.nano])
+    const r = await reader(faulty(service, { down: true }), genesis, owner)
+    // The peer's store answers a node with another node's bytes
+    const real = peer.session.peerContentNode.bind(peer.session)
+    peer.session.peerContentNode = async hash => real(hash === img.nano ? [...img.nanoNodes].find(h => h !== img.nano)! : hash)
+    const linked = link(peer.session, r.session)
+    try {
+      await expect(r.session.fetchContent([img.nano])).rejects.toThrow('HOST_DOWN')
+      expect(linked.violations, 'a node not hashing to its name breaks the link').toContain('PEER_FACT_NODE_MISMATCH')
+      expect(await r.cas.getRaw(img.nano, 'public')).toBeNull()
+    } finally { linked.stop() }
+  }, 120_000)
+
+  it('a peer serves only nodes it holds, within its link\'s byte budget, and names the rest at once', async () => {
+    const shared = await sharedImage()
+    const { img } = shared
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const owner = createLogIdentity()
+    const genesis = await page(service, owner)
+    const peer = await reader(service, genesis, owner)
+    await peer.session.fetchContent([img.nano])
+    const r = await reader(service, genesis, owner)
+    const chunks = [...img.nanoNodes].filter(h => h !== img.nano).sort()
+    const one = (await peer.session.peerContentNode(chunks[0]!))!.byteLength
+    const linked = link(peer.session, r.session, one)
+    try {
+      const started = Date.now()
+      const got = await linked.asking.fetchNodes([chunks[0]!, chunks[1]!, img.bc])
+      expect(got.map(n => n.hash), 'the budget covers one node; bc the peer does not hold').toEqual([chunks[0]])
+      expect(Date.now() - started, 'refusals come at once, not by timeout').toBeLessThan(2_000)
+      expect(linked.serving.stats.bodyBytesSent).toBe(one)
+      expect(linked.violations).toEqual([])
+    } finally { linked.stop() }
+  }, 120_000)
+})

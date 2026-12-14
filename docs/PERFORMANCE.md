@@ -328,6 +328,19 @@ another source, checked against its hash. `log-shared-content.test.ts` gates it:
 shared image uploads only its descriptor and module, a second page (on a device without the image)
 none of the image, and a reader running one package fetches that package's nodes only.
 
+**When the host fails a read.** `fetchContent` checks each node the host sends against its name. A
+node that does not hash, one the host lacks, or every node of a request the host fails (it is
+down) is asked next of the page's linked peers, all at once, and then of
+`LogSessionOptions.contentSources` in order (another host's shared store of the image, a mirror;
+`ContentFallback.getNodes`). Each answer is checked node by node; a wrong node is dropped and the
+next source asked. Only what no source gives fails the read, with the host's own error. A peer
+answers a `node-want` (at most 64 hashes) from its own store only, never fetching for it, within
+the link's byte budget for bodies (`PEER_BODY_BUDGET_BYTES` a minute), and names at once what it
+does not give (`node-none`); a node it sends that does not hash to its name, or that was not asked
+for, closes the link. Without a peer or source, a read fails as before
+(`CAS_NODE_HASH_MISMATCH`, `CONTENT_MISSING` or the host's error). A read that succeeds at the host
+costs nothing more: the hash check is the one the store makes anyway (its memo of verified bytes).
+
 ## Lazy builtins
 
 Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox.

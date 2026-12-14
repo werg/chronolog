@@ -774,5 +774,37 @@
     "replace": "    void 0\n",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a reopened device reads its stored content ahead: one fault brings the faulted node's neighbours"
+  },
+  {
+    "id": "lazy-host-node-taken-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          if (!casNodeNamed(n.hash, bytes)) {\n            refused ??= n.hash",
+    "replace": "          if (false) {\n            refused ??= n.hash",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails"
+  },
+  {
+    "id": "lazy-fallback-node-taken-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (!casNodeNamed(n.hash, bytes)) continue\n        left.delete(n.hash)",
+    "replace": "        left.delete(n.hash)",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "with the host down, the read takes the nodes from another host, skipping a source whose bytes do not hash"
+  },
+  {
+    "id": "lazy-host-down-no-fallback",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            if (!fallback || progress?.signal?.aborted === true) throw error",
+    "replace": "            throw error",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "with the host down, the read takes the nodes from another host, skipping a source whose bytes do not hash"
+  },
+  {
+    "id": "lazy-fallback-skips-peers",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const peers = [...this.#bodyPeers].filter(peer => peer.fetchNodes !== undefined)",
+    "replace": "    const peers: BodyPeer[] = []",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails"
   }
 ]

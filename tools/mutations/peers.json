@@ -722,8 +722,8 @@
   {
     "id": "peers-session-closure-answer-unchecked",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "          if (!allowed.has(n.hash)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')\n",
-    "replace": "",
+    "find": "          if (!allowed.has(n.hash)) {\n",
+    "replace": "          if (false) {\n",
     "suite": "packages/peer-session/src/content-fetch.test.ts",
     "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
   },
@@ -1590,5 +1590,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-node-taken-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      if (node !== null && hashCasNode(node.bytes) !== hash) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a peer answering a node with other bytes, or one it was not asked for, breaks the link"
+  },
+  {
+    "id": "peers-node-past-budget",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "encoded.byteLength > PEER_NODE_MAX_BYTES || this.#budgetUsed + encoded.byteLength > budget) { none.push(hash); continue }",
+    "replace": "encoded.byteLength > PEER_NODE_MAX_BYTES) { none.push(hash); continue }",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a peer serves only nodes it holds, within its link's byte budget, and names the rest at once"
+  },
+  {
+    "id": "peers-node-none-unsent",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "    if (none.length > 0) this.#send({ v: 2, t: 'node-none', hashes: none })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a peer serves only nodes it holds, within its link's byte budget, and names the rest at once"
   }
 ]

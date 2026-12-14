@@ -22,6 +22,8 @@ interface BodyPeer {
   fetchCheckpoint?(domain: string, options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LogCheckpoint | null>
   /** Resolves once the link has nothing being reconciled or sent (the authority it carries is in). */
   settled?(): Promise<void>
+  /** Ask the peer for public content nodes (`PeerFactLink.fetchNodes`): those it gives, each checked against its hash. */
+  fetchNodes?(hashes: readonly string[], options?: { readonly signal?: AbortSignal }): Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
@@ -31,7 +33,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
+import { computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -175,6 +177,7 @@ import type {
   FoldedCommand,
   DerivationEvidence,
   LogSessionOptions,
+  ContentFallback,
   SessionSyncResult,
   ProcessedNoticeReport,
   ForeignExportSubscription,
@@ -274,6 +277,7 @@ export {
   type FoldedCommand,
   type DerivationEvidence,
   type LogSessionOptions,
+  type ContentFallback,
   type IdlePrefetchOptions,
   type VerificationPolicy,
   type VerifySetting,
@@ -422,7 +426,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch',
+  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -435,6 +439,15 @@ const IDLE_TOPICS = 64
 /** Profiles whose descriptors link a program and packages that a resume reads. */
 const WASI_PROFILES: ReadonlySet<string> = new Set(['wasi-proc-v3', 'wasi-proc-v2'])
 const CAS_REF_HEX = /^cas:sha256-([0-9a-f]{64})$/u
+const CAS_HEX = /^[0-9a-f]{64}$/u
+/** Hashes per ask of a fallback content source (a peer's `node-want` takes 64). */
+const CONTENT_SOURCE_HASHES = 64
+
+/** Whether `bytes` (a node's encoding, or a raw leaf) hash to `hash`. */
+function casNodeNamed(hash: string, bytes: Uint8Array): boolean {
+  if (hashCasNode(bytes) === hash) return true
+  try { return computeCasHash(bytes, []) === hash } catch { return false }
+}
 
 /** Refuse `LogSession` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertLogSessionOptions(options: LogSessionOptions): void {
@@ -1129,6 +1142,7 @@ export class LogSession {
     assertLogSessionOptions(options)
     this.logId = options.logId
     this.identity = options.identity
+    this.#contentSources = options.contentSources ?? []
     this.#host = options.host === undefined ? null : meteredHost(options.host, this.#costs, request => {
       if (request !== undefined && this.#idleRequests.has(request)) return undefined
       this.#demandReads++
@@ -2276,6 +2290,9 @@ export class LogSession {
       for (let i = 0; i < todo.length; i += FETCH_SLICE_HASHES) slices.push(todo.slice(i, i + FETCH_SLICE_HASHES))
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
       let cursor = 0
+      // A host that fails leaves its slices to the fallback sources (peers, other hosts), if any
+      let hostError: unknown = null
+      const fallback = this.#hasContentFallback()
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
       const closure = progress?.links !== false
@@ -2283,25 +2300,62 @@ export class LogSession {
         while (cursor < slices.length) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
-          results[index] = await this.#getContentOnce(slices[index]!, closure, progress?.idle === true)
+          try {
+            results[index] = await this.#getContentOnce(slices[index]!, closure, progress?.idle === true)
+          } catch (error) {
+            if (!fallback || progress?.signal?.aborted === true) throw error
+            hostError ??= error
+            results[index] = { nodes: [], absent: slices[index]! }
+          }
         }
       })
       await Promise.all(workers)
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
+      // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
+      const missing = new Set<string>()
+      let refused: string | null = null
       for (const [index, got] of results.entries()) {
-        if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
+        for (const h of got.absent) missing.add(h)
         const inflate = { inflated: 0 }
         // An answer carries only what it was asked for and what a node before it in the answer links.
         const allowed = new Set(slices[index])
+        let dropped = false
         for (const n of got.nodes) {
-          if (!allowed.has(n.hash)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+          if (!allowed.has(n.hash)) {
+            // A node linked only by a refused one is left for the next round
+            if (dropped) continue
+            throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+          }
           const bytes = plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate)
+          if (!casNodeNamed(n.hash, bytes)) {
+            refused ??= n.hash
+            dropped = true
+            if (slices[index]!.includes(n.hash)) missing.add(n.hash)
+            continue
+          }
           if (closure) for (const link of decodeCasNode(bytes).links) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
           seen.add(n.hash)
           nodes.push({ hash: n.hash, bytes, partition: 'public' as const })
+        }
+      }
+      if (missing.size > 0) {
+        // The host lacks them, is down, or sent other bytes: ask the peers and other sources
+        const taken = fallback ? await this.#contentFromSources(cas, [...missing].sort(), progress?.signal) : []
+        for (const n of taken) {
+          if (answered.has(n.hash)) continue
+          answered.add(n.hash)
+          seen.add(n.hash)
+          missing.delete(n.hash)
+          nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
+        }
+        if (missing.size > 0) {
+          if (hostError !== null) throw hostError
+          const first = [...missing].sort()[0]!
+          if (first === refused) throw new Error(`CAS_NODE_HASH_MISMATCH:${first}`)
+          throw new Error(`CONTENT_MISSING:${first}`)
         }
       }
       if (shown !== null) for (const n of nodes) {
@@ -2320,6 +2374,69 @@ export class LogSession {
       for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
     }
     return fetched
+  }
+
+  /** Whether a content read that misses at the host has anywhere else to ask. */
+  #hasContentFallback(): boolean {
+    return this.#contentSources.length > 0 || [...this.#bodyPeers].some(peer => peer.fetchNodes !== undefined)
+  }
+
+  readonly #contentSources: readonly ContentFallback[]
+
+  /**
+   * Public content nodes of `hashes` from the linked peers, all asked at once, then from the other
+   * sources in order for what is still missing. A node is taken only when its bytes hash to its
+   * name; the rest of a source's answer is dropped and the next source asked.
+   */
+  async #contentFromSources(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal): Promise<{ hash: string; bytes: Uint8Array }[]> {
+    const left = new Set(hashes)
+    const out: { hash: string; bytes: Uint8Array }[] = []
+    const opts = signal === undefined ? {} : { signal }
+    const take = (answer: readonly { readonly hash: string; readonly encoded: Uint8Array }[]) => {
+      const inflate = { inflated: 0 }
+      for (const n of answer) {
+        if (!left.has(n.hash)) continue
+        let bytes: Uint8Array
+        try { bytes = plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate) } catch { continue }
+        if (!casNodeNamed(n.hash, bytes)) continue
+        left.delete(n.hash)
+        out.push({ hash: n.hash, bytes })
+      }
+    }
+    const ask = async (get: (hashes: readonly string[]) => Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>) => {
+      for (let i = 0; i < hashes.length && left.size > 0; i += CONTENT_SOURCE_HASHES) {
+        signal?.throwIfAborted()
+        const slice = hashes.slice(i, i + CONTENT_SOURCE_HASHES).filter(h => left.has(h))
+        if (slice.length === 0) continue
+        try { take(await get(slice)) } catch (error) { if (signal?.aborted === true) throw error }
+      }
+    }
+    const peers = [...this.#bodyPeers].filter(peer => peer.fetchNodes !== undefined)
+    if (peers.length > 0) {
+      for (let i = 0; i < hashes.length && left.size > 0; i += CONTENT_SOURCE_HASHES) {
+        signal?.throwIfAborted()
+        const slice = hashes.slice(i, i + CONTENT_SOURCE_HASHES).filter(h => left.has(h))
+        if (slice.length === 0) continue
+        const answers = await Promise.all(peers.map(peer => peer.fetchNodes!(slice, opts).catch(() => [])))
+        for (const answer of answers) take(answer)
+      }
+    }
+    for (const source of this.#contentSources) {
+      if (left.size === 0) break
+      await ask(slice => source.getNodes(slice, opts))
+    }
+    return out
+  }
+
+  /**
+   * A public content node this device holds, as its stored encoding, for a linked peer that asks
+   * (`PeerFactLink`'s node lane): only what is already in this device's store, never fetched for it.
+   */
+  async peerContentNode(hash: string): Promise<Uint8Array | null> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined || !CAS_HEX.test(hash)) return null
+    const node = await cas.get(hash, 'public').catch(() => null)
+    return node === null ? null : encodeCasNode(node.bytes, node.links)
   }
 
   /**

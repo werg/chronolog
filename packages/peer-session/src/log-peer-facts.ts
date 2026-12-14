@@ -29,6 +29,13 @@
  * prefix, the claimer an owner or admin there, and the bundle hashing to the claimed root. A peer
  * is asked only for a domain both may read, and serves only a checkpoint it installed or published.
  *
+ * Content nodes (docs/PERFORMANCE.md, "Shared content"): a device that misses a public content
+ * node at the host (the host is down, or sent bytes that do not hash to the node's name) asks its
+ * linked peers (`node-want`, at most `PEER_NODE_WANT_HASHES` hashes). A peer answers with the nodes
+ * it holds in its own store (`nodes`) and names the rest (`node-none`), within the same byte budget
+ * per link as bodies; it never fetches a node to serve it. The asker takes a node only if it asked
+ * for it and it hashes to its name: any other answer is a violation, and the link closes.
+ *
  * Nothing from a peer is trusted: public facts need their author's signature, private facts travel
  * only as envelopes (ciphertext) and are opened with the group's key, statements need their
  * signer's signature and chain. A member sends a domain only to a peer the log lets read it (a
@@ -46,7 +53,7 @@
 import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
-import type { PeerFrameLane } from '@chronolog/records'
+import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { programRef } from './program-bodies.js'
 import type { LogSession } from './log-session.js'
@@ -78,6 +85,13 @@ export const PEER_BODY_WINDOW_MS = 60_000
 const MAX_BODY_REQUESTS = 4
 /** How long a link waits for a body before taking the peer's silence as `body-none`. */
 export const PEER_BODY_TIMEOUT_MS = 10_000
+/** Most content nodes one `node-want` asks for. */
+export const PEER_NODE_WANT_HASHES = 64
+/** Most bytes of one content node over a link (a 64 KiB chunk compressed or not, with its links). */
+export const PEER_NODE_MAX_BYTES = 512 << 10
+/** Most node asks of a link waiting at once. */
+const MAX_NODE_REQUESTS = 8
+const NODE_HASH = /^[0-9a-f]{64}$/u
 
 /** Most content bytes of one checkpoint a link carries (the bundle decoder's own bound). */
 export const PEER_CHECKPOINT_MAX_BYTES = 128 << 20
@@ -109,6 +123,12 @@ export type PeerFactMessage =
   | { readonly v: 2; readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
   | { readonly v: 2; readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
   | { readonly v: 2; readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
+  /** Ask for public content nodes by hash. */
+  | { readonly v: 2; readonly t: 'node-want'; readonly hashes: readonly string[] }
+  /** Content nodes asked for, as their stored encodings. */
+  | { readonly v: 2; readonly t: 'nodes'; readonly nodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[] }
+  /** Asked-for nodes the peer does not give (it holds none, or its budget is spent). */
+  | { readonly v: 2; readonly t: 'node-none'; readonly hashes: readonly string[] }
   /** Ask for the program body `ref` names. */
   | { readonly v: 2; readonly t: 'body-want'; readonly ref: string }
   /** `bytes` of body `ref` from offset `at`, of `total` bytes in all. */
@@ -186,6 +206,18 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       const frames = list('frames', MAX_PRESENCE_FRAMES)
       if (!frames.every(f => f instanceof Uint8Array)) fail('PEER_FACT_PRESENCE_INVALID')
       return { v: 2, t: 'presence', frames }
+    }
+    case 'node-want':
+    case 'node-none': {
+      const hashes = list('hashes', PEER_NODE_WANT_HASHES)
+      if (hashes.length === 0 || !hashes.every(h => typeof h === 'string' && NODE_HASH.test(h))) fail('PEER_FACT_NODE_INVALID')
+      return { v: 2, t: value.t, hashes: hashes as string[] }
+    }
+    case 'nodes': {
+      const nodes = list('nodes', PEER_NODE_WANT_HASHES)
+      if (nodes.length === 0 || !nodes.every(n => isRecord(n) && typeof n.hash === 'string' && NODE_HASH.test(n.hash) &&
+          n.bytes instanceof Uint8Array && n.bytes.byteLength > 0 && n.bytes.byteLength <= PEER_NODE_MAX_BYTES)) fail('PEER_FACT_NODE_INVALID')
+      return { v: 2, t: 'nodes', nodes: nodes as unknown as { hash: string; bytes: Uint8Array }[] }
     }
     case 'body-want':
     case 'body-none':
@@ -386,6 +418,13 @@ interface CheckpointRequest {
   alive: () => void
 }
 
+/** A node ask: the hashes not answered yet, the nodes taken, and who waits for them. */
+interface NodeRequest {
+  readonly left: Set<string>
+  readonly got: { hash: string; encoded: Uint8Array }[]
+  finish: () => void
+}
+
 /** A body being received: its chunks in order, and who waits for it. */
 interface BodyRequest {
   /**
@@ -418,6 +457,7 @@ export class PeerFactLink {
   #rejected = 0
   #closed = false
   readonly #bodies = new Map<string, BodyRequest>()
+  readonly #nodeAsks = new Set<NodeRequest>()
   #bodyBytesSent = 0
   #bodyBytesReceived = 0
   #checkpointBytesSent = 0
@@ -520,7 +560,81 @@ export class PeerFactLink {
     })
   }
 
+  /**
+   * Ask the peer for public content nodes: those it gives, each checked against its hash, once it
+   * has answered every hash, the link closes, `signal` aborts or it stays silent `timeoutMs`.
+   * Never throws; too many asks at once answer none.
+   */
+  fetchNodes(hashes: readonly string[], options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): Promise<{ hash: string; encoded: Uint8Array }[]> {
+    const wanted = [...new Set(hashes)].filter(h => NODE_HASH.test(h)).slice(0, PEER_NODE_WANT_HASHES)
+    if (this.#closed || wanted.length === 0 || options.signal?.aborted === true || this.#nodeAsks.size >= MAX_NODE_REQUESTS) return Promise.resolve([])
+    return new Promise(resolve => {
+      const request: NodeRequest = { left: new Set(wanted), got: [], finish: () => {} }
+      const timer = setTimeout(() => request.finish(), options.timeoutMs ?? PEER_BODY_TIMEOUT_MS)
+      ;(timer as { unref?: () => void }).unref?.()
+      const abort = () => request.finish()
+      options.signal?.addEventListener('abort', abort, { once: true })
+      request.finish = () => {
+        clearTimeout(timer)
+        options.signal?.removeEventListener('abort', abort)
+        this.#nodeAsks.delete(request)
+        resolve(request.got)
+      }
+      this.#nodeAsks.add(request)
+      this.#send({ v: 2, t: 'node-want', hashes: wanted })
+    })
+  }
+
+  /** Serve the public nodes this device holds, within the link's byte budget; name the rest. */
+  async #serveNodes(hashes: readonly string[]): Promise<void> {
+    const now = (this.#o.now ?? Date.now)()
+    if (now - this.#budgetSince >= PEER_BODY_WINDOW_MS) {
+      this.#budgetSince = now
+      this.#budgetUsed = 0
+    }
+    const budget = this.#o.bodyBudgetBytes ?? PEER_BODY_BUDGET_BYTES
+    const none: string[] = []
+    let batch: { hash: string; bytes: Uint8Array }[] = []
+    let bytes = 0
+    for (const hash of hashes) {
+      const encoded = await this.#o.session.peerContentNode(hash)
+      if (encoded === null || encoded.byteLength > PEER_NODE_MAX_BYTES || this.#budgetUsed + encoded.byteLength > budget) { none.push(hash); continue }
+      if (bytes + encoded.byteLength > PEER_FACT_MAX_MESSAGE_BYTES / 2 && batch.length > 0) {
+        this.#send({ v: 2, t: 'nodes', nodes: batch })
+        batch = []
+        bytes = 0
+      }
+      this.#budgetUsed += encoded.byteLength
+      this.#bodyBytesSent += encoded.byteLength
+      batch.push({ hash, bytes: encoded })
+      bytes += encoded.byteLength
+    }
+    if (batch.length > 0) this.#send({ v: 2, t: 'nodes', nodes: batch })
+    if (none.length > 0) this.#send({ v: 2, t: 'node-none', hashes: none })
+  }
+
+  /** Nodes or refusals for asks of this device: anything not asked for, or not hashing to its name, is a violation. */
+  #receiveNodes(hashes: readonly string[], nodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[] | null): void {
+    for (const hash of hashes) {
+      const asks = [...this.#nodeAsks].filter(request => request.left.has(hash))
+      if (asks.length === 0) fail('PEER_FACT_NODE_UNASKED')
+      const node = nodes?.find(n => n.hash === hash) ?? null
+      if (node !== null && hashCasNode(node.bytes) !== hash) {
+        this.#rejected += 1
+        for (const request of asks) request.finish()
+        fail('PEER_FACT_NODE_MISMATCH')
+      }
+      if (node !== null) this.#bodyBytesReceived += node.bytes.byteLength
+      for (const request of asks) {
+        request.left.delete(hash)
+        if (node !== null) request.got.push({ hash, encoded: node.bytes })
+        if (request.left.size === 0) request.finish()
+      }
+    }
+  }
+
   #endBodies(): void {
+    for (const request of [...this.#nodeAsks]) request.finish()
     const requests = [...this.#bodies.values()]
     this.#bodies.clear()
     for (const request of requests) request.waiting?.(null)
@@ -674,6 +788,15 @@ export class PeerFactLink {
     switch (message.t) {
       case 'presence':
         this.#o.onPresence?.(message.frames)
+        return
+      case 'node-want':
+        await this.#serveNodes(message.hashes)
+        return
+      case 'nodes':
+        this.#receiveNodes(message.nodes.map(n => n.hash), message.nodes)
+        return
+      case 'node-none':
+        this.#receiveNodes(message.hashes, null)
         return
       case 'body-want':
         await this.#serveBody(message.ref)
