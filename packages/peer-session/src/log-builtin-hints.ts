@@ -212,6 +212,8 @@ export class LogBuiltinHints {
     for (const b of this.#o.session.bindings()) {
       if (this.#closed) return
       if (this.#scanned.has(b.programHash)) continue
+      // The checkpoint being installed carries this program: read it from there once it binds
+      if (this.#o.session.bindingsAwaitCheckpoint(b.domain)) continue
       const descriptors = bindingDerivations(b)
       const machines = descriptors === null ? { refs: [], complete: true } : await this.#machineRefs(descriptors, policy.mode !== 'claims-only')
       this.#machineDescriptors.set(b.programHash, machines.refs)

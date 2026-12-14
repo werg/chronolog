@@ -1,5 +1,5 @@
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
-import type { ForeignImportCut } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
@@ -153,6 +153,10 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 
 /** The live fold keeps a copy of its engine every this many facts, and the last LIVE_KEPT_COPIES copies. */
 const LIVE_KEEP_EVERY = 64
+/** Read-ahead on a content fault of a public fold: requests per fold, nodes per request, nodes per fault. */
+const READ_AHEAD_WINDOWS = 16
+const READ_AHEAD_REQUEST_NODES = 24
+const READ_AHEAD_NODES = 64
 const LIVE_KEPT_COPIES = 8
 
 export {
@@ -1058,11 +1062,23 @@ export class LogSession {
     return this.#checkpointStale.has(domain)
   }
 
+  /** Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): `#applyNewBindings` skips them. */
+  readonly #bindingsAfterCheckpoint = new Set<string>()
+
+  /**
+   * Whether `domain`'s bindings wait for the checkpoint this boot is installing, whose bundle
+   * carries their programs: fetch nothing of them meanwhile (`onBindings` runs again once they bind).
+   */
+  bindingsAwaitCheckpoint(domain: string): boolean {
+    return this.#bindingsAfterCheckpoint.has(domain)
+  }
+
   /** Bind topics the authority bound since: their programs and initial states are readable at once. */
   async #applyNewBindings(): Promise<void> {
     if (this.#authorityView === null || this.#modulePrograms === null) return
     const changed: string[] = []
     for (const [domain, engine] of this.#engines) {
+      if (this.#bindingsAfterCheckpoint.has(domain)) continue
       const before = new Map([...engine.topics].map(t => [t, engine.getBinding(t)]))
       await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
       if ([...engine.topics].some(t => engine.getBinding(t) !== before.get(t))) changed.push(domain)
@@ -1900,9 +1916,8 @@ export class LogSession {
   // Read only a window around the fault. The enclosing tree can span a
   // whole filesystem. Its cached bytes and unrelated branches do not count
   // towards the window or make a small scan fall back to serial faults.
-  #readAheadWindow(engine: DomainFoldEngine, missing: string): string[] {
-    const cas = this.#modulePrograms?.options.cas
-    if (!cas || engine.label !== 'public') return []
+  #readAheadWindow(engine: DomainFoldEngine, cas: ContentAddressedStore, missing: string, limit: number): string[] {
+    if (engine.label !== 'public') return []
     const queue = new Set<string>()
     const add = (hash: string) => { if (queue.size < 4096) queue.add(hash) }
     for (const hash of contentResourceHashes([...engine.topicStates().values()])) add(hash)
@@ -1912,7 +1927,7 @@ export class LogSession {
       const start = node.links.indexOf(missing)
       if (start >= 0) {
         const batch = [missing]
-        for (let i = 1; i < node.links.length && batch.length < 24; i++) {
+        for (let i = 1; i < node.links.length && batch.length < limit; i++) {
           const child = node.links[(start + i) % node.links.length]!
           if (!cas.getSyncView(child, 'public')) batch.push(child)
         }
@@ -1930,9 +1945,14 @@ export class LogSession {
    * when the content cannot be fetched: a hash in `tried` (already fetched for in this pass) is not
    * asked for again.
    */
-  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult> {
-    const fetch = fetchMissing ?? ((hashes: readonly string[]) => this.fetchContent(hashes))
-    let windows = fetchMissing === undefined && engine.label === 'public' ? 16 : 0
+  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), scratch?: FoldScratch): Promise<ApplyBatchResult> {
+    // A scratchpad reads its parent's content, but every fill (read-ahead included) goes into its
+    // own disposable overlay; closing it cancels the requests still out.
+    const cas = scratch?.cas ?? this.#modulePrograms?.options.cas
+    const fetch = (hashes: readonly string[]) => scratch
+      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal })
+      : this.fetchContent(hashes)
+    let windows = engine.label === 'public' ? READ_AHEAD_WINDOWS : 0
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0
     let fuel = params.statementFuelUsed ?? 0
@@ -1949,16 +1969,30 @@ export class LogSession {
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
-          if (windows > 0 && fresh.length === 1) {
-            windows--
-            const batch = this.#readAheadWindow(engine, fresh[0]!)
-            const cas = this.#modulePrograms?.options.cas
+          scratch?.signal.throwIfAborted()
+          if (cas && windows > 0 && fresh.length === 1) {
+            // The siblings after the missing node, up to READ_AHEAD_NODES, asked for in parallel
+            // requests of READ_AHEAD_REQUEST_NODES each. Each request is charged to the fold's
+            // window budget, whether it succeeds or not.
+            const batch = this.#readAheadWindow(engine, cas, fresh[0]!, Math.min(READ_AHEAD_NODES, windows * READ_AHEAD_REQUEST_NODES))
+            windows -= Math.max(1, Math.ceil(batch.length / READ_AHEAD_REQUEST_NODES))
             const host = this.host
-            if (batch.length > 1 && cas && host) {
-              const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
-              const loaded = await fetchBoundedContent(cas, batch, limits,
-                hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'] }), 'nodes').then(() => true, () => false)
-              if (loaded) continue
+            if (batch.length > 1 && host) {
+              // A full request of 64 KiB leaves with their headers; links past the batch are not followed
+              const limits = { maxRoots: READ_AHEAD_REQUEST_NODES, maxNodes: READ_AHEAD_REQUEST_NODES, maxEdges: 2048, maxBytes: READ_AHEAD_REQUEST_NODES * (65_536 + 128) }
+              const loads: Promise<unknown>[] = []
+              for (let offset = 0; offset < batch.length; offset += READ_AHEAD_REQUEST_NODES) {
+                // Each node arrives hash-checked (`fetchBoundedContent` puts verified bytes only)
+                loads.push(fetchBoundedContent(cas, batch.slice(offset, offset + READ_AHEAD_REQUEST_NODES), limits, async hashes => {
+                  scratch?.signal.throwIfAborted()
+                  const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'] })
+                  scratch?.signal.throwIfAborted()
+                  return answer
+                }, 'nodes'))
+              }
+              const results = await Promise.allSettled(loads)
+              scratch?.signal.throwIfAborted()
+              if (results.every(r => r.status === 'fulfilled')) continue
               windows = 0 // Never let an unavailable neighbour block a required read.
             }
           }
@@ -4705,6 +4739,8 @@ export class LogSession {
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
       pullAuthority: (...args) => this.#pullAuthority(...args),
+      bindingsAfterCheckpoint: this.#bindingsAfterCheckpoint,
+      applyNewBindings: async () => { this.#onBindings?.(); await this.#applyNewBindings() },
     }
   }
 

@@ -1,5 +1,5 @@
 import { domainLabel, domainOptionsOf } from './domain-records.js'
-import type { ForeignImportCut, ForkBase } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
 import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
@@ -74,7 +74,7 @@ export interface LogSessionBranchesAccess {
   declarations(fact: Pick<UnsignedFact, 'label' | 'parts'>, extra?: readonly string[]): readonly string[]
   readonly simulatedNonces: Map<string, Uint8Array>
   suppressPendingAttestations: number
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
+  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
   ensureDerivations(): Promise<void>
@@ -316,7 +316,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         authority,
         statementTimeMs: nowMs,
         isSettled: false,
-      }, undefined, scratchpad ? fetchScratch : undefined)
+      }, undefined, scratchPrograms !== null ? { cas: scratchPrograms.options.cas, signal: abort.signal } : undefined)
       return { factId: computeFactId(fact), outcomes }
     } finally {
       if (!scratchpad) session.suppressPendingAttestations--

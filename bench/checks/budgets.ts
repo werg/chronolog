@@ -38,4 +38,17 @@ export const BUDGET = {
       active: { requestsPerMemberMinute: 5, storeReadsPerMemberMinute: 3.5, wireBytesPerMemberMinute: 35_000, linkFramesPerMemberMinute: 340 },
     },
   } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
+  /**
+   * A reader's device opening a page (`page-log.check.ts`, default sizes: 24 and 48 facts before the
+   * checkpoint, 6 after). Set on 2026-12-14 from the measured values (cold join: 6 reducer calls, 10
+   * fact and 19 signature verifications, 6 requests, the same at both sizes; warm open: none of
+   * them) at 1.25x + 1. Each tail fact is folded exactly once, and a warm open of an unchanged log
+   * folds and verifies nothing and asks the service nothing. The two wall times are coarse ceilings
+   * (measured 70-80 ms cold, 15 ms warm), against order-of-magnitude regressions only.
+   */
+  pageLog: {
+    coldJoin: { reducesPerTailFact: 1, factVerifies: 13.5, verifies: 24.75, requests: 8.5 },
+    coldRead: { readMs: 3_000, requests: 8.5 },
+    warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
+  } as Record<string, Record<string, number>>,
 } as const

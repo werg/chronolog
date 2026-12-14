@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import type { ForeignImportCut } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import {
@@ -49,7 +49,7 @@ export interface LogSessionDerivationsAccess {
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
+  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>

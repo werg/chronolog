@@ -1,7 +1,7 @@
 import { opensWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
-import type { ForeignImportCut } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import type { DomainFoldEngine, FoldInterruptedError } from '@chronolog/kernel'
 import {
   computeFactId,
@@ -66,7 +66,7 @@ export interface LogSessionAuthoringAccess {
   readonly latestForeignCut: Map<string, ForeignImportCut>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   readonly interrupted: Map<string, FoldInterruption>
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
+  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   setInterruption(domain: string, err: FoldInterruptedError | null): void
   readonly liveFold: Map<string, Omit<FoldedCut, 'engine'>>

@@ -999,6 +999,7 @@ Measured on branch `perf-harness` (base `2207779f`) on the shared development ma
 - **`op-costs.check.ts`.** Per operation, it counts signatures, signed bytes, verifications, service requests, HTTP-wire bytes, pushed bytes, link frames and bytes, device and service store writes and reads, SHA-256 bytes and QuickJS calls. It runs on a three-member page with a public and a private domain. The operations are: author a public or private fact, upload it, receive it through the service, a presence update, a signal frame, an admission at 5 and at 50 members, and receiving a fact over a peer link, with and without the receiver's pulls. Set `BENCH_TABLES=1` for call-site tables and `BENCH_JSON=<file>` for the numbers.
 - **`server-load.check.ts`.** This ports Track R's `log-server-load.test.ts` from branch `mailbox-rendezvous` to main, where it runs unchanged. It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup window has closed: the owner's closing statement, due `slackMs` (600 s) after the setup facts, and each member's one sync after it. That window's cost is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
 - **`no-finality-wait.check.ts`.** The settlement policy names one signer key that nobody holds, so the log never becomes final. These flows must finish within a time bound with zero `whenFinal` calls: author to own view, upload, receipt over a link, receipt through the service, a private write reaching a key holder, presence, the operation handle, and reopen. Flows that still wait are listed in `KNOWN_FINALITY_WAITS`. The check fails when a new flow starts waiting and when a listed flow stops waiting.
+- **`page-log.check.ts`** (added 2026-12-14, see "Cold boot: checked shortcuts" below). A reader's new device opens a page whose owner published a checkpoint after 24 or 48 facts, with 6 final facts after it. Gated: on a cold join, reducer calls per fact after the checkpoint (1), fact and signature verifications and service requests, the same at both sizes; the cold read's wall time to its first answer (a coarse ceiling); on a warm open of the unchanged log, reducer calls, verifications and requests (all 0) and the reopen time (a coarse ceiling). CI runs `pnpm bench:check` in its own job (`Performance budgets`), each of its two commands as a step that runs even if the other failed.
 - `tools/check-bench-regression.ts`'s key-delivery check had failed on main since key delivery started waiting for final authority; it then waited for final authority before the counted delivery. Keys are now sealed on provisional admissions, so the check no longer waits: the next sync delivers them (6 requests at 1,000 members and 4 at 100, against 10 and 10 with the wait; 3 lockbox uploads either way). `bench/pagelog.bench.ts` failed with "no checkpoint installed" because checkpoints are published only from the final prefix. Its log now uses the host notary with a 120 s window, and the writer waits for finality before the cold readers start. Shorter windows were too short. A 256-write batch takes more than 30 s under load, so the oldest writes were uploaded after an anchor past their time and refused as late: with 5,000 facts the reader stopped at 4,096 with a 1 s window and at 4,579 with a 30 s window.
 - The `logSessionBatchedCatchup` check, after the key-delivery check, was stale in two ways. It authored commands with fixed 2023 times, so after the first sync's anchors the second batch was refused as late and every session folded only 15 of the 30 entries. And it expected a boot to fold nothing, but a boot now pulls every domain. The check now authors at current times, expects the boot to fold each entry once, and caps the next sync at N reducer calls (finding 5).
 
@@ -1233,3 +1234,61 @@ summary line reports these counters per phase:
 - `rssMB`.
 
 Numbers on the unified pool: queued (CHECK REQUEST, page-load `--pool 0/1/4`).
+
+## Cold boot: checked shortcuts (2026-12-14)
+
+Ported from the uncommitted 2026-12-12 work (`wip/main-checkout-2026-12-12`, `535d24b5`) onto the
+current checkpoint and boot path. Each one spares work on a trusted path and keeps the check that
+makes it safe.
+
+- **A public checkpoint carries its working set.** `exportCheckpoint` puts the modules, imports and
+  configuration the domain's bindings name at the cut (and every node they link) that the
+  publishing device holds first in the bundle, within the 2 MiB payload allowance; the state's
+  pages fill what is left. Only public content goes in. *Trusted:* nothing new. The nodes are listed in the header, so the claimed state
+  root covers them, and `installCheckpoints` stores each with `putManyVerified` (hash checked) after
+  checking the claim, the claimer's role and the authority's final prefix. A node that does not
+  hash to its name refuses the whole checkpoint (`CAS_NODE_HASH_MISMATCH`), and the domain replays.
+- **Bindings wait for the checked checkpoint.** On a boot that offers an empty public domain a
+  checkpoint bundle, `bootFromHost` binds none of that domain's topics during the authority pull,
+  and the builtin hints do not read its programs. It binds them once the checkpoint is installed or
+  refused, so a cold device no longer fetches a program from the service that the bundle carries.
+  A refused bundle changes nothing: the bindings then fetch what they lack, as before.
+- **Read-ahead of 64 nodes in parallel requests.** A content fault in a public fold reads up to 64
+  sibling nodes ahead, in parallel requests of 24 (one request's limit), each charged to the fold's
+  budget of 16 requests. A scratchpad branch reads ahead into its own overlay, never the session's
+  store, and closing it cancels the requests still out. *Trusted:* nothing; every node is hash
+  checked as it arrives (`fetchBoundedContent`).
+- **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed
+  bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) it read, least recently read first out. A cached body
+  is served while the handle holds the store's shared Web Lock; taking it reads the latest change
+  seq in the same transaction as the read, and any write since (every writer, in any tab, takes the
+  exclusive lock) empties the cache. The database version is 5, so a tab on version 4, whose writers
+  take no lock, is closed. *Trusted:* nothing; the content store checks each body against its hash
+  on read. Other records (heads, cursors, facts) are never cached.
+- **A warm open of an unchanged page calls no reducer** (landed separately in `db769e26`). A device's
+  own fold is kept for any domain with a folded fact (`FOLD_SNAPSHOT_MIN_FACTS`, was 32). Before, a device
+  that had folded a short tail past its checkpoint folded it again on every reopen. *Trusted:* the
+  device's own record; its digest of the facts, authority and base it folded is checked on reopen,
+  and any difference discards it.
+
+Not ported: the WIP's default of `strict` durability for every write that is not a content body
+(a write-latency policy change unrelated to the cache, left to an owner decision); its retained
+`wasi-proc-v3` quantum continuations and the `guests-public-watch-denied` mutation (other work,
+not cold boot).
+
+Measured on the shared development machine (16 threads, load average 20-90 during the runs: wall
+times are noise; compare counts).
+
+| Measure | Before (`cdd7d2c4`) | After |
+| --- | ---: | ---: |
+| `page-log.check.ts` cold join (24 or 48 + 6 facts): requests | 8 (3 `getContent`) | 6 (1 `getContent`) |
+| `page-log.check.ts` warm open of the unchanged log: reducer calls | 6 | 0 |
+| In process, cold join of a SQL page (22 standard imports) with a public and a private ring domain, 80 facts each: `getContent` response size | 2.09 M chars (the 22 modules fetched twice) | 1.15 M chars (from the bundle) |
+| `page-load.bench.ts --facts 200 --gap 40 --slack-ms 3000`, warm open after the catch-up: reducer calls | 40 | 0 (3 kept folds restored) |
+| Same, warm open after the catch-up: ready | 1,006 / 1,357 ms | 658 / 731 ms |
+| Same, cold open: ready | 1,475 / 2,055 ms | 2,928 / 1,874 ms |
+
+Two runs each. Each run seeds its own page: the after runs held 77-83 anchor statements against 49-67, so
+their cold opens verified and downloaded more. In the bench's cold open, the private `team` domain's program is
+still fetched by the session and the builtin hints at once. That double fetch predates this change and remains.
+

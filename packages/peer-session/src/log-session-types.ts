@@ -345,6 +345,15 @@ export interface RestorePage {
 }
 
 /** A CAS node in transit between services. */
+/**
+ * A scratchpad's content for a fold: what the fold fetches (read-ahead included) goes into this
+ * overlay, never into the session's store, and stops once `signal` aborts.
+ */
+export interface FoldScratch {
+  readonly cas: ContentAddressedStore
+  readonly signal: AbortSignal
+}
+
 export interface TransferredCasNode {
   readonly hash: string
   readonly encoded: Uint8Array

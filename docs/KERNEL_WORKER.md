@@ -1,10 +1,10 @@
 # Reducer worker: keeping the session live during long reducer calls
 
-A QuickJS reducer call is one synchronous WebAssembly call. The kernel yields to the event loop
-between operations (`REPLAY_SLICE_MS`), never inside one call, and a metered call may run its
-whole fuel budget (minutes) while an unmetered (`trusted`) one may run longer. Whatever thread runs
-that call stalls with it: heartbeats, sync links, WebRTC relaying, storing incoming operations,
-local queries and signing the user's own writes.
+A QuickJS reducer call is one synchronous WebAssembly call. A domain fold awaits each reducer call
+in turn and never interrupts one, and a metered call may run its whole fuel budget (minutes) while
+an unmetered (`trusted`) one may run longer. Whatever thread runs that call stalls with it:
+heartbeats, sync links, WebRTC relaying, storing incoming operations, local queries and signing the
+user's own writes.
 
 Reducer calls therefore run on a **reducer worker**: a dedicated thread (a nested dedicated Worker
 in the browser, a `worker_threads` Worker in Node) behind one interface, `ReducerHost`. Page logs
@@ -24,7 +24,9 @@ Measured against the code, everything that can run unboundedly long on a session
 `QuickJsSandbox.invoke` (QuickJS, `chronolog:wasm`, the SQLite-CAS VM and every
 nested `ctx.query()`).
 The fold's own work per fact (ordering, authority checks, state staging, checkpoints, commit) is
-small, already sliced and yields every ~20 ms.
+small. On a worker host the fold's await of each call is a message round trip, so the session
+thread serves other work while the call runs; on the in-process endpoint the call holds the thread
+until it returns.
 
 Moving the fold itself would put its synchronous getters (topic state, outcomes, cuts, ...) and
 every consumer (authority registers, key groups, read views, checkpoints, forks) behind a
@@ -360,24 +362,25 @@ synchronous path, and the tests compare both paths' outputs, fuel and reads.
 
 ## Queries, writes, receiving and persistence during a long call
 
+What follows holds for a page log (`LogSession`, `LogApplicationSession`) on a worker host with a
+worker running. On the in-process endpoint (a Node process that passed no `reducerHost`, a browser
+page Worker where nested Workers cannot start, Cloudflare Workers) a long call holds the session
+thread, and everything below waits for it.
+
 - **Queries and writes in other domains** run on a free worker of the pool while the long call
-  holds its own, so they answer and fold at once. Writes to the domain the long call folds wait
-  for it: a domain folds its facts in order under its lock (an author who must not wait uses
-  `attest: 'deferred'`).
-- **Local writes** never touched the materialization lane: signing, the outbox and durable storage
-  run at once; the operation's outcome stays pending until the kernel reaches it.
-- **Receiving**: facts used to be merged inside the session's serial lane, behind a running
-  rematerialization. Merging now takes a facts lock that the rematerialization releases while its
-  kernels materialize (the kernels only read facts then, and merging only adds), so a link stores
-  and acknowledges incoming operations while a reducer runs, and the next pass folds them.
-  `mergeFacts` still resolves after they are materialized; links use `ingestFacts`, which resolves
-  once they are durable (and hands back the materialization promise). The peer link receipts and
-  finishes rounds on ingestion; the HTTP sync link ends a round on ingestion too, and
-  `synchronize()` then waits for the materialization and its `casWant` follow-ups outside the
-  coalesced round, so local writes keep reaching the host meanwhile. It waits for the
-  materialization of every fact the link has merged, including what an earlier, background or
-  failed round merged, so `revision()` reflects all of them when it resolves.
-- **Persistence and GC** stay on the session thread under the serial lane, as before.
+  holds its own, so they answer and fold at once.
+- **Writes to the domain the long call folds** are signed at once, then wait for it: a domain
+  folds its facts in order under its lock (`withDomainLock`), and the write is folded onto the live
+  engine, stored and queued for upload when the lock frees. A write with `attest: 'deferred'` while
+  the service is online is stored and queued at once, without folding here; its outcome comes from
+  the settled fold.
+- **Receiving**: a pull from the service or a peer's delivery checks each fact and stores it
+  (`putReceived`, `putFact`) before it folds the domain; the fold waits for the domain's lock. A fact
+  that arrived during a long call is therefore durable at once and folded by the next fold of its
+  domain; the pull or delivery resolves once that fold is done.
+- **Persistence** (`LogSessionStore`) and content-store writes stay on the session thread. A call's
+  writes reach the session's content store before its result is returned (see "CAS, missing data
+  and writes").
 
 ## Runtimes
 

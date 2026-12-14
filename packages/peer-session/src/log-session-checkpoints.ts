@@ -4,7 +4,7 @@ import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { decodeCasNode } from '@chronolog/records'
+import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -54,7 +54,13 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
       const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
-      const { nodes, externalPublicRoots } = await contentClosure(session, state, domainLabel(spec) === 'public')
+      const isPublic = domainLabel(spec) === 'public'
+      // A public checkpoint carries its domain's working set too: the modules, imports and
+      // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
+      const workingSet = isPublic
+        ? contentResourceHashes([...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain).flatMap(b => [b.module, b.imports, b.config]))
+        : []
+      const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet)
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
@@ -72,7 +78,7 @@ const PAYLOAD_BUDGET = 2 * 1024 * 1024
 const MAX_PUBLIC_CHECKPOINT_INLINE_BYTES = 4 * 1024 * 1024
 
 /** Every content node the state references (`cas:sha256-…` values) and everything they link. */
-async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
+async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[]): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
   const externalPublicRoots: string[] = []
   if (cas === undefined) return { nodes: [], externalPublicRoots }
@@ -92,10 +98,29 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
   const deferred: TransferredCasNode[] = []
   let deferredBytes = 0
   let inlineBytes = 0
+  // The working set comes first, within the payload allowance, with every node it links; the state's
+  // pages fill what is left. Only public content: a private node never rides in a public bundle.
+  const working = new Set(workingSet)
+  const included = new Map<string, readonly string[]>()
+  for (const hash of working) {
+    if (inlineBytes >= PAYLOAD_BUDGET) break
+    const encoded = await cas.getRaw(hash, 'public')
+    if (encoded === null || encoded.length > PAYLOAD_BUDGET - inlineBytes) continue
+    const { links } = decodeCasNode(encoded)
+    included.set(hash, links)
+    out.push({ hash, encoded, partition: 'public' })
+    inlineBytes += encoded.length
+    for (const link of links) working.add(link)
+  }
   while (cursor < queue.length) {
     const hash = queue[cursor++]!
     if (seen.has(hash)) continue
     seen.add(hash)
+    const carried = included.get(hash)
+    if (carried !== undefined) {
+      for (const link of carried) if (!seen.has(link)) queue.push(link)
+      continue
+    }
     let partition: 'public' | 'private' = 'public'
     let encoded = await cas.getRaw(hash, 'public')
     if (encoded === null && isPublic) {

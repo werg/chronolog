@@ -70,7 +70,7 @@ const verifies = () => perfCounters()['mldsa65.verify'] ?? 0
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
 describe('checkpoints: a reader starts from the newest trusted checkpoint, not from the genesis', () => {
-  it('batches a scan of a partially cached index and retries only the required node on failed read-ahead', async context => {
+  it('reads a cold index ahead in parallel requests, into a scratchpad\'s own overlay, and retries only the required node on failed read-ahead', async context => {
     const { host, owner, writer, genesis, now } = await publicPage()
     const open = async (identity: typeof owner) => {
       const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
@@ -79,7 +79,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       return session
     }
     const app = await open(owner)
-    const leaves = await Promise.all(Array.from({ length: 12 }, (_, i) => app.cas.put(new Uint8Array([i]), [], 'public')))
+    // 28 leaves of 24 KiB: one fault reads the other 27 ahead, in two parallel requests (24 + 4)
+    const leaves = await Promise.all(Array.from({ length: 28 }, (_, i) => app.cas.put(new Uint8Array(24 * 1024).fill(i), [], 'public')))
     // Reading the small index must not walk its large, cold descendants.
     const ballast = await Promise.all(Array.from({ length: 512 }, (_, i) => app.cas.put(new TextEncoder().encode('cold-' + i), [], 'public')))
     const index = await app.cas.put(new Uint8Array([0]), leaves, 'public')
@@ -89,7 +90,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
         reduce(state) {
           get(state.root)
           const hashes = JSON.parse(get('cas:sha256-' + state.index)).links
-          const sum = hashes.reduce((s,h) => s + parseInt(JSON.parse(get('cas:sha256-'+h)).bytesHex,16), 0)
+          const sum = hashes.reduce((s,h) => s + parseInt(JSON.parse(get('cas:sha256-'+h)).bytesHex.slice(0,2),16), 0)
           return { ok: true, state: { sum } }
         },
         query(state) { return state }
@@ -98,7 +99,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const initialState = { root: 'cas:sha256-' + root, index }
     expect((await app.session.bindTopic({ domain: 'app', topic: 'tasks', module, initialState })).ok).toBe(true)
     await app.sync()
-    for (const fail of [false, true]) {
+    for (const scratch of [true, false]) for (const fail of [false, true]) {
       const cold = await open(writer)
       await cold.session.fetchContent([root, index], undefined, { links: false })
       const get = host.getContent.bind(host)
@@ -109,9 +110,20 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
         return get(id, hashes, options)
       })
       try {
-        const run = await cold.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }] })
-        expect(run.states.tasks, JSON.stringify(run.outcomes)).toEqual({ sum: 66 })
-        expect(batches).toEqual(fail ? [12, ...Array(12).fill(1)] : [12])
+        const local = scratch ? await cold.branch({ domain: 'app', scratchpad: true, follow: false }) : cold
+        const run = await local.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }] })
+        expect(run.states.tasks, JSON.stringify(run.outcomes)).toEqual({ sum: 378 })
+        // Read again: everything is held (in the overlay for a scratchpad), nothing is asked for
+        const warm = await local.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }] })
+        expect(warm.states.tasks).toEqual(run.states.tasks)
+        expect(warm.outcomes).toEqual(run.outcomes)
+        if (scratch) {
+          // The scratchpad's reads, read-ahead included, stayed in its overlay
+          expect(await cold.cas.get(leaves[0]!, 'public')).toBeNull()
+          await local.close()
+        }
+        // The two read-ahead requests run in parallel: their order is the network's
+        expect([...batches.slice(0, 2).sort((a, b) => a - b), ...batches.slice(2)]).toEqual(fail ? [4, 24, ...Array(28).fill(1)] : [4, 24])
       } finally { spy.mockRestore() }
     }
   })
@@ -169,6 +181,68 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       await op.finalized()
       expect(await reader.query('counter', null)).toMatchObject({ n: 2 })
     } finally { registration.mockRestore() }
+  })
+
+  it('carries the working set (module, imports, config) in a public checkpoint: a reader binds from the checked bundle, and a corrupt node means replay', async context => {
+    const { host, owner, writer, genesis, now, settle } = await publicPage()
+    const open = async (identity: typeof owner, store = new MemoryBytesStore()) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+      context.onTestFinished(() => app.close())
+      await app.sync()
+      return app
+    }
+    const publisher = await open(owner)
+    const child = await publisher.cas.put(new Uint8Array([19]), [], 'public')
+    const configRoot = await publisher.cas.put(new Uint8Array([31]), [child], 'public')
+    const dependency = await publisher.cas.put(new TextEncoder().encode('export const answer = 42'), [], 'public')
+    const code = `import { answer } from 'answer';
+      export default { reduce() { return { ok: true, state: answer } }, query(state) { return state } }`
+    const module = await publisher.cas.put(new TextEncoder().encode(code), [], 'public')
+    const workingSet = [module, dependency, configRoot, child]
+    expect((await publisher.session.bindTopic({
+      domain: 'app', topic: 'tasks', module: 'cas:sha256-' + module,
+      imports: { answer: 'cas:sha256-' + dependency }, config: { root: 'cas:sha256-' + configRoot },
+    })).ok).toBe(true)
+    await publisher.sync()
+    { const op = await publisher.write('tasks', 'read-answer', {}); await settle(publisher); await op.finalized() }
+    const bundle = (await publisher.session.exportCheckpoint('app'))!
+    // In the signed header's node list: covered by the claimed state root
+    expect(bundle.header.nodes).toEqual(expect.arrayContaining(workingSet))
+    await publisher.publishCheckpoint('app')
+
+    const content = vi.spyOn(host, 'getContent')
+    const store = new MemoryBytesStore()
+    try {
+      const cold = await open(writer, store)
+      expect(cold.session.checkpointBaseOf('app')).toBeDefined()
+      expect(await cold.query('tasks', null)).toBe(42)
+      await cold.close()
+      const reopened = await open(writer, store)
+      expect(await reopened.query('tasks', null)).toBe(42)
+      // Nothing of the working set was asked of the service: the bundle carried it, checked by hash
+      const asked = content.mock.calls.flatMap(([, hashes]) => hashes)
+      expect(asked.filter(hash => workingSet.includes(hash))).toEqual([])
+    } finally { content.mockRestore() }
+
+    // The same claim over a bundle with one working-set node altered: refused, and the reader replays
+    const { encodeCheckpointBundle } = await import('./log-session.js')
+    const corrupt = await publisher.content.put(encodeCheckpointBundle({
+      ...bundle, nodes: bundle.nodes.map(node => node.hash === module ? { ...node, encoded: new Uint8Array([0]) } : node),
+    }), { visibility: 'public' })
+    const corruptRoot = (corrupt as { hash: string }).hash
+    await publisher.session.publishContent([corruptRoot])
+    const boot = host.boot.bind(host)
+    const spy = vi.spyOn(host, 'boot').mockImplementation(async request => {
+      const response = await boot(request)
+      const cp = response.bestCheckpoints['app']
+      return cp ? { ...response, bestCheckpoints: { ...response.bestCheckpoints, app: { ...cp, bundle: { roots: [corruptRoot], refs: [corrupt] } } } } : response
+    })
+    try {
+      const replayed = await open(writer)
+      expect(replayed.checkpointNotes.get('app')).toBe('CAS_NODE_HASH_MISMATCH:' + module)
+      expect(replayed.session.checkpointBaseOf('app')).toBeUndefined()
+      expect(await replayed.query('tasks', null)).toBe(42)
+    } finally { spy.mockRestore() }
   })
 
   it('publishes the omitted public subtree before signing a lean checkpoint', async context => {

@@ -205,7 +205,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['ignoring an independent replay request', '/\\ trust = "owners"', '/\\ TRUE', 'ParanoidReplays'],
     ['using present-day authority for a historical claim', '/\\ eligibleAtClaim\n', '/\\ eligibleNow\n', 'ValidBaseOnly'],
     ['discarding a valid checkpoint after authority changes', '/\\ eligibleAtClaim\n', '/\\ eligibleAtClaim /\\ eligibleNow\n', 'PreferValidBase'],
-    ['restarting from genesis over a stored checkpoint', "cursor' = base\n", "cursor' = 0\n", 'TailOnly'],
+    ['restarting from genesis over a stored checkpoint', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == IF kept = "valid" THEN cursor ELSE 0', 'TailOnly'],
+    ['refolding the tail over a valid kept fold', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == base', 'KeptFoldResumes'],
+    ['resuming from a kept fold whose digest does not match', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == IF kept # "none" THEN cursor ELSE base', 'StaleKeptRefolds'],
   ],
   PageLogFold: [
     // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact

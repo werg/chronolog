@@ -27,20 +27,22 @@ function fakeSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: (
 }
 
 /** What the hints read of a session: its bindings, topic states, and content fetches. */
-function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}) {
+function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}, awaiting: ReadonlySet<string> = new Set()) {
   const fetched: { hashes: readonly string[]; links: boolean }[] = []
+  const programReads: (readonly string[])[] = []
   const session = {
     bindings: () => bindings,
+    bindingsAwaitCheckpoint: (domain: string) => awaiting.has(domain),
     getEngine: () => ({ getTopicState: (topic: string) => states[topic] ?? null }),
     fetchContent: async (hashes: readonly string[], _limits?: unknown, progress?: { onBytes?: (n: number) => void; links?: false }) => {
       // A program's own code (read to see what it imports) is not a prefetch
-      if (progress === undefined) return 0
+      if (progress === undefined) { programReads.push(hashes); return 0 }
       fetched.push({ hashes, links: progress.links !== false })
       progress?.onBytes?.(1000)
       return hashes.length
     },
   }
-  return { session: session as unknown as LogSession, fetched }
+  return { session: session as unknown as LogSession, fetched, programReads }
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5))
@@ -56,10 +58,12 @@ async function hintsFor(options: {
   saveData?: boolean
   prefetch?: readonly string[] | false
   clock?: () => number
+  /** Domains whose bindings wait for the checkpoint being installed. */
+  awaiting?: ReadonlySet<string>
 }) {
   const sqlite = fakeSqlite()
   const builtins = new BuiltinRuntime({ providers: [sqlite.provider, machineProvider()], schedule: now, saveData: options.saveData ?? false })
-  const { session, fetched } = stubSession(options.bindings, options.states)
+  const { session, fetched, programReads } = stubSession(options.bindings, options.states, options.awaiting)
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   cas.putSync(MACHINE_DESCRIPTOR, [], 'public')
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
@@ -70,7 +74,7 @@ async function hintsFor(options: {
   })
   await hints.open()
   await settle()
-  return { hints, builtins, fetched, sqliteLoads: sqlite.loads }
+  return { hints, builtins, fetched, programReads, sqliteLoads: sqlite.loads }
 }
 
 const vmBinding = binding({ topic: 'vm', domain: 'app', module: `cas:sha256-${hex(9)}`, imports: {}, config: { derive: { descriptors: [`cas:sha256-${DESCRIPTOR}`] } } })
@@ -98,6 +102,22 @@ describe('page-log builtin hints', () => {
     // A binding that names its builtins and leaves SQLite out declares none
     const denied = await hintsFor({ bindings: [binding({ ...sql, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
     expect(denied.sqliteLoads()).toBe(0)
+  })
+
+  it('a binding whose domain waits for its checkpoint is read once it binds, from the bundle, not fetched before', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const imports = await seedStandardModules(cas)
+    const sql = binding({ topic: 'db', domain: 'app', module: imports['chronolog/sql']!, imports })
+    const awaiting = new Set(['app'])
+    const waiting = await hintsFor({ bindings: [sql], cas, awaiting })
+    expect(waiting.sqliteLoads()).toBe(0)
+    expect(waiting.programReads).toEqual([])
+    // The checkpoint is installed and the domain binds: the session calls onBindings again
+    awaiting.clear()
+    waiting.hints.bindingsChanged()
+    await settle()
+    expect(waiting.programReads).toHaveLength(1)
+    expect(waiting.sqliteLoads()).toBe(1)
   })
 
   it('explicit and the service: the option and the boot answer prefetch code; save-data and prefetch: false prefetch nothing', async () => {
