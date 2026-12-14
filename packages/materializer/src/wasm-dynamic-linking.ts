@@ -7,7 +7,9 @@
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmReader } from './wasm-instrumentation.js'
+import { isHostStackOverflow } from './wasm-sandbox.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
@@ -551,6 +553,9 @@ export class DynamicLinker {
         p.module = this.#host.compile(p.side)
       } catch (error) {
         if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${p.path}: ${error.message}`)
+        // The device's failure, not the module's: a program the store has not loaded yet
+        // interrupts the step, which runs again once it is loaded. Never a refused dlopen.
+        if (error instanceof MissingDependencyError || error instanceof HostFaultError || isHostStackOverflow(error)) throw error
         // The instrumentation's refusal, such as a forbidden instruction.
         const reason = error instanceof Error ? error.message : String(error)
         throw new DynamicLinkError(`${p.path}: refused (${reason})`)
