@@ -93,7 +93,7 @@ The upstream v3 header carries notary fields (`notaryClaim`, `authorityThroughMs
 | Weighted u64 committee | redesign as an anchor policy | `committeePolicy` takes `{ key, weight }` signers. `decideDomain` accepts a fact once the weight of its accepting signers reaches `q`, and refuses it once the vetoing weight exceeds `W - q`. The quorums still intersect, and every replica decides the same. Validation: positive u64 weights, `W < 2^64`, distinct keys. TLA+ `AnchorFinality` gets weights (the `[4,1,1,1]` case), with mutations for a non-intersecting quorum and for counting vetoes by members instead of weight. Native test: none, because no Rust engine is involved. |
 | Binary CBOR `SettlementQC` (bitmap plus signatures over one preimage) | refuse in this form | Committee anchor signers each sign their own hash-chained statement, so there is no single preimage to co-sign. A portable proof that a fact is final is the set of anchor statements that decide it. If wanted, it can be a CBOR "finality certificate" (`chronolog-anchor-cert/v1`: roster hash plus the deciding statements). Owner decision (question 5). |
 | `settlement-cbor-rpc.ts`, the `application/cbor` endpoint | refuse | A parallel server RPC. Anchors travel over the existing peer and fact paths. |
-| Weighted Malachite in `protocols/` (`bft.rs`, `bft_wire.rs`) and `consensus-driver.ts` | refuse | Their only consumer is the legacy `ApplicationSession` consensus driver, which CR-1 deletes (question 1). |
+| Weighted Malachite in `protocols/` (`bft.rs`, `bft_wire.rs`) and `consensus-driver.ts` | redesign | The Malachite core becomes a settled-sequence driver (owner decision 1). `consensus-driver.ts` is deleted. |
 | `DomainSettlementTracker` weights and `applyCertifiedStatement` | refuse | The tracker has no runtime caller. |
 
 ### 74b51f4c PR-D1
@@ -119,9 +119,9 @@ reviewed on their merits:
 The capability matrix in spec 00 §3 maps onto main as follows:
 
 - `application-space.ts`: already deleted.
-- `consensus-driver.ts` and `protocols/`: deleted (question 1).
+- `consensus-driver.ts`: deleted. `protocols/`: kept as settled-sequence drivers (owner decision 1).
 - `browser-consensus` and `native-consensus-chaos`: their qualification moves to anchor finality
-  (`log-chaos`, `AnchorFinality`). There is no BFT engine left to qualify.
+  (`log-chaos`, `AnchorFinality`). The engines are qualified as settled-sequence drivers (DST and the Stateright model).
 - `dst.ts` (`DstCluster`): ported onto `LogSession`.
 - `pack` registry client and scaffold: ported to emit `LogApplicationSession` apps.
 - `examples/`: ported onto `LogApplicationSession`.
@@ -151,13 +151,19 @@ The capability matrix in spec 00 §3 maps onto main as follows:
 ## Owner decisions (2026-12-14)
 
 1. Delete `DomainSettlementTracker`, `consensus-driver.ts`, `consensus-config.ts`, the v2 consensus
-   tests, Raft and the native JSONL protocol transport (`native-protocol*.ts`, `chronolog-raft`,
-   `chronolog-bft`). Keep one optional engine, Malachite BFT, as a `LogSession` driver that produces
-   committee anchor statements and the finality certificate. Keep the step machine with its durable
-   journal (journal before send: a restart never double-signs), its Stateright model and the
-   recovery mutations. Keep the WASI reactor transport, imported lazily and only for a domain whose
-   policy names a coordinated committee. The pinned engine wasm is rebuilt without Raft in the
-   Malachite-driver step.
+   tests and the native JSONL protocol transport (`native-protocol*.ts`, the `chronolog-raft` and
+   `chronolog-bft` bins). Keep both Rust engine cores, Malachite BFT and Raft, as `LogSession`
+   drivers of the settled sequence (docs/SOVEREIGN_DOMAINS.md): Malachite commits carry a `bft-qc`
+   certificate, Raft commits are node-signed and checked by the standard `crash-quorum` verifier
+   (a majority of named nodes; crash faults only, no ReadIndex). Keep the step machine with its
+   durable journal (journal before send: a restart never double-signs), its Stateright model, the
+   recovery mutations and the WASI reactor transport, all in one engine wasm imported lazily, only
+   for a domain whose lane names an engine.
+   Keeping a function never keeps its legacy plumbing: `attachConsensusDriver`, the v2 driver and
+   settlement plumbing, `consensus-state.ts`, settlement takeover, ReadIndex and fresh-read
+   challenges, manifest selection through the on-log contract (replaced by a registry entry), v2-only
+   generated artifacts, the checkpoint v2 reader and the proof-cert legacy-lines reader are deleted.
+   `decideDomain` survives only as the anchor-quorum jet.
 2. `'settled-sequence'` is a per-domain opt-in that folds only the anchor-final prefix.
 3. The full evidence framework (`ClaimBundle`, `VerifiedClaim`, `PolicyContext`, `AcceptancePolicy`,
    closed and local evaluation) is rebuilt on main's sources. Those sources are anchor statements
@@ -204,9 +210,8 @@ deleted. Where it does not, the piece is ported onto page-log facts.
 
 ## Questions for the owner
 
-1. Delete `DomainSettlementTracker`, `consensus-driver.ts`, the `protocols/` Malachite and Raft
-   crate, and their native integration tests with CR-1? They have no consumer once
-   `ApplicationSession` goes. Recommendation: yes.
+1. Decided (owner decision 1): keep the Malachite and Raft cores as settled-sequence drivers; delete
+   the v2 plumbing around them.
 2. The ledger specs run the economic core on a `'settled-sequence'` lane. On main the nearest thing
    is a domain that folds only its final (anchor-decided) prefix. Is that the lane, opted into per
    domain, with apps still never waiting on it? Or is a sequencer-ordered lane wanted, and with it
