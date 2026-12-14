@@ -86,10 +86,10 @@ async function verifyBox(box: Box, privateKey: Uint8Array, publicKey: Uint8Array
 
 async function verifySignature(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<void> {
   check(publicKey.length === MLDSA65_PUBLIC_KEY_BYTES && signature.length === MLDSA65_SIGNATURE_BYTES, 'signature-shape')
-  check(await verifyDomain(DOMAINS.transaction, message, signature, publicKey), 'signature-verify')
-  check(!await verifyDomain(DOMAINS.snapshotBundle, message, signature, publicKey), 'signature-purpose')
-  check(!await verifyDomain(DOMAINS.transaction, message, mutate(signature), publicKey), 'signature-mutation')
-  check(!await verifyDomain(DOMAINS.transaction, message, signature, mutate(publicKey)), 'signature-key-binding')
+  check(verifyDomain(DOMAINS.transaction, message, signature, publicKey), 'signature-verify')
+  check(!verifyDomain(DOMAINS.snapshotBundle, message, signature, publicKey), 'signature-purpose')
+  check(!verifyDomain(DOMAINS.transaction, message, mutate(signature), publicKey), 'signature-mutation')
+  check(!verifyDomain(DOMAINS.transaction, message, signature, mutate(publicKey)), 'signature-key-binding')
 }
 
 /** Runs unchanged in Node, a real Chromium page, and workerd's request context. */
