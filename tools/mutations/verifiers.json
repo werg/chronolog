@@ -182,5 +182,21 @@
     "replace": "    const fromStandard = this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null\n    const jets = fromStandard !== null ? this.#standard : this.#jets\n    const jet = fromStandard ?? fromConfigured\n",
     "suite": "packages/peer-session/src/finality-runtime.test.ts",
     "test": "a jet the configured registry holds for the same program answers instead of the standard one"
+  },
+  {
+    "id": "verifiers-proving-form-quarantine-ignored",
+    "source": "packages/kernel/src/contracts.ts",
+    "find": "  if (registry.isQuarantined(jet.jetId)) return false\n  if (inputs.length !== claimed.length)",
+    "replace": "  if (inputs.length !== claimed.length)",
+    "suite": "packages/kernel/src/contracts.test.ts",
+    "test": "audits a proving-form jet on the prover side and quarantines it on a wrong verdict"
+  },
+  {
+    "id": "verifiers-proving-form-divergence-kept",
+    "source": "packages/kernel/src/contracts.ts",
+    "find": "    if (expected !== claimed[i]) {\n      registry.recordDivergence(jet, `proving form claimed ${claimed[i]} for input ${i}; canonical program decided ${expected}`)\n      return false\n    }\n",
+    "replace": "",
+    "suite": "packages/kernel/src/contracts.test.ts",
+    "test": "audits a proving-form jet on the prover side and quarantines it on a wrong verdict"
   }
 ]
