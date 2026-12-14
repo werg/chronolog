@@ -638,11 +638,23 @@ class WorkerSandbox implements ReducerSandbox {
   get jetRegistry(): QuickJsSandboxOptions['jetRegistry'] { return this.#options.jetRegistry }
   get auditMode(): boolean { return this.#options.auditMode === true }
 
+  /**
+   * Whether this sandbox's calls must run in process: its jet registry holds a live jet a reducer
+   * call can reach (`riscv-linux-v1` machines, `wasm-pure` modules, ...), and a worker has no jets
+   * yet, so it would run the canonical engine many times slower. `wasi-proc-v3` jets are decided per
+   * job (`DerivationTable`). Interim, until workers resolve jets themselves.
+   */
+  #jetted(): boolean {
+    const registry = this.#options.jetRegistry
+    return registry !== undefined &&
+      registry.list().some(j => j.profileId !== 'wasi-proc-v3' && !registry.isQuarantined(j.jetId))
+  }
+
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire()
+      const worker = await this.#host.acquire({ inProcess: this.#jetted() })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -891,9 +903,10 @@ export class WorkerReducerHost implements ReducerHost {
    * worker loading its module graph never delays a session's first materialization) or none can;
    * otherwise the first worker to free up or start (one more starts for every call waiting).
    */
-  async acquire(): Promise<PoolWorker> {
+  /** A worker for one call; `inProcess`: the in-process endpoint (a call that must keep this thread's jets). */
+  async acquire(options: { readonly inProcess?: boolean } = {}): Promise<PoolWorker> {
     if (this.#closed) throw new Error('REDUCER_HOST_CLOSED')
-    if (this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker())
+    if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker())
     const free = this.#free()
     if (free !== undefined) {
       this.#take(free)

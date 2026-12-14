@@ -86,5 +86,29 @@
     "replace": "",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a machine derivation on a worker loads chronolog:machine through the session runtime: its state and use show there"
+  },
+  {
+    "id": "hosts-jetted-job-sent-to-worker",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "if (sb.runJob !== undefined && !jetted(job, sb.jetRegistry)) return sb.runJob(job, env)",
+    "replace": "if (sb.runJob !== undefined) return sb.runJob(job, env)",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a wasi-proc-v3 job with a live jet runs here through the jet; once the jet is quarantined it goes to a worker"
+  },
+  {
+    "id": "hosts-jet-guard-ignores-quarantine",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "return jet !== undefined && !registry.isQuarantined(jet.jetId)",
+    "replace": "return jet !== undefined",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a wasi-proc-v3 job with a live jet runs here through the jet; once the jet is quarantined it goes to a worker"
+  },
+  {
+    "id": "hosts-jetted-calls-sent-to-worker",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "acquire({ inProcess: this.#jetted() })",
+    "replace": "acquire({ inProcess: false })",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a sandbox whose registry holds a live machine jet runs its calls in process; quarantined, they go to a worker"
   }
 ]

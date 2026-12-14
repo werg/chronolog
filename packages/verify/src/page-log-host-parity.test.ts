@@ -32,9 +32,12 @@ import {
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, ProgramRejectedError, SovereignFuelMeter } from '@chronolog/kernel'
+import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, SovereignFuelMeter, type ExecutionProfileId } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
-import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
+import {
+  clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  type WasiProcV3JetInput, type WasiProcV3Output,
+} from '../../materializer/src/wasi-proc-v3.js'
 import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '../../materializer/src/wasi-process-derivation.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { wasiSpinWasm } from './wasi-spin-fixture.js'
@@ -339,6 +342,75 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(runtime.usedBy(LOG_ID)).toContain('chronolog:machine')
     expect(phases).toEqual(expect.arrayContaining(['fetching', 'ready']))
     expect(host.poolStats().inProcessCalls).toBe(0)
+  }, 120_000)
+})
+
+describe('interim: a run a jet accelerates stays on the session thread (workers have no jets yet)', () => {
+  /** A wasi-proc-v3 jet for the spin program: the same engine through `runWithEngine`, counted. */
+  async function wasiJet(s: Setup) {
+    const registry = new JetRegistry()
+    const programHash = await s.cas.put(wasiSpinWasm('hello from wasi', 1_000), [], 'public')
+    let invoked = 0
+    registry.register<WasiProcV3JetInput, undefined, unknown>({
+      jetId: 'spin-v3', version: '1', profileId: WASI_PROC_V3_PROFILE as ExecutionProfileId, programHash,
+      async invoke({ runWithEngine }) {
+        invoked++
+        const value = await runWithEngine((bytes, imports) => new WebAssembly.Instance(new WebAssembly.Module(bytes.slice()), imports))
+        return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
+      },
+    })
+    return { registry, invoked: () => invoked }
+  }
+
+  it('a wasi-proc-v3 job with a live jet runs here through the jet; once the jet is quarantined it goes to a worker', async () => {
+    const s = await programSetup()
+    const c = CASES['wasi-proc-v3 derivation']!
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    clearPureWasiProcV3Memo()
+    const reference = await foldOn(s, inProcess, c)
+    const host = await readyWorkerHost()
+    const jet = await wasiJet(s)
+    const onWorker = host.sandbox({ jetRegistry: jet.registry })
+    sandboxes.push(onWorker)
+    // The pure-run memo is process-wide: clear it so each fold really runs the program
+    clearPureWasiProcV3Memo()
+    const before = host.poolStats().workerCalls
+    expect(await foldOn(s, onWorker, c)).toEqual(reference)
+    expect(jet.invoked()).toBe(1)
+    expect(jet.registry.diagnostics().hits).toBeGreaterThanOrEqual(1)
+    // Only the reduce crossed to a worker; the job ran on this thread
+    expect(host.poolStats().workerCalls - before).toBe(1)
+
+    // Nearest contrast: the jet quarantined, the job runs canonical on a worker, to the same result
+    jet.registry.quarantine('spin-v3', 'test')
+    clearPureWasiProcV3Memo()
+    const quarantined = host.poolStats().workerCalls
+    expect(await foldOn(s, onWorker, c)).toEqual(reference)
+    expect(jet.invoked()).toBe(1)
+    expect(host.poolStats().workerCalls - quarantined).toBe(2)
+  }, 120_000)
+
+  it('a sandbox whose registry holds a live machine jet runs its calls in process; quarantined, they go to a worker', async () => {
+    const s = await programSetup()
+    const c = CASES['plain write']!
+    const host = await readyWorkerHost()
+    const registry = new JetRegistry()
+    registry.register({
+      jetId: 'riscv-test', version: '1', profileId: 'riscv-linux-v1' as ExecutionProfileId, programHash: 'ef'.repeat(32),
+      invoke: () => { throw new Error('never opened by this program') },
+    })
+    const jetted = host.sandbox({ jetRegistry: registry })
+    sandboxes.push(jetted)
+    const bare = new QuickJsSandbox()
+    sandboxes.push(bare)
+    const reference = await foldOn(s, bare, c)
+    const { inProcessCalls, workerCalls } = host.poolStats()
+    expect(await foldOn(s, jetted, c)).toEqual(reference)
+    expect(host.poolStats()).toMatchObject({ inProcessCalls: inProcessCalls + 1, workerCalls })
+    registry.quarantine('riscv-test', 'test')
+    expect(await foldOn(s, jetted, c)).toEqual(reference)
+    expect(host.poolStats()).toMatchObject({ inProcessCalls: inProcessCalls + 1, workerCalls: workerCalls + 1 })
   }, 120_000)
 })
 
