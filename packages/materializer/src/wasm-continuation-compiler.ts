@@ -10,7 +10,7 @@ import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } fr
 import { DYNAMIC_LINK_FUNCTIONS, isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import {
   WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, WASM_CONTINUATION_MEMORY,
-  WASM_CONTINUATION_PREFIX, WASM_CONTINUATION_STACK, WASM_CONTINUATION_TRANSFORM,
+  WASM_CONTINUATION_PREFIX, WASM_CONTINUATION_SLICE, WASM_CONTINUATION_STACK, WASM_CONTINUATION_TRANSFORM,
   type ContinuationEntry, type ContinuationGlobal, type ContinuationNumericType, type ContinuationProfile, type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
 
@@ -34,6 +34,11 @@ export interface WasmContinuationCompileOptions {
    * `io`: only where it waits for input, after a read, poll or `await_input` that would block
    * (then the call is made again) and after `sched_yield`. A quantum then runs until the program
    * waits or exits, and Asyncify instruments only the functions that can reach such a call.
+   * `io+fuel`: where it waits, as `io`, and also at the first fuel check after its quantum's fuel
+   * is used, so a program that never waits still runs in bounded quanta. The test is inline (the
+   * fuel left against a slice mark the host sets each quantum), so only a quantum's last check
+   * calls the host. Functions without a loop or a call cannot run long and get no such stop.
+   * Signals then also land at these stops: see `WASM_CONTINUATION_SIGNAL_EXPORT`.
    */
   readonly polls?: ContinuationProfile['polls']
   /**
@@ -60,13 +65,17 @@ const EAGAIN = 6
 const EINTR = 27
 /**
  * A program that exports its libc `raise(signo)` and does not take signals itself through
- * `wasi_ext.sig_next` gets its signals where it waits under `polls: 'io'`: a read or poll that
- * would block first raises each queued signal, which runs the program's handler (CPython's raises
- * KeyboardInterrupt on SIGINT) or its default action, and then returns EINTR, as an interrupted
- * read does. The export is removed. A job only stops at such a wait, so no signal is left waiting
- * behind running code.
+ * `wasi_ext.sig_next` gets its signals where it waits under `polls: 'io'` and `'io+fuel'`: a read
+ * or poll that would block first raises each queued signal, which runs the program's handler
+ * (CPython's raises KeyboardInterrupt on SIGINT) or its default action, and then returns EINTR, as
+ * an interrupted read does. Under `'io+fuel'` it also raises them where it resumes after a fuel
+ * stop, so a program that never waits still gets them at the next quantum boundary. The export is
+ * removed. (A program with neither gets each signal's default action from the host at a boundary:
+ * `runWasmContinuationQuantum`'s `boundarySignal`.)
  */
 export const WASM_CONTINUATION_SIGNAL_EXPORT = 'raise'
+/** Under `polls: 'io+fuel'`, a dynamic main's signal routine (`() -> i32`), which its side modules call at their stops. */
+export const WASM_CONTINUATION_SIGNALS = `${WASM_CONTINUATION_PREFIX}signals`
 
 /** Each function's cleanup after Asyncify. */
 const FUNCTION_CLEANUP: Readonly<Record<'fast' | 'size', readonly string[]>> = {
@@ -120,7 +129,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       !Number.isSafeInteger(maxCounterBytes) || maxCounterBytes < 8 || maxCounterBytes > 1024) {
     throw new Error('WASM_CONTINUATION_LIMIT_INVALID')
   }
-  if (polls !== 'fuel' && polls !== 'io') throw new Error('WASM_CONTINUATION_POLLS_INVALID')
+  if (polls !== 'fuel' && polls !== 'io' && polls !== 'io+fuel') throw new Error('WASM_CONTINUATION_POLLS_INVALID')
+  /** Stops where the program waits (`io`, `io+fuel`), and at fuel slices (`io+fuel`). */
+  const waits = polls !== 'fuel', sliced = polls === 'io+fuel'
   if (optimize !== 'fast' && optimize !== 'size' && optimize !== 'none') throw new Error('WASM_CONTINUATION_OPTIMIZE_INVALID')
   const profile: ContinuationProfile = { compiler: WASM_CONTINUATION_COMPILER, polls, optimize }
 
@@ -164,7 +175,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     pin(0)
     module.setFeatures(binaryen.Features.All)
     let raise: string | null = null
-    if (polls === 'io' && !side && module.getExport(WASM_CONTINUATION_SIGNAL_EXPORT) !== 0) {
+    if (waits && !side && module.getExport(WASM_CONTINUATION_SIGNAL_EXPORT) !== 0) {
       const exported = binaryen.getExportInfo(module.getExport(WASM_CONTINUATION_SIGNAL_EXPORT))
       if (exported.kind === binaryen.ExternalFunction) {
         const fn = binaryen.getFunctionInfo(module.getFunction(exported.value))
@@ -229,12 +240,12 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     module.addFunctionImport(POLL, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, binaryen.none, binaryen.none)
     const poll = (): binaryen.ExpressionRef => module.call(POLL, [], binaryen.none)
 
-    // Under `polls: 'io'`, each waiting import is called through a wrapper that stops only when
-    // the call would block, and then calls it again.
-    const waits = new Map<string, string>()
-    if (polls === 'io') {
+    // Under `polls: 'io'` and `'io+fuel'`, each waiting import is called through a wrapper that
+    // stops only when the call would block, and then calls it again.
+    const wrappers = new Map<string, string>()
+    let signals: string | null = null
+    if (waits) {
       const infos = functions.map(fn => binaryen.getFunctionInfo(fn))
-      let signals: string | null = null
       if (raise !== null && !infos.some(f => f.module === WASI_EXT_IMPORT_MODULE && f.base === 'sig_next')) {
         // Take each queued signal (through 4 bytes at address 0, restored before the handler
         // runs) and raise it. Returns whether one was taken.
@@ -256,8 +267,17 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
           ])),
           local(taken),
         ], binaryen.i32)
-        signals = `${WASM_CONTINUATION_PREFIX}signals`
+        signals = WASM_CONTINUATION_SIGNALS
         module.addFunction(signals, binaryen.none, binaryen.i32, [binaryen.i32, binaryen.i32, binaryen.i32], body)
+      }
+      if (sliced && side) {
+        // A side module's stops raise through its main's routine.
+        module.addFunctionImport(WASM_CONTINUATION_SIGNALS, 'env', WASM_CONTINUATION_SIGNALS, binaryen.none, binaryen.i32)
+        signals = WASM_CONTINUATION_SIGNALS
+      } else if (sliced && dynamic) {
+        // A dynamic main exports one for its side modules, which does nothing when it has none.
+        if (signals === null) module.addFunction(WASM_CONTINUATION_SIGNALS, binaryen.none, binaryen.i32, [], module.i32.const(0))
+        module.addFunctionExport(WASM_CONTINUATION_SIGNALS, WASM_CONTINUATION_SIGNALS)
       }
       for (const info of infos) {
         const kind = WAIT_IMPORTS.get(`${info.module}.${info.base}`)
@@ -280,14 +300,39 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
               module.if(blocked(), interruptible ? module.if(module.call(signals!, [], binaryen.i32), interrupt(), waited) : waited),
               value()],
         binaryen.i32)
-        const name = `${WASM_CONTINUATION_PREFIX}wait_${waits.size}`
+        const name = `${WASM_CONTINUATION_PREFIX}wait_${wrappers.size}`
         module.addFunction(name, info.params, binaryen.i32, [binaryen.i32], body)
-        waits.set(info.name, name)
+        wrappers.set(info.name, name)
       }
     }
+    // Under `polls: 'io+fuel'`, the slice mark: a main's own (exported, never in a checkpoint), a
+    // side module's imported from its main.
+    if (sliced) {
+      if (side) module.addGlobalImport(WASM_CONTINUATION_SLICE, 'env', WASM_CONTINUATION_SLICE, binaryen.i64, true)
+      else {
+        module.addGlobal(WASM_CONTINUATION_SLICE, binaryen.i64, true, module.i64.const(0, 0))
+        module.addGlobalExport(WASM_CONTINUATION_SLICE, WASM_CONTINUATION_SLICE)
+      }
+    }
+    // Calls that return within a bounded amount of work: host calls, except a side module's calls
+    // into the other modules and a wait (which stops by itself).
+    const boundedCalls = new Set<string>()
+    for (const fn of functions) {
+      const info = binaryen.getFunctionInfo(fn)
+      if (imported(info) && !(side && info.module === 'env') && !wrappers.has(info.name)) boundedCalls.add(info.name)
+    }
+    /**
+     * The function being visited: its slice stops, and whether it may run long (it has a loop or a
+     * call that is not bounded). A function that cannot loses its stops, so Asyncify leaves it as
+     * it was unless it calls one that may stop.
+     */
+    let current = { stops: [] as binaryen.ExpressionRef[], runs: false }
 
     const debit = { max: 0, checks: 0, bulk: false }
-    /** Visit the entire supported IR: under `polls: 'fuel'` each fuel guard gains a poll call. */
+    /**
+     * Visit the entire supported IR: under `polls: 'fuel'` each fuel guard gains a poll call, and
+     * under `polls: 'io+fuel'` a poll when the fuel left reaches the slice mark, then the signals.
+     */
     const instrument = (expression: binaryen.ExpressionRef): binaryen.ExpressionRef => {
       if (expression === 0) return 0
       const info = binaryen.getExpressionInfo(expression)
@@ -317,11 +362,18 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
                 binaryen.getExpressionInfo(branch.ifTrue).id === binaryen.UnreachableId && branch.ifFalse === 0) {
               debit.checks++
               if (polls === 'fuel') return module.block(null, [expression, poll()])
+              if (sliced) {
+                const reached = module.i64.le_s(module.global.get(fuelName, binaryen.i64), module.global.get(WASM_CONTINUATION_SLICE, binaryen.i64))
+                const stop = module.block(null, [expression, module.if(reached,
+                  signals === null ? poll() : module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))])
+                current.stops.push(stop)
+                return stop
+              }
             }
           }
           break
         }
-        case binaryen.LoopId: child('LoopSetBody', (info as binaryen.LoopInfo).body); break
+        case binaryen.LoopId: current.runs = true; child('LoopSetBody', (info as binaryen.LoopInfo).body); break
         case binaryen.BreakId: {
           const branch = info as binaryen.BreakInfo
           child('BreakSetCondition', branch.condition); child('BreakSetValue', branch.value); break
@@ -332,12 +384,14 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         }
         case binaryen.CallId: {
           const call = info as binaryen.CallInfo
-          const wrapper = waits.get(call.target)
+          const wrapper = wrappers.get(call.target)
+          if (!boundedCalls.has(call.target)) current.runs = true
           if (wrapper !== undefined) (binaryen as unknown as { Call: { setTarget(call: number, target: string): void } }).Call.setTarget(expression, wrapper)
           children('CallSetOperandAt', call.operands); break
         }
         case binaryen.CallIndirectId: {
           const call = info as binaryen.CallIndirectInfo
+          current.runs = true
           child('CallIndirectSetTarget', call.target); children('CallIndirectSetOperandAt', call.operands); break
         }
         case binaryen.LocalSetId: child('LocalSetSetValue', (info as binaryen.LocalSetInfo).value); break
@@ -397,7 +451,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     for (const fn of functions) {
       const info = binaryen.getFunctionInfo(fn)
       if (imported(info) || info.body === 0) continue
+      current = { stops: [], runs: false }
       api('FunctionSetBody', fn, instrument(info.body))
+      if (!current.runs) for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())
     }
     if (polls === 'fuel' && debit.checks === 0 && functions.length > 0) throw new Error('WASM_CONTINUATION_NO_CHECKPOINT_SITES')
     const saved = PASS_KEYS.map(key => [key, binaryen.getPassArgument(key)] as const)
@@ -441,8 +497,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     for (let i = 0; i < module.getNumGlobals(); i++) {
       const global = binaryen.getGlobalInfo(module.getGlobalByIndex(i))
       const type = numeric(global.type)
-      // An imported global belongs to the main or the host, which restore it.
-      if (!global.mutable || (global.module !== '' && global.module !== null)) continue
+      // An imported global belongs to the main or the host, which restore it. The slice mark is set
+      // by the host each quantum.
+      if (!global.mutable || (global.module !== '' && global.module !== null) || global.name === WASM_CONTINUATION_SLICE) continue
       const exportName = `${WASM_CONTINUATION_PREFIX}global_${i}`
       module.addGlobalExport(global.name, exportName)
       if (type === 'f32' || type === 'f64') {

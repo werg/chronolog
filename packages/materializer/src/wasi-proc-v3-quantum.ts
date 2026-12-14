@@ -72,6 +72,8 @@ export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 const MAX_STDIO_BYTES = 4 * 1024 * 1024
+/** Signals whose default action does not end a process: SIGCHLD, SIGCONT, the stops, SIGURG, SIGWINCH. */
+const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
 
 interface StoredContinuationManifest {
   readonly format: typeof WASM_CONTINUATION_CAS_FORMAT
@@ -199,6 +201,8 @@ export interface WasiProcV3QuantumOutput {
   readonly writes?: TopicWrites
   readonly waitTimeoutMs?: number | null
   readonly exitCode?: number
+  /** The signal whose default action ended the process at a quantum boundary (`exitCode` is 128 + it). */
+  readonly signal?: number
   readonly value?: JsonValue
   readonly stdout?: string
   readonly stdoutDelta?: string
@@ -348,7 +352,7 @@ function continuationProgram(parsed: Partial<StoredContinuationManifest>, modByt
 function continuationProfile(value: unknown): ContinuationProfile {
   const p = value as Partial<ContinuationProfile> | null
   if (p === null || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length !== 3 || typeof p.compiler !== 'string' ||
-      (p.polls !== 'fuel' && p.polls !== 'io') || (p.optimize !== 'fast' && p.optimize !== 'size' && p.optimize !== 'none')) {
+      (p.polls !== 'fuel' && p.polls !== 'io' && p.polls !== 'io+fuel') || (p.optimize !== 'fast' && p.optimize !== 'size' && p.optimize !== 'none')) {
     throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
   }
   return { compiler: p.compiler, polls: p.polls, optimize: p.optimize }
@@ -620,6 +624,7 @@ function buildQuantumWasiHost(init: {
   readonly imports: WebAssembly.Imports
   readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   readonly shouldYield: () => boolean
+  readonly boundarySignal: () => number
   readonly readFile: (path: string) => Uint8Array | null
   readonly cwd: () => string
   readonly libraryPath: () => readonly string[]
@@ -804,6 +809,19 @@ function buildQuantumWasiHost(init: {
     // A taken signal interrupts the read or poll that asked to wait: the guest handles it first.
     wantInputYield = false
     return signo
+  }
+  // At a quantum boundary of a program that takes no signals itself: the oldest queued signal
+  // whose default action ends a process (all but the ignored and the job-control ones).
+  const boundarySignal = (): number => {
+    for (let i = 0; i < inbox.length; i++) {
+      const d = inbox[i]!
+      if (d.kind !== 'signal') continue
+      const signo = Number.isSafeInteger(d.signo) ? d.signo! : SIGNAL_NUMBERS[d.signal ?? ''] ?? 0
+      if (!(signo > 0 && signo < 65) || SIGNALS_NOT_ENDING.has(signo)) continue
+      inbox.splice(i, 1)
+      return signo
+    }
+    return 0
   }
 
   // `/pkg` exists when the run mounts packages. It is outside the drive: `vfsAllow` never narrows it.
@@ -1762,6 +1780,7 @@ function buildQuantumWasiHost(init: {
     imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
     bindMemory: (m, counter) => { memory = m; fuel = counter },
     shouldYield: () => wantInputYield || httpRequest !== null,
+    boundarySignal,
     readFile,
     cwd: () => init.state.cwd,
     libraryPath: () => (init.state.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
@@ -2084,6 +2103,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
           extraImports: wasiHost.imports,
           onMemory: wasiHost.bindMemory,
           shouldYield: wasiHost.shouldYield,
+          boundarySignal: wasiHost.boundarySignal,
           linking: {
             readFile: wasiHost.readFile,
             cwd: wasiHost.cwd,
@@ -2188,6 +2208,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   const output: WasiProcV3QuantumOutput = {
     status: 'exited',
     exitCode,
+    ...(res.signal !== undefined ? { signal: res.signal } : {}),
     value: serializeQuantumReturn(res.value),
     memoryRoot,
     stepIndex: prevStepIndex + 1,

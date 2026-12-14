@@ -109,16 +109,19 @@ describe('resumable compiler', () => {
   })
 
   it('raises a queued signal where the program waits, and the interrupted read answers EINTR', async () => {
-    const io = await compileWasmContinuation(ECHO, { ...limits, polls: 'io' })
-    expect(io.entries.map(entry => entry.name)).not.toContain(WASM_CONTINUATION_SIGNAL_EXPORT)
-    const run = await processOf(io)
-    const waiting = await run({})
-    // A signal while it waits: the handler runs, the read answers EINTR, and the program waits again.
-    const interrupted = await run({ checkpointRoot: waiting.checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGINT' }] })
-    expect(interrupted).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: '!2I' })
-    // A signal that comes with input: the read that has input is not interrupted; the next wait is.
-    const both = await run({ checkpointRoot: waiting.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'a' }, { kind: 'signal', signal: 'SIGINT' }] })
-    expect(both).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: 'a!2I' })
+    // The same where it also stops at fuel slices (wasm-continuation-slices.test.ts).
+    for (const polls of ['io', 'io+fuel'] as const) {
+      const io = await compileWasmContinuation(ECHO, { ...limits, polls })
+      expect(io.entries.map(entry => entry.name)).not.toContain(WASM_CONTINUATION_SIGNAL_EXPORT)
+      const run = await processOf(io)
+      const waiting = await run({})
+      // A signal while it waits: the handler runs, the read answers EINTR, and the program waits again.
+      const interrupted = await run({ checkpointRoot: waiting.checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGINT' }] })
+      expect(interrupted).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: '!2I' })
+      // A signal that comes with input: the read that has input is not interrupted; the next wait is.
+      const both = await run({ checkpointRoot: waiting.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'a' }, { kind: 'signal', signal: 'SIGINT' }] })
+      expect(both).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: 'a!2I' })
+    }
     // Under polls:fuel the program takes no signals this way, and `raise` stays an entry.
     const fuel = await compileWasmContinuation(ECHO, { ...limits, polls: 'fuel' })
     expect(fuel.entries.map(entry => entry.name)).toContain(WASM_CONTINUATION_SIGNAL_EXPORT)
@@ -135,7 +138,7 @@ describe('resumable compiler', () => {
       (func $getc (result i32) (drop (call $read (i32.const 0) (i32.const 32) (i32.const 1) (i32.const 40))) (i32.load8_u (i32.const 100)))
       (func (export "mix") (param $n i32) (result i32) ${temporaries.map((_, i) => `(local $t${i} i32)`).join(' ')} ${temporaries.join(' ')} (local.get $n))
       (func (export "_start") (local $s i32) ${calls.join(' ')} (i32.store (i32.const 0) (local.get $s))))`)
-    for (const polls of ['fuel', 'io'] as const) {
+    for (const polls of ['fuel', 'io', 'io+fuel'] as const) {
       expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls }))).toBeLessThanOrEqual(16)
       expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls, optimize: 'size' }))).toBeLessThanOrEqual(16)
       // Without the cleanup, Asyncify gives every call site its own locals.

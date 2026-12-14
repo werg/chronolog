@@ -21,6 +21,12 @@ export const WASM_CONTINUATION_IMPORT_NAME = 'poll'
 export const WASM_CONTINUATION_MEMORY = '__chronolog_continuation_memory'
 export const WASM_CONTINUATION_STACK = '__chronolog_continuation_stack'
 export const WASM_CONTINUATION_PREFIX = '__chronolog_continuation_'
+/**
+ * Under `polls: 'io+fuel'`, the i64 slice mark a main exports and its side modules import: a fuel
+ * check stops the program when the fuel left is at or below it. The host sets it each quantum; it
+ * is never part of a checkpoint.
+ */
+export const WASM_CONTINUATION_SLICE = `${WASM_CONTINUATION_PREFIX}slice`
 
 /** The compiler a program's profile names; a process builds side modules only with this one. */
 export const WASM_CONTINUATION_COMPILER = 'chronolog-wasm-continuation-compiler/v1+binaryen-123'
@@ -29,7 +35,7 @@ export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64'
 /** How a program was compiled (`compileWasmContinuation`), so its side modules build the same way. */
 export interface ContinuationProfile {
   readonly compiler: string
-  readonly polls: 'fuel' | 'io'
+  readonly polls: 'fuel' | 'io' | 'io+fuel'
   readonly optimize: 'fast' | 'size' | 'none'
 }
 export interface ContinuationGlobal {
@@ -77,6 +83,15 @@ export interface WasmContinuationQuantumOptions {
   readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   /** Optional cooperative yield predicate checked at poll sites (e.g. `chronolog_proc.await_input`). */
   readonly shouldYield?: () => boolean
+  /**
+   * The signal, if any, that ends the program at a quantum boundary: where it resumes from the
+   * checkpoint and where it stops. Asked only of a program that takes no signals itself (it
+   * imports no `wasi_ext.sig_next`, which a compiled `raise` also uses), and the host takes a
+   * signal whose default action ends a process. A returned signal `n` ends the program there with
+   * status `128 + n` (`signal` in the result). Both boundaries are fuel counts (or waits), and the
+   * queued signals are the step's recorded input, so every replica ends it at the same point.
+   */
+  readonly boundarySignal?: () => number
   /** The loader of a dynamic main, which imports any of the dl calls (docs/WASI_DYNAMIC_LINKING.md). */
   readonly linking?: ContinuationLinking
 }
@@ -96,9 +111,12 @@ export interface ContinuationLinking {
 
 export class WasmContinuationExitSignal extends Error {
   readonly code: number
-  constructor(code: number) {
+  /** The signal whose default action ended the program (`code` is then `128 + signal`). */
+  readonly signal: number | undefined
+  constructor(code: number, signal?: number) {
     super(`WASM_CONTINUATION_EXIT:${code}`)
     this.code = code
+    this.signal = signal
   }
 }
 interface QuantumObservations {
@@ -117,7 +135,11 @@ export type WasmContinuationQuantumResult = QuantumObservations & (
     /** A dynamic process's side module programs, in load order, which its checkpoint needs. */
     readonly libraries?: readonly WasmContinuationProgram[]
   }
-  | { readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined }
+  | {
+    readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined
+    /** The signal that ended it at a boundary (`boundarySignal`); `value` is `128 + signal`. */
+    readonly signal?: number
+  }
 )
 
 const PAGE = 65_536
@@ -354,13 +376,22 @@ export async function runWasmContinuationQuantum(
   let suspended = false
   /** Guest code the host runs inside a host call (a constructor in `dlopen`) cannot stop. */
   let nested = 0
+  // A program that takes no signals itself gets their default actions from the host.
+  const defaultActions = options.boundarySignal !== undefined &&
+    !WebAssembly.Module.imports(module).some(i => i.module === 'wasi_ext' && i.name === 'sig_next')
+  const boundary = (): void => {
+    if (!defaultActions) return
+    const signo = options.boundarySignal?.() ?? 0
+    if (signo > 0) throw new WasmContinuationExitSignal(128 + signo, signo)
+  }
   const poll = (): void => {
     const state = functionExport(instance, 'asyncify_get_state')()
-    if (state === 2) { functionExport(instance, 'asyncify_stop_rewind')(); return }
+    if (state === 2) { functionExport(instance, 'asyncify_stop_rewind')(); boundary(); return }
     if (state !== 0) return fail('ASYNCIFY_STATE')
     if (nested > 0) return
     const remaining = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value as bigint
     if (remaining > threshold && options.shouldYield?.() !== true) return
+    boundary()
     const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
     // This memory is compiler-private. Clearing unused bytes makes repeated checkpoints exact.
     new Uint8Array(stack.buffer).fill(0)
@@ -462,7 +493,11 @@ export async function runWasmContinuationQuantum(
   const depthBefore = globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number
   if (depthBefore < 0 || depthBefore > WASM_MAX_CALL_DEPTH) return fail('CHECKPOINT_DEPTH')
   threshold = startingFuel - BigInt(quantumFuel)
+  // Under `polls: 'io+fuel'` the program tests the slice mark itself and calls `poll` only there.
+  const slice = instance.exports[WASM_CONTINUATION_SLICE]
+  if (slice instanceof WebAssembly.Global) slice.value = threshold
   let value: number | bigint | (number | bigint)[] | undefined
+  let signal: number | undefined
   try {
     if (previous !== undefined) functionExport(instance, 'asyncify_start_rewind')(0)
     value = functionExport(instance, entryName)(...decodeArgs(entry.params, argsImage))
@@ -470,6 +505,7 @@ export async function runWasmContinuationQuantum(
   } catch (error) {
     if (error instanceof WasmContinuationExitSignal) {
       value = error.code
+      signal = error.signal
     } else {
       if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
       if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH) return fail('DEPTH_EXHAUSTED')
@@ -490,7 +526,7 @@ export async function runWasmContinuationQuantum(
   const counterLimit = 1n << BigInt(program.maxCounterBytes * 8)
   if (index >= counterLimit || cumulativeFuelUsed >= counterLimit) return fail('COUNTER_EXHAUSTED')
   const observations: QuantumObservations = { memory: memoryImage, globals: globalsImage, fuelUsed, quantumFuelUsed, cumulativeFuelUsed }
-  if (!suspended) return { status: 'returned', value, ...observations }
+  if (!suspended) return { status: 'returned', value, ...observations, ...(signal === undefined ? {} : { signal }) }
   const row: readonly CborValue[] = [
     WASM_CONTINUATION_CHECKPOINT, commitment, entryName, argsImage, fuelPolicy, BigInt(maxFuel), BigInt(quantumFuel),
     index, cumulativeFuelUsed, memoryImage, new Uint8Array(stack.buffer).slice(), globalsImage,
