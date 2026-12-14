@@ -210,6 +210,47 @@ describe('the application session over a log service', () => {
     const done = await write.finalized()
     expect(done.outcome).toBe('rejected')
     expect(done.rejectionCode).toBe('CONTENT_UNAVAILABLE')
+    // Its local outcome is the refusal too: it left this device's fold
+    expect(await write.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
+    await app.close()
+  }, 60_000)
+
+  it('materialized() answers with the local fold once it holds the write, and never waits for finality', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { settlement: quickFinality(host),
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    // Offline: nothing this device writes can turn final
+    app.setOnline(false)
+    // The live fold does not hold the write yet when materialized() is asked (as while a rebuild
+    // replaces the engine): its outcomes read as absent until the next change
+    let hidden = true
+    const engineOf = app.session.getEngine.bind(app.session)
+    app.session.getEngine = (domain: string) => {
+      const engine = engineOf(domain)
+      return !hidden ? engine : new Proxy(engine, { get: (target, key) => key === 'getOutcome' ? () => undefined
+        : typeof Reflect.get(target, key) === 'function' ? (...args: unknown[]) => (Reflect.get(target, key) as (...a: unknown[]) => unknown).apply(target, args) : Reflect.get(target, key) })
+    }
+    const write = await app.write('notes', 'add', 'first')
+    const answer = write.materialized()
+    hidden = false
+    await app.write('notes', 'add', 'second') // a change: the fold now holds both
+    const pending = Symbol('pending')
+    expect(await Promise.race([answer, new Promise(resolve => setTimeout(() => resolve(pending), 2_000))]))
+      .toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    expect((await write.inspect()).finalized).toBe(false)
+    expect(app.session.factStatus('notes', write.id)).not.toBe('final')
     await app.close()
   }, 60_000)
 

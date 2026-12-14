@@ -62,5 +62,13 @@
     "replace": "    if (true) return\n",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"
+  },
+  {
+    "id": "operations-materialized-waits-final",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      materialized: () => this.#folded(record),",
+    "replace": "      materialized: async () => this.#outcomes(record) ?? this.#settled(record),",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "materialized() answers with the local fold once it holds the write, and never waits for finality"
   }
 ]
