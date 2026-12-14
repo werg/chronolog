@@ -85,7 +85,7 @@ export * from '@chronolog/authority'
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
-export { CAS_GRANT_MIN_HOLDERS, INLINE_LOCKBOX_BYTES, LOCKBOX_BUCKET_FORMAT, LOCKBOX_GRANT_FORMAT, LOCKBOX_SET_FORMAT, readLockboxFromSet, resolveGrantedBox, writeLockboxGrant, writeLockboxSet } from './lockbox-set.js'
+export { INLINE_LOCKBOX_BYTES, LOCKBOX_BUCKET_FORMAT, LOCKBOX_GRANT_FORMAT, LOCKBOX_SET_FORMAT, readLockboxFromSet, resolveGrantedBox } from './lockbox-set.js'
 export {
   bytesToHex,
   hexToBytes,
@@ -289,7 +289,6 @@ export * from './log-sql-branch.js'
 export * from './log-recovery.js'
 export {
   createSessionEffects,
-  isVerifiedEffectRelease,
   type EffectReleasePage,
   type EffectReleaseRequest,
   type EffectReleaseResult,
@@ -301,7 +300,6 @@ export {
 export {
   createEffectDeliverySupervisor,
   createTransactionalEffectSink,
-  deliverLogEffects,
   type LogEffectDeliveryPass,
   type EffectDeliveryRecord,
   type EffectDispatchRequest,
@@ -316,6 +314,6 @@ export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
-export { logTimeKey, type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, validLogEntry, entryFactId, evaluateLogAuthority, compareAuthored } from './log-entries.js'
+export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority, compareAuthored } from './log-entries.js'
 export * from './log-anchors.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
