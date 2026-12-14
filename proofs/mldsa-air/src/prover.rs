@@ -547,15 +547,13 @@ pub fn batch(entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> Result<Batch, (usize, 
     batch_for(Shape::distinct(entries.len()), entries)
 }
 
-/// Witness generation for a batch of `shape`. Refuses what FIPS 204 refuses, a batch of another
-/// size, and a single-key batch with a `pk` that differs from the first
+/// Witness generation for a batch of `shape` (whose size must be `entries.len()`). Refuses what
+/// FIPS 204 refuses, and a single-key batch with a `pk` that differs from the first
 /// ([`Reject::KeyMismatch`] at that index).
 pub fn batch_for(shape: Shape, entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> Result<Batch, (usize, Reject)> {
-    if entries.len() != shape.n {
-        return Err((entries.len().min(shape.n), Reject::Length));
-    }
-    let layout_per_key = shape.per_key();
-    if let Some(i) = (0..entries.len()).find(|&i| entries[i].0 != entries[i - i % layout_per_key].0) {
+    assert_eq!(entries.len(), shape.n, "batch size differs from the shape's");
+    let per_key = shape.per_key();
+    if let Some(i) = (0..entries.len()).find(|&i| entries[i].0 != entries[i - i % per_key].0) {
         return Err((i, Reject::KeyMismatch));
     }
     let wits = entries

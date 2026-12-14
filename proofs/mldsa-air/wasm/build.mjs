@@ -25,7 +25,7 @@ const recordPath = join(wasmDir, 'build-record.json')
 const manifestPath = join(wasmDir, 'jet-manifest.json')
 const targetDir = process.env.CARGO_TARGET_DIR ?? join(crate, 'target/wasm')
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
-const EXPORTS = ['memory', 'alloc', 'dealloc', 'verify', 'verified_count']
+const EXPORTS = ['memory', 'alloc', 'dealloc', 'verify', 'verified_count', 'verified_shape']
 
 async function rustFiles(dir) {
   const out = []

@@ -6,15 +6,17 @@
 //! - `> 0`: the proof verifies; the value is its parameter-set id (the proof's mode, e.g. 1 for
 //!   the hiding default, 3/4 for the public-data opt-in);
 //! - `0`: the proof does not verify for `D`;
-//! - `-1`: not an envelope, or an unaccepted parameter set or batch size;
-//! - `-2`: no pinned verifying key for that parameter set and size.
+//! - `-1`: not an envelope, or an unaccepted parameter set, shape kind or batch size;
+//! - `-2`: no pinned verifying key for that parameter set, shape and size.
 //!
-//! `verified_count()` returns the batch size of the last verified proof. A malformed proof that
+//! `verified_count()` returns the batch size of the last verified proof, `verified_shape()` its
+//! shape kind (0: distinct keys, 1: one key). A malformed proof that
 //! trips an assertion inside the verifier traps (`panic = "abort"`): hosts treat a trap as `0`.
 
 use chronolog_mldsa_air::prover;
 
 static mut LAST_N: u32 = 0;
+static mut LAST_SHAPE: u32 = 0;
 
 #[no_mangle]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
@@ -36,6 +38,7 @@ pub unsafe extern "C" fn verify(proof: *const u8, proof_len: usize, digest: *con
     match prover::verify_pinned(bytes, digest) {
         Ok(v) => {
             LAST_N = v.n as u32;
+            LAST_SHAPE = v.shape.kind() as u32;
             v.params.id as i32
         }
         Err(prover::VerifyError::Header(_)) => -1,
@@ -47,4 +50,9 @@ pub unsafe extern "C" fn verify(proof: *const u8, proof_len: usize, digest: *con
 #[no_mangle]
 pub extern "C" fn verified_count() -> u32 {
     unsafe { LAST_N }
+}
+
+#[no_mangle]
+pub extern "C" fn verified_shape() -> u32 {
+    unsafe { LAST_SHAPE }
 }

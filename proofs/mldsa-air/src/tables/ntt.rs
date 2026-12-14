@@ -4,6 +4,10 @@
 //! `(c1·u + c2·v) mod q` for preprocessed constants: the forward butterfly is `(1, ζ)`, `(1, q−ζ)`;
 //! the inverse one `(1, 1)`, `(ζ', q−ζ')`, times 256⁻¹ on the last layer. The pointwise row computes
 //! `ŵ_i[k] = Σ_j Â_ij[k]·ẑ_j[k] + (−ĉ)[k]·t̂1_i[k] mod q` as one six-term inner product.
+//!
+//! The forward NTTs of `t1·2^d` run once per key group (under the leader's keys); their
+//! outputs are used by the pointwise rows of every signature of the group, as are the leader's
+//! `Â` coefficients.
 
 use std::sync::Arc;
 
@@ -13,7 +17,7 @@ use p3_matrix::dense::RowMajorMatrix;
 
 use super::{cnt, ip_constraints, rows, Table, Term};
 use crate::common::{ip_witness, keys, limbs, Trace, F, V};
-use crate::layout::{Batch, Layout, BFLY_PER_SIG, PW_PER_SIG};
+use crate::layout::{Batch, Layout, BFLY_PER_KEY, BFLY_PER_SIG, PW_PER_SIG};
 use crate::mldsa::{ntt_schedule, Butterfly, FWD_POLYS, K, L};
 
 // Butterfly main columns.
@@ -36,13 +40,19 @@ const P_CV: usize = 10;
 const P_ACTIVE: usize = 14;
 const BPW: usize = 15;
 
-/// Uses of a forward stage-8 value: z and -c feed all six rows of the product, t1 one.
-fn fwd_out_uses(p: usize) -> i64 {
-    if p < L || p == FWD_POLYS - 1 {
-        K as i64
+/// Uses of a forward stage-8 value: z and -c feed all six rows of the product, t1 one row per
+/// signature of its key group.
+fn fwd_out_uses(p: usize, per_key: usize) -> i64 {
+    if is_t1(p) {
+        per_key as i64
     } else {
-        1
+        K as i64
     }
+}
+
+/// Forward polynomial `p` is `t1_i·2^d` (key-derived).
+fn is_t1(p: usize) -> bool {
+    (L..L + K).contains(&p)
 }
 
 struct BflyRow {
@@ -52,12 +62,16 @@ struct BflyRow {
     bf: Butterfly,
 }
 
-fn bfly_rows(n: usize) -> Vec<BflyRow> {
+/// Per signature: the forward NTTs (t1 only on a key group's leader), then the inverse NTTs.
+fn bfly_rows(layout: &Layout) -> Vec<BflyRow> {
     let fs = ntt_schedule(true);
     let is = ntt_schedule(false);
-    let mut v = Vec::with_capacity(n * BFLY_PER_SIG);
-    for s in 0..n {
+    let mut v = Vec::with_capacity(layout.n * BFLY_PER_SIG + layout.keys() * BFLY_PER_KEY);
+    for s in 0..layout.n {
         for poly in 0..FWD_POLYS {
+            if is_t1(poly) && layout.lead(s) != s {
+                continue;
+            }
             v.extend(fs.iter().map(|&bf| BflyRow { s, forward: true, poly, bf }));
         }
         for poly in 0..K {
@@ -70,6 +84,8 @@ fn bfly_rows(n: usize) -> Vec<BflyRow> {
 #[derive(Clone)]
 pub struct BflyTable {
     pub prep: Arc<RowMajorMatrix<F>>,
+    /// Per-row bound on an output's owner count: K, or the key group size for `t̂1`.
+    pub out_weight: u32,
 }
 
 impl Table for BflyTable {
@@ -86,7 +102,7 @@ impl Table for BflyTable {
 
 impl BflyTable {
     pub fn new(layout: &Layout) -> Self {
-        let rs = bfly_rows(layout.n);
+        let rs = bfly_rows(layout);
         let mut t = Trace::new(BPW, rs.len());
         for (r, row) in rs.iter().enumerate() {
             let (s, p, bf) = (row.s, row.poly, row.bf);
@@ -95,7 +111,7 @@ impl BflyTable {
             t.setu(r, P_KV, key(bf.layer, bf.b));
             t.setu(r, P_KOU, key(bf.layer + 1, bf.a));
             t.setu(r, P_KOV, key(bf.layer + 1, bf.b));
-            let uses = if bf.layer < 7 || !row.forward { 1 } else { fwd_out_uses(p) };
+            let uses = if bf.layer < 7 || !row.forward { 1 } else { fwd_out_uses(p, layout.per_key) };
             t.seti(r, P_MOU, -uses);
             t.seti(r, P_MOV, -uses);
             for (base, (c1, c2)) in [(P_CU, bf.cu), (P_CV, bf.cv)] {
@@ -108,7 +124,7 @@ impl BflyTable {
             }
             t.setu(r, P_ACTIVE, 1);
         }
-        BflyTable { prep: Arc::new(t.matrix()) }
+        BflyTable { prep: Arc::new(t.matrix()), out_weight: (K as u32).max(layout.per_key as u32) }
     }
 
     pub fn eval<AB: InteractionBuilder<F = F>>(&self, b: &mut AB) {
@@ -125,7 +141,7 @@ impl BflyTable {
             ];
             let w = core::array::from_fn(|i| e(m[oc + i]));
             ip_constraints(b, &terms, w, 12, 14, 14);
-            b.push_interaction(V, [e(p[pk]), e(m[oc + 2]), e(m[oc + 3])], cnt(e(p[pm]), 6));
+            b.push_interaction(V, [e(p[pk]), e(m[oc + 2]), e(m[oc + 3])], cnt(e(p[pm]), self.out_weight));
         }
     }
 }
@@ -137,7 +153,7 @@ fn set_ip(t: &mut Trace, r: usize, col: usize, w: [i64; 6]) {
 }
 
 pub fn bfly_trace(layout: &Layout, batch: &Batch) -> RowMajorMatrix<F> {
-    let rs = bfly_rows(layout.n);
+    let rs = bfly_rows(layout);
     let mut t = Trace::new(BW, rs.len());
     for (r, row) in rs.iter().enumerate() {
         let w = &batch.wits[row.s];
@@ -167,14 +183,15 @@ const P_POUT: usize = 12;
 const P_PACT: usize = 13;
 const PPW: usize = 14;
 
-fn pw_keys(s: usize, i: usize, k: usize) -> ([u32; 12], u32) {
+/// Signature `s` (key group led by `lead`): `Â` and `t̂1` are the leader's, `ẑ` and `−ĉ` its own.
+fn pw_keys(s: usize, lead: usize, i: usize, k: usize) -> ([u32; 12], u32) {
     let mut ks = [0u32; 12];
     for j in 0..L {
-        ks[2 * j] = keys::ahat(s, i, j, k);
+        ks[2 * j] = keys::ahat(lead, i, j, k);
         ks[2 * j + 1] = keys::fwd(s, j, 8, k);
     }
     ks[10] = keys::fwd(s, FWD_POLYS - 1, 8, k);
-    ks[11] = keys::fwd(s, L + i, 8, k);
+    ks[11] = keys::fwd(lead, L + i, 8, k);
     (ks, keys::inv(s, i, 0, k))
 }
 
@@ -202,7 +219,7 @@ impl PwTable {
             for i in 0..K {
                 for k in 0..256 {
                     let r = s * PW_PER_SIG + i * 256 + k;
-                    let (ks, out) = pw_keys(s, i, k);
+                    let (ks, out) = pw_keys(s, layout.lead(s), i, k);
                     for (c, key) in ks.iter().enumerate() {
                         t.setu(r, c, *key);
                     }
@@ -232,6 +249,8 @@ impl PwTable {
     }
 }
 
+/// Each signature's own `Â` and `t̂1` values: equal to its leader's when the group shares a key,
+/// and otherwise unbalanced against the leader's owners.
 pub fn pw_trace(layout: &Layout, batch: &Batch) -> RowMajorMatrix<F> {
     let mut t = Trace::new(PWW, layout.n * PW_PER_SIG);
     for (s, w) in batch.wits.iter().enumerate() {

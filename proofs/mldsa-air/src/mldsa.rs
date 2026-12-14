@@ -212,6 +212,9 @@ pub enum Reject {
     /// Valid under FIPS 204 but beyond the fixed layout (ExpandA needing a 6th block, or
     /// SampleInBall a second block): probability below 2^-100 for honest keys and signatures.
     Unsupported,
+    /// Not a verdict on the signature: a single-key batch holds it under another public key than
+    /// its group's (`prover::batch_for`).
+    KeyMismatch,
 }
 
 pub fn decode_bits(bytes: &[u8], width: usize, count: usize) -> Vec<u32> {

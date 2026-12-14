@@ -1,7 +1,8 @@
 //! Key and signature decoding (FIPS 204 Algorithms 23 and 27, SimpleBitUnpack/BitUnpack).
 //!
 //! - `t1`: five public-key bytes give four 10-bit coefficients; the row owns `t1·2^13 mod q`,
-//!   whose limbs are `(0, 2·t1)` since `t1·2^13 ≤ q−1`.
+//!   whose limbs are `(0, 2·t1)` since `t1·2^13 ≤ q−1`. One set of rows per key group, under
+//!   the group leader's keys.
 //! - `z`: five signature bytes give two 20-bit values `u`, `z = γ1 − u`. The norm check
 //!   `‖z‖∞ < γ1 − β` is `u − (β+1) ≥ 0` and `γ1 + (γ1 − β − 1) − u ≥ 0` (20-bit range checks). The
 //!   row owns `z mod q = γ1 − u + q·neg` with 12/11-bit limbs.
@@ -15,7 +16,7 @@ use p3_matrix::dense::RowMajorMatrix;
 
 use super::{cnt, rows, Table};
 use crate::common::{ex, keys, limbs, range1, Trace, B, F, V};
-use crate::layout::{Batch, Layout, T1_PER_SIG, Z_PER_SIG};
+use crate::layout::{Batch, Layout, T1_PER_KEY, Z_PER_SIG};
 use crate::mldsa::{BETA, GAMMA1, K, L, Q, Z_OFFSET};
 
 const P_K: usize = 0;
@@ -69,8 +70,8 @@ fn prep(rows: usize, f: impl Fn(usize) -> (u32, u32)) -> Arc<RowMajorMatrix<F>> 
 impl T1Table {
     pub fn new(layout: &Layout) -> Self {
         T1Table {
-            prep: prep(layout.n * T1_PER_SIG, |r| {
-                let (s, i, g) = (r / T1_PER_SIG, r % T1_PER_SIG / 64, r % 64);
+            prep: prep(layout.keys() * T1_PER_KEY, |r| {
+                let (s, i, g) = (layout.leader(r / T1_PER_KEY), r % T1_PER_KEY / 64, r % 64);
                 (keys::pk(s, 32 + 320 * i + 5 * g), keys::fwd(s, L + i, 0, 4 * g))
             }),
         }
@@ -104,11 +105,12 @@ impl T1Table {
 }
 
 pub fn t1_trace(layout: &Layout, batch: &Batch) -> RowMajorMatrix<F> {
-    let mut t = Trace::new(11, layout.n * T1_PER_SIG);
-    for (s, w) in batch.wits.iter().enumerate() {
+    let mut t = Trace::new(11, layout.keys() * T1_PER_KEY);
+    for kg in 0..layout.keys() {
+        let w = &batch.wits[layout.leader(kg)];
         for i in 0..K {
             for g in 0..64 {
-                let r = s * T1_PER_SIG + i * 64 + g;
+                let r = kg * T1_PER_KEY + i * 64 + g;
                 let off = 32 + 320 * i + 5 * g;
                 let by: Vec<u32> = w.pk[off..off + 5].iter().map(|&x| x as u32).collect();
                 let vals = [by[0], by[1], by[2], by[3], by[4], by[1] & 3, by[1] >> 2, by[2] & 15, by[2] >> 4, by[3] & 63, by[3] >> 6];

@@ -67,6 +67,8 @@ pub fn lane_rows(layout: &Layout) -> Vec<(usize, usize)> {
 #[derive(Clone)]
 pub struct SpongeTable {
     pub prep: Arc<RowMajorMatrix<F>>,
+    /// Per-row bound on an output count: 64, or the key group size (a `tr` byte's uses).
+    pub out_weight: u32,
 }
 
 impl Table for SpongeTable {
@@ -118,7 +120,7 @@ impl SpongeTable {
                 t.set(r, P_DIGEST + lane, F::ONE);
             }
         }
-        SpongeTable { prep: Arc::new(t.matrix()) }
+        SpongeTable { prep: Arc::new(t.matrix()), out_weight: 64.max(layout.per_key as u32) }
     }
 
     pub fn eval<AB: InteractionBuilder<F = F>>(&self, b: &mut AB) {
@@ -132,7 +134,7 @@ impl SpongeTable {
             b.when(p[P_FIRST]).assert_zero(m[PREV + s]);
             b.when_transition().assert_zero((ex::<AB>(1) - e(pn[P_FIRST])) * (e(mn[PREV + s]) - e(m[OUT + s])));
             b.push_interaction(B, [e(p[P_KEYIN + s]), e(m[BLK + s])], cnt(e(p[P_MIN + s]), 64));
-            b.push_interaction(B, [e(p[P_OUTBASE]) + ex::<AB>(s as i64), e(m[OUT + s])], cnt(e(p[P_MOUT + s]), 64));
+            b.push_interaction(B, [e(p[P_OUTBASE]) + ex::<AB>(s as i64), e(m[OUT + s])], cnt(e(p[P_MOUT + s]), self.out_weight));
         }
         let limbs = |base: usize| (0..4).map(move |l| e(m[base + 2 * l]) + e(m[base + 2 * l + 1]) * ex::<AB>(256));
         let mut fields = vec![e(p[P_PERM]), e(p[P_LANE])];

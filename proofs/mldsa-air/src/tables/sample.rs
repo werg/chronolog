@@ -4,7 +4,8 @@
 //! The candidate is `b0 + 2^8·b1 + 2^16·(b2 mod 128)`; it is accepted iff below q
 //! (`acc ⇒ q−1−cand ≥ 0`, `¬acc ⇒ cand−q ≥ 0`, 23-bit range checks). `cnt` counts the accepted
 //! candidates before the row (zero on a polynomial's first row); the row owns
-//! `Â_ij[cnt]` when accepted and `cnt < 256`. `act ⇒ cnt ≤ 255` keeps a polynomial's keys from
+//! `Â_ij[cnt]` when accepted and `cnt < 256`, once per signature of its key group (count
+//! `−per_key·send`, `per_key` a table constant). `act ⇒ cnt ≤ 255` keeps a polynomial's keys from
 //! running into the next one's; every one of the 256 keys must be owned for the pointwise rows to
 //! balance.
 
@@ -17,7 +18,7 @@ use p3_matrix::dense::RowMajorMatrix;
 
 use super::{cnt, rows, Table};
 use crate::common::{ex, keys, range, range1, Trace, B, F, V};
-use crate::layout::{Batch, Layout, SAMPLE_PER_SIG};
+use crate::layout::{Batch, Layout, SAMPLE_PER_KEY};
 use crate::mldsa::{EA_CANDIDATES, K, L, Q};
 
 const B0: usize = 0;
@@ -44,6 +45,8 @@ const PW: usize = 4;
 #[derive(Clone)]
 pub struct SampleTable {
     pub prep: Arc<RowMajorMatrix<F>>,
+    /// Signatures per key group: the pointwise rows of each use every `Â` coefficient.
+    pub per_key: u32,
 }
 
 impl Table for SampleTable {
@@ -60,10 +63,11 @@ impl Table for SampleTable {
 
 impl SampleTable {
     pub fn new(layout: &Layout) -> Self {
-        let mut t = Trace::new(PW, layout.n * SAMPLE_PER_SIG);
+        let mut t = Trace::new(PW, layout.keys() * SAMPLE_PER_KEY);
         let h = t.height();
         let mut r = 0;
-        for s in 0..layout.n {
+        for g in 0..layout.keys() {
+            let s = layout.leader(g);
             for i in 0..K {
                 for j in 0..L {
                     for c in 0..EA_CANDIDATES {
@@ -79,7 +83,7 @@ impl SampleTable {
         for pr in r..h {
             t.setu(pr, P_FIRST, 1);
         }
-        SampleTable { prep: Arc::new(t.matrix()) }
+        SampleTable { prep: Arc::new(t.matrix()), per_key: layout.per_key as u32 }
     }
 
     pub fn eval<AB: InteractionBuilder<F = F>>(&self, b: &mut AB) {
@@ -114,15 +118,20 @@ impl SampleTable {
         range(b, ex::<AB>(255) - e(m[CNT]), 9, cnt(act.clone() * real.clone(), 1));
         range(b, e(m[CNT]) - ex::<AB>(256), 9, cnt((ex::<AB>(1) - act.clone()) * real.clone(), 1));
         b.assert_eq(e(m[SEND]), acc * act);
-        b.push_interaction(V, [e(p[P_VBASE]) + e(m[CNT]), lo, hi], cnt(AB::Expr::ZERO - e(m[SEND]), 1));
+        let uses = self.per_key;
+        b.push_interaction(
+            V,
+            [e(p[P_VBASE]) + e(m[CNT]), lo, hi],
+            cnt(AB::Expr::ZERO - e(m[SEND]) * ex::<AB>(uses as i64), uses),
+        );
     }
 }
 
 pub fn trace(layout: &Layout, batch: &Batch) -> RowMajorMatrix<F> {
-    let mut t = Trace::new(W, layout.n * SAMPLE_PER_SIG);
+    let mut t = Trace::new(W, layout.keys() * SAMPLE_PER_KEY);
     let mut r = 0;
-    for w in &batch.wits {
-        for run in &w.ea {
+    for g in 0..layout.keys() {
+        for run in &batch.wits[layout.leader(g)].ea {
             let mut count = 0u32;
             for c in run.output.chunks(3) {
                 let (b0, b1, b2) = (c[0] as u32, c[1] as u32, c[2] as u32);
