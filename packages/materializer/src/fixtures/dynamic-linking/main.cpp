@@ -56,6 +56,14 @@ int main() {
       void* missing = dlsym(a, "nope");
       printf("nope=%d: %s\n", missing == nullptr, dlerror());
       printf("again=%d close=%d\n", dlerror() == nullptr, dlclose(a));
+    } else if (c == 'l') {
+      void* l = load("libloader.so");
+      if (l == nullptr) continue;
+      int r = ((fn)dlsym(l, "loader_entry"))(5);
+      // One loader: the library's handle is the main's, and its error waits in the one slot.
+      void** handle = (void**)dlsym(l, "loader_handle");
+      void* a = dlopen("liba.so", RTLD_NOW);
+      printf("loader_entry=%d same=%d main dlerror: %s\n", r, a == *handle, dlerror());
     } else if (c == 'm') {
       load("missing.so");
     } else if (c == 'u') {

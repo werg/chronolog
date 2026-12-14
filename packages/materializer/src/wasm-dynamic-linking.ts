@@ -28,6 +28,8 @@ const MAIN_HANDLE = 1
 const RESERVED_IMPORT = /^(__chronolog_|__asyncify_|asyncify_)/u
 /** Process-wide names a compiled side module imports from the main: counters, exception, Asyncify. */
 const SHARED_IMPORT = /^(__chronolog_|__asyncify_)/u
+/** The binding of a side module's dl call to the host's loader, as for the main: one per process. */
+const HOST_PROVIDER = -2
 const MAX_NEEDED = 64
 const MAX_NAME_BYTES = 4096
 const MAX_ALIGN_LOG2 = 16
@@ -85,14 +87,17 @@ export function isModuleRefusal(error: unknown): boolean {
     (error instanceof Error && /^WASM_CONTINUATION_(?:UNSUPPORTED|LIMIT_INVALID|NO_CHECKPOINT_SITES|TRANSFORM_INVALID)\b/u.test(error.message))
 }
 
-/** Whether a main program imports the host's `dlopen`: such a program is linked dynamically. */
+/**
+ * Whether a main program imports any of the host's dl calls (`dlopen`, `dlsym`, `dlclose`,
+ * `dlerror`): such a program is linked dynamically. It may import any subset of them.
+ */
 export function isDynamicMain(bytes: Uint8Array): boolean {
   for (const s of sections(bytes, false)) {
     if (s.id !== 2) continue
     const r = new WasmReader(s.body)
     for (let n = r.u32(), i = 0; i < n; i++) {
       const module = r.name(), name = r.name(), kind = r.byte()
-      if (kind === 0 && module === 'env' && name === 'dlopen') return true
+      if (kind === 0 && module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)) return true
       skipImportDesc(r, kind)
     }
   }
@@ -549,6 +554,8 @@ export class DynamicLinker {
       const index = first + k
       const scope = providers(index)
       return p.side.imports.map(imp => {
+        // A side module that loads libraries itself calls the same loader as the main.
+        if (imp.module === 'env' && imp.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name)) return HOST_PROVIDER
         const want = imp.module === 'GOT.func' || imp.kind === 'function' ? 'function' : 'global'
         const provider = scope.find(i => i === -1
           ? this.#mainExport(imp.name, want)
@@ -650,7 +657,8 @@ export class DynamicLinker {
         const provider = bindings.get(key)
         // dlopen resolved every import before it changed anything; a restore replays those bindings.
         if (provider === undefined) throw new Error('WASM_DYNAMIC_LINK_BINDING')
-        env[imp.name] = provider === -1 ? this.#main[imp.name] : this.#instances[provider]!.exports[imp.name]
+        env[imp.name] = provider === HOST_PROVIDER ? this.imports()[imp.name]
+          : provider === -1 ? this.#main[imp.name] : this.#instances[provider]!.exports[imp.name]
       } else if (imp.module === 'GOT.mem' || imp.module === 'GOT.func') {
         const value = got === undefined ? bindings.get(key) ?? 0 : 0
         const g = new WebAssembly.Global({ value: 'i32', mutable: true }, value)

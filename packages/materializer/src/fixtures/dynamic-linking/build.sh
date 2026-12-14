@@ -26,3 +26,5 @@ $CXX -fPIC -fvisibility=default -fwasm-exceptions -Oz -c libthrow.cpp -o "$tmp/l
 $CXX $side -o libthrow.so "$tmp/libthrow.o"
 $CC -fPIC -fvisibility=default -Oz -c libunresolved.c -o "$tmp/libunresolved.o"
 $CC $side -o libunresolved.so "$tmp/libunresolved.o"
+$CC -fPIC -fvisibility=default -Oz -c libloader.c -o "$tmp/libloader.o"
+$CC $side -o libloader.so "$tmp/libloader.o"

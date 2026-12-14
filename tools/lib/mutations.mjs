@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { ecosystem: 14, finality: 16, guests: 28, lean: 5, peers: 11, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, wasm: 78 }
+const minimum = { ecosystem: 14, finality: 16, guests: 28, lean: 5, peers: 11, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, wasm: 81 }
 
 export const MUTATION_MIN_CAP_MS = 120_000
 export const MUTATION_BASELINE_CAP_MS = 600_000
