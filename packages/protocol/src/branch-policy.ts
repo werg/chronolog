@@ -2,10 +2,11 @@
  * Branch read, route and write policy of `$publications` and `chronolog/source`: the one
  * implementation. The `chronolog/publications` and `chronolog/source` programs bundle this file
  * (`tools/compile-std-programs.mjs`); a blind host imports it to answer hot asset reads without
- * QuickJS. Both see the same `BranchAdmission` view of `$admission`, so they cannot drift.
+ * QuickJS. Both decide through the same `BranchAdmission` view, so they cannot drift: a host builds
+ * it from the admitted records it knows (`branchAdmissionFromMembers`), a reducer from `ctx.can`
+ * (`branchAdmissionOf`).
  * Import nothing here but dependency-free protocol modules: reducers bundle this file as is.
  */
-import { keyedMapGet, keyedMapVisit, type KeyedMap } from './keyed-map.js'
 import { SIGNING_PUBLIC_KEY_HEX } from './standard-constants.js'
 
 export interface BranchReadPrincipal {
@@ -46,7 +47,7 @@ export interface BranchStateLike {
   readonly routes?: Readonly<Record<string, string | undefined>>
 }
 
-/** The parts of an `$admission` member record branch policy reads. */
+/** The parts of an admitted member's record branch policy reads. */
 export interface BranchAdmissionMemberLike {
   readonly publicKey: string
   readonly administrator?: boolean
@@ -56,7 +57,7 @@ export interface BranchAdmissionMemberLike {
   }
 }
 
-/** What branch policy asks of `$admission`. */
+/** What branch policy asks of the log's admissions. */
 export interface BranchAdmission {
   /** May `key` administer the log (`can('administrator', key)`)? */
   isAdministrator(key: string): boolean
@@ -66,21 +67,16 @@ export interface BranchAdmission {
   visit(visit: (record: BranchAdmissionMemberLike, key: string) => boolean): void
 }
 
-/** A `BranchAdmission` over a reducer context (`ctx.can`, `ctx.topic('$admission').members`). */
-export function branchAdmissionOf(ctx: { can?(role: string, key: string): boolean; topic?(name: string): unknown } | null | undefined): BranchAdmission {
-  let members: KeyedMap<BranchAdmissionMemberLike> | null | undefined
-  const map = (): KeyedMap<BranchAdmissionMemberLike> | null => {
-    if (members === undefined) {
-      const admission = typeof ctx?.topic === 'function' ? ctx.topic('$admission') as { members?: unknown } | null : null
-      const m = admission !== null && typeof admission === 'object' ? admission.members : null
-      members = m !== null && typeof m === 'object' && !Array.isArray(m) ? m as KeyedMap<BranchAdmissionMemberLike> : null
-    }
-    return members
-  }
+/**
+ * A `BranchAdmission` over a reducer context. A page log's reducer context offers `ctx.can` and no
+ * admitted records, so a reducer knows administrators only: no attested account or org group
+ * (`branchAttestedAccount` answers null, `branchAttestedGroups` nothing).
+ */
+export function branchAdmissionOf(ctx: { can?(role: string, key: string): boolean } | null | undefined): BranchAdmission {
   return {
     isAdministrator: key => typeof ctx?.can === 'function' && ctx.can('administrator', key),
-    member: key => keyedMapGet(map(), key),
-    visit: visit => { keyedMapVisit(map(), visit) },
+    member: () => undefined,
+    visit: () => {},
   }
 }
 
@@ -110,8 +106,8 @@ export function branchAttestedAccount(admission: BranchAdmission, author: string
 
 /**
  * The org groups the host attested for `principal`: `attested.attestation.payload.groups` of the
- * `$admission` records of its admitted keys (or of its account), which admission verified against
- * the host key when it recorded them. A principal never names its own groups.
+ * admitted records of its keys (or of its account), which admission verified against the host key
+ * when it recorded them. A principal never names its own groups.
  */
 export function branchAttestedGroups(admission: BranchAdmission, principal: BranchReadPrincipal): Set<string> {
   const held = new Set<string>()

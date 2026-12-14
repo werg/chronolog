@@ -713,7 +713,6 @@ const principalArb: fc.Arbitrary<BranchReadPrincipal> = fc.record({
 const routeTargets = [...accounts.map(a => `account:${a}`), ...pks.map(k => `pk:${k}`), ...invites.map(i => `invite:${i}`), ...links.map(l => `link:${l}`)]
 
 const caseArb = fc.record({
-  bucketedMembers: fc.boolean(),
   members: fc.array(memberArb, { minLength: 0, maxLength: 4 }),
   defaultBranch: fc.constantFrom('main', 'preview'),
   branches: fc.array(fc.tuple(fc.constantFrom(...branchNames), policyArb), { minLength: 1, maxLength: 5 }),
@@ -737,19 +736,6 @@ function publicationsState(defaultBranch: string, branches: readonly (readonly [
   return { state, ts: { defaultBranch, branches: ts, routes: routeMap } satisfies BranchStateLike }
 }
 
-/** `$admission.members` as a page-log program would read it through `ctx.topic`, flat or bucketed. */
-function membersTopic(members: readonly BranchAdmissionMemberLike[], bucketed: boolean): Record<string, JsonValue> {
-  const out: Record<string, Record<string, JsonValue> | JsonValue> = {}
-  for (const m of members) {
-    const record = { publicKey: m.publicKey, reader: true, writer: true, administrator: m.administrator === true,
-      ...(m.attested === undefined ? {} : { attested: m.attested as unknown as JsonValue }) }
-    if (!bucketed) { out[m.publicKey] = record; continue }
-    const bucket = m.publicKey.slice(0, 2)
-    out[bucket] = { ...(out[bucket] as Record<string, JsonValue> | undefined ?? {}), [m.publicKey]: record }
-  }
-  return out
-}
-
 describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answer alike on page logs', () => {
   /** A query of the publications program in the invocation shape of a page-log fold (`log-programs.ts`). */
   async function publications() {
@@ -757,11 +743,11 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     const imports = await seedStandardModules(cas)
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
-    return async (state: JsonValue, payload: JsonValue, opts: { grants: Record<string, readonly string[]>; topics?: Record<string, JsonValue> }) => {
+    return async (state: JsonValue, payload: JsonValue, opts: { grants: Record<string, readonly string[]> }) => {
       const res = await sandbox.invoke({
         imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
         moduleSpecifier: 'chronolog/publications', exportName: 'signedReleases', method: 'query', logId: LOG_ID,
-        state, payload, topics: opts.topics ?? {}, authorityGrants: opts.grants,
+        state, payload, topics: {}, authorityGrants: opts.grants,
         cas, casPartition: 'public', readOnly: true, publicOnly: false, executionState: null,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
       })
@@ -787,7 +773,7 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     expect(await query(state, { kind: 'resolveBranch', principal: evil }, { grants: {} })).toEqual(resolveBranchForPrincipal(ts, evil, admission))
   })
 
-  it('fast-check: canRead and resolveBranch match 1-to-1 across random policies, flat and bucketed members, grants and principals', async () => {
+  it('fast-check: canRead and resolveBranch match 1-to-1 across random policies, members, grants and principals', async () => {
     const query = await publications()
     await fc.assert(fc.asyncProperty(caseArb, async scenario => {
       const byKey = new Map<string, BranchAdmissionMemberLike>()
@@ -796,14 +782,14 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
       const { state, ts } = publicationsState(scenario.defaultBranch, scenario.branches, scenario.routes)
       // The authority answers ctx.can: an administrator holds `administrator`, as a page log grants it
       const grants = Object.fromEntries(members.map(m => [m.publicKey, m.administrator === true ? ADMIN_GRANTS : MEMBER_GRANTS]))
-      const admission = branchAdmissionFromMembers(members)
-      const topics = { $admission: { members: membersTopic(members, scenario.bucketedMembers) } }
+      // What a page-log program knows of them: who administers (ctx.can), no attested account or group
+      const admission = branchAdmissionFromMembers(members.map(m => ({ publicKey: m.publicKey, administrator: m.administrator === true })))
       const principal = scenario.principal as unknown as JsonValue
-      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { grants, topics }))
+      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { grants }))
         .toEqual(evaluateBranchRead(ts, scenario.queryBranch, scenario.principal, admission))
       expect(await query(state, {
         kind: 'resolveBranch', principal, ...(scenario.availableBranches === undefined ? {} : { availableBranches: scenario.availableBranches }),
-      }, { grants, topics })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
+      }, { grants })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
     }), { numRuns: 40, seed: 20261130 })
   }, 120_000)
 
@@ -825,7 +811,7 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     ], [['account:acc-1', 'alice'], [`pk:${outsider.publicKeyHex}`, 'team']])
     expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports, initialState: state })).ok).toBe(true)
     await session.syncWithHost()
-    // The page log grants the creator administration; no `$admission` members exist on a page log
+    // The page log grants the creator administration; its programs see no admitted records
     const admission = branchAdmissionFromMembers([{ publicKey: owner.publicKeyHex, administrator: true }])
     const principals: BranchReadPrincipal[] = [
       { keys: [owner.publicKeyHex] }, { keys: [writer.publicKeyHex] }, { keys: [outsider.publicKeyHex] },
@@ -841,7 +827,7 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
       expect(await session.query('app', 'releases', { kind: 'resolveBranch', principal })).toEqual(resolveBranchForPrincipal(ts, principal, admission))
     }
     // The nearest refusals hold on the log: an outsider key is refused the restricted branch the
-    // owner reads. A page log gives programs no `$admission` members, so a `groups` read policy
+    // owner reads. A page log gives programs no admitted records, so a `groups` read policy
     // grants nobody (no attested groups to match) while its owner account still reads it
     expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [outsider.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
     expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [owner.publicKeyHex] } })).toEqual({ allowed: true, hidden: false })
