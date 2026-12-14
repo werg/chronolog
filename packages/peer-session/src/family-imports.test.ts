@@ -3,7 +3,7 @@
 // with their authors and author times, under the destination's own rules.
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeFactId } from '@chronolog/kernel'
+import { computeFactId, signFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import {
@@ -22,11 +22,11 @@ import { notaryPolicy } from './log-anchors.js'
 const BOARD = `export default {
   reduce(state, tx) {
     const s = Array.isArray(state) ? state : [];
-    return { ok: true, state: [...s, { by: tx.author.slice(0, 8), text: String(tx.payload.text) }] };
+    return { ok: true, state: [...s, { by: tx.author.slice(0, 8), text: String(tx.payload.text) + (tx.guest === undefined ? '' : ' (as a guest)') }] };
   },
   query(state) { return Array.isArray(state) ? state : []; },
 };`
-const DOMAINS = [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }]
+const DOMAINS = [{ domain: 'board', label: 'public' as const, isDefaultDomain: true, topics: ['board'] }]
 const SLACK = 1_000
 
 /** A service that anchors only when told to, on a clock the test moves (docs/FINALITY.md). */
@@ -43,7 +43,7 @@ function anchoringHost() {
     clock.t += SLACK + 1
     await host.anchor(logId)
   }
-  return { host, now, settlement, finalize }
+  return { host, now, settlement, finalize, clock }
 }
 const copyOf = (parent: DomainLogGenesis) => ({
   parentLogId: parent.logId,
@@ -107,8 +107,9 @@ describe('fork families: following and merging with the original facts', () => {
     const byOwner = all.find(f => Buffer.from(f.fact.author).toString('hex') === ownerHex)!
     const family = [byOwner, all.find(f => f !== byOwner)!]
 
-    // Following: the copy admits the family's facts under its own rules. The writer is no member of
-    // the copy, so the copy refuses its post; the owner's post keeps its author and author time
+    // Following: the copy imports the family's facts under its own rules. The writer is no member of
+    // the copy, so the copy refuses its post; the owner's post keeps its author and signature, and
+    // folds at the import's place
     const followed = await child.session.importFamilyFacts('board', family.map(f => f.fact))
     expect(followed.map(r => r.ok)).toEqual([true, false])
     expect(followed[1]).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
@@ -116,8 +117,10 @@ describe('fork families: following and merging with the original facts', () => {
     await finalize(childGenesis.logId)
     await child.session.syncWithHost()
     const final = child.session.finalCommands('board')
-    expect(final[0]!.factId).toBe(family[0]!.factId)
-    expect(final[0]!.authorTimeMs).toBe(family[0]!.fact.authorTime)
+    expect(final[0]!.imported).toEqual({ factId: family[0]!.factId, authorTimeMs: family[0]!.fact.authorTime, importerHex: ownerHex })
+    expect(final[0]!.factId).toBe(followed[0]!.ok ? followed[0]!.importId : null)
+    expect(final[0]!.authorHex).toBe(ownerHex)
+    expect(final[0]!.authorTimeMs).toBeGreaterThan(family[0]!.fact.authorTime!)
     // Again: the same fact, admitted once
     expect(await child.session.importFamilyFacts('board', [family[0]!.fact])).toEqual([{ factId: family[0]!.factId, ok: true, known: true }])
 
@@ -147,6 +150,10 @@ describe('fork families: following and merging with the original facts', () => {
     expect((await grand.session.importFamilyFacts('board', [newest.fact]))[0]).toMatchObject({ ok: true, known: false })
     // A family fact dated before the copy was created is no fact of the copy: refused, never pending
     expect((await grand.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    // At its service too: as itself (the root's command enters a copy only as an import) and in an import
+    expect(await host.submitEntries(grandGenesis.logId, { domain: 'board', items: [{ publicFact: family[0]!.fact }] })).toMatchObject([{ ok: false, code: 'FAMILY_NOT_HOME' }])
+    const carried = signFact({ v: 1, author: owner.publicKey, authorTime: now(), target: { kind: 'log', logId: grandGenesis.logId }, label: 'public', parts: [{ kind: 'import', fact: family[0]!.fact }] }, owner.signingSeed)
+    expect(await host.submitEntries(grandGenesis.logId, { domain: 'board', items: [{ publicFact: carried }] })).toMatchObject([{ ok: false, code: 'BEFORE_GENESIS' }])
 
     // A log outside the family refuses the facts, in the session and at the service
     const strangerGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
@@ -156,7 +163,7 @@ describe('fork families: following and merging with the original facts', () => {
     expect(atService).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
   }, 120_000)
 
-  it('a copy keeping its parent\'s writers admits each refused author where its facts are authored', async () => {
+  it('a copy keeping its parent\'s writers admits each author before its imports', async () => {
     const { host, now, settlement, finalize } = anchoringHost()
     const owner = createLogIdentity()
     const writer = createLogIdentity()
@@ -182,14 +189,62 @@ describe('fork families: following and merging with the original facts', () => {
     const r = await device(host, childGenesis, reader, now)
     expect((await r.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })).every(x => !x.ok)).toBe(true)
     const kept = await child.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })
-    expect(kept).toEqual(family.map(f => ({ factId: computeFactId(f), ok: true, known: false })))
+    expect(kept).toEqual(family.map(f => ({ factId: computeFactId(f), ok: true, known: false, importId: expect.stringMatching(/^[0-9a-f]{64}$/u) })))
     const by = writer.publicKeyHex.slice(0, 8)
     expect(await board(child.session)).toEqual([`${by}:first by the writer`, `${by}:second by the writer`])
-    // Final on the copy, with the parent's fact ids and author times
+    // Final on the copy, naming the parent's fact ids and author times
     await finalize(childGenesis.logId)
     await child.session.syncWithHost()
-    expect(child.session.finalCommands('board').map(c => [c.factId, c.authorTimeMs])).toEqual(family.map(f => [computeFactId(f), f.authorTime]))
+    expect(child.session.finalCommands('board').map(c => [c.imported?.factId, c.imported?.authorTimeMs])).toEqual(family.map(f => [computeFactId(f), f.authorTime]))
     expect(child.session.finality('board').equivocations).toEqual([])
+  }, 120_000)
+
+  it('only a member writing the topic imports, and only a command its author may write here', async () => {
+    const { host, now, settlement, finalize } = anchoringHost()
+    const owner = createLogIdentity()
+    const writer = createLogIdentity()
+    const reader = createLogIdentity()
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const parent = await bound(host, parentGenesis, owner, now)
+    const root = await parent.session.familyRootLogId()
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const child = await bound(host, childGenesis, owner, now)
+    await admitPrincipal(host, childGenesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    const w = await device(host, parentGenesis, writer, now)
+    await post(w.session, 'by the writer', root)
+    await post(parent.session, 'by the owner', root)
+    await w.session.syncWithHost()
+    await parent.session.syncWithHost()
+    await finalize(parentGenesis.logId)
+    await parent.session.syncWithHost()
+    const of = (who: LogPrincipalIdentity) => parent.session.familyFacts('board').find(f => Buffer.from(f.fact.author).toString('hex') === who.publicKeyHex)!
+    const importBy = (who: LogPrincipalIdentity, fact: ReturnType<typeof of>['fact']) => signFact({ v: 1, author: who.publicKey, authorTime: now(), target: { kind: 'log', logId: childGenesis.logId }, label: 'public', parts: [{ kind: 'import', fact }] }, who.signingSeed)
+    // A reader of the copy imports the owner's command; the owner imports a command by a non-member
+    const byReader = importBy(reader, of(owner).fact)
+    const ofOutsider = importBy(owner, of(writer).fact)
+    // The service refuses both
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: byReader }] })).toMatchObject([{ ok: false, code: 'UNAUTHORIZED' }])
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: ofOutsider }] })).toMatchObject([{ ok: false, code: 'UNAUTHORIZED' }])
+    // A peer passing them on gets no further: the fold of every replica refuses them
+    await child.session.ingestPeerFacts('board', [byReader, ofOutsider])
+    const outcome = (fact: typeof byReader) => child.session.provisionalCommands('board').find(c => c.factId === computeFactId(fact))?.parts[0]
+    expect(outcome(byReader)).toMatchObject({ outcome: 'rejected', reason: 'UNAUTHORIZED_IMPORT:board' })
+    expect(outcome(ofOutsider)).toMatchObject({ outcome: 'rejected', reason: expect.stringMatching(/^UNAUTHORIZED_WRITE/u) })
+    expect(await board(child.session)).toEqual([])
+    // A command written in the copy is its own: never imported there, at the service or from a peer
+    await post(child.session, 'on the copy', root)
+    await child.session.syncWithHost()
+    await finalize(childGenesis.logId)
+    await child.session.syncWithHost()
+    const own = child.session.familyFacts('board').find(f => f.fact.target.kind === 'family' && f.fact.target.logId === childGenesis.logId)!
+    const ownAgain = importBy(owner, own.fact)
+    expect(await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: ownAgain }] })).toMatchObject([{ ok: false, code: 'FAMILY_IMPORT_OWN' }])
+    expect((await child.session.ingestPeerFacts('board', [ownAgain])).rejected).toBe(1)
+    expect(await board(child.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:on the copy`])
+    // A refused import takes nothing: the owner's own import of the command holds
+    expect((await child.session.importFamilyFacts('board', [of(owner).fact]))[0]).toMatchObject({ ok: true, known: false })
+    expect(await board(child.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:on the copy`, `${owner.publicKeyHex.slice(0, 8)}:by the owner`])
   }, 120_000)
 
   it('an application session writes to its family by default and imports another family log\'s facts', async () => {
@@ -230,5 +285,215 @@ describe('fork families: following and merging with the original facts', () => {
     expect(child.familyFacts().facts.map(f => f.factId)).toEqual(first.facts.map(f => f.factId))
     await parent.close()
     await child.close()
+  }, 120_000)
+})
+
+describe('following a parent after the copy has written', () => {
+  // A parent offers its copies only final commands, so a followed command is always at least one
+  // window old. The copy imports it at a place of its own (an import its device signs now), so its
+  // signer having passed the command's original window never loses it
+  async function parentAndCopy() {
+    const { host, now, finalize, clock, settlement } = anchoringHost()
+    const owner = createLogIdentity()
+    const writer = createLogIdentity()
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const parent = await bound(host, parentGenesis, owner, now)
+    const root = await parent.session.familyRootLogId()
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const child = await bound(host, childGenesis, owner, now)
+    /** Final on both logs: each signer passed every window. */
+    const settleBoth = async () => {
+      await finalize(parentGenesis.logId)
+      await finalize(childGenesis.logId)
+      await parent.session.syncWithHost()
+      await child.session.syncWithHost()
+    }
+    return { host, now, clock, finalize, settleBoth, owner, writer, parentGenesis, parent, root, childGenesis, child }
+  }
+  const reopened = async (host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store: MemoryBytesStore, cas: ContentAddressedStore, now: () => number) => {
+    const session = await LogSession.open({ logId: genesis.logId, identity: who, host, store, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    await session.bootFromHost()
+    return session
+  }
+
+  it('a final parent write enters a copy that wrote after it, on every replica', async () => {
+    const { host, now, finalize, settleBoth, owner, parent, root, childGenesis, child } = await parentAndCopy()
+    await post(parent.session, 'A on the parent', root)
+    await parent.session.syncWithHost()
+    await post(child.session, 'B on the copy')
+    await child.session.syncWithHost()
+    await settleBoth()
+    const [a] = parent.session.familyFacts('board')
+    // A is final on the parent, and the copy's signer passed A's window (B, after it, is final)
+    expect(parent.session.factStatus('board', a!.factId)).toBe('final')
+    expect(child.session.finality('board').finalThroughMs).toBeGreaterThan(a!.authorTimeMs)
+    const [imported] = await child.session.importFamilyFacts('board', [a!.fact])
+    expect(imported).toMatchObject({ factId: a!.factId, ok: true, known: false })
+    await finalize(childGenesis.logId)
+    await child.session.syncWithHost()
+    const by = owner.publicKeyHex.slice(0, 8)
+    const expected = [`${by}:B on the copy`, `${by}:A on the parent`]
+    expect(await board(child.session)).toEqual(expected)
+    // Kept by an import of the copy's own, final there, naming the original
+    expect(imported).toEqual({ factId: a!.factId, ok: true, known: false, importId: expect.stringMatching(/^[0-9a-f]{64}$/u) })
+    const importId = imported!.ok ? imported!.importId! : ''
+    expect(child.session.factStatus('board', importId)).toBe('final')
+    const final = child.session.finalCommands('board').find(c => c.factId === importId)!
+    expect(final).toMatchObject({ authorHex: owner.publicKeyHex, imported: { factId: a!.factId, authorTimeMs: a!.authorTimeMs }, parts: [{ outcome: 'accepted' }] })
+    // Every replica folds it alike: a cold one, and one reopened from its store
+    const cold = await device(host, childGenesis, createLogIdentity(), now)
+    expect(await board(cold.session)).toEqual(expected)
+    const store = new MemoryBytesStore()
+    const stored = await reopened(host, childGenesis, owner, store, child.cas, now)
+    expect(await board(stored)).toEqual(expected)
+    const again = await reopened(host, childGenesis, owner, store, child.cas, now)
+    expect(await board(again)).toEqual(expected)
+    // Following again finds it held: once
+    expect(await again.importFamilyFacts('board', [a!.fact])).toEqual([{ factId: a!.factId, ok: true, known: true }])
+  }, 120_000)
+
+  it('an admission and the imports it lets in hold whatever the copy\'s signer closes between them', async () => {
+    const { host, clock, settleBoth, writer, parentGenesis, root, childGenesis, child, now } = await parentAndCopy()
+    const w = await device(host, parentGenesis, writer, now)
+    await post(w.session, 'by the writer', root)
+    await w.session.syncWithHost()
+    await post(child.session, 'on the copy')
+    await child.session.syncWithHost()
+    await settleBoth()
+    await w.session.syncWithHost()
+    const family = w.session.familyFacts('board').map(f => f.fact)
+    expect(family).toHaveLength(1)
+    // The copy's signer lists the admission and closes its window before the imports are sent
+    const submitAuthorityFact = host.submitAuthorityFact.bind(host)
+    let anchoredBetween = 0
+    host.submitAuthorityFact = async (...args) => {
+      const res = await submitAuthorityFact(...args)
+      await host.anchor(childGenesis.logId)
+      clock.t += SLACK + 1
+      await host.anchor(childGenesis.logId)
+      anchoredBetween++
+      return res
+    }
+    const kept = await child.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })
+    host.submitAuthorityFact = submitAuthorityFact
+    expect(anchoredBetween).toBe(1)
+    expect(kept).toMatchObject([{ factId: computeFactId(family[0]!), ok: true, known: false }])
+    await settleBoth()
+    const by = writer.publicKeyHex.slice(0, 8)
+    expect(await board(child.session)).toEqual([`${child.session.identity.publicKeyHex.slice(0, 8)}:on the copy`, `${by}:by the writer`])
+    expect(kept).toEqual([{ factId: computeFactId(family[0]!), ok: true, known: false, importId: expect.stringMatching(/^[0-9a-f]{64}$/u) }])
+    expect(child.session.finalCommands('board').at(-1)).toMatchObject({ authorHex: writer.publicKeyHex, parts: [{ outcome: 'accepted' }] })
+    // The admission held: the writer is a member of the copy from before its import
+    expect(child.session.authority!.can(writer.publicKeyHex, 'write', 'board', Number.MAX_SAFE_INTEGER)).toBe(true)
+  }, 120_000)
+
+  it('a command this log refuses is never reported imported', async () => {
+    const { now, settleBoth, owner, parent, root } = await parentAndCopy()
+    // A command of the parent's own, signed early but never sent, then the parent's signer passes its window
+    const early = signFact({ v: 1, author: owner.publicKey, authorTime: now(), target: { kind: 'family', rootLogId: root }, label: 'public',
+      parts: [{ kind: 'command', topic: 'board', command: 'post', input: { text: 'too late' } }], nonce: new Uint8Array(12) }, owner.signingSeed)
+    await post(parent.session, 'after it', root)
+    await parent.session.syncWithHost()
+    await settleBoth()
+    // Merging it into its own log delivers it as itself: refused as late, and said so
+    const [res] = await parent.session.importFamilyFacts('board', [early])
+    expect(res).toMatchObject({ factId: computeFactId(early), ok: false, code: 'late' })
+    expect(parent.session.factStatus('board', computeFactId(early))).toBe('refused')
+    expect(await board(parent.session)).toEqual([`${owner.publicKeyHex.slice(0, 8)}:after it`])
+  }, 120_000)
+
+  it('an imported guest command counts toward the guest limits in the import\'s window', async () => {
+    const { host, clock, now, settleBoth, writer, parentGenesis, root, childGenesis, child, owner } = await parentAndCopy()
+    const WINDOW = 20_000
+    // The copy lets anyone write the board as a guest: one fact per key per window
+    const copyApp = await LogApplicationSession.open({ genesis: childGenesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+    await copyApp.sync()
+    await copyApp.setGuestWrites({ who: 'anyone', topics: ['board'], limits: { windowMs: WINDOW, perKey: 1 } })
+    await copyApp.close()
+    // The writer, a member of the parent only, writes twice in windows far apart
+    const w = await device(host, parentGenesis, writer, now)
+    await post(w.session, 'first', root)
+    await w.session.syncWithHost()
+    clock.t += 3 * WINDOW
+    await post(w.session, 'second', root)
+    await w.session.syncWithHost()
+    await settleBoth()
+    await w.session.syncWithHost()
+    const family = w.session.familyFacts('board').map(f => f.fact)
+    expect(family).toHaveLength(2)
+    expect(Math.floor(family[0]!.authorTime! / WINDOW)).not.toBe(Math.floor(family[1]!.authorTime! / WINDOW))
+    // Imported now, both are the writer's guest writes in one window: the second is past the limit
+    await child.session.syncWithHost()
+    const results = await child.session.importFamilyFacts('board', family)
+    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['ok', 'quota'])
+    await settleBoth()
+    const by = writer.publicKeyHex.slice(0, 8)
+    expect(await board(child.session)).toEqual([`${by}:first (as a guest)`])
+    const cold = await device(host, childGenesis, createLogIdentity(), now)
+    expect(await board(cold.session)).toEqual([`${by}:first (as a guest)`])
+  }, 120_000)
+
+  it('an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened', async () => {
+    const { host, now, finalize, settlement } = anchoringHost()
+    const owner = createLogIdentity()
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const open = async (genesis: DomainLogGenesis, identity: LogPrincipalIdentity, options: { readonly store?: MemoryBytesStore; readonly trust?: 'none' } = {}) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0, now, writeTarget: 'family',
+        ...(options.trust !== undefined ? { checkpoints: { trust: options.trust } } : {}) })
+      await app.sync()
+      return app
+    }
+    const bind = async (app: LogApplicationSession) => {
+      const module = `cas:sha256-${await app.cas.put(utf8(BOARD), [], 'public')}`
+      expect((await app.session.bindTopic({ domain: 'board', topic: 'board', module, initialState: [] })).ok).toBe(true)
+      await app.sync()
+    }
+    const parent = await open(parentGenesis, owner)
+    await bind(parent)
+    const childStore = new MemoryBytesStore()
+    const child = await open(childGenesis, owner, { store: childStore })
+    await bind(child)
+    const settle = async () => {
+      await parent.sync(); await child.sync()
+      await finalize(parentGenesis.logId); await finalize(childGenesis.logId)
+      await parent.sync(); await child.sync()
+    }
+    await parent.write('board', 'post', { text: 'A' })
+    await parent.sync()
+    await child.write('board', 'post', { text: 'B' })
+    await settle()
+    const [a] = parent.familyFacts().facts
+    expect(child.session.finality('board').finalThroughMs).toBeGreaterThan(a!.fact.authorTime!)
+    const [imported] = await child.importFamilyFacts([a!.fact])
+    expect(imported).toMatchObject({ ok: true, known: false })
+    await settle()
+    const texts = (app: LogApplicationSession) => (app.topic('board') as { text: string }[]).map(p => p.text)
+    expect(texts(child)).toEqual(['B', 'A'])
+    // A checkpoint of the copy after the import, then a second import of A that some device made
+    await child.publishCheckpoint('board')
+    const second = signFact({ v: 1, author: owner.publicKey, authorTime: now(), target: { kind: 'log', logId: childGenesis.logId }, label: 'public', parts: [{ kind: 'import', fact: a!.fact }] }, owner.signingSeed)
+    const [stored] = await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: second }] })
+    expect(stored).toMatchObject({ ok: true })
+    await settle()
+    const secondId = computeFactId(second)
+    const refusedAgain = (app: LogApplicationSession) => app.session.finalCommands('board').find(c => c.factId === secondId)?.parts[0]
+    expect(refusedAgain(child)).toMatchObject({ outcome: 'rejected', reason: `FAMILY_IMPORT_DUPLICATE:${a!.factId}` })
+    expect(texts(child)).toEqual(['B', 'A'])
+    // A reader from the checkpoint (which carries the imports it folded), one replaying the log, and the copy reopened
+    const fromCheckpoint = await open(childGenesis, createLogIdentity())
+    expect(fromCheckpoint.session.checkpointBaseOf('board')).toBeDefined()
+    expect(texts(fromCheckpoint)).toEqual(['B', 'A'])
+    expect(refusedAgain(fromCheckpoint)).toMatchObject({ outcome: 'rejected', reason: `FAMILY_IMPORT_DUPLICATE:${a!.factId}` })
+    const replaying = await open(childGenesis, createLogIdentity(), { trust: 'none' })
+    expect(replaying.session.checkpointBaseOf('board')).toBeUndefined()
+    expect(texts(replaying)).toEqual(['B', 'A'])
+    expect(refusedAgain(replaying)).toMatchObject({ outcome: 'rejected' })
+    await child.close()
+    const reopenedChild = await open(childGenesis, owner, { store: childStore })
+    expect(texts(reopenedChild)).toEqual(['B', 'A'])
+    expect((await reopenedChild.importFamilyFacts([a!.fact]))[0]).toMatchObject({ ok: true, known: true })
+    await Promise.all([parent.close(), fromCheckpoint.close(), replaying.close(), reopenedChild.close()])
   }, 120_000)
 })

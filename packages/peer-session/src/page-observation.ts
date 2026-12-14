@@ -18,7 +18,7 @@ import { AUTHORITY_DOMAIN, genesisLogId, type BindRegister } from './datalog-aut
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms } from './log-programs.js'
-import { AUTHORITY_SPEC, targetMatchesLog } from './log-session-genesis.js'
+import { admitsFact, AUTHORITY_SPEC } from './log-session-genesis.js'
 import type { DomainLogGenesis, DomainSpec } from './log-session-types.js'
 import { pageConsentProjection, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
 
@@ -265,7 +265,7 @@ function domainSpecOf(genesis: DomainLogGenesis, domain: string): DomainSpec {
 
 function checkFacts(genesis: DomainLogGenesis, spec: DomainSpec, facts: readonly SignedFact[]): void {
   for (const fact of facts) {
-    if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
+    if (fact.label !== spec.label || !admitsFact(fact, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
     if (!verifySignedFact(fact)) throw new Error('PAGE_OBSERVATION_FACT_SIGNATURE')
   }
 }

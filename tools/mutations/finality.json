@@ -80,14 +80,6 @@
     "test": "a signing device that lost its store signs nothing before it read its statements back"
   },
   {
-    "id": "finality-family-admission-authored-now",
-    "source": "packages/peer-session/src/log-session-foreign.ts",
-    "find": "[{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })",
-    "replace": "[{ relation: 'admit', principalHex, role }], {})",
-    "suite": "packages/peer-session/src/family-imports.test.ts",
-    "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
-  },
-  {
     "id": "finality-refused-listing-holds-cut",
     "source": "packages/peer-session/src/log-anchors.ts",
     "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
@@ -150,5 +142,93 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "never joins a branch from a base it cannot replay: a forged tail, another log's child or a child bound at another state is refused"
+  },
+  {
+    "id": "finality-family-import-dated-original",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "      authorTime: session.authorNow(domain),\n      target: { kind: 'log', logId: session.logId },\n      label: 'public',\n      parts: [{ kind: 'import', fact }],",
+    "replace": "      authorTime: fact.authorTime,\n      target: { kind: 'log', logId: session.logId },\n      label: 'public',\n      parts: [{ kind: 'import', fact }],",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a final parent write enters a copy that wrote after it, on every replica"
+  },
+  {
+    "id": "finality-family-admission-backdated",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "    const res = await session.submitAuthority([{ relation: 'admit', principalHex, role }])",
+    "replace": "    const res = await session.submitAuthority([{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, Math.min(...facts.filter(f => indexes.includes(f.index)).map(f => f.fact.authorTime ?? 0)) - 1) })",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an admission and the imports it lets in hold whatever the copy's signer closes between them"
+  },
+  {
+    "id": "finality-family-refusal-reported-imported",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "      if (refused !== undefined) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a command this log refuses is never reported imported"
+  },
+  {
+    "id": "finality-family-import-folded-twice",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {",
+    "replace": "        } else if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "finality-family-import-unremembered",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "          if (importedId !== null) this.#imported.add(importedId)",
+    "replace": "          void importedId",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "finality-family-imports-not-restored",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "      this.#imported.add(id)\n",
+    "replace": "      void id\n",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "finality-family-importer-unchecked",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "            if (!params.authority.can(importerHex, 'write', part.topic, params.authorityPosition)) {",
+    "replace": "            if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "only a member writing the topic imports, and only a command its author may write here"
+  },
+  {
+    "id": "finality-family-import-author-unchecked-at-service",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (imported !== null) {\n      const authorHex = bytesToHex(imported.author)",
+    "replace": "    if (false) {\n      const authorHex = bytesToHex(imported!.author)",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "only a member writing the topic imports, and only a command its author may write here"
+  },
+  {
+    "id": "finality-family-raw-outside-home",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  return familyHomeOf(target) === genesis.logId || (target.logId === undefined",
+    "replace": "  return true || (target.logId === undefined",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a copy follows its parent, a merge carries a copy back, and each log decides by its own rules"
+  },
+  {
+    "id": "finality-family-own-imported",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  if (familyHomeOf(inner.target) === genesis.logId) {",
+    "replace": "  if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "only a member writing the topic imports, and only a command its author may write here"
+  },
+  {
+    "id": "finality-family-import-before-genesis",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  if ((inner.authorTime ?? 0) < genesis.createdAtMs) {",
+    "replace": "  if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a copy follows its parent, a merge carries a copy back, and each log decides by its own rules"
   }
 ]

@@ -222,5 +222,13 @@
     "replace": "if (false && this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
+  },
+  {
+    "id": "guests-quota-import-uncounted",
+    "source": "packages/peer-session/src/log-guest-quota.ts",
+    "find": "  const writing: SignedFact = imported === null ? fact : { ...imported, target: fact.target }",
+    "replace": "  const writing: SignedFact = fact",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an imported guest command counts toward the guest limits in the import's window"
   }
 ]

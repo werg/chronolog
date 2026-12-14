@@ -78,8 +78,10 @@ export async function createLog(
     readonly retain?: readonly string[]
   },
 ): Promise<DomainLogGenesis> {
+  // A copy takes its family's other commands as imports, re-dated here (`ForkOriginMetadata.imports`)
+  const genesisOptions = options.origin === undefined ? options : { ...options, origin: { ...options.origin, imports: 'redated' as const } }
   const info = await service.info()
-  const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs: options.createdAtMs ?? info.nowMs }, info)
+  const { genesis, facts } = buildLogGenesis({ ...genesisOptions, createdAtMs: options.createdAtMs ?? info.nowMs }, info)
   return service.openLog({
     genesis,
     facts,

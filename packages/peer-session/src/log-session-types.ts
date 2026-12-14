@@ -53,6 +53,12 @@ export interface ForkOriginMetadata {
   readonly inheritedGroups?: readonly string[]
   /** What the child forked from, so every participant starts from the same base (`ForkBase`). */
   readonly base?: ForkBase
+  /**
+   * `'redated'` (every copy `createLog` makes): another family log's commands enter this copy only
+   * as imports, folded at the import's place, so a family command folds once wherever it arrives
+   * from. Absent on a copy made before imports: it still takes an untagged family command as itself.
+   */
+  readonly imports?: 'redated'
 }
 
 /**
@@ -260,6 +266,7 @@ export type SubmitEntryResult =
   | {
       readonly ok: false
       readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
+        | 'FAMILY_NOT_HOME' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN'
       readonly reason: string
     }
   /**
@@ -404,6 +411,13 @@ export interface DomainCandidate extends CandidateState {
 }
 
 /** A command a state folded (`LogSession.foldedCommands`): final or provisional. */
+/** The family command an import carries (`SettledCommand.imported`). */
+export interface ImportedCommand {
+  readonly factId: string
+  readonly authorTimeMs: number | null
+  readonly importerHex: string
+}
+
 export interface FoldedCommand {
   readonly domain: string
   readonly factId: string
@@ -411,6 +425,8 @@ export interface FoldedCommand {
   readonly authorTimeMs: number | null
   /** The request it carries: the fact's signed command id, else its fact id. */
   readonly operationId: string
+  /** Present on an import (`SettledCommand.imported`). */
+  readonly imported?: ImportedCommand
   /** Whether it is final (`LogSession.factStatus`). */
   readonly final: boolean
   readonly parts: SettledCommand['parts']
@@ -582,6 +598,12 @@ export interface SettledCommand {
   readonly credentialAccount?: string
   /** The log withdrew it (`withdraw`): it never happened, and no part folds. */
   readonly withdrawn?: true
+  /**
+   * Present on an import (`importFamilyFacts`): the family command it carries as its author signed
+   * it in another log, and who imported it. `factId` and `authorTimeMs` above are the import's (its
+   * place here); `authorHex` and `parts` are the command's.
+   */
+  readonly imported?: ImportedCommand
   readonly parts: readonly {
     readonly kind: string
     readonly topic: string

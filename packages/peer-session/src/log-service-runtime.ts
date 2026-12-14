@@ -2,7 +2,7 @@ import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim,
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, settlementPolicyProblem, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
@@ -30,7 +30,7 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
+import { familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
@@ -1502,9 +1502,8 @@ export class LogService {
     let hiddenPseudonym: string | null = null
 
     if (params.publicFact !== undefined) {
-      if (!targetMatchesLog(params.publicFact.target, log.genesis)) {
-        return { ok: false, code: 'UNAUTHORIZED', reason: 'SignedFact target does not match this log' }
-      }
+      const refusal = familyAdmission(params.publicFact, log.genesis)
+      if (refusal !== null) return { ok: false, code: refusal.code, reason: refusal.reason }
       if (!verifySignedFact(params.publicFact)) {
         return { ok: false, code: 'INVALID_SIGNATURE', reason: 'SignedFact ML-DSA-65 verification failed' }
       }
@@ -1602,6 +1601,17 @@ export class LogService {
       if (!authorityAllows(await this.#authorityEvalAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations), senderHex, 'write', logId)) {
         guest = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
         if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
+      }
+    }
+    // An import: its importer wrote as a member (above). The command's author is judged as if it
+    // wrote here at the import's time: a member's write, or a guest's counted against the limits
+    const imported = params.publicFact === undefined ? null : importedFactOf(params.publicFact)
+    if (imported !== null) {
+      const authorHex = bytesToHex(imported.author)
+      if (this.#isSuspended(log, authorHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${authorHex.slice(0, 12)} is suspended on this service` }
+      if (!authorityAllows(await this.#authorityEvalAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations), authorHex, 'write', logId)) {
+        guest = await this.#guestOf(log, params.domain, { ...imported, target: params.publicFact!.target })
+        if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${authorHex.slice(0, 12)} lacks write capability` }
       }
     }
 

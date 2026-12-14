@@ -10,7 +10,7 @@ import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
+import { computeFactId, importedFactOf, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, guestLimitsOf, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
@@ -58,8 +58,10 @@ import {
   publishDelegationView,
   importExportedView,
   isForeignKeyIncludedAtCut,
+  familyListing,
   fetchFamilyFacts,
   importFamilyFacts,
+  type FamilyImportResult,
 } from './log-session-foreign.js'
 import { type LogSessionCheckpointsAccess, exportCheckpoint, installCheckpoints } from './log-session-checkpoints.js'
 import {
@@ -83,7 +85,7 @@ import {
   type NotificationViewSpec,
   decryptFactFromGroup,
 } from './log-session-identity.js'
-import { familyRootOf, targetMatchesLog, computeGenesisLogId } from './log-session-genesis.js'
+import { admitsFact, familyRootOf, familyTarget, targetMatchesLog, computeGenesisLogId } from './log-session-genesis.js'
 import type {
   TrustAxesConfig,
   DomainSpec,
@@ -116,6 +118,7 @@ import type {
   FinalCut,
   SettledCommandRecord,
   InvalidLogEntry,
+  ImportedCommand,
   PeerFactEvent,
   PeerIngestResult,
 } from './log-session-types.js'
@@ -182,6 +185,7 @@ export {
   type SettledCommand,
   type FinalCut,
   type InvalidLogEntry,
+  type ImportedCommand,
 } from './log-session-types.js'
 export {
   type LogPrincipalIdentity,
@@ -204,8 +208,12 @@ export {
   encryptFactForGroup,
   decryptFactFromGroup,
 } from './log-session-identity.js'
+export type { FamilyImportResult } from './log-session-foreign.js'
 export {
   familyRootOf,
+  familyTarget,
+  familyHomeOf,
+  familyAdmission,
   type GroupEpochSpec,
   groupEpoch,
   computeGenesisLogId,
@@ -590,6 +598,8 @@ export class LogSession {
    * The final command facts of a public domain that target this log's fork family (REDESIGN §8.5),
    * in authored order and exactly as their authors signed them: what another log of the family imports
    * (`importFamilyFacts`) to follow this log or to merge from it. Facts this device verified on pull.
+   * Those written here are listed at their author time; those this log imported, at the import's
+   * (their place here, so `after` pages through this log's order), with their own id and signature.
    */
   familyFacts(
     domain: string,
@@ -601,13 +611,13 @@ export class LogSession {
     const history = this.#settledHistory.get(domain) ?? []
     const out: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
     for (const rec of history) {
-      if (out.length >= limit) break
-      const t = rec.fact.authorTime ?? 0
-      if (after !== undefined && compareAuthored({ t, id: rec.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
-      if (rec.fact.target.kind !== 'family') continue
-      out.push({ authorTimeMs: t, factId: rec.factId, fact: rec.fact })
+      const listed = familyListing(rec.fact, rec.factId)
+      if (listed === null) continue
+      if (after !== undefined && compareAuthored({ t: listed.authorTimeMs, id: listed.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
+      out.push(listed)
     }
-    return out
+    // An import is listed under the original's id at its own place: put the page in that order
+    return out.sort((a, b) => compareAuthored({ t: a.authorTimeMs, id: a.factId }, { t: b.authorTimeMs, id: b.factId })).slice(0, limit)
   }
 
   /**
@@ -625,24 +635,24 @@ export class LogSession {
 
   /**
    * Admit command facts of another log of this log's fork family, with their original signatures
-   * (a union merge, REDESIGN §8.5): following a parent, or merging from a copy. The facts keep their
-   * authors and author times; this log's rules alone decide each one, as for a write of its own, so
-   * an author this log does not let write is refused. Only `family`-targeted public command facts
-   * of this family qualify. A fact this log already holds is admitted once (`known`).
+   * (a union merge, REDESIGN §8.5): following a parent, or merging from a copy. A command written in
+   * another log enters as an import this device signs now, folded at the import's place under this
+   * log's rules for the command's author, once, on every replica alike; so a command final in its
+   * own log is never refused here as late. Only `family`-targeted public command facts of this
+   * family qualify. A fact this log already holds is admitted once (`known`). A fact is `ok` only
+   * when this log keeps it (log-session-foreign.ts `importFamilyFacts`).
    */
   importFamilyFacts(
     domain: string,
     facts: readonly SignedFact[],
     options?: {
       /**
-       * Admit, as this role, each author this log refuses as unauthorized (a copy following its
-       * parent's writers; needs `admit`): the admission is authored just before that author's
-       * earliest refused fact, so it holds where the facts are folded (authored order), then the
-       * facts are submitted again. Behind a closed window the admission is refused as late.
+       * Admit, as this role, each author that does not write here as a member (a copy following its
+       * parent's writers; needs `admit`), authored now and so before the imports that follow it.
        */
       readonly admitAuthors?: AuthorityRole
     },
-  ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
+  ): Promise<readonly FamilyImportResult[]> {
     return importFamilyFacts(this.#foreignAccess, domain, facts, options)
   }
 
@@ -650,16 +660,18 @@ export class LogSession {
     const rec = history[i]!
     const engine = this.#settledEngines.get(domain)
     const folded = engine === undefined ? 0 : engine.applied
-    const credential = credentialOf(rec.fact)
+    const { writing, imported } = commandView(rec.fact)
+    const credential = credentialOf(writing)
     return {
       domain,
       factId: rec.factId,
-      authorHex: bytesToHex(rec.fact.author),
+      authorHex: bytesToHex(writing.author),
       authorTimeMs: rec.fact.authorTime,
       ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
       ...(this.#authorityView?.withdrawn(rec.factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
+      ...(imported !== undefined ? { imported } : {}),
       // Evidence (a guest's credential) is no part of what the fact asks
-      parts: rec.fact.parts.flatMap((part, partIndex) => {
+      parts: writing.parts.flatMap((part, partIndex) => {
         if (isEvidenceAssertionPart(part)) return []
         const outcome = i < folded ? engine!.engine.getOutcome(rec.factId, partIndex) : undefined
         const settled = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
@@ -688,15 +700,17 @@ export class LogSession {
       const factId = computeFactId(fact)
       if (finals?.has(factId) === true) continue
       if (after !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id: factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
-      const credential = credentialOf(fact)
+      const { writing, imported } = commandView(fact)
+      const credential = credentialOf(writing)
       out.push({
         domain,
         factId,
-        authorHex: bytesToHex(fact.author),
+        authorHex: bytesToHex(writing.author),
         authorTimeMs: fact.authorTime,
         ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
         ...(this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
-        parts: fact.parts.flatMap((part, partIndex) => {
+        ...(imported !== undefined ? { imported } : {}),
+        parts: writing.parts.flatMap((part, partIndex) => {
           if (isEvidenceAssertionPart(part)) return []
           const outcome = engine.getOutcome(factId, partIndex)
           const folded = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
@@ -726,21 +740,25 @@ export class LogSession {
     const captured = snapshot.domains.get(domain)
     if (captured === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const { settled, settledCount, provisional, engine } = captured.folded
-    const describe = (factId: string, fact: SignedFact, final: boolean): FoldedCommand => ({
+    const describe = (factId: string, fact: SignedFact, final: boolean): FoldedCommand => {
+      const { writing, imported } = commandView(fact)
+      return {
       domain,
       factId,
-      authorHex: bytesToHex(fact.author),
+      authorHex: bytesToHex(writing.author),
       authorTimeMs: fact.authorTime,
-      operationId: fact.commandId ?? factId,
+      operationId: writing.commandId ?? factId,
+      ...(imported !== undefined ? { imported } : {}),
       final,
-      parts: fact.parts.map((part, partIndex) => {
+      parts: writing.parts.map((part, partIndex) => {
         const outcome = engine.getOutcome(factId, partIndex)
         const folded = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
         return part.kind === 'command'
           ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...folded }
           : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...folded }
       }),
-    })
+      }
+    }
     const out: FoldedCommand[] = []
     for (let i = 0; i < settledCount; i++) {
       const rec = settled[i]!
@@ -1953,7 +1971,17 @@ export class LogSession {
     /** Every part's outcome, in order. */
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
   }> {
-    return authorCommand(this.#authoringAccess, params)
+    return authorCommand(this.#authoringAccess, { ...params, ...(params.target !== undefined ? { target: this.#homeTarget(params.target) } : {}) })
+  }
+
+  /**
+   * A family target as this log writes it: naming this log as the command's home when it is a copy
+   * (`familyHomeOf`), so other logs of the family take the command only as an import.
+   */
+  #homeTarget(target: FactTarget): FactTarget {
+    const genesis = this.#genesis
+    if (target.kind !== 'family' || target.logId !== undefined || genesis === null || target.rootLogId !== familyRootOf(genesis)) return target
+    return familyTarget(genesis)
   }
 
   // Keep the nonce of an explicit, exact simulation so a matching authoring preflight asks
@@ -1996,7 +2024,7 @@ export class LogSession {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-    return simulateCommand(this.#branchesAccess, params)
+    return simulateCommand(this.#branchesAccess, { ...params, ...(params.target !== undefined ? { target: this.#homeTarget(params.target) } : {}) })
   }
 
   /**
@@ -3584,7 +3612,7 @@ export class LogSession {
     for (const f of facts) {
       let id: string
       try {
-        if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }
+        if (spec.label !== 'public' || f.label !== spec.label || !admitsFact(f, genesis)) { rejected += 1; continue }
         id = computeFactId(f)
         const held = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true : known!.has(id)
         // Behind the checkpoint this domain started from: its state holds it, nothing to check or keep
@@ -3645,7 +3673,7 @@ export class LogSession {
         if (key === null) continue
         // Checks the inner fact's signature
         fact = await decryptFactFromGroup(env, key)
-        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
+        if (fact.label !== spec.label || !admitsFact(fact, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       const id = computeFactId(fact)
       accepted.push(id)
@@ -4005,6 +4033,9 @@ export class LogSession {
       logGenesis: (...args) => this.#logGenesis(...args),
       knownFacts: this.#knownFacts,
       syncWithHost: (...args) => this.syncWithHost(...args),
+      importedHere: (domain, factId) => this.#engines.get(domain)?.hasImported(factId) === true || this.#settledEngines.get(domain)?.engine.hasImported(factId) === true,
+      outcomeOf: (domain, factId, part) => this.#engines.get(domain)?.getOutcome(factId, part),
+      refusalOf: factId => this.refusalOf(factId),
     }
   }
 
@@ -4153,4 +4184,14 @@ export class LogSession {
       notifyChange: (...args) => this.#notifyChange(...args),
     }
   }
+}
+
+/**
+ * How a fact reads as a command: an import (`importedFactOf`) as the family command it carries (its
+ * author, its parts), naming the original and its importer; any other fact as itself.
+ */
+function commandView(fact: SignedFact): { readonly writing: SignedFact; readonly imported?: ImportedCommand } {
+  const inner = importedFactOf(fact)
+  if (inner === null) return { writing: fact }
+  return { writing: inner, imported: { factId: computeFactId(inner), authorTimeMs: inner.authorTime, importerHex: bytesToHex(fact.author) } }
 }

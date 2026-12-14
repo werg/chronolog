@@ -7,7 +7,7 @@
  * not on when or how they arrived (service, peer link, restore), nor on any service clock.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { encodeSignedFact, type SignedFact } from '@chronolog/kernel'
+import { encodeSignedFact, importedFactOf, type SignedFact } from '@chronolog/kernel'
 import { guestLimitsOf, guestStanding, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
 
 /** One guest fact as the limits count it. */
@@ -28,7 +28,8 @@ export const GUEST_QUOTA_CODE = 'quota'
  * takes no guest writes at its time, its author may write there as a member, or it lacks guest
  * standing for one of its commands (the fold refuses it as unauthorized; it is not a guest write).
  * `regs` are the authority registers through the fact's author time; `isWriter` whether its author
- * may write a topic then.
+ * may write a topic then. An import (`importedFactOf`) counts as the command it carries, written
+ * by that command's author at the import's author time.
  */
 export function guestQuotaItem(
   id: string,
@@ -38,18 +39,22 @@ export function guestQuotaItem(
   isWriter: (authorHex: string, topic: string) => boolean,
 ): GuestQuotaItem | null {
   if (regs.guestWrites === null) return null
-  const topics = fact.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
+  // An import counts as its command's author writing here, at the import's place: in the window of
+  // the import's author time, like any guest write dated then (the original's window is long closed)
+  const imported = importedFactOf(fact)
+  const writing: SignedFact = imported === null ? fact : { ...imported, target: fact.target }
+  const topics = writing.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
   if (topics.length === 0) return null
-  const key = bytesToHex(fact.author)
+  const key = bytesToHex(writing.author)
   if (isWriter(key, topics[0]!)) return null
   const t = fact.authorTime ?? 0
   let account: string | null = null
   for (const topic of topics) {
-    const standing = guestStanding(genesis, regs, fact, topic, t)
+    const standing = guestStanding(genesis, regs, writing, topic, t)
     if (standing === undefined) return null
     account = standing.account
   }
-  return { id, t, key, account, bytes: encodeSignedFact(fact).byteLength, limits: guestLimitsOf(regs.guestWrites) }
+  return { id, t, key, account, bytes: encodeSignedFact(imported ?? fact).byteLength, limits: guestLimitsOf(regs.guestWrites) }
 }
 
 const compare = (a: GuestQuotaItem, b: GuestQuotaItem) => a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
