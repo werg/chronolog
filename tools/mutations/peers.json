@@ -653,7 +653,7 @@
     "find": "      if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
-    "test": "takes no build from a signer it does not trust, nor one its trusted signers disagree on"
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
   },
   {
     "id": "peers-build-disputed-taken",
@@ -661,7 +661,7 @@
     "find": "    const only = byOutput.size === 1 ? [...byOutput][0]! : null\n",
     "replace": "    const only = byOutput.size >= 1 ? [...byOutput][0]! : null\n",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
-    "test": "takes no build from a signer it does not trust, nor one its trusted signers disagree on"
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
   },
   {
     "id": "peers-build-claimed-without-attest",
@@ -686,5 +686,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "peers-build-threshold-ignored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    return only !== null && only[1].size >= policy.threshold ?",
+    "replace": "    return only !== null && only[1].size >= 1 ?",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
   }
 ]

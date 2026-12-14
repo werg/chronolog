@@ -140,7 +140,7 @@ describe('program builds as claimed derivations', () => {
       claimers: [mallory.publicKeyHex],
     }])
   }, 120_000)
-  it('takes no build from a signer it does not trust, nor one its trusted signers disagree on', async context => {
+  it('takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on', async context => {
     const { owner, device, writer, run, buildOf, keyOf, claim, a } = await page(context)
     const done = await run(a.session, 'abXtsq')
     await a.session.syncWithHost()
@@ -150,6 +150,15 @@ describe('program builds as claimed derivations', () => {
     const b = await device(await writer('b'), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
     expect(await run(b.session, 'abXtsq')).toBe(done)
     expect(await b.kept()).toEqual(keys)
+    // Two of two required: what the owner alone claimed is compiled; once Mallory claims liba alike, it is taken
+    const both = new Set([owner.publicKeyHex, mallory.publicKeyHex])
+    const f = await device(await writer('f'), { policy: { mode: 'trust', trustedSigners: both, threshold: 2 } })
+    expect(await run(f.session, 'abXtsq')).toBe(done)
+    expect(await f.kept()).toEqual(keys)
+    await claim(mallory, keyOf('liba.so'), buildOf('liba.so'))
+    const g = await device(await writer('g'), { policy: { mode: 'trust', trustedSigners: both, threshold: 2 } })
+    expect(await run(g.session, 'abXtsq')).toBe(done)
+    expect(await g.kept()).toEqual([keyOf('libb.so')])
     // Mallory claims another program for libb, one that passes every check a program shows
     const liba = buildOf('liba.so'), libb = buildOf('libb.so')
     await claim(mallory, keyOf('libb.so'), { ...libb, bytes: liba.bytes, moduleHash: liba.moduleHash })
