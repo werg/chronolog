@@ -22,7 +22,7 @@ const notes: DomainProgram = {
 /** Rewrite a current service store into the per-domain layout: each domain's entries at 1..n, and no `service/seq`. */
 async function toPerDomainPositions(store: MemoryBytesStore): Promise<void> {
   const rows: { key: string; value: Uint8Array }[] = []
-  for await (const row of store.iteratePrefix!('log/')) rows.push(row)
+  for await (const row of store.iteratePrefix('log/')) rows.push(row)
   const entries = rows.filter(r => /\/d\/[^/]+\/e\/\d{15}$/u.test(r.key))
   const moved = new Map<string, string>()
   const next = new Map<string, number>()
@@ -45,7 +45,7 @@ async function toPerDomainPositions(store: MemoryBytesStore): Promise<void> {
 
 async function rows(store: MemoryBytesStore): Promise<Map<string, string>> {
   const out = new Map<string, string>()
-  for await (const { key, value } of store.iteratePrefix!('')) out.set(key, bytesToHex(value))
+  for await (const { key, value } of store.iteratePrefix('')) out.set(key, bytesToHex(value))
   return out
 }
 
