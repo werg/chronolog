@@ -86,6 +86,8 @@ class ScriptedWorker {
         else void this.#invoke(message)
       } else if (message.t === 'job') {
         this.started.push(`job:${message.job.kind}`)
+        // A job whose inputs are `hold` runs until the test ends: long work holding its worker
+        if ((message.job as { inputs?: unknown }).inputs === 'hold') return
         queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], perf: {} }) })
       } else if (message.t === 'read') {
         const resolve = this.#asks.get(message.rid)
@@ -126,10 +128,11 @@ const failingEndpoint = (): ReducerWorkerEndpoint => ({
   terminate: () => undefined,
 })
 
-function scriptedHost(options: { maxWorkers: number; nestedWorkers?: number; spareAfterMs?: number; hold?: boolean; failFrom?: number }): { host: WorkerReducerHost; workers: ScriptedWorker[] } {
+function scriptedHost(options: { maxWorkers: number; nestedWorkers?: number; spareAfterMs?: number; agingMs?: number; hold?: boolean; failFrom?: number }): { host: WorkerReducerHost; workers: ScriptedWorker[] } {
   const workers: ScriptedWorker[] = []
   const host = createWorkerReducerHost({
     maxWorkers: options.maxWorkers,
+    ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
     spareAfterMs: options.spareAfterMs ?? 60_000,
     spawn: index => {
@@ -332,6 +335,67 @@ describe('one pool: scheduling', () => {
     workers[0]!.release()
     expect(await Promise.all([long, backlog])).toEqual(['linux-boot', 'backlog'])
     expect(workers[0]!.started).toEqual(['linux-boot', 'backlog'])
+  })
+
+  it('moves queued own work in process when the worker started for it fails and every counted worker runs a job', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 2, failFrom: 1 })
+    const sandbox = await opened(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // The one worker runs a job; the own call starts a second worker and queues for it
+    void sandbox.runJob!({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 'hold', context: null, partition: 'public' } as never, { cas }).catch(() => undefined)
+    await tick()
+    expect(workers[0]!.started).toEqual(['job:wasi-proc-v3'])
+    const own = host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })
+    expect(host.poolStats()).toMatchObject({ spawned: 2, waited: 1 })
+    // That worker fails before it listens: the own call does not wait for the job to end
+    expect(await settles(own)).toEqual([])
+    expect(host.poolStats()).toMatchObject({ longInProcess: 1, inProcessCalls: 1, workers: 1 })
+  })
+
+  it('lets a queued long call start within the aging bound under a steady stream of own and ingest calls', async () => {
+    const agingMs = 200
+    const { host, workers } = scriptedHost({ maxWorkers: 1, agingMs })
+    await opened(host)
+    const calls: Promise<unknown>[] = [host.runTask('echo', 'busy', { priority: 'ingest' })]
+    await tick()
+    const t0 = performance.now()
+    calls.push(host.runTask('echo', 'long-1', { priority: 'long' }))
+    let startedAt: number | undefined
+    // Every 20 ms one more own and one more ingest call arrive, and the worker finishes one call
+    for (let n = 0; startedAt === undefined && performance.now() - t0 < 6 * agingMs; n++) {
+      calls.push(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' }), host.runTask('echo', `ingest-${n}`, { priority: 'ingest' }))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      workers[0]!.release()
+      await tick()
+      if (workers[0]!.started.includes('long-1')) startedAt = performance.now() - t0
+    }
+    // Ranked with ingest after agingMs, and before every ingest call newer than it
+    expect(startedAt).toBeDefined()
+    expect(startedAt!).toBeLessThan(agingMs + 150)
+    expect(host.poolStats().longInProcess).toBeGreaterThan(0)
+    for (let i = 0; i < 200 && workers[0]!.held.length > 0; i++) { workers[0]!.release(); await tick() }
+    await Promise.all(calls)
+  })
+
+  it('never lets urgent work take the last worker a queued long call needs when the cap is two or more', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 2, agingMs: 60_000 })
+    await opened(host)
+    const calls: Promise<unknown>[] = [host.runTask('echo', 'busy-0'), host.runTask('echo', 'busy-1')]
+    for (let i = 0; i < 20 && !(workers.length === 2 && workers[1]!.held.length === 1); i++) await tick()
+    expect(workers.map(w => w.started)).toEqual([['busy-0'], ['busy-1']])
+    calls.push(host.runTask('echo', 'long-1', { priority: 'long' }))
+    for (let n = 0; n < 3; n++) calls.push(host.runTask('echo', `own-${n}`, { priority: 'own' }), host.runTask('echo', `ingest-${n}`, { priority: 'ingest' }))
+    await tick()
+    // The first worker to free up goes to the long call though own work waits: no worker ran long work
+    workers[0]!.release()
+    await tick()
+    expect(workers[0]!.started).toEqual(['busy-0', 'long-1'])
+    // The other worker serves the urgent work, most urgent first
+    workers[1]!.release()
+    await tick()
+    expect(workers[1]!.started).toEqual(['busy-1', 'own-0'])
+    for (let i = 0; i < 50 && workers.some(w => w.held.length > 0); i++) { for (const w of workers) if (w.held.length > 0) w.release(); await tick() }
+    await Promise.all(calls)
   })
 
   it('runs calls left waiting in process when the last worker fails and no other can start', async () => {

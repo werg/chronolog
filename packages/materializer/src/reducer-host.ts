@@ -328,6 +328,14 @@ export interface WorkerReducerHostOptions {
    */
   readonly spareAfterMs?: number
   /**
+   * Aging: how long a queued `long` call waits before it ranks with `ingest` (default
+   * `LONG_AGING_MS`, 2 s). A queued call's rank rises one priority level per half of this
+   * (`verify` reaches `ingest` after half of it); it never outranks `ingest`, and among equal
+   * ranks the older call goes first. Once a `long` call has aged to `ingest`, an arriving `own`
+   * call that finds no free worker runs in process rather than queue ahead of it.
+   */
+  readonly agingMs?: number
+  /**
    * At most this many workers that are not waiting on a host read (default `computePoolCap()`:
    * hardwareConcurrency − 1, at least 1, 1 on a phone). A worker whose call waits on a `derive` or
    * `topicQuery` read does not count, so the nested run it waits for always finds a worker.
@@ -342,6 +350,9 @@ export interface WorkerReducerHostOptions {
 
 /** Default workers beyond the cap that calls waiting on nested runs may hold (`WorkerReducerHostOptions.nestedWorkers`). */
 export const NESTED_WORKERS = 8
+
+/** How long a queued `long` call waits before it ranks with `ingest` (`WorkerReducerHostOptions.agingMs`). */
+export const LONG_AGING_MS = 2_000
 
 /** Host reads that run more work on the pool while the asking call keeps its worker. */
 const NESTING_READS: ReadonlySet<HostReadKind> = new Set<HostReadKind>(['derive', 'topicQuery'])
@@ -442,6 +453,8 @@ class PoolWorker {
   busySince = 0
   /** The call in flight is a derivation job: long work from its start. */
   job = false
+  /** The call in flight was handed over as `long` (`WorkerReducerHost.#nextWaiter` keeps one worker for long work). */
+  longWork = false
   /** Calls `abortCalls` rejected that this worker still runs: it is busy until their replies arrive. */
   draining = 0
 
@@ -669,7 +682,13 @@ function invocationPriority(input: ReducerInvocationInput): ComputePriority {
   return input.priority ?? (input.local === true ? 'own' : 'ingest')
 }
 
-/** Apply a worker's reply on the session thread: its CAS writes, observed reads and perf counters. */
+/**
+ * Apply a worker's reply on the session thread: its CAS writes, observed reads and perf counters.
+ * A reducer call's or job's counters merge unprefixed: they count the session's own work (its
+ * folds and derivations), wherever it ran, so a counter reads the same in process and on a worker
+ * (the parity tests compare them). A compute task's are kept apart (`pool.worker:`, `#taskOn`):
+ * they count work the session also does itself (its signature checks), and would double it.
+ */
 function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void): void {
   for (const put of reply.puts) cas.putSync(put.bytes, put.links, put.partition)
   if (onCasRead !== undefined) for (const hash of reply.reads) onCasRead(hash)
@@ -776,7 +795,7 @@ class WorkerSandbox implements ReducerSandbox {
       // A derivation job is long work from its start: by default it waits behind everything else;
       // one a call waits on takes that call's priority and never queues (`DeriveScheduling`)
       const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true })
-      worker.job = true
+      this.#host.markJob(worker)
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -871,7 +890,7 @@ export interface ReducerPoolStats {
    * (no free worker, none starting for it), or one past the nested-worker ceiling while a call waited on a nested run.
    */
   readonly nestedInProcess: number
-  /** `own` and `ingest` calls sent to the in-process endpoint because every worker the cap allows ran long work. */
+  /** `own` and `ingest` calls sent to the in-process endpoint because every worker the cap allows ran long work, or (`own`) because a `long` call had aged to `ingest`. */
   readonly longInProcess: number
   /** Waiting calls sent to the in-process endpoint because no worker was left to serve them (the last one failed and none could start). */
   readonly strandedInProcess: number
@@ -881,6 +900,8 @@ export interface ReducerPoolStats {
 
 interface Waiter {
   readonly priority: ComputePriority
+  /** When it queued (`performance.now()`): its rank rises with its wait (`WorkerReducerHostOptions.agingMs`). */
+  readonly since: number
   readonly resolve: (worker: PoolWorker) => void
   readonly reject: (error: Error) => void
 }
@@ -923,6 +944,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #closed = false
   #degraded = false
   #everReady = false
+  /** Workers that failed to start since one last became ready: another start is not counted on (`#mayStart`). */
+  #startFailures = 0
   #started: boolean
   #stats = { spawned: 0, workerCalls: 0, inProcessCalls: 0, waited: 0, computeTasks: 0, nestedInProcess: 0, longInProcess: 0, strandedInProcess: 0 }
   #byPriority: Record<ComputePriority, number> = { own: 0, ingest: 0, verify: 0, long: 0 }
@@ -996,7 +1019,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     clearTimeout(this.#longTimer)
     // Calls in flight on a worker run again in process; calls waiting for one go there at once
     for (const worker of this.#workers.splice(0)) void worker.terminate(new WorkersUnavailableError(cause))
-    for (const waiter of this.#takeWaiters()) waiter.resolve(this.#take(this.#loopbackWorker()))
+    for (const waiter of this.#takeWaiters()) waiter.resolve(this.#take(this.#loopbackWorker(), waiter.priority))
   }
 
   #takeWaiters(): Waiter[] {
@@ -1011,15 +1034,48 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     return n
   }
 
-  /** The most urgent waiting call: one its parent waits on, else the oldest of the highest priority. */
-  #nextWaiter(): Waiter | undefined {
+  /**
+   * A queued call's rank now (0 `own` … 3 `long`): its priority's, raised one level per half of
+   * `agingMs` it has waited, never above `ingest`'s. Aging bounds the wait of backlog and long work
+   * under a steady stream of urgent work.
+   */
+  #rank(waiter: Waiter, now: number): number {
+    const rank = COMPUTE_PRIORITIES.indexOf(waiter.priority)
+    if (rank <= 1) return rank
+    const step = Math.max(1, (this.#options.agingMs ?? LONG_AGING_MS) / 2)
+    return Math.max(1, rank - Math.floor((now - waiter.since) / step))
+  }
+
+  /** A `long` call has queued long enough to rank with `ingest`. */
+  #longAged(): boolean {
+    const oldest = this.#waiters.long[0]
+    return oldest !== undefined && this.#rank(oldest, performance.now()) <= 1
+  }
+
+  /**
+   * The waiting call `worker` serves: one its parent waits on; else, with a cap of 2 or more, the
+   * oldest `long` call when no other worker runs long work (urgent work never takes the last worker
+   * long work needs: it has the rest, and `own` the in-process endpoint); else the highest rank
+   * (`#rank`, with aging), the oldest among equals.
+   */
+  #nextWaiter(worker?: PoolWorker): Waiter | undefined {
     const nested = this.#nested.shift()
     if (nested !== undefined) return nested
-    for (const p of COMPUTE_PRIORITIES) {
-      const waiter = this.#waiters[p].shift()
-      if (waiter !== undefined) return waiter
+    if (this.#cap >= 2 && this.#waiters.long.length > 0 &&
+        !this.#workers.some(w => w !== worker && !w.dead && w.busy && (w.job || w.longWork))) {
+      return this.#waiters.long.shift()
     }
-    return undefined
+    const now = performance.now()
+    let best: ComputePriority | undefined
+    let bestRank = Infinity
+    let bestSince = Infinity
+    for (const p of COMPUTE_PRIORITIES) {
+      const head = this.#waiters[p][0]
+      if (head === undefined) continue
+      const rank = this.#rank(head, now)
+      if (rank < bestRank || (rank === bestRank && head.since < bestSince)) { best = p; bestRank = rank; bestSince = head.since }
+    }
+    return best === undefined ? undefined : this.#waiters[best].shift()
   }
 
   /** Workers that count toward the cap: alive and not waiting on a nested run. */
@@ -1027,6 +1083,11 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     let n = 0
     for (const w of this.#workers) if (!w.dead && w.suspended === 0) n++
     return n
+  }
+
+  /** One more worker may start and is expected to listen: none failed to start since one last did. */
+  #mayStart(): boolean {
+    return this.#canSpawn() && this.#startFailures === 0
   }
 
   /** One more worker may start: below the cap of active workers and below the ceiling of all. */
@@ -1055,6 +1116,9 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
    */
   #rescueWaiters(): void {
     if (this.#closed || this.#degraded) return
+    // What made calls wait may have changed (a starting worker failed, a call became a job): own
+    // and ingest work never stays queued behind long work (`#longFallback`)
+    this.#longFallback()
     const starting = this.#workers.filter(w => w.starting).length
     while (this.#nested.length > starting) {
       const waiter = this.#nested.pop()!
@@ -1077,6 +1141,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     } catch (error) {
       // This environment cannot start one (no nested workers): run in process, unless workers already ran here
       if (!this.#everReady) this.degrade(error instanceof Error ? error.message : String(error))
+      else this.#startFailures++
       return
     }
     this.#stats.spawned++
@@ -1092,6 +1157,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #take(worker: PoolWorker, priority?: ComputePriority): PoolWorker {
     worker.inFlight++
     worker.busySince = performance.now()
+    if (priority === 'long') worker.longWork = true
     worker.disarmIdle()
     if (priority !== undefined) this.#byPriority[priority]++
     return worker
@@ -1135,7 +1201,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
   #longFallback(): void {
     if (this.#closed || this.#degraded || this.#waiters.own.length + this.#waiters.ingest.length === 0) return
-    if (this.#canSpawn() || !this.#allLong()) { this.#armLongFallback(); return }
+    if (this.#mayStart() || !this.#allLong()) { this.#armLongFallback(); return }
     for (const priority of ['own', 'ingest'] as const) {
       for (const waiter of this.#waiters[priority].splice(0)) {
         this.#stats.longInProcess++
@@ -1186,12 +1252,17 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
       this.#stats.nestedInProcess++
       return this.#take(this.#loopbackWorker(), priority)
     }
-    if ((priority === 'own' || priority === 'ingest') && !this.#canSpawn() && this.#allLong()) {
+    if ((priority === 'own' || priority === 'ingest') && !this.#mayStart() && this.#allLong()) {
+      this.#stats.longInProcess++
+      return this.#take(this.#loopbackWorker(), priority)
+    }
+    // A `long` call that has waited `agingMs` goes before newer urgent work; `own` runs in process instead of queuing ahead of it
+    if (priority === 'own' && this.#longAged()) {
       this.#stats.longInProcess++
       return this.#take(this.#loopbackWorker(), priority)
     }
     this.#stats.waited++
-    const queued = new Promise<PoolWorker>((resolve, reject) => { this.#waiters[priority].push({ priority, resolve, reject }) })
+    const queued = new Promise<PoolWorker>((resolve, reject) => { this.#waiters[priority].push({ priority, since: performance.now(), resolve, reject }) })
     if (priority === 'own' || priority === 'ingest') this.#armLongFallback()
     return queued
   }
@@ -1202,7 +1273,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     if (starting() <= this.#nested.length && this.#canSpawn()) this.#spawnWorker()
     if (!this.#degraded && starting() > this.#nested.length) {
       this.#stats.waited++
-      return new Promise((resolve, reject) => { this.#nested.push({ priority, resolve, reject }) })
+      return new Promise((resolve, reject) => { this.#nested.push({ priority, since: performance.now(), resolve, reject }) })
     }
     this.#stats.nestedInProcess++
     return this.#take(this.#loopbackWorker(), priority)
@@ -1211,22 +1282,29 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   /** A call on `worker` finished. */
   release(worker: PoolWorker): void {
     worker.inFlight--
-    if (!worker.busy) worker.job = false
+    if (!worker.busy) { worker.job = false; worker.longWork = false }
     if (worker.loopback || worker.dead || worker.busy) return
     this.#handOff(worker)
+  }
+
+  /** `worker` runs a derivation job: long work from its start, so queued own and ingest work may now run in process (`#longFallback`). */
+  markJob(worker: PoolWorker): void {
+    worker.job = true
+    if (!worker.loopback) this.#longFallback()
   }
 
   /** The reply to an aborted call arrived: a worker with nothing else to run is free. */
   workerDrained(worker: PoolWorker): void {
     if (worker.busy) return
     worker.job = false
+    worker.longWork = false
     if (worker.loopback || worker.dead || !worker.ready) return
     this.#handOff(worker)
   }
 
   /** `worker` is free and listening: give it to the next waiting call, or let it idle. */
   #handOff(worker: PoolWorker): void {
-    const waiter = this.#nextWaiter()
+    const waiter = this.#nextWaiter(worker)
     if (waiter !== undefined) {
       waiter.resolve(this.#take(worker, waiter.priority))
       this.#armSpare()
@@ -1263,6 +1341,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   workerReady(worker: PoolWorker): void {
     if (worker.loopback) return
     this.#everReady = true
+    this.#startFailures = 0
     if (!worker.busy) this.#handOff(worker)
   }
 
@@ -1273,6 +1352,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     // A worker that never started while none ever did: this environment cannot run them (no
     // nested workers, a script the worker could not load). Every call from now on runs in process.
     if (!wasReady && !this.#everReady) { this.degrade(cause); return }
+    if (!wasReady) this.#startFailures++
     // A worker that ran calls is replaced for the calls waiting, as the cap allows (one that failed
     // to start is not: a spawn that keeps failing would loop); calls no worker is left to serve run in process
     if (wasReady) this.capacityChanged()

@@ -61,7 +61,8 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
   worker takes the most urgent waiting call, first come first served within one priority. A caller
   may set `ReducerInvocationInput.priority`; a local query (`input.local`) is `own`, and folding a
   fact this device signed is `own` (`ModuleProgramOptions.localAuthor`: the authored write, its
-  preflight and its derivations). It is scheduling only: stripped before posting, never part of a
+  preflight and its derivations). A cold replay of this device's own history folds those facts at
+  `own` too, ahead of peers' `ingest` work; the order work is scheduled in never changes a result. It is scheduling only: stripped before posting, never part of a
   memo key, the VM image key, a result or anything hashed.
 - **Nested runs never queue**: a run its caller is suspended on (a `derive` host read's derivation
   run or machine run, a job's `topicQuery`) carries the caller's priority and `nested`
@@ -79,11 +80,20 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
   in-process endpoint (on a phone: the one worker boots Linux, the user's write still folds). One
   that queued while a worker was busy for less than `spareAfterMs` moves there once that worker
   turns long (a timer at its call's start plus `spareAfterMs`).
-- **Starvation of `long`**: `verify` and `long` calls wait for a free worker, and a freed worker
-  serves every more urgent call first, so long work can wait as long as urgent work keeps arriving.
-  That is the intent: long work is what nobody is waiting on. It never waits forever on a pool that
-  cannot serve it: workers above the first start while every one is busy (`spareAfterMs`), up to
-  the cap, and a busy worker frees up when its call ends.
+- **Bounded waiting for `long` (aging)**: a `long` call is a Linux command, a machine derivation
+  or a build the user started, so it must not starve while the user types or peers sync. A queued
+  call's rank rises with its wait: one priority level per half of `agingMs` (`LONG_AGING_MS`, 2 s,
+  tunable per host), so `verify` ranks with `ingest` after 1 s and `long` after 2 s; it never
+  outranks `ingest`, and among equal ranks the older call goes first. Once a `long` call has aged
+  to `ingest`, an arriving `own` call that finds no free worker runs on the in-process endpoint
+  instead of queuing ahead of it (`own` can always run there). With a cap of 2 or more, `own` and
+  `ingest` never take the last worker a queued `long` call needs: a freed worker goes to the oldest
+  `long` call when no other worker runs long work, so long work always makes progress on one
+  worker while urgent work has the rest.
+- **Re-checked, not only timed**: whenever what made a call wait changes (a starting worker fails,
+  a call becomes a derivation job, a worker's capacity changes), queued `own` and `ingest` calls go
+  through the long fallback again. A worker that failed to start is not counted on for it: until
+  some worker listens again, the fallback treats no worker as able to start.
 - **No stranded calls**: when the last worker fails and no other can start (a spawn failing after
   workers ran), calls still waiting run on the in-process endpoint (`strandedInProcess`); a worker
   that failed to start is not retried for them (a spawn that keeps failing would loop).

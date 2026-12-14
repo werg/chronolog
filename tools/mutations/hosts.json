@@ -114,8 +114,8 @@
   {
     "id": "hosts-priority-reversed",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "    for (const p of COMPUTE_PRIORITIES) {\n      const waiter = this.#waiters[p].shift()",
-    "replace": "    for (const p of [...COMPUTE_PRIORITIES].reverse()) {\n      const waiter = this.#waiters[p].shift()",
+    "find": "      const rank = this.#rank(head, now)\n",
+    "replace": "      const rank = 3 - this.#rank(head, now)\n",
     "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
     "test": "hands a free worker to own work first, then ingest, backlog and long runs, first come first served within one"
   },
@@ -154,7 +154,7 @@
   {
     "id": "hosts-own-work-behind-long",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "if ((priority === 'own' || priority === 'ingest') && !this.#canSpawn() && this.#allLong()) {",
+    "find": "if ((priority === 'own' || priority === 'ingest') && !this.#mayStart() && this.#allLong()) {",
     "replace": "if (false) {",
     "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
     "test": "runs own and ingest work in process when every worker the cap allows runs long; backlog work waits"
@@ -350,5 +350,29 @@
     "replace": "                if (useJet && !metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')\n                const module = useJet",
     "suite": "packages/materializer/src/machine-bridge.test.ts",
     "test": "dispatches a registered MachineReactorBackend jet via JetRegistry, frees on close, and bypasses in auditMode"
+  },
+  {
+    "id": "hosts-aging-removed",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    return Math.max(1, rank - Math.floor((now - waiter.since) / step))",
+    "replace": "    return rank",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "lets a queued long call start within the aging bound under a steady stream of own and ingest calls"
+  },
+  {
+    "id": "hosts-long-worker-not-kept",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (this.#cap >= 2 && this.#waiters.long.length > 0 &&",
+    "replace": "    if (false && this.#waiters.long.length > 0 &&",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "never lets urgent work take the last worker a queued long call needs when the cap is two or more"
+  },
+  {
+    "id": "hosts-long-fallback-not-rechecked",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    this.#longFallback()\n    const starting = this.#workers.filter(w => w.starting).length",
+    "replace": "    const starting = this.#workers.filter(w => w.starting).length",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "moves queued own work in process when the worker started for it fails and every counted worker runs a job"
   }
 ]

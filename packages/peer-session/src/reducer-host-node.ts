@@ -19,6 +19,8 @@ export interface NodeReducerHostOptions {
   readonly maxWorkers?: number
   /** See `WorkerReducerHostOptions.nestedWorkers`. */
   readonly nestedWorkers?: number
+  /** See `WorkerReducerHostOptions.agingMs`. */
+  readonly agingMs?: number
   /** See `WorkerReducerHostOptions.spareAfterMs`. */
   readonly spareAfterMs?: number
 }
@@ -60,6 +62,7 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
     ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
     ...(options.spareAfterMs === undefined ? {} : { spareAfterMs: options.spareAfterMs }),
   })
 }

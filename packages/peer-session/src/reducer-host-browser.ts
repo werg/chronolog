@@ -25,6 +25,8 @@ export interface BrowserReducerHostOptions {
   readonly maxWorkers?: number
   /** See `WorkerReducerHostOptions.nestedWorkers`. */
   readonly nestedWorkers?: number
+  /** See `WorkerReducerHostOptions.agingMs`. */
+  readonly agingMs?: number
 }
 
 /** Wrap a browser `Worker` as a reducer endpoint. */
@@ -49,5 +51,6 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
     ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
   })
 }
