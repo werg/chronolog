@@ -1,5 +1,5 @@
 //! The signature fixture models authenticated Byzantine senders, not cryptographic security.
-//! Real ML-DSA-65 coverage is in protocol/revision-evidence tests. Every transition here invokes
+//! Real ML-DSA-65 coverage is in the protocol package's mldsa65 tests. Every transition here invokes
 //! the production Malachite driver and Chronolog BftHost, including its durable replay.
 use chronolog_consensus_cores::bft::*;
 use malachite_core_types::*;

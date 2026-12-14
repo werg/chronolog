@@ -110,7 +110,6 @@ export {
   type ChronologRuntimeInfo,
   type ParsedSemver,
   type RuntimeCompatibilityResult,
-  type TopicUpgradePolicy,
   type SignedClaim,
   type ClaimPayload,
   type ClaimKind,
