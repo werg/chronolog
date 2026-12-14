@@ -19,7 +19,8 @@ import {
   type LogPrincipalIdentity,
   metadataHiddenAt,
 } from './log-session.js'
-import { signHostRequest } from './datalog-authority.js'
+import { PAGE } from '@chronolog/authority'
+import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
 
 const notes: DomainProgram = {
   hash: 'n'.repeat(64),
@@ -155,12 +156,19 @@ describe('log session robustness', () => {
   })
 
   it('drops a write the service refused for good from local state and the store, and says why', async () => {
-    const { host, owner, member, genesis, session } = await teamLog()
+    const { owner, member, session } = await teamLog()
     const store = new MemoryBytesStore()
     const writer = session(member, store)
     await writer.bootFromHost()
-    // Demoted to reader while it writes offline
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
+    // Demoted to reader while it writes offline. Grants add up, so the writer grant is revoked:
+    // admitting the member again as a reader would leave it a writer
+    const admin = session(owner)
+    await admin.bootFromHost()
+    const subject = deviceSubjectOf(member.publicKeyHex)
+    expect((await admin.submitAuthority([
+      { relation: 'revoke_grant', subject, role: 'writer', target: PAGE },
+      { relation: 'grant', subject, role: 'reader', target: PAGE },
+    ])).ok).toBe(true)
     const { factId } = await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'ghost' } })
     expect(texts(writer)).toEqual(['ghost'])
     const result = await writer.syncWithHost()
