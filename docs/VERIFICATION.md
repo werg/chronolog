@@ -124,7 +124,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | --- | ---: | --- |
 | [reducer](../tools/mutations/reducer.json) | 6 | Empty budgets, shared inputs or results, modified upgrade state and ignored or interfering invariants |
 | [quickjs](../tools/mutations/quickjs.json) | 11 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts, and an ML-DSA message that is neither a string nor bytes signed as its JSON, or a Uint8Array message verified as its JSON; a nested query's stack fixed at 8 KiB, not bounded by the chain, or past the chain run anyway |
-| [recovery](../tools/mutations/recovery.json) | 7 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
+| [recovery](../tools/mutations/recovery.json) | 12 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes; a closed session answering a call or running a promised one, closing before its running writes are durable or leaving its branches open, and a crashed DST peer's session left open |
 | [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
 | [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |
 | [wasm](../tools/mutations/wasm.json) | 8 | Duplicate WASI child reaping, exception landing depth, `inflate_raw` bounds/backend, ignored user-read changes, and undeclared or unmetered `topic_write` |

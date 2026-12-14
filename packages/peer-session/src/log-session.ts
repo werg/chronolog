@@ -291,6 +291,8 @@ export {
 export type { ContentFetchLimits } from './content-fetch.js'
 
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
+/** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
+const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
 /** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 
@@ -523,6 +525,7 @@ export class LogSession {
    * taken from the device store another session wrote); returns the unsubscribe.
    */
   onChange(listener: (domains: readonly string[], source: LogChangeSource) => void): () => void {
+    this.#assertOpen()
     this.#changeListeners.add(listener)
     return () => this.#changeListeners.delete(listener)
   }
@@ -611,7 +614,7 @@ export class LogSession {
     domain: string,
     options: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
   ): Promise<readonly { readonly authorTimeMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
-    return fetchFamilyFacts(this.#foreignAccess, domain, options)
+    return this.#whileOpen(() => fetchFamilyFacts(this.#foreignAccess, domain, options))
   }
 
   /**
@@ -634,7 +637,7 @@ export class LogSession {
       readonly admitAuthors?: AuthorityRole
     },
   ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
-    return importFamilyFacts(this.#foreignAccess, domain, facts, options)
+    return this.#whileOpen(() => importFamilyFacts(this.#foreignAccess, domain, facts, options))
   }
 
   #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
@@ -766,6 +769,7 @@ export class LogSession {
     | { readonly kind: 'final'; readonly value: unknown; readonly binding: BindRegister; readonly cut: FinalCut }
     | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' | 'unverified-claims' }
   > {
+    this.#assertOpen()
     return this.#withDomainLock(domain, async () => {
       // A final read is what leaves the replica (effects are released from it): nothing in it may
       // rest on a claim this replica has not run. Run them; a contradicted one is folded again.
@@ -800,7 +804,57 @@ export class LogSession {
 
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
+    this.#assertOpen()
     await this.#store?.flush()
+  }
+
+  #closing: Promise<void> | null = null
+  /** Branches `openBranch` handed out and not closed yet: `close` closes them. */
+  readonly #openBranches = new Set<SessionBranchEngine>()
+
+  /** Whether `close` was called: every entry point then throws `SESSION_CLOSED`. */
+  get closed(): boolean {
+    return this.#closing !== null
+  }
+
+  #assertOpen(): void {
+    if (this.#closing !== null) throw sessionClosed()
+  }
+
+  /** `run()`, or a rejection once closed: for entry points that answer a promise without being `async`. */
+  #whileOpen<T>(run: () => Promise<T>): Promise<T> {
+    return this.#closing !== null ? Promise.reject(sessionClosed()) : run()
+  }
+
+  /**
+   * Release what the session holds. It takes no new calls (each then throws `SESSION_CLOSED`), lets
+   * the operations already running on a domain finish, closes the branches it opened, drops its
+   * listeners, foreign subscriptions, derivation tables and engines, then flushes its device store
+   * and closes it (the store's bytes stay for `LogSession.open`). It holds no timer. Calling it
+   * again answers the first call's promise.
+   */
+  close(): Promise<void> {
+    if (this.#closing !== null) return this.#closing
+    this.#closing = (async () => {
+      await Promise.all([...this.#domainLocks.values()])
+      for (const branch of [...this.#openBranches]) branch.close()
+      this.#openBranches.clear()
+      this.#changeListeners.clear()
+      this.#anchorListeners.clear()
+      this.#peerFactListeners.clear()
+      this.#foreignSubscriptions.clear()
+      this.#subscriptionsByGroup.clear()
+      this.#derivationTables.clear()
+      this.#derivationAnswers.clear()
+      this.#derivationUses.clear()
+      this.#engines.clear()
+      this.#settledEngines.clear()
+      this.#viewEngines.clear()
+      this.#liveFold.clear()
+      this.#pinnedSnapshots.clear()
+      await this.#store?.close()
+    })()
+    return this.#closing
   }
 
   setOnline(online: boolean): void {
@@ -834,6 +888,7 @@ export class LogSession {
   }
 
   getEngine(domain: string): DomainFoldEngine {
+    this.#assertOpen()
     const eng = this.#engines.get(domain)
     if (!eng) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     return eng
@@ -880,6 +935,7 @@ export class LogSession {
    * (`log-observations.ts`) cover these facts.
    */
   heldFacts(domain: string): readonly SignedFact[] | null {
+    this.#assertOpen()
     if (domain === AUTHORITY_DOMAIN) return this.#authorityView === null ? [] : [...this.#authorityView.facts().values()]
     const known = this.#knownFacts.get(domain)
     if (known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
@@ -934,6 +990,7 @@ export class LogSession {
 
   /** The log's on-log bindings as this session's authority view holds them now (empty before it has one). */
   bindings(): readonly BindRegister[] {
+    this.#assertOpen()
     return this.#authorityView === null ? [] : [...this.#authorityView.bindings(Number.MAX_SAFE_INTEGER).values()]
   }
 
@@ -1025,7 +1082,7 @@ export class LogSession {
 
   /** Export the final fold and referenced content at the domain's final cut. */
   exportCheckpoint(domain: string): Promise<LogCheckpointBundle | null> {
-    return exportCheckpoint(this.#checkpointsAccess, domain)
+    return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain))
   }
 
   /** Verify the signed fold commitment and publisher role at the authority cut before installing the base. Refused domains replay instead. */
@@ -1041,7 +1098,7 @@ export class LogSession {
       readonly rebase?: ReadonlySet<string>
     },
   ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
-    return installCheckpoints(this.#checkpointsAccess, candidates, options)
+    return this.#whileOpen(() => installCheckpoints(this.#checkpointsAccess, candidates, options))
   }
 
   /** Number of currently pinned immutable snapshots (prevents premature CAS GC while handles are open). */
@@ -1056,6 +1113,7 @@ export class LogSession {
 
   /** Canonical SHA-256 state commitment across all domains, authority cut, bindings, and local Prolly views. */
   computeStateRoot(): string {
+    this.#assertOpen()
     return this.#computeCommitmentParts().stateRoot
   }
 
@@ -1064,6 +1122,7 @@ export class LogSession {
    * topic bindings, authority grants, and registered local Prolly view roots.
    */
   captureSnapshot(): LogSessionSnapshot {
+    this.#assertOpen()
     const domains = new Map<string, LogSessionSnapshot['domains'] extends ReadonlyMap<string, infer D> ? D : never>()
     const topicToDomain = new Map<string, string>()
     for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
@@ -1106,6 +1165,7 @@ export class LogSession {
 
   /** Execute a topic's `query(state, input, ctx)` strictly against a captured `LogSessionSnapshot`. */
   async queryAtSnapshot(snapshot: LogSessionSnapshot, domain: string, topic: string, input: unknown): Promise<unknown> {
+    this.#assertOpen()
     const captured = snapshot.domains.get(domain)
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const program = captured.programs.get(topic)
@@ -1127,6 +1187,7 @@ export class LogSession {
 
   /** Read a topic through its program's `query(state, input, ctx)`. */
   async query(domain: string, topic: string, input: unknown): Promise<unknown> {
+    this.#assertOpen()
     const engine = this.#engines.get(domain)
     if (!engine) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     return this.#queryEngine(engine, topic, input)
@@ -1146,6 +1207,7 @@ export class LogSession {
     /** `false`: fetch the named nodes alone, not what they link (pages of a working set). */
     readonly links?: false
   }): Promise<number> {
+    this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
@@ -1221,6 +1283,7 @@ export class LogSession {
 
   /** Put public content (each root and everything it links) on the host for the log. */
   async publishContent(roots: readonly string[]): Promise<number> {
+    this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.host) throw new Error('SESSION_NO_HOST')
@@ -1277,6 +1340,7 @@ export class LogSession {
     /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
     readonly config?: unknown
   }): Promise<AuthorityFactResult> {
+    this.#assertOpen()
     if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
       throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
     }
@@ -1298,6 +1362,7 @@ export class LogSession {
 
   /** Relay a signed signal frame through the log service (the frame authenticates it: no request signature). */
   async relaySignalFrame(frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
+    this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     return this.#withHostClock(() => this.host!.relaySignalFrame(this.logId, frame, to))
   }
@@ -1312,12 +1377,14 @@ export class LogSession {
     onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
     signal: AbortSignal,
   ): Promise<void> {
+    if (this.#closing !== null) return Promise.reject(sessionClosed())
     if (this.host?.watchSignals === undefined) return Promise.reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
     return this.#withHostClock(() => this.host!.watchSignals!(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
   }
 
   /** Signals relayed since `after` in `ring`, answered at once (the slow path while no pushed stream opens). */
   async readSignals(params: { readonly ring?: string | null; readonly after?: number } = {}) {
+    this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     return this.#withHostClock(() => this.host!.readSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 })))
   }
@@ -1373,6 +1440,7 @@ export class LogSession {
 
   /** Settle authority assertions signed by another principal whose keys this device holds (a keyring publishing its wrap key). */
   async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+    this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const fact = createAuthorityFact({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
     const res = await this.host.submitAuthorityFact(this.logId, fact)
@@ -1382,6 +1450,7 @@ export class LogSession {
 
   /** Store lockboxes of started epochs on the host (members sealing keys for other members). */
   async storeLockboxes(lockboxes: readonly GroupLockbox[]): Promise<void> {
+    this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     // In requests of at most LOG_BATCH_BYTES: a rotation at 1,000 members seals megabytes of them
     for (const chunk of lockboxChunks(lockboxes, LOG_BATCH_BYTES)) await this.#storeLockboxChunk(chunk)
@@ -1409,12 +1478,12 @@ export class LogSession {
 
   /** Export the locally held signed facts and notary receipts, by time range or fact id. Sealed facts named by id disclose their plaintext. */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
-    return exportHistory(this.#recoveryAccess, request)
+    return this.#whileOpen(() => exportHistory(this.#recoveryAccess, request))
   }
 
   /** Restore the locally held verified entries onto a service with the genesis notary key. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
   restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
-    return restoreHost(this.#recoveryAccess)
+    return this.#whileOpen(() => restoreHost(this.#recoveryAccess))
   }
 
   /** Settle authority assertions signed by this session's identity, then fold them in. */
@@ -1423,6 +1492,7 @@ export class LogSession {
     /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
     readonly authorTimeMs?: number
   }): Promise<AuthorityFactResult> {
+    this.#assertOpen()
     const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
     if (!this.host) {
       if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
@@ -1684,7 +1754,7 @@ export class LogSession {
     readonly principalProofVerified: boolean
     readonly unwrappedLockboxCount: number
   }> {
-    return bootFromHost(this.#authorityAccess, options)
+    return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options))
   }
 
   /**
@@ -1722,7 +1792,7 @@ export class LogSession {
     readonly unwrappedLockboxCount: number
     readonly reason?: string
   }> {
-    return selfAdmit(this.#authorityAccess, params)
+    return this.#whileOpen(() => selfAdmit(this.#authorityAccess, params))
   }
 
   /** For a copy of this log: the family root, when this log is itself a copy (else the copy's parent is the root). */
@@ -1944,7 +2014,7 @@ export class LogSession {
     /** Every part's outcome, in order. */
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
   }> {
-    return authorCommand(this.#authoringAccess, params)
+    return this.#whileOpen(() => authorCommand(this.#authoringAccess, params))
   }
 
   // Keep the nonce of an explicit, exact simulation so a matching authoring preflight asks
@@ -1987,7 +2057,7 @@ export class LogSession {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-    return simulateCommand(this.#branchesAccess, params)
+    return this.#whileOpen(() => simulateCommand(this.#branchesAccess, params))
   }
 
   /**
@@ -1998,7 +2068,7 @@ export class LogSession {
    * base stays as it was when the candidate opened, whatever the log does meanwhile.
    */
   openCandidate(domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>> } = {}): Promise<DomainCandidate> {
-    return openCandidate(this.#branchesAccess, domain, options)
+    return this.#whileOpen(() => openCandidate(this.#branchesAccess, domain, options))
   }
 
   /**
@@ -2006,8 +2076,16 @@ export class LogSession {
    * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
    * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
    */
-  openBranch(domain: string, options: { readonly scratchpad?: boolean } = {}): Promise<SessionBranchEngine> {
-    return openBranch(this.#branchesAccess, domain, options)
+  async openBranch(domain: string, options: { readonly scratchpad?: boolean } = {}): Promise<SessionBranchEngine> {
+    this.#assertOpen()
+    const branch = await openBranch(this.#branchesAccess, domain, options)
+    // The session closes it on `close` unless its holder did first
+    const close = branch.close
+    branch.close = () => { this.#openBranches.delete(branch); close() }
+    if (this.#closing !== null) branch.close()
+    this.#assertOpen()
+    this.#openBranches.add(branch)
+    return branch
   }
 
   /** A topic's `query(state, input, ctx)` against `engine`'s state, through the program the engine binds. */
@@ -2049,6 +2127,7 @@ export class LogSession {
    * Pass `afterBoot` only when continuing the same sync immediately after `bootFromHost`.
    */
   async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
+    this.#assertOpen()
     const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
     // What the fold ran for others, attested and sent in the same sync
     if (this.#pendingAttestations.size > 0 && (await this.publishAttestations()) > 0) {
@@ -2064,7 +2143,7 @@ export class LogSession {
    * many claims it queued.
    */
   publishAttestations(): Promise<number> {
-    return publishAttestations(this.#derivationAccess)
+    return this.#whileOpen(() => publishAttestations(this.#derivationAccess))
   }
 
 
@@ -2570,6 +2649,7 @@ export class LogSession {
    * malformed and forged ones. A copy of a statement held is not checked again (`AnchorBook.add`).
    */
   async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[]): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
+    this.#assertOpen()
     const accepted: string[] = []
     let rejected = 0
     const ok: AnchorStatement[] = []
@@ -2617,6 +2697,7 @@ export class LogSession {
    * statements were new.
    */
   async ingestAnchors(statements: readonly AnchorStatement[]): Promise<number> {
+    this.#assertOpen()
     const before = [...this.#anchors.values()].reduce((n, b) => n + b.version, 0)
     const changed = this.#takeAnchors(statements)
     await this.#refold(changed)
@@ -2640,6 +2721,7 @@ export class LogSession {
 
   /** Call `listener` when this device takes or signs anchor statements (the peer fabric passes them on). */
   onAnchors(listener: (domains: readonly string[]) => void): () => void {
+    this.#assertOpen()
     this.#anchorListeners.add(listener)
     return () => this.#anchorListeners.delete(listener)
   }
@@ -2675,6 +2757,7 @@ export class LogSession {
    * Returns the statements signed (they are kept, stored and passed on; a sync sends them).
    */
   async publishAnchors(): Promise<readonly AnchorStatement[]> {
+    this.#assertOpen()
     for (const s of this.#futureAnchors.splice(0)) this.#takeAnchors([s])
     const due = await this.#releaseDue()
     const signed: AnchorStatement[] = []
@@ -2880,6 +2963,7 @@ export class LogSession {
 
   /** Negentropy items over every fact this device knows in `domain` (used with the service's reconciler). */
   exportNegentropyItems(domain: string): readonly NegentropyItem[] {
+    this.#assertOpen()
     const known = this.#knownFacts.get(domain)
     if (!known) return []
     return [...known.entries()].map(([factId, fact]) => ({
@@ -2900,6 +2984,7 @@ export class LogSession {
    * pushes them to its links.
    */
   onPeerFacts(listener: (event: PeerFactEvent) => void): () => void {
+    this.#assertOpen()
     this.#peerFactListeners.add(listener)
     return () => this.#peerFactListeners.delete(listener)
   }
@@ -2963,6 +3048,7 @@ export class LogSession {
    * it holds). A peer is never sent a plaintext private fact.
    */
   async peerFacts(domain: string, factIds: readonly string[]): Promise<{ readonly facts: SignedFact[]; readonly envelopes: EncryptedFactEnvelope[] }> {
+    this.#assertOpen()
     const spec = this.peerDomain(domain)
     const facts: SignedFact[] = []
     const envelopes: EncryptedFactEnvelope[] = []
@@ -3003,6 +3089,7 @@ export class LogSession {
    * pass on each new fact.
    */
   async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
+    this.#assertOpen()
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const genesis = await this.#logGenesis()
@@ -3052,6 +3139,7 @@ export class LogSession {
    * header names a fact this device holds, with an envelope for it, is accepted as held unopened.
    */
   async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[]): Promise<PeerIngestResult> {
+    this.#assertOpen()
     const spec = this.peerDomain(domain)
     const known = this.#knownFacts.get(domain)
     if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
@@ -3098,14 +3186,14 @@ export class LogSession {
    * changed, and notifies change listeners about them.
    */
   syncFromStore(): Promise<readonly string[]> {
-    return syncFromStore(this.#persistenceAccess)
+    return this.#whileOpen(() => syncFromStore(this.#persistenceAccess))
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
   reconcileWithHost(
     domain: string,
   ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[]; readonly complete: boolean }> {
-    return reconcileWithHost(this.#reconcileAccess, domain)
+    return this.#whileOpen(() => reconcileWithHost(this.#reconcileAccess, domain))
   }
 
   // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
@@ -3115,11 +3203,11 @@ export class LogSession {
     readonly selectors: readonly string[]
     readonly layer1Wakeups?: boolean
   }): Promise<NoticeSubscription> {
-    return subscribeNotices(this.#noticesAccess, params)
+    return this.#whileOpen(() => subscribeNotices(this.#noticesAccess, params))
   }
 
   pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
-    return pollAndVerifyNotices(this.#noticesAccess, options)
+    return this.#whileOpen(() => pollAndVerifyNotices(this.#noticesAccess, options))
   }
 
   // --- Cross-Log Export/Import Push Delivery with Exact Committed Dependency Cuts (§8.2) ---
@@ -3132,7 +3220,7 @@ export class LogSession {
     readonly localAlias: string
     readonly trustedClaimers?: ReadonlySet<string>
   }): Promise<ForeignExportSubscription> {
-    return subscribeToForeignExport(this.#foreignAccess, params)
+    return this.#whileOpen(() => subscribeToForeignExport(this.#foreignAccess, params))
   }
 
   /**
@@ -3147,7 +3235,7 @@ export class LogSession {
     lookupKey: Uint8Array,
     options?: { readonly expectedValue?: Uint8Array },
   ): Promise<ForeignImportActivationResult> {
-    return processForeignExportPush(this.#foreignAccess, localAlias, lookupKey, options)
+    return this.#whileOpen(() => processForeignExportPush(this.#foreignAccess, localAlias, lookupKey, options))
   }
 
   /**
@@ -3160,7 +3248,7 @@ export class LogSession {
     grants: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>,
     options: { readonly viewName?: string; readonly domain?: string } = {},
   ): Promise<PublishedExportView> {
-    return publishDelegationView(this.#foreignAccess, grants, options)
+    return this.#whileOpen(() => publishDelegationView(this.#foreignAccess, grants, options))
   }
 
   /**
@@ -3177,7 +3265,7 @@ export class LogSession {
     readonly viewName?: string
     readonly cutTimeMs?: number
   }): Promise<{ readonly cutTimeMs: number; readonly viewRoot: string; readonly grants: number | null }> {
-    return importExportedView(this.#foreignAccess, params)
+    return this.#whileOpen(() => importExportedView(this.#foreignAccess, params))
   }
 
   /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */
@@ -3204,7 +3292,7 @@ export class LogSession {
   // --- Unified Fork Primitive (§8.4): `local` provisional cut AND `settled` full-history / clean-fork ---
 
   fork(options: SessionForkOptions): Promise<SessionForkResult> {
-    return fork(this.#branchesAccess, options)
+    return this.#whileOpen(() => fork(this.#branchesAccess, options))
   }
 
   // These private views give each operation only the state and callbacks it needs.

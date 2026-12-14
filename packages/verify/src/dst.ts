@@ -249,12 +249,20 @@ export class DstCluster {
     for (const peer of this.peers.values()) if (!peer.crashed) peer.session.setOnline(online)
   }
 
-  /** Sudden crash: the session is dropped without flushing, so writes not yet durable are lost. */
+  /** Closing sessions of crashed peers, awaited before a restart reopens the store. */
+  readonly #closing = new Map<string, Promise<void>>()
+
+  /**
+   * Sudden crash: the session is closed at once (`LogSession.close`). It takes nothing more from
+   * the network or the test, and the store keeps only what it had taken before the crash.
+   */
   crashPeer(peerId: string): void {
     const peer = this.peers.get(peerId)
     if (peer === undefined || peer.crashed) return
     peer.session.setOnline(false)
     peer.crashed = true
+    // A crash reports nothing: a failed store write shows as missing state after the restart
+    this.#closing.set(peerId, peer.session.close().catch(() => undefined))
   }
 
   /** Cold-reopen a peer from its durable store (offline, like the rest of the simulation). */
@@ -262,7 +270,9 @@ export class DstCluster {
     const peer = this.peers.get(peerId)
     const config = this.#configs.get(peerId)
     if (peer === undefined || config === undefined) throw new Error(`DST_PEER_NOT_FOUND:${peerId}`)
-    if (!peer.crashed) await peer.session.flush()
+    // The old session lets go of the store before the new one reads it
+    await (this.#closing.get(peerId) ?? peer.session.close())
+    this.#closing.delete(peerId)
     peer.session = await this.#open(config)
     peer.session.setOnline(false)
     peer.crashed = false
@@ -366,7 +376,9 @@ export class DstCluster {
     for (const peer of this.peers.values()) {
       if (peer.crashed) continue
       peer.session.setOnline(false)
-      try { await peer.session.flush() } catch { /* ignore */ }
+      try { await peer.session.close() } catch { /* ignore */ }
     }
+    await Promise.all(this.#closing.values())
+    this.#closing.clear()
   }
 }

@@ -51,6 +51,7 @@ export class LogSessionStore {
    * Every later `flush()` rejects with that first failure: the session reopens from the store.
    */
   #write(op: () => Promise<void>): void {
+    if (this.#closed) return
     this.#chain = this.#chain.then(async () => {
       if (this.#failure !== null) return
       try {
@@ -79,6 +80,18 @@ export class LogSessionStore {
       const err = this.#failure
       throw err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
     }
+  }
+
+  #closed = false
+
+  /**
+   * Take no more writes (later ones are dropped, as a stopped process's would be), then resolve once
+   * the writes taken before are durable (`flush`). The bytes store itself stays open: it is the
+   * caller's, and `LogSession.open` reads it again.
+   */
+  async close(): Promise<void> {
+    this.#closed = true
+    await this.flush()
   }
 
   putGenesis(genesis: unknown): void {

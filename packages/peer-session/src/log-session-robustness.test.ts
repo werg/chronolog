@@ -8,6 +8,7 @@ import {
   LogService,
   LogSession,
   admitPrincipal,
+  buildLogGenesis,
   createLog,
   createLogIdentity,
   createPseudonym,
@@ -164,6 +165,67 @@ describe('log session robustness', () => {
     // Every record was verified when it was taken: reopening checks none again
     expect((after['mldsa65.verify'] ?? 0) - (before['mldsa65.verify'] ?? 0)).toBe(0)
     expect((after['mldsa65.memo'] ?? 0) - (before['mldsa65.memo'] ?? 0)).toBe(0)
+  })
+
+  it('close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state', async () => {
+    const owner = createLogIdentity()
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    const store = new MemoryBytesStore()
+    const options = {
+      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [slowNotes], store,
+      initialBindings: [{ domain: 'notes', topic: 'list', programHash: slowNotes.hash, initialState: [] }],
+    }
+    const add = (s: LogSession, input: number) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
+    const session = await LogSession.open(options)
+    for (const i of [1, 2]) expect((await add(session, i)).provisionalOutcome?.status).toBe('accepted')
+    const branch = await session.openBranch('notes')
+    const changes: (readonly string[])[] = []
+    session.onChange(domains => { changes.push(domains) })
+    // A write already running when close is called finishes, and the store keeps it
+    const running = add(session, 3)
+    const closing = session.close()
+    expect(session.closed).toBe(true)
+    expect(session.close()).toBe(closing)
+    await closing
+    expect((await running).provisionalOutcome?.status).toBe('accepted')
+    const seen = changes.length
+    // Every entry point refuses: reads, writes, peers, listeners, branches
+    expect(() => session.getEngine('notes')).toThrow('SESSION_CLOSED')
+    expect(() => session.heldFacts('notes')).toThrow('SESSION_CLOSED')
+    expect(() => session.onChange(() => undefined)).toThrow('SESSION_CLOSED')
+    for (const call of [
+      () => add(session, 4), () => session.query('notes', 'list', null), () => session.ingestPeerFacts('notes', []),
+      () => session.openBranch('notes'), () => session.submitAuthority([]), () => session.flush(), () => session.exportCheckpoint('notes'),
+    ]) await expect(call()).rejects.toMatchObject({ message: 'SESSION_CLOSED', code: 'SESSION_CLOSED' })
+    // Its branch was closed with it, and its listeners hear nothing more
+    expect(() => branch.topicState('list')).toThrow('BRANCH_CLOSED')
+    expect(changes).toHaveLength(seen)
+    await session.close()
+    // A cold reopen reads what the closed session left in the store
+    const reopened = await LogSession.open(options)
+    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
+    await reopened.close()
+  })
+
+  it('a closed session holds no timer or handle that keeps the process alive', async () => {
+    const owner = createLogIdentity()
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    await settle()
+    const before = process.getActiveResourcesInfo().sort()
+    const store = new MemoryBytesStore()
+    for (let round = 0; round < 2; round++) {
+      const session = await LogSession.open({
+        logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [slowNotes], store,
+        initialBindings: [{ domain: 'notes', topic: 'list', programHash: slowNotes.hash, initialState: [] }],
+      })
+      await session.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: round })
+      await session.openBranch('notes')
+      session.onChange(() => undefined)
+      await session.close()
+    }
+    await settle()
+    expect(process.getActiveResourcesInfo().sort()).toEqual(before)
   })
 
   it('folds no write by a principal the log does not let write, even when the sender is hidden', async () => {

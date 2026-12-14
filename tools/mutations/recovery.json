@@ -54,5 +54,45 @@
     "replace": "        if (++removed >= 5_000) return { done: false }",
     "suite": "packages/peer-session/src/log-restore.test.ts",
     "test": "an incomplete restore, and drops it on abort"
+  },
+  {
+    "id": "recovery-closed-session-answers",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (this.#closing !== null) throw sessionClosed()",
+    "replace": "if (this.#closing === undefined) throw sessionClosed()",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-closed-session-runs-promises",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return this.#closing !== null ? Promise.reject(sessionClosed()) : run()",
+    "replace": "return run()",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-close-drops-running-writes",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await Promise.all([...this.#domainLocks.values()])\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-close-keeps-branches",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "for (const branch of [...this.#openBranches]) branch.close()",
+    "replace": "void this.#openBranches",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-crash-keeps-session-open",
+    "source": "packages/verify/src/dst.ts",
+    "find": "    this.#closing.set(peerId, peer.session.close().catch(() => undefined))\n",
+    "replace": "",
+    "suite": "packages/verify/src/dst-byzantine.test.ts",
+    "test": "closes a crashed peer's session, reopens it from its store with the same state, and converges"
   }
 ]

@@ -115,6 +115,47 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     120_000,
   )
 
+  it('closes a crashed peer\'s session, reopens it from its store with the same state, and converges', async () => {
+    const cluster = new DstCluster(11, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 0 } })
+    clusters.push(cluster)
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
+    const [a, b] = [createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.publicKeyHex, role: 'writer' })
+    const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 0 }] }
+    await cluster.addPeer({ ...base, id: 'a', identity: a })
+    await cluster.addPeer({ ...base, id: 'b', identity: b })
+    for (const peer of cluster.peers.values()) await peer.session.syncWithHost()
+    cluster.setOnline(false)
+    const add = (id: string, delta: number) => cluster.peers.get(id)!.session.authorCommand({ domain: 'app', topic: 'counter', command: 'add', input: { delta }, authorTimeMs: cluster.peerTime(id) })
+    await add('a', 3)
+    cluster.advanceTime(100)
+    await add('b', 4)
+    await cluster.healAndConverge(1)
+    const old = cluster.peers.get('b')!.session
+    const root = old.getEngine('app').computeStateRoot()
+    expect(old.getEngine('app').getTopicState('counter')).toBe(7)
+
+    cluster.crashPeer('b')
+    expect(old.closed).toBe(true)
+    // The crashed session takes nothing more: not a peer's facts, not a write
+    expect(() => old.getEngine('app')).toThrow('SESSION_CLOSED')
+    await expect(old.ingestPeerFacts('app', [])).rejects.toThrow('SESSION_CLOSED')
+    cluster.advanceTime(100)
+    await add('a', 5)
+    const restarted = await cluster.restartPeer('b')
+    expect(restarted.session).not.toBe(old)
+    expect(restarted.session.getEngine('app').computeStateRoot()).toBe(root)
+    await cluster.healAndConverge(1)
+    cluster.assertPartitionParity()
+    expect(restarted.session.getEngine('app').getTopicState('counter')).toBe(12)
+    // A restart without a crash closes the running session too
+    const live = cluster.peers.get('a')!.session
+    await cluster.restartPeer('a')
+    expect(live.closed).toBe(true)
+    expect(cluster.peers.get('a')!.session.getEngine('app').getTopicState('counter')).toBe(12)
+  })
+
   it('detects divergence: a peer cut off for good keeps a different root and parity fails', async () => {
     const cluster = new DstCluster(7, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 0 } })
     clusters.push(cluster)
