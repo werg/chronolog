@@ -70,7 +70,7 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality } from './log-session-types.js'
+import type { DomainFinality, FactStatus } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 
 export interface LogMember {
@@ -1472,6 +1472,21 @@ export class LogApplicationSession {
   /** A domain's finality here (docs/FINALITY.md); by default the default domain's. */
   finality(domain?: string): DomainFinality {
     return this.session.finality(domain ?? this.#defaultDomain())
+  }
+
+  /**
+   * Ask a topic's program against its domain's final state (`LogSession.queryFinal`): every replica
+   * holding that prefix answers alike and no later fact changes the answer; `pending` until then.
+   */
+  queryFinal(topic: string, input: unknown = null): ReturnType<LogSession['queryFinal']> {
+    const domain = this.session.domainOfTopic(topic)
+    if (domain === undefined) return Promise.resolve({ kind: 'pending', reason: 'topic-not-bound' })
+    return this.session.queryFinal(domain, topic, input)
+  }
+
+  /** A fact's standing here: final, accepted (inclusion certain), provisional, refused or unknown; by default in the default domain. */
+  factStatus(factId: string, domain?: string): FactStatus {
+    return this.session.factStatus(domain ?? this.#defaultDomain(), factId)
   }
 
   #defaultDomain(): string {
