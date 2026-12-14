@@ -279,7 +279,7 @@ describe('the standard jets: a registry of the runtime\'s own, never the shared 
     let calls = 0
     const standard = STANDARD_FINALITY_JETS[0]!
     const own = new JetRegistry()
-    own.register({ ...standard, jetId: 'test/own-anchor-quorum', invoke: (call, ctx) => { calls++; return standard.invoke(call, ctx) } })
+    own.register({ ...standard, jetId: 'test/own-anchor-quorum', invoke: (call: Parameters<typeof standard.invoke>[0], ctx: Parameters<typeof standard.invoke>[1]) => { calls++; return standard.invoke(call, ctx) } })
     const runtime = new FinalityRuntime({ jets: own, standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]) })
     runtime.evaluate('d', input())
     expect(runtime.record('d').finalThroughMs).toBe(90)

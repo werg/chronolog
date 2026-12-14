@@ -171,7 +171,7 @@ async function scenario(members: number) {
     await advance(1_000)
   }
   const setupTotals = meterTotals(meters)
-  const setup = {
+  const setupReport = {
     ms: Date.now() - setupFrom, settled: setupSettled,
     requestsPerMember: Math.round((setupTotals.requests / members) * 100) / 100,
     storeReads: store.reads, storeWrites: store.writes, linkFrames: links.frames,
@@ -210,7 +210,7 @@ async function scenario(members: number) {
   }
   for (const app of apps) { const closing = app.close(); await advance(100); await closing }
   vi.useRealTimers()
-  return { members, formedAfterMs, connectedAfterMs, missingLinks, unreachedMembers, links: linkCount, linksAfter30s, wantedLinks: wanted.size, visibleAfterMs, openRequests: opened.requests, setup, idle, active }
+  return { members, formedAfterMs, connectedAfterMs, missingLinks, unreachedMembers, links: linkCount, linksAfter30s, wantedLinks: wanted.size, visibleAfterMs, openRequests: opened.requests, setup: setupReport, idle, active }
 }
 
 describe('server cost per page-minute', () => {
