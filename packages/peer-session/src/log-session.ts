@@ -540,7 +540,7 @@ export class LogSession {
     })
     for (const spec of options.domains) {
       this.#domainSpecs.set(spec.domain, spec)
-      const engine = new DomainFoldEngine(foldEngineOptionsOf(spec))
+      const engine = new DomainFoldEngine(foldEngineOptionsOf(spec, this.#foldLog()))
       for (const prog of options.programs ?? []) {
         this.#programs.set(prog.hash, prog)
         engine.registerProgram(prog)
@@ -2852,10 +2852,15 @@ export class LogSession {
     return engine
   }
 
+  /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
+  #foldLog(): { readonly logId: string; readonly familyRootLogId?: string } {
+    return this.#genesis === null ? { logId: this.logId } : { logId: this.logId, familyRootLogId: familyRootOf(this.#genesis) }
+  }
+
   /** An engine with the domain's programs and initial bindings, nothing applied. */
   #freshEngine(domain: string): DomainFoldEngine {
     const spec = this.#domainSpecs.get(domain)!
-    const engine = new DomainFoldEngine(foldEngineOptionsOf(spec))
+    const engine = new DomainFoldEngine(foldEngineOptionsOf(spec, this.#foldLog()))
     for (const prog of this.#programs.values()) engine.registerProgram(prog)
     for (const b of this.#initialBindings) {
       if (b.domain === domain) {
@@ -4586,7 +4591,7 @@ export class LogSession {
       logGenesis: (...args) => this.#logGenesis(...args),
       knownFacts: this.#knownFacts,
       syncWithHost: (...args) => this.syncWithHost(...args),
-      holdsFamily: (domain, factId) => this.#engines.get(domain)?.holdsFamily(factId) === true || this.#settledEngines.get(domain)?.engine.holdsFamily(factId) === true,
+      importedHere: (domain, factId) => this.#engines.get(domain)?.hasImported(factId) === true || this.#settledEngines.get(domain)?.engine.hasImported(factId) === true,
       outcomeOf: (domain, factId, part) => this.#engines.get(domain)?.getOutcome(factId, part),
       refusalOf: factId => this.refusalOf(factId),
     }

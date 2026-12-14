@@ -74,7 +74,7 @@ describe('the author register is keyed by principal id', () => {
     },
   }
   const engine = () => {
-    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a', 'b'] })
+    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a', 'b'], logId: 'a'.repeat(64) })
     fold.registerProgram(program)
     for (const topic of ['a', 'b']) fold.bindInitial(topic, program.hash, [])
     return fold

@@ -252,14 +252,17 @@ export function factFuelOf(record: Pick<DomainRecord, 'factFuel'> | undefined): 
 }
 
 /**
- * What a domain's fold engine is built from: its name, label and topics, and a cost schedule whose
- * per-fact cap admits the domain's `factFuel` (the default schedule while it fits).
+ * What a domain's fold engine is built from: its name, label and topics, its log (and the log's
+ * family root, once its genesis is known), and a cost schedule whose per-fact cap admits the
+ * domain's `factFuel` (the default schedule while it fits).
  */
-export function foldEngineOptionsOf(record: DomainRecord): {
+export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId: string; readonly familyRootLogId?: string }): {
   readonly domain: string
   readonly label: FactLabel
   readonly isDefaultDomain: boolean
   readonly topics: readonly string[]
+  readonly logId: string
+  readonly familyRootLogId?: string
   readonly costSchedule?: CostSchedule
 } {
   const fuel = factFuelOf(record)
@@ -268,6 +271,8 @@ export function foldEngineOptionsOf(record: DomainRecord): {
     label: domainLabel(record),
     isDefaultDomain: record.isDefaultDomain,
     topics: record.topics,
+    logId: log.logId,
+    ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
     ...(fuel > DEFAULT_COST_SCHEDULE.perFactMaxFuel ? {
       costSchedule: {
         ...DEFAULT_COST_SCHEDULE,

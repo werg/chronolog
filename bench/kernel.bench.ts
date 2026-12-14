@@ -762,6 +762,7 @@ async function benchBootCatchupAndNegentropy() {
   const bestCp = ladder.list().at(-1)!
   assert(extractClaimAssertions(bestCp.claim).length === 1, 'checkpoint claim verify failed')
   const cpEngine = new DomainFoldEngine({
+    logId: genesis.logId,
     domain: 'app',
     label: 'public',
     isDefaultDomain: true,
@@ -784,6 +785,7 @@ async function benchBootCatchupAndNegentropy() {
   // Full 10k-fact catch-up from genesis (no checkpoint)
   const tFull10k0 = performance.now()
   const fullEngine = new DomainFoldEngine({
+    logId: genesis.logId,
     domain: 'app',
     label: 'public',
     isDefaultDomain: true,
@@ -911,6 +913,7 @@ async function benchFuelAndDomainFold() {
   }
 
   const engine = new DomainFoldEngine({
+    logId,
     domain: 'default',
     label: 'public',
     isDefaultDomain: true,

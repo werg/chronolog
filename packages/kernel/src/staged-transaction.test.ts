@@ -52,6 +52,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       label: 'public',
       isDefaultDomain: true,
       topics: ['topicA', 'topicB', 'topicC'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(prog)
@@ -163,6 +164,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       label: 'public',
       isDefaultDomain: true,
       topics: ['vm'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(prog)
@@ -215,6 +217,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       label: 'public',
       isDefaultDomain: true,
       topics: ['proc'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(procProg)

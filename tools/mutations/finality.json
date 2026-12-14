@@ -282,7 +282,7 @@
   {
     "id": "finality-family-import-folded-twice",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "        } else if (familyId !== null && this.#family.has(familyId)) {",
+    "find": "        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {",
     "replace": "        } else if (false) {",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
@@ -290,16 +290,24 @@
   {
     "id": "finality-family-import-unremembered",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "          if (familyId !== null) this.#family.add(familyId)",
-    "replace": "          void familyId",
+    "find": "          if (importedId !== null) this.#imported.add(importedId)",
+    "replace": "          void importedId",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
   },
   {
     "id": "finality-family-held-then-imported",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "          if (familyId !== null) this.#family.add(familyId)",
-    "replace": "          if (importedId !== null) this.#family.add(importedId)",
+    "find": "        } else if (imported !== null && imported.target.kind === 'family' && (imported.target.logId ?? imported.target.rootLogId) === this.logId) {",
+    "replace": "        } else if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a hand-signed import of a command the fold holds as itself is refused, also from a checkpoint"
+  },
+  {
+    "id": "finality-family-fold-not-home",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "        } else if (imported === null && fact.target.kind === 'family' && !this.#isHome(fact.target)) {",
+    "replace": "        } else if (false) {",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a hand-signed import of a command the fold holds as itself is refused, also from a checkpoint"
   },

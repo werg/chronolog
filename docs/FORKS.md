@@ -93,12 +93,16 @@ The command enters its home as itself. Every other log of the family takes it on
 - The importer must write the command's topics as a member (`UNAUTHORIZED_IMPORT`). The command's
   author is judged as if it wrote here at the import's place: a member's write, a guest's counted
   toward the guest limits in the import's window, or refused (`UNAUTHORIZED_WRITE`).
-- A command folds once per log, however it arrives and however many imports carry it: the fold
-  keeps the ids of the family commands it applied, as themselves or imported
-  (`DomainFoldState.family`, carried by checkpoints and committed in the state root once non-empty),
-  and refuses any import of one of them, or the command itself after an import
+- A command folds once per log, however many imports carry it: the fold keeps the ids of the
+  commands it took as imports (`DomainFoldState.imported`, carried by checkpoints and committed in
+  the state root once non-empty) and refuses any other import of one of them
   (`FAMILY_IMPORT_DUPLICATE`). A log never imports its own command (`FAMILY_IMPORT_OWN`) or one dated
   before its genesis (`BEFORE_GENESIS`).
+- The fold enforces the two paths itself, knowing its log and family root: a family command taken
+  as itself outside its home is refused (`FAMILY_NOT_HOME`), and so is an import of a command this
+  log wrote (`FAMILY_IMPORT_OWN`), or of another family's (`FAMILY_IMPORT_TARGET`). A command it holds
+  as itself is never applied again by an import, whatever reached it, and its own commands add
+  nothing to its state.
 
 Family facts move between logs this way:
 

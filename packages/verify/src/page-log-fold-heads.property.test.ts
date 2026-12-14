@@ -76,7 +76,7 @@ const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fue
 const logId = bytesToHex(sha256Sync(utf8('verify:page-log-fold-heads')))
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: [...TOPICS] })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: [...TOPICS], logId })
   e.registerProgram(program)
   for (const t of TOPICS) e.bindInitial(t, program.hash, [])
   return e

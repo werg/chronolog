@@ -1225,6 +1225,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           label: 'public',
           isDefaultDomain: true,
           topics: ['ledger'],
+          logId: 'b'.repeat(64),
           costSchedule: schedule,
         })
         for (const prog of [progV1, progV2Good, progV2BadVerify, progV2BadFrozen, progV2BadAppend, progV2GasHog]) {

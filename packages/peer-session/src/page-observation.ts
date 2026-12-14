@@ -19,7 +19,7 @@ import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, prepa
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms } from './log-programs.js'
-import { admitsFact, authorityGenesisOf, authorityRecordOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
+import { admitsFact, authorityGenesisOf, authorityRecordOf, familyRootOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
 import type { RegistrySegment } from './program-registry.js'
 import { proofVerifierAt } from './page-observation-registry.js'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
@@ -452,7 +452,7 @@ export async function foldPageDomain(input: {
     await prepareAuthorityHooks({ facts: authority })
     view.ingest(authority)
     programs = new ModulePrograms({ logId: genesis.logId, cas: input.cas, sandbox: input.sandbox })
-    engine = new DomainFoldEngine(foldEngineOptionsOf(spec))
+    engine = new DomainFoldEngine(foldEngineOptionsOf(spec, { logId: genesis.logId, familyRootLogId: familyRootOf(genesis) }))
   }
   const oracle = oracleOf(view, spec)
   for (const fact of facts.slice(start)) {

@@ -187,7 +187,7 @@ It folds at the import's place, as its author's command: `id` and `time` are the
 time }` (the command's fact id, the importer's key hash, the command's own author time). A command
 applies once: taken as itself, or by the first import of it, in authored order, whose importer the
 program takes (`importers`, else `authors`) and whose author it takes; a later import of it makes
-no rows but stays in coverage, as the log's fold refuses it (`DomainFoldState.family`). An import
+no rows but stays in coverage, as the log's fold refuses it (`DomainFoldState.imported`). An import
 of a command the source holds as itself is its own command (`import_own`). The source's family root and creation time come from its genesis
 node, which the witness carries (`genesis`, the node's kernel CBOR) and the core checks against
 `source` by the genesis hash rule. A family target naming a home, or an import, needs it

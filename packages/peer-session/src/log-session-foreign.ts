@@ -35,8 +35,8 @@ export interface LogSessionForeignAccess {
   logGenesis(): Promise<DomainLogGenesis>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly syncWithHost: LogSession['syncWithHost']
-  /** Whether the domain's fold applied family command `factId`, as itself or imported (`DomainFoldEngine.holdsFamily`). */
-  holdsFamily(domain: string, factId: string): boolean
+  /** Whether the domain's fold took family fact `factId` as an import (`DomainFoldEngine.hasImported`). */
+  importedHere(domain: string, factId: string): boolean
   /** Part `part` of fact `factId`'s outcome in the domain's current fold. */
   outcomeOf(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined
   readonly refusalOf: LogSession['refusalOf']
@@ -335,7 +335,7 @@ export type FamilyImportResult =
  * never refused here as late. Every replica folds an import alike: as the command's author writing
  * here at that place, under this log's rules (an author it does not let write is refused; a guest's
  * command counts toward the guest limits in the import's window), once, however many imports carry
- * it (`DomainFoldState.family`). A command written in this log (its home) is its own: held, or
+ * it (`DomainFoldState.imported`). A command written in this log (its home) is its own: held, or
  * delivered as itself. Only `family`-targeted public command facts of this family qualify.
  *
  * `admitAuthors` (an admin's choice, a copy keeping its parent's writers): each author that does not
@@ -366,7 +366,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     else if (given.label !== 'public') refuse('FAMILY_IMPORT_LABEL', 'only public facts are imported')
     else if (given.parts.some(part => part.kind !== 'command')) refuse('FAMILY_IMPORT_PARTS', 'only command facts are imported')
     else if (!verifySignedFact(given)) refuse('INVALID_SIGNATURE', 'the fact\'s signature does not verify')
-    else if (known?.has(factId) || session.holdsFamily(domain, factId)) results.push({ factId, ok: true, known: true })
+    else if (known?.has(factId) || session.importedHere(domain, factId)) results.push({ factId, ok: true, known: true })
     else if ((given.authorTime ?? 0) < genesis.createdAtMs) refuse('BEFORE_GENESIS', `BEFORE_GENESIS: authored at ${given.authorTime ?? 0}, before the log was created at ${genesis.createdAtMs}`)
     else {
       // Exactly the canonical bytes the author signed, whatever object the caller passed

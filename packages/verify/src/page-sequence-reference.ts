@@ -16,8 +16,8 @@
  *   else the run is refused. It folds at the import's place, as its command's author's;
  * - facts fold in authored order `(authorTime, factId)`; facts by authors outside `authors` stay in
  *   coverage and make no rows; so do imports by importers outside `importers` (else `authors`), and
- *   a family command applies once, taken as itself or by its first import: any later import of it,
- *   or the command itself after an import, makes none;
+ *   a family command applies once: as itself only in its home, which never imports it, elsewhere by
+ *   its first import (later imports of it make none);
  * - `signed-updates` makes one row per command part (an import's names `imported`: the command's id,
  *   its importer and its own time); `records` folds one topic's `put {key, value}`
  *   and `remove {key}` (a retried `(author, commandId)` applies once, invalid commands do nothing)
@@ -242,12 +242,7 @@ export function referencePageSequence(input: {
   const taken = new Set<string>()
   const eligible = facts.filter(f => {
     if (program.authors !== undefined && !program.authors.includes(f.author)) return false
-    if (f.imported === null) {
-      if (!f.family) return true
-      if (taken.has(f.id)) return false
-      taken.add(f.id)
-      return true
-    }
+    if (f.imported === null) return !(f.family && taken.has(f.id))
     if ((importers !== undefined && !importers.includes(f.imported.importer)) || taken.has(f.imported.id)) return false
     taken.add(f.imported.id)
     return true

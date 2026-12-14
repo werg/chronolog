@@ -203,7 +203,7 @@ struct Fact {
     time: i64,
     command_id: Option<String>,
     commands: Vec<(String, String, Value)>,
-    /// Taken as itself through a `family` target: applied once, as an imported command is.
+    /// Taken as itself through a `family` target: only in its home, so never also imported here.
     family: bool,
     import: Option<Import>,
 }
@@ -672,12 +672,13 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
     authored(&mut facts);
     let coverage: Vec<_> = coverage.into_iter().collect();
     // Facts by other authors stay in coverage and make no rows: an ineligible write changes nothing.
-    // A family command applies once per log (`DomainFoldState.family`): taken as itself, or by its
-    // first import, in authored order, whose importer may write it and whose author is eligible;
-    // any later import of it, or the command taken as itself after it, makes no rows
+    // A family command applies once per log: taken as itself only in its home, which never imports
+    // it (`import_own`), elsewhere by its first import (`DomainFoldState.imported`), in authored
+    // order, whose importer may write it and whose author is eligible; any later import of it makes
+    // no rows
     let listed = |list: Option<&Vec<String>>, key: &String| list.map_or(true, |a| a.binary_search(key).is_ok());
     let importers = program.importers.as_ref().or(program.authors.as_ref());
-    let mut applied = BTreeSet::new();
+    let mut imported = BTreeSet::new();
     let mut eligible: Vec<&Fact> = Vec::new();
     for f in &facts {
         if !listed(program.authors.as_ref(), &f.author) {
@@ -685,12 +686,12 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
         }
         match &f.import {
             Some(i) => {
-                if !listed(importers, &i.importer) || !applied.insert(&i.id) {
+                if !listed(importers, &i.importer) || !imported.insert(&i.id) {
                     continue;
                 }
             }
             None => {
-                if f.family && !applied.insert(&f.id) {
+                if f.family && imported.contains(&f.id) {
                     continue;
                 }
             }

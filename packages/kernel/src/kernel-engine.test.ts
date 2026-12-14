@@ -73,6 +73,7 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       label: 'public',
       isDefaultDomain: true,
       topics: ['notes'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(progV1)

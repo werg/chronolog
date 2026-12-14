@@ -34,7 +34,7 @@ const program: DomainProgram = {
 }
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a', 'b'] })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a', 'b'], logId: LOG_ID })
   e.registerProgram(program)
   e.bindInitial('a', PROG_HASH, [])
   e.bindInitial('b', PROG_HASH, [])
@@ -98,7 +98,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
   })
 
   it('a topic bound to a program this engine lacks interrupts instead of refusing', async () => {
-    const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a'] })
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a'], logId: LOG_ID })
     e.bindInitial('a', 'f'.repeat(64), [])
     const err = await e.applyBatch(batch([fact(1, [{ topic: 'a', command: 'add' }])])).then(() => null, (x: unknown) => x)
     expect(err).toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault', missing: [] })
