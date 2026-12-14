@@ -4,7 +4,7 @@
  * bytes (checked against the ref) or a precompiled module, and otherwise the embedded copy is loaded
  * lazily. ABI: `input(len) -> ptr`, `run() -> 0 | 1`, `output_ptr()`, `output_len()`.
  */
-import { base64ToBytes } from '@chronolog/canonical'
+import { base64ToBytes, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
 import { casRef, computeCasHash } from '@chronolog/records'
 
 export interface PinnedProgramOptions {
@@ -35,7 +35,7 @@ const compiled = new WeakMap<Uint8Array, Promise<WebAssembly.Module>>()
 
 function compilePinned(bytes: Uint8Array, program: PinnedProgram): Promise<WebAssembly.Module> {
   if (casRef(computeCasHash(bytes, [])) !== program.casRef) throw new Error(`${program.code}_PROGRAM_MISMATCH`)
-  return WebAssembly.compile(Uint8Array.from(bytes))
+  return compileWasm(Uint8Array.from(bytes), 'pinned-program')
 }
 
 async function moduleFor(program: PinnedProgram, options: PinnedProgramOptions): Promise<WebAssembly.Module> {
@@ -58,7 +58,7 @@ async function moduleFor(program: PinnedProgram, options: PinnedProgramOptions):
 
 /** Run a pinned program on `input` in a fresh instance: its output, or `<code>_REFUSED:<reason>` / `<code>_TRAP`. */
 export async function runPinnedProgram(program: PinnedProgram, input: Uint8Array, options: PinnedProgramOptions = {}): Promise<Uint8Array> {
-  const instance = await WebAssembly.instantiate(await moduleFor(program, options), {})
+  const instance = await instantiateWasmAsync(await moduleFor(program, options), {})
   const x = instance.exports as unknown as ProgramExports
   let status: number
   let output: Uint8Array
