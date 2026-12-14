@@ -15,6 +15,7 @@ export function captureLogDeriveOptions(options: Options): Options {
   // Copy the verifier bytes and trusted images: a later change by the caller cannot alter them.
   const proofs = processProofs === undefined ? undefined : {
     ...(processProofs.verifierWasm === undefined ? {} : { verifierWasm: processProofs.verifierWasm.slice() }),
+    ...(processProofs.loadVerifier === undefined ? {} : { loadVerifier: processProofs.loadVerifier }),
     ...(processProofs.precompiledModules === undefined ? {} : { precompiledModules: { ...processProofs.precompiledModules } }),
     ...(processProofs.trustedJetImages === undefined ? {} : { trustedJetImages: new Set(processProofs.trustedJetImages) }),
   }

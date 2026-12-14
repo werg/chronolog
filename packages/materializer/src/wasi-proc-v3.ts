@@ -893,8 +893,13 @@ export interface ExecuteWasiProcV3Options {
   readonly auditMode?: boolean
   readonly drvHash?: string
   readonly observer?: WasiProcV3Observer
-  /** Load the pinned process-proof verifier for `chronolog_proc.zk_verify` (otherwise a call faults). */
-  readonly zkVerifier?: WasiProcessVerifierSource
+  /**
+   * The pinned process-proof verifier for `chronolog_proc.zk_verify` (otherwise a call faults), or
+   * a loader of it. Compiled on the first call only: a run that never calls `zk_verify` neither
+   * loads nor compiles it. The first call stops the attempt, and the run starts again from the
+   * beginning with it loaded, so the result is the one a run with it loaded up front gives.
+   */
+  readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
 }
 
 // Geometric growth avoids recopying the full prefix on each successive write(2).
@@ -938,6 +943,13 @@ interface SharedProcState {
   readonly onMissing: (hash: string) => never
   /** The pinned process-proof verifier behind `chronolog_proc.zk_verify`, when loaded. */
   readonly zkVerifier: WasiProcessReceiptVerifier | undefined
+  /** Whether the run may load it on its first call (`ZkVerifierPendingError`). */
+  readonly zkLoadable: boolean
+}
+
+/** The first `zk_verify` of a run that may load the verifier: load it and run the attempt again. */
+class ZkVerifierPendingError extends Error {
+  constructor() { super('ZK_VERIFIER_PENDING') }
 }
 
 function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
@@ -1563,7 +1575,10 @@ function runSingleWasmInstance(
       syncFuelFromWasm()
       shared.fuel.charge(ZK_VERIFY_FUEL)
       syncFuelToWasm()
-      if (shared.zkVerifier === undefined) throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
+      if (shared.zkVerifier === undefined) {
+        if (shared.zkLoadable) throw new ZkVerifierPendingError()
+        throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
+      }
       const input = {
         receipt: readMem(receiptPtr, rl).slice(), journal: readMem(journalPtr, jl).slice(),
         ...(imagePtr === 0 ? {} : { image: readMem(imagePtr, 32).slice() }),
@@ -1798,7 +1813,7 @@ function runSingleWasmInstance(
   } catch (err) {
     if (err instanceof WasiExitSignal) {
       exitCode = err.code
-    } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+    } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
       throw err
     } else {
       syncFuelFromWasm()
@@ -1913,7 +1928,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       if (programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
       return resolved
     }
-    const zkVerifier = options.zkVerifier === undefined ? undefined : await wasiProcessReceiptVerifier(options.zkVerifier)
+    // Compiled on the first `zk_verify` (`ZkVerifierPendingError`), never for a run that makes none
+    let zkVerifier: WasiProcessReceiptVerifier | undefined
     try {
       for (let attempt = 0; attempt < 256; attempt++) {
         const fuel = new FuelMeter(maxFuel)
@@ -1951,6 +1967,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           spawnCount: 0,
           onMissing,
           zkVerifier,
+          zkLoadable: options.zkVerifier !== undefined,
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0])
@@ -1958,7 +1975,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           try {
             res = runSingleWasmInstance(shared, exec.mod, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0)
           } catch (error) {
-            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError)) observeReads(options.observer, vfs, shared)
+            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof ZkVerifierPendingError)) observeReads(options.observer, vfs, shared)
             throw error
           }
           const blobs: Uint8Array[] = []
@@ -1997,6 +2014,11 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         } catch (err) {
           if (err instanceof MissingDependencyError) {
             if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
+            continue
+          }
+          if (err instanceof ZkVerifierPendingError && zkVerifier === undefined && options.zkVerifier !== undefined) {
+            const source = options.zkVerifier
+            zkVerifier = await wasiProcessReceiptVerifier(typeof source === 'function' ? await source() : source)
             continue
           }
           if (err instanceof PendingProcQueryError) {

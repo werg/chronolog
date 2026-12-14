@@ -25,6 +25,9 @@ import type {
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { LogDemand } from './log-demand.js'
+
+/** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
+const SIMULATION_REUSE_MS = 10_000
 import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
@@ -2165,6 +2168,19 @@ export class LogSession {
   /** The author time for a new fact of `domain`: this device's clock, kept above the newest anchor statement and its last write. */
   nextAuthorTime(domain: string): number {
     return this.#authorNow(domain)
+  }
+
+  /**
+   * Whether `t`, the last author time this device took (`nextAuthorTime`), would still be taken
+   * now: nothing was authored or held since that sorts at or after it, and it is well inside the
+   * domain's settlement slack (a write dated before a closed window is refused as late). A
+   * simulation's time is reused by the matching submit only then (`LogApplicationSession.simulate`).
+   */
+  authorTimeStillNext(domain: string, t: number): boolean {
+    const newest = this.#anchors.get(domain)?.newestAtMs() ?? Number.NEGATIVE_INFINITY
+    const slack = this.#settlement(domain)?.slackMs ?? Number.POSITIVE_INFINITY
+    return t === this.#lastAuthored && t > newest && t > this.#newestAuthorityTime() && t > this.#newestHeldTime(domain) &&
+      t >= (this.#genesis?.createdAtMs ?? 0) && this.#now() - t <= Math.min(SIMULATION_REUSE_MS, slack / 2)
   }
 
   /**

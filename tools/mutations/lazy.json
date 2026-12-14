@@ -270,5 +270,37 @@
     "replace": "",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-zk-eager",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    let zkVerifier: WasiProcessReceiptVerifier | undefined\n",
+    "replace": "    let zkVerifier: WasiProcessReceiptVerifier | undefined = options.zkVerifier === undefined ? undefined : await wasiProcessReceiptVerifier(typeof options.zkVerifier === 'function' ? await options.zkVerifier() : options.zkVerifier)\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "loads the pinned verifier on a run's first zk_verify only, and answers as a run with it loaded up front"
+  },
+  {
+    "id": "lazy-zk-pending-faults",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        if (shared.zkLoadable) throw new ZkVerifierPendingError()\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "loads the pinned verifier on a run's first zk_verify only, and answers as a run with it loaded up front"
+  },
+  {
+    "id": "lazy-simulation-not-reused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }\n",
+    "replace": "    return submission\n",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between"
+  },
+  {
+    "id": "lazy-simulation-stale-reused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission",
+    "replace": "if (simulationKey(submission) !== sim.key) return submission",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between"
   }
 ]

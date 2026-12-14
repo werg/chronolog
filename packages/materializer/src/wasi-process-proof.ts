@@ -677,6 +677,11 @@ export function wasiProcessVerifierRef(wasm: Uint8Array): string {
 export interface WasiProcessProofOptions {
   /** The pinned verifier (`assets/sequence-verifier.wasm`); checked against its pinned digest. */
   readonly verifierWasm?: Uint8Array
+  /**
+   * Load `verifierWasm` when first needed (a proof to adopt, a run's first `zk_verify`), not before:
+   * a replica that never meets a proof never reads it. Its bytes are checked like `verifierWasm`.
+   */
+  readonly loadVerifier?: () => Promise<Uint8Array>
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
   /** Jet images this replica reproduced or otherwise trusts (data, never a callback). */
   readonly trustedJetImages?: ReadonlySet<string>
@@ -729,8 +734,11 @@ export async function adoptWasiProcessProof(
   const root = executables.find(e => e.package === descriptor.program && e.bin === args0)
   if (root === undefined) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
   const invocation = normalizeWasiProcessInvocation(descriptor, inputs, { toolEnv: root.env, executables })
+  // Bound first, then verified: the verifier is read only for a proof that names this run
+  const { loadVerifier, ...verify } = options
+  const verifierWasm = verify.verifierWasm ?? (loadVerifier === undefined ? undefined : await loadVerifier())
   const verdict = await verifyWasiProcessProof(cas, proof, {
-    ...options, expect: { module: root.module, invocation },
+    ...verify, ...(verifierWasm === undefined ? {} : { verifierWasm }), expect: { module: root.module, invocation },
   })
   // A proven output must be the one this runtime records for the run: posix/v1 writes inline.
   if (verdict.statement.outcome === 'exit' && !isInlineWasiProcV3Output(verdict.output!)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')

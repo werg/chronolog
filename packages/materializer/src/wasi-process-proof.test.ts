@@ -284,6 +284,28 @@ describe('a proved drive, pipe and child-process run', () => {
     expect(bare.t.known(bare.request)).toBeUndefined()
   }, 300_000)
 
+  it('loads the pinned verifier on a run\'s first zk_verify only, and answers as a run with it loaded up front', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = async (name: string) => casRef((await putBlobDag(cas, new Uint8Array(readFileSync(new URL(`../../../proofs/wasi/fixtures/wat/${name}.wasm`, import.meta.url))), 'public')).hash)
+    let loads = 0
+    const loader = () => { loads++; return Promise.resolve({ verifierWasm }) }
+    const run = (program: string, zkVerifier?: Parameters<typeof executeWasiProcV3>[0]['zkVerifier']) => executeWasiProcV3({
+      cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: ZK_VERIFY_FUEL * 2 },
+      inputs: { args: ['verify'] }, context: {}, partition: 'public', ...(zkVerifier === undefined ? {} : { zkVerifier }),
+    })
+    // A run that never calls zk_verify never loads it
+    expect((await run(await put('exit'), loader)).output).toMatchObject({ exitCode: 3 })
+    expect(loads).toBe(0)
+    // The first call loads it once; the run starts again and answers as an eager run does, fuel included
+    const verify = await put('verify')
+    const lazy = await run(verify, loader)
+    expect(loads).toBe(1)
+    expect(lazy).toEqual(await run(verify, { verifierWasm }))
+    expect(lazy.output).toMatchObject({ exitCode: 0 })
+    // With none, the call faults rather than answering
+    await expect(run(verify)).rejects.toThrow(HostFaultError)
+  }, 120_000)
+
   it('verifies inside a process within the default fuel through chronolog_proc.zk_verify', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const bundle = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st)))

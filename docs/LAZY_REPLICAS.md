@@ -275,8 +275,8 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `materializer/src/wasi-process-proof.ts:723-726` | Adopting a proof reads each package's whole entry Wasm, though the binding check needs only the package node | fixed: `resolveExecutableIdentity` reads the package node, and a raw module's first chunk at most |
 | `materializer/src/wasi-proc-v3.ts:1879-1892`, `wasi-process-runner.ts:205-215` | A run reads the whole program before looking up the compile cache, which is keyed by hash | kept: reading the program proves this log holds it. The compile cache is shared across logs, so a hit there must not skip the read. The bytes are local after the first run |
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 5 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
-| `materializer/src/wasi-proc-v3.ts:1894`, `zkDeriveOptions` in the OS | The zk verifier compiles before every run that may call `zk_verify`, and is read at open (U9) | fix now: compile on the first `zk_verify`, accept a loader |
-| `simulate` then `submit` (OS `os-browser.mjs`, `notebook-kernel.mjs`) | The step runs twice (U9) | fix now: `submit` reuses the simulation's executed answer when the request matches (the session already does for `attest`) |
+| `materializer/src/wasi-proc-v3.ts:1894`, `zkDeriveOptions` in the OS | The zk verifier compiled before every run that may call `zk_verify`, and was read at open (U9) | fixed: loaded and compiled on a run's first `zk_verify` (the attempt starts again with it, so the answer and fuel match an eager run); `processProofs.loadVerifier` reads the bytes only then, or for a proof to adopt. The OS passes a loader instead of reading `sequence-verifier.wasm` at open |
+| `simulate` then `submit` (OS `os-browser.mjs`, `notebook-kernel.mjs`) | The step ran twice (U9) | fixed: `app.simulate` without ids chooses an operation id and author time (returned on the simulation), and a `submit` of the same updates right after takes them, so its steps are the simulation's; not after anything was authored or held since, nor past 10 s or half the settlement slack |
 | `peer-session/src/log-session.ts:3409-3478`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
 | `peer-session/src/log-session.ts:2957-2967` `#refold` | Any authority change refolds every domain | later: mark stale, fold on observation |
 | `peer-session/src/log-observations.ts:459-500` `PageFollower` | Boots a full session of the source log and folds all its public domains to read one outbox topic | later: observe only the outbox domain |
@@ -331,7 +331,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 3. Done: disproved claims are stored, so an overturn survives a reopen.
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.
-   Still open: the lazy zk verifier and simulation reuse (U9).
+   U9 (the lazy zk verifier and simulation reuse) is done too.
 5. Machine working sets (`hotPages`, option D in [lazy memory](LAZY_MEMORY.md)), then the Wasm
    options behind a measured gate: one notebook cell with and without, comparing run time, code
    size and nodes fetched.

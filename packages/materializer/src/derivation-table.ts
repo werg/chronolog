@@ -283,7 +283,8 @@ export class DerivationTable implements DeriveHost {
    * runs this table executes (`processProofs`). Without it a run that calls `zk_verify` faults:
    * this replica cannot answer it, rather than answering differently.
    */
-  readonly #zkVerifier: WasiProcessVerifierSource | undefined
+  readonly #zkVerifier: (() => Promise<WasiProcessVerifierSource>) | undefined
+  #verifierLoad: Promise<Uint8Array> | undefined
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
@@ -307,11 +308,26 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#options = { ...rest, allowed: new Set(options.allowed), policy, partition: options.partition ?? 'public' }
-    const { verifierWasm, precompiledModules } = options.processProofs ?? {}
-    this.#zkVerifier = verifierWasm === undefined && precompiledModules === undefined ? undefined : {
-      ...(verifierWasm === undefined ? {} : { verifierWasm }),
-      ...(precompiledModules === undefined ? {} : { precompiledModules }),
+    const { verifierWasm, loadVerifier, precompiledModules } = options.processProofs ?? {}
+    this.#zkVerifier = verifierWasm === undefined && loadVerifier === undefined && precompiledModules === undefined ? undefined : async () => {
+      const wasm = verifierWasm ?? (loadVerifier === undefined ? undefined : await this.#loadVerifier(loadVerifier))
+      return { ...(wasm === undefined ? {} : { verifierWasm: wasm }), ...(precompiledModules === undefined ? {} : { precompiledModules }) }
     }
+  }
+
+  /** The verifier's bytes from `processProofs.loadVerifier`, read once (a failed read is not kept). */
+  #loadVerifier(load: () => Promise<Uint8Array>): Promise<Uint8Array> {
+    if (this.#verifierLoad !== undefined) return this.#verifierLoad
+    const pending = this.#verifierLoad = load()
+    pending.catch(() => { if (this.#verifierLoad === pending) this.#verifierLoad = undefined })
+    return pending
+  }
+
+  /** `processProofs` with the verifier's bytes loaded, for adopting a proof. */
+  async #proofOptions(): Promise<WasiProcessProofOptions | undefined> {
+    const o = this.#options.processProofs
+    if (o?.loadVerifier === undefined || o.verifierWasm !== undefined) return o
+    return { ...o, verifierWasm: await this.#loadVerifier(o.loadVerifier) }
   }
 
   /** Actual content store and partition used for every descriptor, execution and claimed read. */
@@ -587,7 +603,7 @@ export class DerivationTable implements DeriveHost {
     const partition = this.#options.partition ?? 'public'
     for (const proof of this.#options.proofs!(keys.drvHash)) {
       try {
-        const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, this.#options.processProofs)
+        const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, await this.#proofOptions())
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view))) throw new Error('WASI_PROCESS_READS_STALE')
         const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
         const reads = adopted.reads as unknown as JsonValue

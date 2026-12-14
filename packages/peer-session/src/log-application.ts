@@ -20,7 +20,7 @@ import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chron
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
+import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
@@ -248,6 +248,14 @@ export interface LogSimulation {
     readonly fuel: number
   }[]
   readonly states: Readonly<Record<string, unknown>>
+  /**
+   * The operation id and author time the simulation ran under: the caller's, or ones chosen for it.
+   * A `submit` of the same updates right after (no `operationId` or `authorTimeMs`, nothing written
+   * or received since) takes them, so its steps are the ones this simulation already ran. Absent
+   * for a branch's simulation.
+   */
+  readonly operationId?: string
+  readonly authorTimeMs?: number
 }
 
 export interface LogSubmission {
@@ -1351,6 +1359,7 @@ export class LogApplicationSession {
    * write happens once on this device however often it is submitted, concurrently or later.
    */
   submit(submission: LogSubmission): Promise<LogOperation> {
+    submission = this.#fromSimulation(submission)
     const operationId = submission.operationId
     if (operationId === undefined) return this.#submit(submission)
     const inFlight = this.#submitting.get(operationId)
@@ -1445,6 +1454,22 @@ export class LogApplicationSession {
     return this.#operation(id, record)
   }
 
+  /** The last simulation with an id and time chosen for it, until a submit takes or passes it. */
+  #simulated: { readonly key: string; readonly domain: string; readonly operationId: string; readonly authorTimeMs: number } | null = null
+
+  /**
+   * A submit right after a matching simulation (`LogSimulation.operationId`) takes its id and
+   * author time: the same request, so the steps the simulation ran answer it. Any other submit, or
+   * one after anything was authored or held since, leaves the simulation behind.
+   */
+  #fromSimulation(submission: LogSubmission): LogSubmission {
+    const sim = this.#simulated
+    this.#simulated = null
+    if (sim === null || submission.operationId !== undefined || submission.authorTimeMs !== undefined) return submission
+    if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission
+    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }
+  }
+
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
@@ -1465,15 +1490,21 @@ export class LogApplicationSession {
     }
     this.#checkAssumptions(domain, submission.assumes)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
+    // Without the caller's, an id and a time chosen here: the matching submit can run as this did
+    const chosen = submission.operationId === undefined && submission.authorTimeMs === undefined
+    const operationId = submission.operationId ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
+    const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
+    this.#simulated = null
     const { outcomes, topicStates } = await this.session.simulateCommand({
-      domain, parts,
-      ...(submission.operationId !== undefined ? { commandId: submission.operationId } : {}),
+      domain, parts, commandId: operationId, authorTimeMs,
       ...(this.#writeTarget === 'family' && this.genesis.domains.find(d => d.domain === domain)?.label === 'public'
         ? { target: { kind: 'family', rootLogId: familyRootOf(this.genesis) } } : {}),
-      ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
     })
+    const key = chosen ? simulationKey(submission) : null
+    if (key !== null) this.#simulated = { key, domain, operationId, authorTimeMs }
     return {
+      operationId, authorTimeMs,
       outcomes: outcomes.map((o, i) => ({
         topic: o.topic, command: parts[i]?.command ?? null,
         outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
@@ -4196,4 +4227,11 @@ export class LogApplicationSession {
     this.#sandbox.dispose()
     this.#emitStatus()
   }
+}
+
+/** What makes a submission the one a simulation ran: its updates and assumptions (null: not JSON). */
+function simulationKey(submission: Pick<LogSubmission, 'updates' | 'assumes'>): string | null {
+  try {
+    return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), assumes: submission.assumes ?? null } as unknown as JsonValue)
+  } catch { return null }
 }

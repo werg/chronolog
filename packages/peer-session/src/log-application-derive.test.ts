@@ -128,6 +128,35 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(run).toHaveBeenCalledTimes(4)
   })
 
+  it('reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between', async context => {
+    const { app } = await setup(context, true)
+    const run = vi.fn(processRunner.createWasiProcessDescriptorRunner())
+    const spy = vi.spyOn(processRunner, 'createWasiProcessDescriptorRunner').mockReturnValue(run)
+    context.onTestFinished(() => { spy.mockRestore() })
+    const simulation = await app.simulate({ updates: updates('implicit') })
+    expect(simulation.operationId).toMatch(/^sim\./u)
+    expect(run).toHaveBeenCalledTimes(1)
+    const write = await app.submit({ updates: updates('implicit') })
+    expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
+    // The same request: its run answered the write, and the state is what the simulation showed
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(await app.query('process', null)).toEqual(simulation.states['process'])
+    expect(await app.operations.get(simulation.operationId!)).not.toBeNull()
+
+    // A write in between: the simulation's time no longer sorts last, so the submit is a new request
+    const stale = await app.simulate({ updates: updates('stale') })
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(await (await app.submit({ updates: updates('between') })).finalized()).toMatchObject({ outcome: 'accepted' })
+    const after = await app.submit({ updates: updates('stale') })
+    expect(await after.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.operations.get(stale.operationId!)).toBeNull()
+    expect(run).toHaveBeenCalledTimes(4)
+    // Other updates than simulated: no reuse either
+    await app.simulate({ updates: updates('one') })
+    expect(await (await app.submit({ updates: updates('two') })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(run).toHaveBeenCalledTimes(6)
+  })
+
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
     const { app } = await setup(context, true)
     const submission = { operationId: 'stable-request', attest: true }
