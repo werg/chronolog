@@ -336,6 +336,8 @@ Neither host executes exception instructions. Before metering, `lowerWasmExcepti
 
 The fixture `packages/materializer/src/fixtures/cxx-exceptions` holds a C++ program, its build script and its binary. Tests: `wasm-exception-lowering.test.ts` compares the lowering with the engine's own exception handling. `wasi-proc-v3-quantum.test.ts` runs the fixture in one quantum, in quanta of 150 fuel and as a one-shot run. `proc-tree-http.test.ts` forks it while an exception unwinds and replays it on executing and trusting replicas.
 
+A process can also load shared libraries with `dlopen`; see [dynamic linking](WASI_DYNAMIC_LINKING.md) for the build flags of a dynamic main and its side modules.
+
 ## Drive files in wasi-proc-v3
 
 A `wasi-proc-v3` run sees the drive (`chronolog-vfs/v2`) under `/mnt` and stages what it changes

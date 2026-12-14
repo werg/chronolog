@@ -1,0 +1,88 @@
+# Dynamic linking in WASI processes
+
+A process can load shared libraries while it runs: a dynamic main program calls `dlopen`, `dlsym`, `dlclose` and `dlerror`, and the host loads side modules (`.so` files) from the process's files, `/pkg` included. CPython uses this to import C and C++ extension modules. Both hosts support it, the one-shot runner and the proc-tree, and a resumed, forked or replayed process has the same modules at the same addresses.
+
+The ABI is LLVM's (`dylink.0`, as `wasm-ld -shared` writes it), which Emscripten also uses. The main program differs from Emscripten's: it is an ordinary executable, not position-independent, because wasi-sdk's `libc.a` is not built `-fPIC`. A `-pie` main pulls in the sysroot's `libc.so` and `libdl.so` instead, and wasi-libc's `dlopen` only looks up libraries that a component linker registered before start (`__wasm_set_libraries`, the model of `wasm-tools component link` and componentize-py). Here the host does the loading.
+
+## Build flags (wasi-sdk 34, clang 23)
+
+**Main program.** Link everything a side module may call into the main, and export all of it:
+
+```sh
+clang --target=wasm32-wasip1 [-fwasm-exceptions] [-mllvm -wasm-enable-sjlj] … -o main.wasm \
+  -Wl,--export-all -Wl,--export-table -Wl,--growable-table \
+  -Wl,--allow-undefined-file=chronolog-dl.syms \
+  -Wl,--whole-archive -lc [-lsetjmp] [-lc++ -lc++abi -lunwind] <compiler-rt builtins> -Wl,--no-whole-archive
+```
+
+`chronolog-dl.syms` lists four lines: `dlopen`, `dlsym`, `dlclose`, `dlerror`. They stay undefined and become imports from `env`, which the host provides. Do not link `-ldl`: wasi-libc's `libdl.a` defines weak stubs that would replace the imports. `--export-all` also exports `memory`, `__stack_pointer`, `__heap_base`, `aligned_alloc` and the exception tags (`__cpp_exception`, `__c_longjmp`), and `--export-table` exports `__indirect_function_table`. The host needs all of these. `--whole-archive` matters because a side module can only use the libc, libc++ and compiler-rt (`long double`, 128-bit integers) functions that the main contains. Use neither `-pie` nor `-shared` for the main.
+
+**Side module.** Compile position-independent code and link it without any library:
+
+```sh
+clang --target=wasm32-wasip1 -fPIC [-fvisibility=default] [-fwasm-exceptions] [-mllvm -wasm-enable-sjlj] -c x.c
+clang --target=wasm32-wasip1 -shared -nostdlib -Wl,--no-entry -Wl,--unresolved-symbols=import-dynamic \
+  -Wl,--export=__wasm_call_ctors -o x.so x.o …
+```
+
+wasi-sdk compiles with hidden visibility by default, and hidden symbols are not exported. Python's `PyMODINIT_FUNC` marks the init function visible, so an extension module needs nothing more. A library whose symbols other code finds with `dlsym` needs `-fvisibility=default`. `--export=__wasm_call_ctors` lets the host run C++ static constructors and `__attribute__((constructor))` functions. Without it they never run. Every object linked into a side module must be built with `-fPIC`; static libraries from the sysroot are not. Use the same exception flags as the main, since the module shares its exception tags. A side module may list other side modules it needs (`-lfoo` against `libfoo.so`, recorded in `dylink.0` as `needed_dynlibs`).
+
+## The host's dl calls
+
+The main imports `env.dlopen(path, flags) -> handle`, `env.dlsym(handle, name) -> address`, `env.dlclose(handle) -> int` and `env.dlerror() -> char*`, with musl's semantics except where noted below.
+
+- **dlopen.** The host resolves `path` in the process's file view, the same view `path_open` uses: the drive, `/pkg/<name>`, relative to the working directory. A path without `/` is looked up in each directory of the process's `LD_LIBRARY_PATH`. The host reads the file once and pins the module by the SHA-256 of its bytes. After that, the process runs those bytes, even if the file changes or disappears. A path that is already loaded returns the same handle with a higher reference count. `needed_dynlibs` load first, in order, from the requesting module's directory and then `LD_LIBRARY_PATH`. `RTLD_NOW` and `RTLD_LAZY` behave alike, because every import is bound when the module is loaded. `RTLD_GLOBAL` makes the module's exports available to modules loaded later. `RTLD_LOCAL` (the default, and Python's) does not.
+- **Symbol resolution.** A side module's `env.<name>` functions and `GOT.*` entries resolve in this order: the main's exports, then the modules loaded with `RTLD_GLOBAL` in load order, then the module's own `needed_dynlibs`. Then:
+  - `GOT.mem.<name>` gets the symbol's address: a main export's value, or a side export's value plus that module's memory base.
+  - `GOT.func.<name>` gets a table slot. The host appends each function the first time any module asks for it, and reuses that slot afterwards.
+  - Exception tags (`env.__cpp_exception`, `env.__c_longjmp`) resolve to the main's exported tags. A side module that defines its own tags is refused.
+
+  If any name is unresolved, `dlopen` fails before it changes anything, and `dlerror` names the missing symbol.
+- **Memory and table.** The module's data goes at an address the host gets from the main's `aligned_alloc(2^mem_p2align, mem_size)`, a call into the guest that is metered like any other. The table grows by `table_size` at a `2^table_p2align` boundary. The host copies the data segments, zeroes the rest of `mem_size`, and runs the module's `__wasm_apply_data_relocs` and then `__wasm_call_ctors`, in that order. The module's start function (`__wasm_init_memory`) and active data segments are removed before instantiation, so they never run. A later instantiation, after a resume, therefore cannot overwrite memory.
+- **dlsym.** It answers from the handle's exports: a function becomes a table slot, allocated as for `GOT.func`, and data becomes an address. `RTLD_DEFAULT` (0) searches the main and the `RTLD_GLOBAL` modules. A missing symbol answers 0 and sets `dlerror`.
+- **dlclose.** It lowers the reference count and returns 0. As in musl, nothing is unloaded: memory, table slots and addresses stay valid.
+- **dlerror.** It returns the last error once, then `NULL`. The message lives in a 256-byte buffer that the host allocates with the main's `aligned_alloc` on first use.
+- **Fuel.** A load costs `HOST_CALL_FUEL + hostBytesFuel(module bytes)`. Relocation and constructor code is metered as it runs. Each `dlsym` costs one host call plus the bytes of its name. A refused call is charged the same.
+- **Errors.** Every failure returns `NULL` from `dlopen` and sets `dlerror`: a missing or unreadable file, bad magic, a missing `dylink.0`, a forbidden import, an unresolved symbol, an over-limit size, or a refused tag. These are deterministic results of the file view. A module the host cannot fetch (`MissingDependencyError`) is a host interruption, not a guest error.
+
+## Exceptions across modules
+
+Every module of a process is lowered as in [exceptions](WASI_PROCESSES.md#exceptions), with three differences:
+
+- **Tag identity.** A tag's number is the index of the main's tag with the same export name, so the main and every side module encode `(tag + 1) << 32 | payload` the same way.
+- **Shared in-flight exception.** There is one in-flight exception global for the whole process. The main defines and exports it (`__chronolog_exn`), and side modules import it.
+- **Calls across modules.** A call to an `env` function import may throw, so it gets the same check as a call to a function that may throw. Only the process entry (`_start`) traps when an exception escapes it. Other exports are called by the other modules and let the exception through.
+
+A C++ exception thrown in an extension and caught by the main, or in the reverse direction, and a `longjmp` across modules, therefore behave as within one module.
+
+## Process state
+
+The loaded set is part of the process state and its checkpoint: for each module, in load order, its path, content hash, memory base, table base, flags, reference count, and the table slots given out for `GOT.func` and `dlsym`.
+
+A resume, a fork or a replay re-instantiates the main and then each module in load order, with the recorded bases and slots. It does not copy data, relocate or run constructors again: the memory image already holds their effects. The table is rebuilt from the same entries, so a function pointer saved in memory still names the same function. Two replicas that run the same operations load the same bytes at the same addresses. A trusting replica checks the step's reads as usual, which include the files that `dlopen` read.
+
+## Instrumentation and suspension across modules
+
+A side module is a program like the main. It is lowered, metered and, in a proc-tree process, made resumable, once per content hash. The compiled module is cached by `(hash, compiler version)` and does not depend on the main.
+
+- **Metering.** One fuel counter, one call-depth counter and one grow-refused flag serve the whole process. The main defines them, and a side module's instrumentation imports them instead of defining its own. A side module's `memory.grow` acts on the main's memory and is metered and clamped in the same way.
+- **Suspension anywhere.** A side module can be on the stack when the process stops. An extension calls back into the main, through the Python C API or libc, and that code can wait for input or run out of a quantum. So suspension is not restricted to the main. Every module is made resumable with the same Asyncify transform. The state and data of that transform are imported from the main rather than defined per module, as Binaryen's `asyncify-relocatable` does for Emscripten. An unwind therefore saves the frames of every module into one stack, and a rewind restores them in order.
+- **Cross-module calls.** In the main, an indirect call may reach a side module, so with polls `io` it counts as a call that can stop. In a side module, a call to an `env` import is such a call. A program without `env.dlopen` keeps the existing, narrower analysis.
+- **Checkpoint contents.** The checkpoint holds the single memory image, the single Asyncify stack, the mutable globals of every module (keyed by load position) and the loaded set. Restoring re-instantiates the modules and then rewinds.
+
+Two other designs were rejected:
+
+- **Relinking at each `dlopen`.** Merging the main and its side modules into one module would keep the single-module machinery, but every `dlopen` would recompile and re-transform the whole interpreter. Importing numpy loads about ten extensions.
+- **Stopping only in the main.** This is only sound if no side-module frame can be on the stack at a stop, and callbacks into the main make that false.
+
+## Refused
+
+These modules are refused:
+
+- a side module that imports anything other than `env.*`, `GOT.mem.*` and `GOT.func.*`
+- one that defines exception tags
+- one that uses threads, shared memory or a second memory
+- one whose `dylink.0` asks for more memory or table space than the process limits allow
+- a main without the exports listed above
+
+A one-shot run or a process that never calls `dlopen` is unaffected.
