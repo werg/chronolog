@@ -25,6 +25,7 @@ p3-fri = "=0.8.0"
 p3-merkle-tree = "=0.8.0"
 p3-symmetric = "=0.8.0"
 p3-maybe-rayon = "=0.8.0"
+rayon = { version = "1.12", optional = true }
 p3-security = "=0.8.0"
 keccak = "=0.1.6"
 rand = { version = "0.10", default-features = false, features = ["std_rng"] }
@@ -36,7 +37,7 @@ hex = "0.4"
 default = ["prove", "parallel"]
 # Fresh OS entropy for hiding proofs' salts and masks. A verifier-only build leaves it off.
 prove = ["rand/sys_rng", "rand/thread_rng"]
-parallel = ["p3-maybe-rayon/parallel"]
+parallel = ["p3-maybe-rayon/parallel", "dep:rayon"]
 
 [dev-dependencies]
 serde = "1"
@@ -49,3 +50,9 @@ debug = false
 
 [profile.dev]
 opt-level = 1
+
+# p3-fri and p3-merkle-tree 0.8.0 with the hiding PCS's and MMCS's salt-RNG spin locks released
+# before rayon-parallel work (see the `chronolog:` comments and src/threads.rs).
+[patch.crates-io]
+p3-fri = { path = "vendor/p3-fri" }
+p3-merkle-tree = { path = "vendor/p3-merkle-tree" }

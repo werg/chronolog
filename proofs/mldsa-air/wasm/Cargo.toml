@@ -20,3 +20,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+p3-fri = { path = "../vendor/p3-fri" }
+p3-merkle-tree = { path = "../vendor/p3-merkle-tree" }

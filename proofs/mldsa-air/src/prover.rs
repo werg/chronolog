@@ -27,7 +27,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use crate::common::{keys, B, EF, F, RANGE, XOR};
-use crate::layout::{Batch, Layout};
+use crate::layout::{Batch, Layout, Shape};
 use crate::mldsa::{witness, Reject};
 use crate::tables::{self, MlDsaAir};
 
@@ -248,6 +248,7 @@ macro_rules! with_keys {
 }
 
 pub struct Setup {
+    pub shape: Shape,
     pub layout: Layout,
     pub airs: Vec<MlDsaAir>,
     /// Trace heights before any zk extension.
@@ -261,19 +262,22 @@ fn log2(h: usize) -> usize {
 }
 
 impl Setup {
-    pub fn new(n: usize, params: Params) -> Self {
-        Self::with_rng(n, params, prover_rng())
+    /// A prover's setup for a batch shape: `n` (distinct keys), [`Shape::distinct`] or
+    /// [`Shape::single_key`].
+    pub fn new(shape: impl Into<Shape>, params: Params) -> Self {
+        Self::with_rng(shape.into(), params, prover_rng())
     }
 
     /// A verifier's setup: identical public data, no entropy drawn.
-    pub fn verifier(n: usize, params: Params) -> Self {
-        Self::with_rng(n, params, StdRng::seed_from_u64(0))
+    pub fn verifier(shape: impl Into<Shape>, params: Params) -> Self {
+        Self::with_rng(shape.into(), params, StdRng::seed_from_u64(0))
     }
 
     /// A verifier's setup from a pinned preprocessed commitment (see [`Setup::commitment_bytes`]):
     /// no preprocessed column is committed, so it costs only the AIR construction.
-    pub fn from_commitment(n: usize, params: Params, commitment: &[u8]) -> Result<Self, String> {
-        let (layout, airs, log_heights) = Self::airs(n, params);
+    pub fn from_commitment(shape: impl Into<Shape>, params: Params, commitment: &[u8]) -> Result<Self, String> {
+        let shape = shape.into();
+        let (layout, airs, log_heights) = Self::airs(shape, params);
         let ext: Vec<usize> = log_heights.iter().map(|h| h + params.zk as usize).collect();
         let budgets = vec![params.lookup_budget; airs.len()];
         let err = |e: postcard::Error| format!("commitment: {e}");
@@ -292,7 +296,7 @@ impl Setup {
             let (config, data) = common!(params.public_config());
             Keys::Public { config, data }
         };
-        Ok(Setup { layout, airs, log_heights, params, keys })
+        Ok(Setup { shape, layout, airs, log_heights, params, keys })
     }
 
     /// The preprocessed commitment, as pinned in a verifying-key table.
@@ -303,8 +307,8 @@ impl Setup {
         .expect("serialize"))
     }
 
-    fn airs(n: usize, _params: Params) -> (Layout, Vec<MlDsaAir>, Vec<usize>) {
-        let layout = Layout::new(n);
+    fn airs(shape: Shape, _params: Params) -> (Layout, Vec<MlDsaAir>, Vec<usize>) {
+        let layout = Layout::for_shape(shape);
         let airs = vec![
             MlDsaAir::Keccak(tables::keccak::KeccakTable::new(layout.perms())),
             MlDsaAir::Sponge(tables::sponge::SpongeTable::new(&layout)),
@@ -329,8 +333,8 @@ impl Setup {
         (layout, airs, log_heights)
     }
 
-    fn with_rng(n: usize, params: Params, rng: StdRng) -> Self {
-        let (layout, airs, log_heights) = Self::airs(n, params);
+    fn with_rng(shape: Shape, params: Params, rng: StdRng) -> Self {
+        let (layout, airs, log_heights) = Self::airs(shape, params);
         if params.zk {
             let need = 2 * (4 * 2 + params.num_queries);
             assert!(log_heights.iter().all(|&h| 1 << h >= need), "tables too short to hide {need} openings");
@@ -355,7 +359,7 @@ impl Setup {
             .expect("setup");
             Keys::Public { config, data }
         };
-        Setup { layout, airs, log_heights, params, keys }
+        Setup { shape, layout, airs, log_heights, params, keys }
     }
 
     pub fn n(&self) -> usize {
@@ -385,8 +389,8 @@ pub fn traces(setup: &Setup, batch: &Batch) -> Vec<RowMajorMatrix<F>> {
 }
 
 /// The batch's tables (layout and AIRs) without any commitment: for constraint-level checks.
-pub fn tables_for(n: usize) -> (Layout, Vec<MlDsaAir>) {
-    let (layout, airs, _) = Setup::airs(n, Params::TESTING);
+pub fn tables_for(shape: impl Into<Shape>) -> (Layout, Vec<MlDsaAir>) {
+    let (layout, airs, _) = Setup::airs(shape.into(), Params::TESTING);
     (layout, airs)
 }
 
@@ -537,8 +541,23 @@ fn all_public_values(setup: &Setup, digest: &[u8; 64]) -> Vec<Vec<F>> {
     (0..setup.airs.len()).map(|i| if i == SPONGE { public_values(digest) } else { vec![] }).collect()
 }
 
-/// Witness generation for `(pk, µ, sig)` triples; refuses what FIPS 204 refuses.
+/// Witness generation for `(pk, µ, sig)` triples under distinct keys; refuses what FIPS 204
+/// refuses.
 pub fn batch(entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> Result<Batch, (usize, Reject)> {
+    batch_for(Shape::distinct(entries.len()), entries)
+}
+
+/// Witness generation for a batch of `shape`. Refuses what FIPS 204 refuses, a batch of another
+/// size, and a single-key batch with a `pk` that differs from the first
+/// ([`Reject::KeyMismatch`] at that index).
+pub fn batch_for(shape: Shape, entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> Result<Batch, (usize, Reject)> {
+    if entries.len() != shape.n {
+        return Err((entries.len().min(shape.n), Reject::Length));
+    }
+    let layout_per_key = shape.per_key();
+    if let Some(i) = (0..entries.len()).find(|&i| entries[i].0 != entries[i - i % layout_per_key].0) {
+        return Err((i, Reject::KeyMismatch));
+    }
     let wits = entries
         .par_iter()
         .enumerate()
@@ -551,7 +570,8 @@ pub fn prove_traces(setup: &Setup, batch: &Batch, ts: &[RowMajorMatrix<F>]) -> P
     assert_eq!(batch.wits.len(), setup.n());
     let pvs = all_public_values(setup, &batch.digest);
     let refs: Vec<&RowMajorMatrix<F>> = ts.iter().collect();
-    match &setup.keys {
+    // On a pool sized to the free cores (src/threads.rs).
+    crate::threads::run(|| match &setup.keys {
         Keys::Zk { config, data } => {
             let instances = StarkInstance::new_multiple(&setup.airs, &refs, &pvs);
             Proof::Zk(prove_batch(config, &instances, data).expect("prove"))
@@ -560,7 +580,7 @@ pub fn prove_traces(setup: &Setup, batch: &Batch, ts: &[RowMajorMatrix<F>]) -> P
             let instances = StarkInstance::new_multiple(&setup.airs, &refs, &pvs);
             Proof::Public(prove_batch(config, &instances, data).expect("prove"))
         }
-    }
+    })
 }
 
 pub fn prove(setup: &Setup, batch: &Batch) -> Proof {
@@ -578,12 +598,16 @@ pub fn verify(setup: &Setup, proof: &Proof, digest: &[u8; 64]) -> Result<(), Str
     .map_err(|e| format!("{e:?}"))
 }
 
-/// Envelope: `MAGIC ‖ params id ‖ u16le(n) ‖ postcard(proof)`.
-pub const MAGIC: &[u8; 8] = b"CLMLDSA\x01";
+/// Envelope: `MAGIC ‖ params id ‖ shape kind ‖ u16le(n) ‖ postcard(proof)`, the shape kind
+/// being [`Shape::KIND_DISTINCT`] (0) or [`Shape::KIND_SINGLE_KEY`] (1).
+pub const MAGIC: &[u8; 8] = b"CLMLDSA\x02";
+/// Envelope header bytes before the proof.
+pub const HEADER: usize = 12;
 
 pub fn proof_bytes(setup: &Setup, proof: &Proof) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.push(setup.params.id);
+    out.push(setup.shape.kind());
     out.extend_from_slice(&(setup.n() as u16).to_le_bytes());
     match proof {
         Proof::Zk(p) => postcard::to_extend(p, out),
@@ -592,28 +616,33 @@ pub fn proof_bytes(setup: &Setup, proof: &Proof) -> Vec<u8> {
     .expect("serialize")
 }
 
-/// The envelope header: (params, n). Refuses unknown or experimental parameter sets.
-pub fn envelope_header(bytes: &[u8]) -> Result<(Params, usize), String> {
-    if bytes.len() < 11 || &bytes[..8] != MAGIC {
+/// The envelope header: (params, shape). Refuses unknown or experimental parameter sets,
+/// unknown shape kinds and sizes outside `1..=MAX_SIGS`.
+pub fn envelope_header(bytes: &[u8]) -> Result<(Params, Shape), String> {
+    if bytes.len() < HEADER || &bytes[..8] != MAGIC {
         return Err("not an ML-DSA-65 batch proof".into());
     }
     let params = Params::by_id(bytes[8]).ok_or_else(|| format!("unaccepted parameter set {}", bytes[8]))?;
-    let n = u16::from_le_bytes([bytes[9], bytes[10]]) as usize;
+    let n = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
     if n == 0 || n > crate::common::MAX_SIGS {
         return Err(format!("batch size {n}"));
     }
-    Ok((params, n))
+    let shape = Shape::from_kind(bytes[9], n).ok_or_else(|| format!("unknown batch shape kind {}", bytes[9]))?;
+    Ok((params, shape))
 }
 
-/// Decodes an envelope for `setup` (whose params and n must match the header).
+/// Decodes an envelope for `setup` (whose params, shape and n must match the header).
 pub fn decode(setup: &Setup, bytes: &[u8]) -> Result<Proof, String> {
-    if bytes.len() < 11 || &bytes[..8] != MAGIC || bytes[8] != setup.params.id {
+    if bytes.len() < HEADER || &bytes[..8] != MAGIC || bytes[8] != setup.params.id {
         return Err("envelope does not match the setup".into());
     }
-    if u16::from_le_bytes([bytes[9], bytes[10]]) as usize != setup.n() {
+    if bytes[9] != setup.shape.kind() {
+        return Err("batch shape does not match the setup".into());
+    }
+    if u16::from_le_bytes([bytes[10], bytes[11]]) as usize != setup.n() {
         return Err("batch size does not match the setup".into());
     }
-    let body = &bytes[11..];
+    let body = &bytes[HEADER..];
     let err = |e: postcard::Error| format!("decode: {e}");
     Ok(match setup.params.zk {
         true => Proof::Zk(postcard::from_bytes(body).map_err(err)?),
@@ -626,22 +655,25 @@ pub fn decode(setup: &Setup, bytes: &[u8]) -> Result<Proof, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verified {
     pub params: Params,
+    /// The proof's shape. Under one key it also establishes that the `n` statement entries share
+    /// one `tr`; `D` alone already binds every entry's `tr`.
+    pub shape: Shape,
     pub n: usize,
 }
 
 /// Verifies an envelope against the digest the caller expects, building the setup.
 pub fn verify_envelope(bytes: &[u8], digest: &[u8; 64]) -> Result<Verified, String> {
-    let (params, n) = envelope_header(bytes)?;
-    let setup = Setup::verifier(n, params);
+    let (params, shape) = envelope_header(bytes)?;
+    let setup = Setup::verifier(shape, params);
     verify_with(&setup, bytes, digest)
 }
 
-/// As [`verify_envelope`] with a cached setup, whose parameter set and size the envelope must
-/// name.
+/// As [`verify_envelope`] with a cached setup, whose parameter set, shape and size the envelope
+/// must name.
 pub fn verify_with(setup: &Setup, bytes: &[u8], digest: &[u8; 64]) -> Result<Verified, String> {
     let proof = decode(setup, bytes)?;
     verify(setup, &proof, digest)?;
-    Ok(Verified { params: setup.params, n: setup.n() })
+    Ok(Verified { params: setup.params, shape: setup.shape, n: setup.n() })
 }
 
 /// `CommonData` as `ProverData::from_airs_and_degrees_with_lookup_budgets` derives it, with the
@@ -707,9 +739,9 @@ where
 /// Why [`verify_pinned`] refused a proof.
 #[derive(Debug)]
 pub enum VerifyError {
-    /// Not an envelope, or an unaccepted parameter set or size.
+    /// Not an envelope, or an unaccepted parameter set, shape kind or size.
     Header(String),
-    /// No pinned verifying key for the envelope's parameter set and size.
+    /// No pinned verifying key for the envelope's parameter set, shape and size.
     NoKey,
     /// The proof does not verify for the digest.
     Invalid(String),
@@ -717,8 +749,8 @@ pub enum VerifyError {
 
 /// Verifies an envelope with the verifying key pinned in [`crate::vk`] (no preprocessing).
 pub fn verify_pinned(bytes: &[u8], digest: &[u8; 64]) -> Result<Verified, VerifyError> {
-    let (params, n) = envelope_header(bytes).map_err(VerifyError::Header)?;
-    let commitment = crate::vk::commitment(params.id, n).ok_or(VerifyError::NoKey)?;
-    let setup = Setup::from_commitment(n, params, &commitment).map_err(VerifyError::Invalid)?;
+    let (params, shape) = envelope_header(bytes).map_err(VerifyError::Header)?;
+    let commitment = crate::vk::commitment(params.id, shape).ok_or(VerifyError::NoKey)?;
+    let setup = Setup::from_commitment(shape, params, &commitment).map_err(VerifyError::Invalid)?;
     verify_with(&setup, bytes, digest).map_err(VerifyError::Invalid)
 }
