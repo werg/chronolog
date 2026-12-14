@@ -71,7 +71,7 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality, FactStatus } from './log-session-types.js'
+import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
 
@@ -395,6 +395,14 @@ export interface LogReadView {
   readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
   can(capability: string, principalHex?: string): boolean
   release(): void
+}
+
+/** A read of a past moment (`LogApplicationSession.readViewAt`): the view, the moment it shows, and what it cost. */
+export interface LogMomentView extends LogReadView {
+  readonly at: LogMoment
+  readonly cost: LogMomentCost
+  /** Each member's capabilities at the moment (`can` answers from these). */
+  readonly grants: Readonly<Record<string, readonly string[]>>
 }
 
 /** One update of a write a revision folded (`LogReadView.readEvents`). */
@@ -1216,17 +1224,39 @@ export class LogApplicationSession {
   /** One coherent, immutable snapshot: topic states, queries, and capability checks stay pinned to this cut. */
   readView(): Promise<LogReadView> {
     const snapshot = this.session.captureSnapshot()
-    const revision: LogRevision = {
+    return Promise.resolve(this.#viewOf(snapshot, {
       digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:${this.#revision}`,
       stateRoot: snapshot.stateRoot,
       basis: { state: snapshot.pendingCount > 0 ? 'provisional' : 'settled' },
-    }
+    }))
+  }
+
+  /**
+   * The application as it stood at a past moment (`LogSession.snapshotAt`): just after a write
+   * (`{ factId }`) in this device's fold order, or at a time (`{ atMs }`). Built from the nearest
+   * fold this device kept, its checkpoint or genesis, with the answers it recorded and the claims
+   * it trusts: it never runs a guest step, and a step it cannot answer shows as pending
+   * (`at.pending`). `cost` counts what it reused and folded again. Refuses with
+   * `TIME_TRAVEL_UNKNOWN_FACT`, `TIME_TRAVEL_BEFORE_HISTORY` or `TIME_TRAVEL_NO_ACCESS`.
+   */
+  async readViewAt(target: LogMomentTarget): Promise<LogMomentView> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const { snapshot, at, cost } = await this.session.snapshotAt(target)
+    const view = this.#viewOf(snapshot, {
+      digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:at:${at.authorTimeMs}`,
+      stateRoot: snapshot.stateRoot,
+      basis: { state: at.final ? 'settled' : 'provisional' },
+    })
+    return { ...view, at, cost, grants: snapshot.authorityGrants ?? {} }
+  }
+
+  #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
     const topics = Object.freeze([...snapshot.topicToDomain.keys()].sort())
     const selfHex = this.publicKeyHex
     let released = false
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
-    return Promise.resolve({
+    return {
       applicationId: this.applicationId,
       revision,
       stateRoot: snapshot.stateRoot,
@@ -1282,7 +1312,7 @@ export class LogApplicationSession {
           this.session.releaseSnapshot(snapshot.pinId)
         }
       },
-    })
+    }
   }
 
   // --- reads ---
@@ -3824,6 +3854,10 @@ export class LogApplicationSession {
   async branch(options: LogBranchOptions = {}): Promise<LogBranch> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
+    // A branch from a past moment starts from that moment and stays there: following the log
+    // would rebase it onto now
+    if (options.at !== undefined && options.follow === true) throw Object.assign(new Error('BRANCH_AT_FOLLOW_UNSUPPORTED'), { code: 'BRANCH_AT_FOLLOW_UNSUPPORTED' })
+    const at = options.at === undefined ? undefined : await this.session.branchBaseAt(domain, options.at)
     if (options.shared === true) {
       if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
       // The branch starts from what this device shows now, its base named in the child's genesis;
@@ -3835,6 +3869,7 @@ export class LogApplicationSession {
         lifetime: 'ephemeral',
         baseCut: 'current',
         following: options.follow === true ? { domain } : 'none',
+        ...(at !== undefined ? { at } : {}),
       })
       if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
       const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
@@ -3872,7 +3907,7 @@ export class LogApplicationSession {
       return this.#wrapSharedBranch(domain, child, forked.childGenesis)
     }
 
-    const engine = await this.session.openBranch(domain, { scratchpad: options.scratchpad === true })
+    const engine = await this.session.openBranch(domain, { scratchpad: options.scratchpad === true, ...(at !== undefined ? { base: at.engine } : {}) })
     const pending: LogBranchEntry[] = []
     const listeners = new Set<() => void>()
     let closed = false
@@ -3909,7 +3944,7 @@ export class LogApplicationSession {
       return result
     }
     let rebasing: Promise<unknown> = Promise.resolve()
-    const unsubParent = (options.follow ?? options.scratchpad !== true)
+    const unsubParent = (options.follow ?? (options.scratchpad !== true && at === undefined))
       ? this.onChange(() => {
           if (closed) return
           rebasing = rebasing.then(() => doRebase()).catch(() => undefined)

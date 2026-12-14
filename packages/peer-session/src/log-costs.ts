@@ -32,6 +32,12 @@ export interface SessionCosts {
   readonly reducerCalls: number
   /** Facts folded into a domain with its reducers (refolds count again). */
   readonly foldedFacts: number
+  /** Reads of a past moment (`readViewAt`/`snapshotAt`, and a branch's base at one: `branch({ at })`). */
+  readonly pastReads: number
+  /** Facts a read of the past took already folded (from the live fold or a kept copy), not folding them again. */
+  readonly pastReusedFacts: number
+  /** Facts a read of the past folded again (they count in `foldedFacts` too). */
+  readonly pastFoldedFacts: number
 }
 
 export type SessionCostName = keyof SessionCosts
@@ -39,6 +45,7 @@ export type SessionCostName = keyof SessionCosts
 const NAMES: readonly SessionCostName[] = Object.freeze([
   'fetches', 'nodes', 'bytes', 'checkpointBytes', 'instantiations', 'executedSteps', 'trustedSteps',
   'provenSteps', 'pendingSteps', 'verifiedSteps', 'overturnedSteps', 'reducerCalls', 'foldedFacts',
+  'pastReads', 'pastReusedFacts', 'pastFoldedFacts',
 ])
 
 /** A snapshot of the costs, and the difference from an earlier snapshot. */

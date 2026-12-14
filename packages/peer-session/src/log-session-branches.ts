@@ -192,7 +192,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
  * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
  * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
  */
-export async function openBranch(session: LogSessionBranchesAccess, domain: string, options: { readonly scratchpad?: boolean } = {}): Promise<SessionBranchEngine> {
+export async function openBranch(session: LogSessionBranchesAccess, domain: string, options: { readonly scratchpad?: boolean; readonly base?: DomainFoldEngine } = {}): Promise<SessionBranchEngine> {
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   let scratchPrograms: ModulePrograms | null = null
@@ -226,7 +226,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()
-    const live = session.engines.get(domain)!
+    // A branch from a past moment resets to that moment, never to the log as it is now
+    const live = options.base ?? session.engines.get(domain)!
     if (scratchPrograms === null) {
       await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
       return live.clone()
@@ -559,8 +560,8 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   // and the tail this fold holds beyond it, so every participant replays the same base. Never the
   // final cut alone, which trails what the creator sees by the settlement window (or forever).
   const forkMode = options.forkMode ?? 'full-history'
-  const { base, tail } = currentForkBase(session, domainName)
-  const baseEngine = await foldForkBase(session, base, tail)
+  const { base, tail } = options.at ?? currentForkBase(session, domainName)
+  const baseEngine = options.at?.engine ?? await foldForkBase(session, base, tail)
   const parentThroughMs = base.finalThroughMs ?? 0
 
   let cleanForkResult: CleanForkReconstructionResult | undefined

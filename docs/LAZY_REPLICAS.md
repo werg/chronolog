@@ -146,6 +146,7 @@ The counter names match the kit's lazy harness:
 | `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`) |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
+| `pastReads` / `pastReusedFacts` / `pastFoldedFacts` | Reads of a past moment (`readViewAt`, `branch({ at })`), the facts they took already folded, and those they folded again (also in `foldedFacts`) |
 
 A page shows "Signed, not replayed" from `claimed > verified` and names the `claimers`.
 

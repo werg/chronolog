@@ -139,6 +139,12 @@ export interface DerivationTableOptions {
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
   /**
+   * Answers another table of this replica already holds, by `execKey` (a read of the past folds
+   * with them: `LogSession.foldAt`). One it executed or proved is taken as known (a log query's only
+   * where its reads are still valid); a claimed one is not: claims decide under this table's policy.
+   */
+  readonly recorded?: (execKey: string) => DerivationAnswer | undefined
+  /**
    * Process proofs this replica has seen for a `wasi-proc-v3` derivation (certificates whose
    * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
    * context is taken instead of running it, under every policy: no signer is trusted.
@@ -474,6 +480,12 @@ export class DerivationTable implements DeriveHost {
       this.#answers.delete(keys.execKey)
       this.#validIn.delete(keys.execKey)
       break
+    }
+    const recorded = this.#options.recorded?.(keys.execKey)
+    if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
+        (!doesQueryLog(d) || await this.#valid(d, request, recorded.reads, view))) {
+      this.#learn(doesQueryLog(d) ? { ...recorded, view } : recorded)
+      return
     }
     const policy = this.#options.policy
     if (d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined) {

@@ -328,6 +328,11 @@ export class ModulePrograms {
     return program
   }
 
+  /** Every program created so far for `domain`'s bindings. */
+  *ofDomain(domain: string): IterableIterator<ModuleProgram> {
+    for (const program of this.#programs.values()) if (program.binding.domain === domain) yield program
+  }
+
   /** Content hashes of the binding's module and import targets absent from the CAS. */
   async missing(binding: BindRegister): Promise<readonly string[]> {
     const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])

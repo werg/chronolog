@@ -726,5 +726,69 @@
     "replace": "        if (options?.closure === false) {",
     "suite": "packages/peer-session/src/content-fetch.test.ts",
     "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
+  },
+  {
+    "id": "peers-time-travel-moment-before-its-fact",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "!(base && r.t <= base.throughMs) && compareAuthored(r, cut) <= 0)",
+    "replace": "!(base && r.t <= base.throughMs) && compareAuthored(r, cut) < 0)",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-runs-unanswered-steps",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          policy: { mode: 'claims-only', ...trusted },\n",
+    "replace": "          policy: { mode: 'execute' },\n",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-live-fold-not-reused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        consider(valid, () => held.engine)\n",
+    "replace": "        void valid\n",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-cost-uncounted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#costs.add('pastFoldedFacts', refolded)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-reads-uncounted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const past = await this.#pastProgramsReady()\n    this.#costs.add('pastReads')\n    const engines",
+    "replace": "    const past = await this.#pastProgramsReady()\n    const engines",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-before-genesis-admitted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (createdAtMs !== undefined && cut.t < createdAtMs) {",
+    "replace": "if (createdAtMs !== undefined && cut.t < createdAtMs - 1) {",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-branch-follows-now",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (options.at !== undefined && options.follow === true) throw",
+    "replace": "    if (options.at !== undefined && options.follow === true && options.shared === true) throw",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-branch-over-pending-step",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (at.pending !== null) {\n      throw Object.assign(new Error(`BRANCH_AT_PENDING",
+    "replace": "    if (at.pending !== null && at.pending.factId === '') {\n      throw Object.assign(new Error(`BRANCH_AT_PENDING",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
   }
 ]

@@ -22,6 +22,7 @@ import type {
   LogMember,
   LogOperationInspection,
   LogReadView,
+  LogMomentView,
   LogRevision,
   LogPeerInfo,
   LogPresenceEntry,
@@ -39,7 +40,7 @@ import type {
   LogBranchRebaseResult,
   LogBranchSubmitResult,
 } from './log-branch.js'
-import type { DomainLogGenesis, LogHistoryExport, LogHistoryRequest } from './log-session.js'
+import type { DomainLogGenesis, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
@@ -221,8 +222,9 @@ export function serveLogApplication(
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
     jetDiagnostics: () => session.jetDiagnostics(),
-    'readView.open': async () => {
-      const view = await session.readView()
+    // A past moment (`readViewAt`) when `target` names one
+    'readView.open': async (target?: LogMomentTarget) => {
+      const view: LogReadView & Partial<Pick<LogMomentView, 'at' | 'cost' | 'grants'>> = target === undefined ? await session.readView() : await session.readViewAt(target)
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
@@ -242,7 +244,9 @@ export function serveLogApplication(
         importedViewRoots: view.importedViewRoots,
         topics: view.topics,
         states,
-        grants: grantsOf(session),
+        // A past view's capability checks answer as of its moment
+        grants: view.grants ?? grantsOf(session),
+        ...(view.at !== undefined ? { at: view.at, cost: view.cost } : {}),
       }
     },
     'readView.query': async (viewId: number, topic: string, input: unknown) => {
@@ -491,6 +495,8 @@ export interface RemoteLogApplication {
   topicLastOpId(topic: string): string | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   readView(): Promise<LogReadView>
+  /** `LogApplicationSession.readViewAt`, served by the owner. */
+  readViewAt(target: LogMomentTarget): Promise<LogMomentView>
   onChange(listener: (change: LogChange) => void): () => void
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
   write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
@@ -796,6 +802,64 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     }
   }
 
+  const openView = async (target?: LogMomentTarget): Promise<LogReadView | LogMomentView> => {
+    const opened = await call<{
+      readonly id: number
+      readonly applicationId: string
+      readonly lastOps: Readonly<Record<string, string | null>>
+      readonly revision: LogRevision
+      readonly stateRoot: string
+      readonly authorityRoot: string | null
+      readonly bindingsRoot: string
+      readonly importedViewRoots: Readonly<Record<string, string>>
+      readonly topics: readonly string[]
+      readonly states: Readonly<Record<string, unknown>>
+      readonly grants: Readonly<Record<string, readonly string[]>>
+      readonly at?: LogMomentView['at']
+      readonly cost?: LogMomentView['cost']
+    }>('readView.open', ...(target === undefined ? [] : [target]))
+    let released = false
+    const capturedTopics = Object.freeze([...opened.topics])
+    return {
+      applicationId: opened.applicationId,
+      revision: opened.revision,
+      stateRoot: opened.stateRoot,
+      authorityRoot: opened.authorityRoot,
+      bindingsRoot: opened.bindingsRoot,
+      importedViewRoots: opened.importedViewRoots,
+      topics: capturedTopics,
+      topic: <T>(name: string) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const value = opened.states[name]
+        return (value === undefined ? undefined : structuredClone(value)) as T | undefined
+      },
+      query: <T>(topic: string, input: unknown = null) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<T>('readView.query', opened.id, topic, input),
+      topicLastOpId: (topic: string) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return opened.lastOps[topic] ?? null
+      },
+      readEvents: (readOptions?: LogReadEventsOptions) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
+      can: (capability: string, principalHex = first.publicKeyHex) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const list = opened.grants[principalHex]
+        return list !== undefined && list.includes(capability)
+      },
+      release: () => {
+        if (released) return
+        released = true
+        void call('readView.release', opened.id).catch(() => {})
+      },
+      ...(opened.at !== undefined ? { at: opened.at, cost: opened.cost!, grants: opened.grants } : {}),
+    }
+  }
+
   const client: RemoteLogApplication = {
     logId: first.logId,
     applicationId: first.logId,
@@ -811,60 +875,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     },
     query,
     jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
-    async readView() {
-      const opened = await call<{
-        readonly id: number
-        readonly applicationId: string
-        readonly lastOps: Readonly<Record<string, string | null>>
-        readonly revision: LogRevision
-        readonly stateRoot: string
-        readonly authorityRoot: string | null
-        readonly bindingsRoot: string
-        readonly importedViewRoots: Readonly<Record<string, string>>
-        readonly topics: readonly string[]
-        readonly states: Readonly<Record<string, unknown>>
-        readonly grants: Readonly<Record<string, readonly string[]>>
-      }>('readView.open')
-      let released = false
-      const capturedTopics = Object.freeze([...opened.topics])
-      return {
-        applicationId: opened.applicationId,
-        revision: opened.revision,
-        stateRoot: opened.stateRoot,
-        authorityRoot: opened.authorityRoot,
-        bindingsRoot: opened.bindingsRoot,
-        importedViewRoots: opened.importedViewRoots,
-        topics: capturedTopics,
-        topic: <T>(name: string) => {
-          if (released) throw new Error('READ_VIEW_RELEASED')
-          const value = opened.states[name]
-          return (value === undefined ? undefined : structuredClone(value)) as T | undefined
-        },
-        query: <T>(topic: string, input: unknown = null) =>
-          released
-            ? Promise.reject(new Error('READ_VIEW_RELEASED'))
-            : call<T>('readView.query', opened.id, topic, input),
-        topicLastOpId: (topic: string) => {
-          if (released) throw new Error('READ_VIEW_RELEASED')
-          if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-          return opened.lastOps[topic] ?? null
-        },
-        readEvents: (readOptions?: LogReadEventsOptions) =>
-          released
-            ? Promise.reject(new Error('READ_VIEW_RELEASED'))
-            : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
-        can: (capability: string, principalHex = first.publicKeyHex) => {
-          if (released) throw new Error('READ_VIEW_RELEASED')
-          const list = opened.grants[principalHex]
-          return list !== undefined && list.includes(capability)
-        },
-        release: () => {
-          if (released) return
-          released = true
-          void call('readView.release', opened.id).catch(() => {})
-        },
-      }
-    },
+    readView: () => openView(),
+    readViewAt: target => openView(target) as Promise<LogMomentView>,
     onChange,
     submit: async submission => operation(await abortableCall<WireOperation>('submit', submission))!,
     write: async (topic, command, input, writeOptions) =>
