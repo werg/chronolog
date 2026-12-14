@@ -2,8 +2,6 @@ import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, isSigningPublicKeyHe
 import type { SigningPrivateKey } from './primitives.js'
 import {
   assertCanonicalCbor,
-  compareBytes,
-  decodeCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
   JSON_MAX_VALUES,
   JSON_VALUE_LIMITS,
@@ -54,18 +52,7 @@ export type EventPayload = JsonValue
  */
 export const MAX_EVENT_BYTES = 65_536
 
-/**
- * The bound on one signed control operation (a public op whose updates all target `$*` topics),
- * in encoded bytes. Every control op is replicated to every replica and stored by blind hosts,
- * which refuse larger ones (Tendriller's control store answers `size`); sessions refuse to author
- * one (`CONTROL_OP_TOO_LARGE`), and bulk control data (large lockbox sets) moves to CAS nodes the
- * op names instead.
- */
-export const MAX_CONTROL_OP_BYTES = 256 * 1024
 
-/** Inline CAS limits for an encrypted private reducer update. */
-export const MAX_PRIVATE_REDUCER_CAS_NODES = 512
-export const MAX_PRIVATE_REDUCER_INLINE_BYTES = 4 * 1024 * 1024
 
 
 /** Bounded canonical JSON, shared by event bodies, attestations, and public application metadata. */
@@ -164,7 +151,7 @@ export interface TopicBinding {
 }
 
 /** Version of the `$reducers` fuel-policy schema (`fuelPolicy`, `unmetered`, bindings' `fuel`, `quarantined`). */
-export const FUEL_POLICY_VERSION = 1
+const FUEL_POLICY_VERSION = 1
 /** Per-binding fuel policy (`$reducers.topics[t].fuel`). */
 export type FuelPolicy =
   | 'inherit'
@@ -177,60 +164,6 @@ export const MAX_QUARANTINED_OPS = 4096
 
 /** The log's default key group id. Every other key group id is an opaque lowercase 64-hex string. */
 export const DEFAULT_KEY_GROUP = 'default'
-
-/**
- * Partitioned control families. Each family has one public topic, `$<family>` (the `$*` control
- * partition every peer and the blind host replays), and on private logs one encrypted topic per
- * key group, `chronolog.<family>.<group>`, inside that group's own partition:
- * - `reducers`: application topic bindings, schemas and the import map (public `$reducers` keeps
- *   only `$*` bindings).
- * - `seals`: reducer and path seals, enforced by the kernel in the partition that holds them.
- * - `publications`: UI releases and branch views (`chronolog/publications`).
- * The family is the meaning; the partition (`null` for public, else a key group) is where it lives.
- */
-export const CONTROL_FAMILIES = ['reducers', 'seals', 'publications'] as const
-export type ControlFamily = (typeof CONTROL_FAMILIES)[number]
-const PRIVATE_FAMILY_TOPIC_RE = /^chronolog\.(reducers|seals|publications)\.(.+)$/u
-
-/** The family and partition (`group`, `null` for public) of a control family topic, else null. */
-export function controlFamilyOf(topic: string): { readonly family: ControlFamily; readonly group: string | null } | null {
-  if (topic.startsWith('$')) {
-    const family = topic.slice(1)
-    return (CONTROL_FAMILIES as readonly string[]).includes(family) ? { family: family as ControlFamily, group: null } : null
-  }
-  const m = PRIVATE_FAMILY_TOPIC_RE.exec(topic)
-  return m !== null && isKeyGroupId(m[2]) ? { family: m[1] as ControlFamily, group: m[2] } : null
-}
-
-/**
- * Deterministic, collision-free topic name for an application topic owned by a non-default key group
- * (`g.<64-hex>.<name>`). Self-identifying so `groupOfTopic` never depends on which other groups a
- * replica can decrypt.
- */
-const PRIVATE_GROUP_TOPIC_RE = /^g\.([0-9a-f]{64})\.(.+)$/u
-export function privateGroupTopic(group: string, name: string): string {
-  if (group === DEFAULT_KEY_GROUP) return name
-  protocolInvariant(HEX32.test(group), 'SCHEMA_INVALID', `Invalid key group: ${group}`)
-  const topic = `g.${group}.${name}`
-  assertValidTopicName(topic)
-  return topic
-}
-
-/**
- * Return the key group id self-identified by `topic`'s name (`chronolog.reducers.<g>`,
- * `chronolog.seals.<g>`, `chronolog.publications.<g>`, or `g:<64-hex>:<name>`), or null.
- */
-export function selfIdentifiedGroupOf(topic: string): string | null {
-  const family = controlFamilyOf(topic)
-  if (family !== null) return family.group
-  const m = PRIVATE_GROUP_TOPIC_RE.exec(topic)
-  return m !== null ? m[1]! : null
-}
-
-/** An application topic: neither a `$*` control topic nor a private control family topic. */
-export function isApplicationTopic(topic: string): boolean {
-  return !isControlTopic(topic) && controlFamilyOf(topic) === null
-}
 
 /** True for `'default'` or an opaque lowercase 64-hex key-group id. */
 export function isKeyGroupId(group: unknown): group is string {
@@ -406,34 +339,6 @@ export interface SignedOperation {
   readonly signature: Uint8Array
 }
 
-/** Envelope `nonce` length: the 192-bit HKDF salt of the single `hkdf-aes-256-gcm` payload suite. */
-export const ENVELOPE_NONCE_BYTES = 24
-
-export const ANONYMOUS_AUTHOR: Uint8Array = new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES)
-
-export interface EncryptedOperationEnvelope {
-  readonly version: 1
-  readonly logId: Uint8Array
-  readonly opId: Uint8Array
-  readonly author: Uint8Array
-  readonly epoch: number
-  readonly nonce: Uint8Array
-  readonly ciphertext: Uint8Array
-  /**
-   * Opaque key-group id (lowercase hex of 32 bytes) whose epoch key encrypts this envelope; omitted
-   * for the log's `default` group. Encoded as a 32-byte CBOR byte string and bound in the AEAD AAD.
-   */
-  readonly group?: string
-  /** Optional 3309-byte ML-DSA-65 epoch mailbox tag authenticating anonymous-author envelopes to blind hosts. */
-  readonly mailboxTag?: Uint8Array
-}
-
-export interface OperationOrderKey {
-  readonly authorTimestampMs: bigint
-  readonly author: Uint8Array
-  readonly opId: Uint8Array
-}
-
 export function isControlTopic(topic: string): boolean {
   return CONTROL_TOPIC_SET.has(topic)
 }
@@ -557,10 +462,6 @@ export function encodeCanonicalJsonCbor(value: JsonValue): Uint8Array {
   return encodeCanonicalCbor(jsonToCbor(value))
 }
 
-export function decodeCanonicalJsonCbor(bytes: Uint8Array): JsonValue {
-  return cborToJson(assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
-}
-
 export function assertValidReducersConfig(value: unknown): ReducersConfig {
   const norm = normalizeJsonValue(value)
   protocolInvariant(norm !== null && typeof norm === 'object' && !Array.isArray(norm), 'SCHEMA_INVALID', '$reducers must be an object')
@@ -673,134 +574,8 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
 }
 
 const REDUCERS_KEYS: ReadonlySet<string> = new Set(['runtime', 'imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined', 'verifierFuel'])
-const PRIVATE_REDUCERS_KEYS: ReadonlySet<string> = new Set(['imports', 'topics', 'fuelPolicy', 'unmetered', 'quarantined', 'verifierFuel'])
 const CAS_REF_PATTERN = /^cas:sha256-[0-9a-f]{64}$/u
 
-export interface PrivateReducersConfig {
-  readonly imports: Readonly<Record<string, string>>
-  readonly topics: Readonly<Record<string, TopicBinding>>
-  readonly fuelPolicy?: number
-  readonly unmetered?: readonly string[]
-  readonly quarantined?: readonly string[]
-  readonly verifierFuel?: FuelPolicy
-}
-
-/**
- * Validate the state of an encrypted `chronolog.reducers.<group>` topic.
- * Inherits `runtime` and standard `publicImports` from public `$reducers`, forbids `$*` control
- * topics, forbids overriding `chronolog/*` standard specifiers, and enforces collision-free group
- * ownership (`default` allows ordinary non-`$` names; non-default groups require self-identifying
- * group names so partitions stay independent across replicas).
- */
-export function assertValidPrivateReducersConfig(
-  value: unknown,
-  publicImports: Readonly<Record<string, string>>,
-  group: string,
-): PrivateReducersConfig {
-  const norm = normalizeJsonValue(value)
-  protocolInvariant(norm !== null && typeof norm === 'object' && !Array.isArray(norm), 'SCHEMA_INVALID', 'Private reducers state must be an object')
-  const obj = norm as Record<string, JsonValue>
-  for (const k of Object.keys(obj)) {
-    protocolInvariant(PRIVATE_REDUCERS_KEYS.has(k), 'SCHEMA_INVALID', `Unknown private reducers key: ${k}`)
-  }
-  if (obj.fuelPolicy !== undefined) {
-    protocolInvariant(obj.fuelPolicy === FUEL_POLICY_VERSION, 'SCHEMA_INVALID', 'Unsupported private reducers fuelPolicy version')
-  }
-  const unmetered = obj.unmetered === undefined ? undefined : ascendingStrings(obj.unmetered, CAS_REF_PATTERN, MAX_UNMETERED_MODULES, 'private reducers unmetered')
-  const quarantined = obj.quarantined === undefined ? undefined : ascendingStrings(obj.quarantined, HEX32, MAX_QUARANTINED_OPS, 'private reducers quarantined')
-  const verifierFuel = obj.verifierFuel === undefined ? undefined : parseFuelPolicy(obj.verifierFuel, 'private reducers verifierFuel')
-  protocolInvariant(obj.imports !== null && typeof obj.imports === 'object' && !Array.isArray(obj.imports), 'SCHEMA_INVALID', 'Private reducers imports must be an object')
-  const imports: Record<string, string> = {}
-  for (const [spec, ref] of Object.entries(obj.imports as Record<string, JsonValue>)) {
-    protocolInvariant(typeof spec === 'string' && spec.length > 0 && spec.length <= 256 && !spec.startsWith('.') && !spec.startsWith('/'), 'SCHEMA_INVALID', `Invalid import specifier: ${spec}`)
-    protocolInvariant(!spec.startsWith('chronolog/'), 'SCHEMA_INVALID', `Private reducers cannot override standard module ${spec}`)
-    protocolInvariant(typeof ref === 'string' && CAS_REF_PATTERN.test(ref), 'SCHEMA_INVALID', `Import must pin cas:sha256-<hex>: ${spec}`)
-    defineOwnProp(imports, spec, ref)
-  }
-  protocolInvariant(obj.topics !== null && typeof obj.topics === 'object' && !Array.isArray(obj.topics), 'SCHEMA_INVALID', 'Private reducers topics must be an object')
-  const topics: Record<string, TopicBinding> = {}
-  for (const [topicName, rawBinding] of Object.entries(obj.topics as Record<string, JsonValue>)) {
-    assertValidTopicName(topicName)
-    protocolInvariant(!isControlTopic(topicName), 'SCHEMA_INVALID', `Private reducers cannot bind control topic ${topicName}`)
-    const selfGroup = selfIdentifiedGroupOf(topicName)
-    if (group === DEFAULT_KEY_GROUP) {
-      protocolInvariant(selfGroup === null || selfGroup === DEFAULT_KEY_GROUP, 'SCHEMA_INVALID', `Topic ${topicName} belongs to another key group`)
-    } else {
-      protocolInvariant(selfGroup === group, 'SCHEMA_INVALID', `Subgroup ${group} topic ${topicName} must use group namespace`)
-    }
-    protocolInvariant(rawBinding !== null && typeof rawBinding === 'object' && !Array.isArray(rawBinding), 'SCHEMA_INVALID', `Invalid topic binding: ${topicName}`)
-    const b = rawBinding as Record<string, JsonValue>
-    for (const k of Object.keys(b)) {
-      protocolInvariant(
-        k === 'module' || k === 'export' || k === 'config' || k === 'group' || k === 'fuel' ||
-        k === 'derivation' || k === 'closedImports' || k === 'verifications',
-        'SCHEMA_INVALID',
-        `Unknown topic binding key ${k} for ${topicName}`,
-      )
-    }
-    if (b.derivation !== undefined) {
-      protocolInvariant(typeof b.derivation === 'string' && CAS_REF_PATTERN.test(b.derivation), 'SCHEMA_INVALID', `Invalid derivation for ${topicName}`)
-    }
-    if (b.closedImports !== undefined) {
-      protocolInvariant(typeof b.closedImports === 'boolean', 'SCHEMA_INVALID', `Invalid closedImports for ${topicName}`)
-      if (b.closedImports) {
-        protocolInvariant(typeof b.module === 'string' && CAS_REF_PATTERN.test(b.module), 'SCHEMA_INVALID', `closedImports requires direct cas:sha256 module ref for ${topicName}`)
-      }
-    }
-    let verifications: Record<string, TopicVerificationRef> | undefined
-    if (b.verifications !== undefined) {
-      protocolInvariant(b.verifications !== null && typeof b.verifications === 'object' && !Array.isArray(b.verifications), 'SCHEMA_INVALID', `Invalid verifications for ${topicName}`)
-      const entries = Object.entries(b.verifications as Record<string, JsonValue>)
-      protocolInvariant(entries.length <= 64, 'SCHEMA_INVALID', `Too many verification refs for ${topicName}`)
-      verifications = {}
-      for (const [specId, rawRef] of entries) {
-        protocolInvariant(specId.length > 0 && specId.length <= 128 && specId !== '__proto__' && specId !== 'constructor' && specId !== 'prototype', 'SCHEMA_INVALID', `Invalid verification specId ${specId} for ${topicName}`)
-        protocolInvariant(rawRef !== null && typeof rawRef === 'object' && !Array.isArray(rawRef), 'SCHEMA_INVALID', `Invalid verification ref ${specId} for ${topicName}`)
-        const refObj = rawRef as Record<string, JsonValue>
-        protocolInvariant(
-          Object.keys(refObj).every(rk => rk === 'drvRef' || rk === 'outputRef') &&
-          typeof refObj.drvRef === 'string' && CAS_REF_PATTERN.test(refObj.drvRef) &&
-          typeof refObj.outputRef === 'string' && CAS_REF_PATTERN.test(refObj.outputRef),
-          'SCHEMA_INVALID',
-          `Invalid verification entry ${specId} for ${topicName}`,
-        )
-        defineOwnProp(verifications, specId, { drvRef: refObj.drvRef, outputRef: refObj.outputRef })
-      }
-    }
-    protocolInvariant(
-      typeof b.module === 'string' && (Object.hasOwn(imports, b.module) || Object.hasOwn(publicImports, b.module) || CAS_REF_PATTERN.test(b.module)),
-      'SCHEMA_INVALID',
-      `Topic ${topicName} references unknown import`,
-    )
-    if (b.export !== undefined) {
-      protocolInvariant(typeof b.export === 'string' && b.export.length > 0 && b.export.length <= 128 && EXPORT_IDENTIFIER.test(b.export), 'SCHEMA_INVALID', `Invalid export for ${topicName}`)
-    }
-    if (b.group !== undefined) {
-      protocolInvariant(b.group === group && group !== DEFAULT_KEY_GROUP, 'SCHEMA_INVALID', `Topic ${topicName} group binding does not match ${group}`)
-    }
-    const fuel = b.fuel === undefined ? undefined : parseFuelPolicy(b.fuel, topicName)
-    defineOwnProp(topics, topicName, {
-      module: b.module,
-      ...(b.export === undefined ? {} : { export: b.export }),
-      ...(b.config === undefined ? {} : { config: b.config }),
-      ...(group === DEFAULT_KEY_GROUP ? {} : { group }),
-      ...(fuel === undefined ? {} : { fuel }),
-      ...(b.derivation === undefined ? {} : { derivation: b.derivation }),
-      ...(b.closedImports === undefined ? {} : { closedImports: b.closedImports }),
-      ...(verifications === undefined ? {} : { verifications }),
-    })
-  }
-  return {
-    imports,
-    topics,
-    ...(obj.fuelPolicy === undefined ? {} : { fuelPolicy: FUEL_POLICY_VERSION }),
-    ...(unmetered === undefined ? {} : { unmetered }),
-    ...(quarantined === undefined ? {} : { quarantined }),
-    ...(verifierFuel === undefined ? {} : { verifierFuel }),
-  }
-}
-
-/** A strictly ascending (hence duplicate-free) list of at most `max` strings matching `pattern`. */
 function ascendingStrings(value: JsonValue, pattern: RegExp, max: number, what: string): readonly string[] {
   protocolInvariant(Array.isArray(value) && value.length <= max, 'SCHEMA_INVALID', `${what} must be an array of at most ${String(max)} entries`)
   const list = value as readonly JsonValue[]
@@ -1069,26 +844,6 @@ export function decodeOperationCore(bytes: Uint8Array): OperationCore {
   return core
 }
 
-/**
- * Decode OperationCore bytes that were already fully validated (canonical form, schema and
- * signature) when they entered this replica, e.g. records re-read from the device's own store
- * on cold open. Skips the canonical re-encode round trips; schema checks still run. Never use
- * this for bytes received from a peer or any other untrusted source.
- */
-export function decodeTrustedOperationCore(bytes: Uint8Array): OperationCore {
-  return decodeOperationCoreFields(decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
-}
-
-/** SignedOperation counterpart of decodeTrustedOperationCore (locally re-read, already verified bytes). */
-export function decodeTrustedSignedOperation(bytes: Uint8Array): SignedOperation {
-  return signedOperationFields(decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
-}
-
-/** EncryptedOperationEnvelope counterpart of decodeTrustedOperationCore. */
-export function decodeTrustedEncryptedEnvelope(bytes: Uint8Array): EncryptedOperationEnvelope {
-  return encryptedEnvelopeFields(decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
-}
-
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i)
@@ -1252,115 +1007,6 @@ function signedOperationFields(raw: CborValue): SignedOperation {
   return { coreBytes: coreBytes.slice(), signature: signature.slice() }
 }
 
-function buildEnvelopeBodyMap(env: EncryptedOperationEnvelope): Map<CborMapKey, CborValue> {
-  protocolInvariant(env.version === 1, 'UNSUPPORTED_VERSION', 'Envelope version must be 1')
-  protocolInvariant(env.logId.length === 32 && env.opId.length === 32 && env.author.length === MLDSA65_PUBLIC_KEY_BYTES, 'SCHEMA_INVALID', 'Invalid envelope identity/hash field')
-  protocolInvariant(Number.isSafeInteger(env.epoch) && env.epoch >= 0, 'SCHEMA_INVALID', 'Invalid epoch')
-  protocolInvariant(env.nonce.length === ENVELOPE_NONCE_BYTES && env.ciphertext.length > 0, 'SCHEMA_INVALID', 'Invalid ciphertext/nonce')
-  const map = new Map<CborMapKey, CborValue>([
-    [0n, 1n],
-    [1n, env.logId],
-    [2n, env.opId],
-    [3n, env.author],
-    [4n, BigInt(env.epoch)],
-    [5n, env.nonce],
-    [6n, env.ciphertext],
-  ])
-  if (env.group !== undefined && env.group !== DEFAULT_KEY_GROUP) {
-    protocolInvariant(typeof env.group === 'string' && HEX32.test(env.group), 'SCHEMA_INVALID', 'Invalid envelope key group')
-    map.set(7n, hexToBytes(env.group))
-  }
-  return map
-}
-
-/** Canonical bytes signed by an epoch's derived ML-DSA-65 mailbox auth key for anonymous-author envelopes. */
-export function envelopeMailboxSigningBytes(env: EncryptedOperationEnvelope): Uint8Array {
-  return encodeCanonicalCbor(new Map<CborMapKey, CborValue>([
-    [0n, 'chronolog/mailbox-tag/v1'],
-    [1n, encodeCanonicalCbor(buildEnvelopeBodyMap(env))],
-  ]))
-}
-
-export function encodeEncryptedEnvelope(env: EncryptedOperationEnvelope): Uint8Array {
-  const map = buildEnvelopeBodyMap(env)
-  if (env.mailboxTag !== undefined) {
-    protocolInvariant(env.mailboxTag instanceof Uint8Array && env.mailboxTag.length === MLDSA65_SIGNATURE_BYTES, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
-    map.set(8n, env.mailboxTag)
-  }
-  return encodeCanonicalCbor(map)
-}
-
-export function decodeEncryptedEnvelope(bytes: Uint8Array): EncryptedOperationEnvelope {
-  return encryptedEnvelopeFields(assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
-}
-
-function encryptedEnvelopeFields(raw: CborValue): EncryptedOperationEnvelope {
-  protocolInvariant(raw instanceof Map && raw.size >= 7 && raw.size <= 9, 'SCHEMA_INVALID', 'Invalid envelope')
-  const map = raw as ReadonlyMap<CborMapKey, CborValue>
-  for (const k of map.keys()) {
-    protocolInvariant(typeof k === 'bigint' && k >= 0n && k <= 8n, 'SCHEMA_INVALID', 'Unexpected envelope field')
-  }
-  protocolInvariant(map.get(0n) === 1n, 'SCHEMA_INVALID', 'Invalid envelope')
-  const logId = map.get(1n), opId = map.get(2n), author = map.get(3n), epoch = map.get(4n), nonce = map.get(5n), ciphertext = map.get(6n)
-  const rawGroup = map.get(7n)
-  const rawMailboxTag = map.get(8n)
-  protocolInvariant(
-    logId instanceof Uint8Array && logId.length === 32 &&
-      opId instanceof Uint8Array && opId.length === 32 &&
-      author instanceof Uint8Array && author.length === MLDSA65_PUBLIC_KEY_BYTES &&
-      typeof epoch === 'bigint' && epoch >= 0n && epoch <= BigInt(Number.MAX_SAFE_INTEGER) &&
-      nonce instanceof Uint8Array && nonce.length === ENVELOPE_NONCE_BYTES &&
-      ciphertext instanceof Uint8Array && ciphertext.length > 0,
-    'SCHEMA_INVALID',
-    'Invalid envelope fields',
-  )
-  if (rawGroup !== undefined) {
-    protocolInvariant(rawGroup instanceof Uint8Array && rawGroup.length === 32, 'SCHEMA_INVALID', 'Invalid envelope key group')
-  }
-  if (rawMailboxTag !== undefined) {
-    protocolInvariant(rawMailboxTag instanceof Uint8Array && rawMailboxTag.length === MLDSA65_SIGNATURE_BYTES, 'SCHEMA_INVALID', 'Invalid envelope mailboxTag')
-  }
-  return {
-    version: 1,
-    logId: logId.slice(),
-    opId: opId.slice(),
-    author: author.slice(),
-    epoch: Number(epoch),
-    nonce: nonce.slice(),
-    ciphertext: ciphertext.slice(),
-    ...(rawGroup instanceof Uint8Array ? { group: bytesToHex(rawGroup) } : {}),
-    ...(rawMailboxTag === undefined ? {} : { mailboxTag: rawMailboxTag.slice() }),
-  }
-}
-
-/** Envelope digest used for set reconciliation so decryptable rewraps sync past undecryptable old-epoch envelopes. */
-export function encryptedEnvelopeDigest(env: EncryptedOperationEnvelope | Uint8Array): Uint8Array {
-  const bytes = env instanceof Uint8Array ? env : encodeEncryptedEnvelope(env)
-  return hashDomainSync('envelope', bytes)
-}
-
-/**
- * Associated data authenticated by an envelope's epoch-key AEAD: binds the ciphertext to its log,
- * operation, (possibly anonymous) author, and key group so a payload cannot be replayed under another
- * group's envelope header. `group` is `'default'` or the opaque 64-hex group id.
- */
-export function envelopeAad(logId: Uint8Array, opId: Uint8Array, author: Uint8Array, group: string): Uint8Array {
-  protocolInvariant(isKeyGroupId(group), 'SCHEMA_INVALID', 'Invalid envelope key group')
-  return encodeCanonicalCbor(['chronolog/envelope-aad/v2', logId, opId, author, group])
-}
-
-export function compareOperationOrder(left: OperationOrderKey, right: OperationOrderKey): number {
-  if (left.authorTimestampMs !== right.authorTimestampMs) return left.authorTimestampMs < right.authorTimestampMs ? -1 : 1
-  const authorCmp = compareBytes(left.author, right.author)
-  if (authorCmp !== 0) return authorCmp
-  return compareBytes(left.opId, right.opId)
-}
-
-export function assertHex32(value: string, label = 'hash'): string {
-  protocolInvariant(typeof value === 'string' && HEX32.test(value), 'SCHEMA_INVALID', `Invalid ${label}`)
-  return value
-}
-
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
   js: 'quickjs-ng@0.32.0-chronolog.4',
@@ -1392,11 +1038,3 @@ export const DEFAULT_GENESIS_LIMITS: GenesisLimits = Object.freeze({
   maxUpdatesPerOp: 64,
   maxFuel: 200_000,
 })
-
-/**
- * Budget of a control-topic (`$*`) binding whose fuel policy is `'inherit'`: the smaller of this
- * and genesis `maxFuel`, so a log that raises `maxFuel` for its application does not raise it for
- * the control plane. Control reducers are standard modules, far below this in every measured workload, and every replica, the blind host included, runs them; a large
- * application budget is not theirs. A binding's explicit `fuel` policy still applies.
- */
-export const CONTROL_INHERITED_MAX_FUEL = 200_000
