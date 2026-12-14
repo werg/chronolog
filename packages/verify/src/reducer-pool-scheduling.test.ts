@@ -426,6 +426,8 @@ describe('one pool: scheduling', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const aborted = sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'hold' } as never)
     await tick()
+    // A worker host's sandbox aborts (`ReducerSandbox.abort` is optional for in-process sandboxes only)
+    if (sandbox.abort === undefined) throw new Error('a worker host sandbox has no abort')
     sandbox.abort()
     await expect(aborted).rejects.toThrow('REDUCER_CALLS_ABORTED')
     // The worker still runs it: the next call waits instead of being posted there
@@ -468,11 +470,12 @@ describe('one pool: scheduling', () => {
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
     const spec = { domain: 'app', topic: 'list', module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null }
     const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0 })
-    const fold = (authorHex: string) => program.reduce(null, 'add', authorHex, {
+    // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
+    const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, foldHeads: () => undefined,
       importLocalView: () => undefined, intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
       updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, content: [],
-    } as unknown as DomainFoldContext).catch(() => undefined)
+    } as unknown as DomainFoldContext))().catch(() => undefined)
     // Long work holds the only worker; the peer's fact queues first, then this device's write
     const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
     await tick()
@@ -545,14 +548,13 @@ function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof c
 }
 
 const forged = <T extends { readonly signature: Uint8Array }>(x: T): T => {
-  const signature = x.signature.slice()
-  signature[7] ^= 1
+  const signature = x.signature.map((byte, i) => i === 7 ? byte ^ 1 : byte)
   return { ...x, signature }
 }
 
 describe('one pool: compute tasks on worker threads', () => {
   let genesis: DomainLogGenesis
-  let authorityFacts: SignedFact[]
+  let authorityFacts: readonly SignedFact[]
   let notes: SignedFact[]
   let anchors: AnchorStatement[]
   let readAt: number
