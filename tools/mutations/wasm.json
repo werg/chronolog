@@ -376,6 +376,54 @@
     "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
   },
   {
+    "id": "wasm-run-lane-not-used",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined",
+    "replace": "undefined",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-abort-ignored",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "const onAbort = (): void => { settle(() => { reject(signal.reason) }, false) }",
+    "replace": "const onAbort = (): void => undefined",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-aborted-worker-kept",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "settle(() => { reject(signal.reason) }, false)",
+    "replace": "settle(() => { reject(signal.reason) }, true)",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "options.signal?.throwIfAborted()\n    throw error",
+    "replace": "throw error",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-preview-not-abortable",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "      if (options.signal !== undefined) session.abortable.set(factId, options.signal)\n",
+    "replace": "",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-preview-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "        options.signal?.throwIfAborted()\n        throw error",
+    "replace": "        throw error",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",

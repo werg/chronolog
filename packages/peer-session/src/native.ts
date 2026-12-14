@@ -8,7 +8,7 @@ import { NativeBytesStore, type NativeBytesStoreOptions } from '@chronolog/recor
 
 import { openApplicationDevice, type ApplicationDevice, type DeviceWrapKey } from './device.js'
 import { registerExitCleanup } from './exit-cleanup.js'
-export { createNodeReducerHostAt, nodeReducerEndpoint, type NodeReducerHostOptions, type NodeReducerWorker } from './reducer-host-node.js'
+export { createNodeReducerHostAt, createNodeWasiRunLane, nodeReducerEndpoint, type NodeReducerHostOptions, type NodeReducerWorker } from './reducer-host-node.js'
 export { createApplicationSession } from './index.js'
 export type { CreateApplicationSessionOptions } from './runtime.js'
 export { NativeBytesStore } from '@chronolog/records/native'

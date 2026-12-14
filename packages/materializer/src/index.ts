@@ -55,6 +55,7 @@ export * from './reference-model.js'
 export * from './reducer-host.js'
 export * from './reducer-host-local.js'
 export * from './reducer-worker.js'
+export * from './wasi-run-lane.js'
 
 export { VerifiedObservationContext, ObservationContextTracker, observationContextKey, observationEvidenceRefs } from './observation-context.js'
 

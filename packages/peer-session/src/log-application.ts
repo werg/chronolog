@@ -292,9 +292,10 @@ export interface LogSubmission {
   /**
    * Abort this write while this device prepares it: before signing, and after each local run of
    * its derivations (`attest: true`). It then rejects with the signal's reason and leaves no fact
-   * and no claim; nothing it computed is recorded. A run in progress finishes before the abort
-   * takes effect: a job step is bounded by its slice (`polls: 'io+fuel'`). Once the write is
-   * stored the signal has no effect. Never part of the fact.
+   * and no claim; nothing it computed is recorded. A one-shot run in progress stops at once when
+   * the session has a run lane (`derive.runLane`, which terminates the run's worker); otherwise it
+   * finishes before the abort takes effect. A job step is bounded by its slice (`polls:
+   * 'io+fuel'`). Once the write is stored the signal has no effect. Never part of the fact.
    */
   readonly signal?: AbortSignal
 }
@@ -1368,7 +1369,8 @@ export class LogApplicationSession {
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
    * No fact is stored or sent. With explicit `operationId` and `authorTimeMs`, a matching submit
    * reuses this simulation’s intent and any still-valid local derivation answers. With `signal`,
-   * an abort rejects it with the signal's reason once the run in progress returns.
+   * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
+   * (`derive.runLane`), otherwise once the run in progress returns.
    */
   async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
@@ -1392,6 +1394,7 @@ export class LogApplicationSession {
         ? { target: { kind: 'family', rootLogId: familyRootOf(this.genesis) } } : {}),
       ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     submission.signal?.throwIfAborted()
     return {

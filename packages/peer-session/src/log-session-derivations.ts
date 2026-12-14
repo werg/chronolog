@@ -48,6 +48,8 @@ export interface LogSessionDerivationsAccess {
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>
+  /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
+  readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
@@ -128,7 +130,7 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
  * Under the caller's domain lock, fold `fact` on a copy of live state, recording only
  * requests actually executed here. An answer taken from another writer is theirs.
  */
-export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number): Promise<Map<string, DerivationAnswer>> {
+export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>> {
   const used = new Map<string, DerivationAnswer>()
   // A fold that waits on a step left pending here is not the state the fact folds on everywhere:
   // what it would compute on top of it is not this device's to claim
@@ -136,7 +138,9 @@ export async function attestDerivations(session: LogSessionDerivationsAccess, do
   const live = session.engines.get(domain)!
   await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
   const engine = live.clone()
-  session.derivationUses.set(domain, { factId: computeFactId(fact), answers: used })
+  const factId = computeFactId(fact)
+  session.derivationUses.set(domain, { factId, answers: used })
+  if (signal !== undefined) session.abortable.set(factId, signal)
   try {
     // The isolated preflight demand-pages the same content as ordinary folding. A cold
     // author may know a descriptor before its code; unavailable content still interrupts
@@ -150,6 +154,7 @@ export async function attestDerivations(session: LogSessionDerivationsAccess, do
     })
   } finally {
     session.derivationUses.delete(domain)
+    if (signal !== undefined) session.abortable.delete(factId)
   }
   for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
   return used

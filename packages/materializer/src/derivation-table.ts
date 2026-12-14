@@ -19,6 +19,7 @@ import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import type { ProgramBuilds } from './program-builds.js'
+import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds,
 } from './program-builds.js'
@@ -171,6 +172,13 @@ export interface DerivationTableOptions {
   readonly isDeterministicCode?: (code: string) => boolean
   /** Side module builds kept beyond one run (`ProgramBuilds`): a continuation's `dlopen` takes one instead of compiling. */
   readonly builds?: ProgramBuilds
+  /**
+   * The signal that may abort what the fold of `factId` runs here: a write this device prepares
+   * (`submit` with a `signal`). A one-shot run asked for with one runs on `runLane`, which stops it
+   * at once on abort; the fold then fails with the signal's reason and learns nothing.
+   */
+  readonly abortFor?: (factId: string | undefined) => AbortSignal | undefined
+  readonly runLane?: WasiRunLane
   /**
    * `trust` only: leave a derivation nobody has claimed unexecuted for now, for the facts `applies`
    * picks (another device's), for `forMs` from when this replica first asked. `resolve` interrupts
@@ -466,7 +474,7 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#pending.delete(keys.execKey)
-    this.#learn(await this.#executed(d, request, keys, view))
+    this.#learn(await this.#executed(d, request, keys, view, undefined, this.#options.abortFor?.(factId)))
   }
 
   /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
@@ -543,8 +551,9 @@ export class DerivationTable implements DeriveHost {
   }
 
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
-    view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0): Promise<DerivationAnswer> {
-    const run = await this.#execute(d, request, maxReplaySteps, view)
+    view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal): Promise<DerivationAnswer> {
+    const run = await this.#execute(d, request, maxReplaySteps, view, signal)
+    signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
     // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
@@ -837,7 +846,7 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView): Promise<{ output: JsonValue; reads: JsonValue }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal): Promise<{ output: JsonValue; reads: JsonValue }> {
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({
@@ -859,7 +868,15 @@ export class DerivationTable implements DeriveHost {
       const sb = this.#options.sandbox as { readonly jetRegistry?: JetRegistry; readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel) : undefined
-      const res = await executeWasiProcV3({
+      // A one-shot run this device may have to stop runs where an abort can end it. A job's step
+      // stops at its fuel slices instead.
+      const lane = signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined
+      const res = lane !== undefined ? await lane.run({
+        cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
+        partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(queryTopic !== undefined ? { queryTopic } : {}),
+        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
+        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
+      }, signal!) : await executeWasiProcV3({
         cas: this.#options.cas,
         descriptor: d,
         inputs: request.inputs,

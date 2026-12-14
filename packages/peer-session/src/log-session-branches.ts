@@ -71,6 +71,8 @@ export interface LogSessionBranchesAccess {
   guestCredentialParts(spec: DomainSpec): readonly FactPart[]
   declarations(fact: Pick<UnsignedFact, 'label' | 'parts'>, extra?: readonly string[]): readonly string[]
   readonly simulatedNonces: Map<string, Uint8Array>
+  /** Writes this device prepares that an abort may stop, by fact id. */
+  readonly abortable: Map<string, AbortSignal>
   suppressPendingAttestations: number
   fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
@@ -166,6 +168,8 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
       const fact = decodeSignedFact(encodeSignedFact(signFact({ ...core, nonce }, session.identity.signingSeed)))
       const engine = base.clone()
       session.suppressPendingAttestations++
+      const factId = computeFactId(fact)
+      if (options.signal !== undefined) session.abortable.set(factId, options.signal)
       let outcomes: readonly CommandOutcomeRecord[]
       try {
         ;({ outcomes } = await session.fold(engine, {
@@ -175,14 +179,19 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
           statementTimeMs: nowMs,
           isSettled: false,
         }))
+      } catch (error) {
+        // A run the abort stopped fails the fold: the simulation rejects with the reason.
+        options.signal?.throwIfAborted()
+        throw error
       } finally {
         session.suppressPendingAttestations--
+        if (options.signal !== undefined) session.abortable.delete(factId)
       }
       if (cacheKey !== null && outcomes.length > 0) {
         session.simulatedNonces.set(cacheKey, nonce)
         if (session.simulatedNonces.size > 64) session.simulatedNonces.delete(session.simulatedNonces.keys().next().value!)
       }
-      return { ...view(engine), factId: computeFactId(fact), outcomes }
+      return { ...view(engine), factId, outcomes }
     },
   }
 }

@@ -5,7 +5,7 @@ type Options = NonNullable<LogSessionOptions['modules']>['derive']
 /** Capture local policy before open() awaits any imports or a later log binding creates its table. */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, continuationRunners, maxContinuationReplaySteps, attest, processProofs, verify, deferUnclaimedMs } = options
+  const { policy, continuationRunners, maxContinuationReplaySteps, attest, processProofs, verify, deferUnclaimedMs, runLane } = options
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   const captured = policy.mode === 'execute' ? { mode: 'execute' as const } :
     { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' as const : new Set(policy.trustedSigners) }
@@ -23,7 +23,8 @@ export function captureLogDeriveOptions(options: Options): Options {
     ...(deferUnclaimedMs === undefined ? {} : { deferUnclaimedMs }),
     ...(proofs === undefined ? {} : { processProofs: proofs }),
     ...(maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps }),
-    ...(runners === undefined ? {} : { continuationRunners: runners }) }
+    ...(runners === undefined ? {} : { continuationRunners: runners }),
+    ...(runLane === undefined ? {} : { runLane }) }
 }
 
 /** A copy of one verification policy, or DERIVE_VERIFY_INVALID. */
