@@ -8,7 +8,8 @@ import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { compileWasmContinuation, compileWasmContinuationSide, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
 import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { sideBuildKey, type ProgramBuilds } from './program-builds.js'
 import {
   clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
@@ -35,6 +36,14 @@ async function runMain(stdin: string, libraries: Record<string, Uint8Array> = Ob
     },
   }).catch((error: unknown) => ({ output: { rejected: `threw:${error instanceof Error ? error.message : String(error)}` } }))
   return result.output as unknown as WasiProcV3Output & { readonly rejected?: string }
+}
+
+/** Copy a node and everything it links from one store to another. */
+async function copyTree(from: ContentAddressedStore, to: ContentAddressedStore, hash: string): Promise<void> {
+  const node = await from.get(hash, 'public')
+  if (node === null) throw new Error(`missing ${hash}`)
+  await to.put(node.bytes, node.links, 'public')
+  for (const link of node.links) await copyTree(from, to, link)
 }
 
 function wasmFromText(wat: string): Uint8Array {
@@ -283,6 +292,71 @@ describe('dynamic linking', () => {
     expect(await run({ stdin: 'aq' }, { ...descriptor, program: await putWasmContinuationProgram(cas, unprofiled, 'public') })).toMatchObject({
       status: 'exited', stdout: 'start\ndlopen liba.so: /pkg/lib/liba.so: program has no compiler profile\n',
     })
+  })
+
+  it('keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
+    const main = await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true })
+    const lib = (await putTreeDag(cas, Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'public')).ref
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib },
+      program: await putWasmContinuationProgram(cas, main, 'public'), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+    } as const
+    /** A device's kept builds: what it finds, and what its runs compiled */
+    const device = (known: ReadonlyMap<string, string> = new Map()) => {
+      const compiled = new Map<string, string>()
+      const builds: ProgramBuilds = { find: key => known.get(key)?.slice('cas:sha256-'.length), built: (key, ref) => { compiled.set(key, ref) } }
+      return { builds, compiled }
+    }
+    const run = async (builds: ProgramBuilds, on = cas) => {
+      clearPureWasiProcV3Memo()
+      return (await executeWasiProcV3({
+        cas: on, descriptor, partition: 'public', context: {}, builds,
+        inputs: { quantum: { entry: '_start', tty: { raw: true }, env: { LD_LIBRARY_PATH: '/pkg/lib' }, stdin: 'abXtsq' } },
+      })).output as { readonly status?: string; readonly stdout?: string }
+    }
+    const done = (await runMain('abXtsq')).stdout
+    const build = (name: string) => compileWasmContinuationSide(main, fixture(name))
+    const keyOf = (name: string) => sideBuildKey(main, build(name).sourceHash)
+    const refOf = async (name: string) => putWasmContinuationProgram(cas, build(name), 'public')
+
+    // The first device compiles liba and libb and keeps them, by key, as stored programs
+    clearSideBuilds()
+    const first = device()
+    expect(await run(first.builds)).toMatchObject({ status: 'exited', stdout: done })
+    const loaded = LIBRARIES.filter(name => first.compiled.has(keyOf(name)))
+    expect(loaded).toContain('liba.so')
+    expect(loaded).toContain('libb.so')
+    expect(first.compiled).toEqual(new Map(await Promise.all(loaded.map(async name => [keyOf(name), await refOf(name)] as const))))
+    // A key names the source, the main's transform, profile and limits
+    expect(sideBuildKey({ ...main, maxMemoryBytes: main.maxMemoryBytes * 2 }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
+    expect(sideBuildKey({ ...main, profile: { ...main.profile!, optimize: 'none' } }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
+
+    // Another device that finds those builds compiles nothing and runs alike
+    clearSideBuilds()
+    const second = device(first.compiled)
+    expect(await run(second.builds)).toMatchObject({ status: 'exited', stdout: done })
+    expect(second.compiled.size).toBe(0)
+
+    // A build under the wrong key (liba's program for libb) is not taken: libb is compiled here
+    clearSideBuilds()
+    const forged = device(new Map([...first.compiled, [keyOf('libb.so'), await refOf('liba.so')]]))
+    expect(await run(forged.builds)).toMatchObject({ status: 'exited', stdout: done })
+    expect(forged.compiled).toEqual(new Map([[keyOf('libb.so'), await refOf('libb.so')]]))
+    // Nor is one that is no program at all: it neither fails the dlopen nor stops the step
+    clearSideBuilds()
+    const junk = casRef(await cas.put(utf8('not a program'), [], 'public'))
+    const malformed = device(new Map([...first.compiled, [keyOf('libb.so'), junk]]))
+    expect(await run(malformed.builds)).toMatchObject({ status: 'exited', stdout: done })
+    expect(malformed.compiled).toEqual(new Map([[keyOf('libb.so'), await refOf('libb.so')]]))
+
+    // A device that holds none of a found build's nodes fetches them: the run stops on the first
+    clearSideBuilds()
+    const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const ref of [descriptor.program, lib]) await copyTree(cas, cold, parseCasRef(ref))
+    await expect(run(device(first.compiled).builds, cold)).rejects.toBeInstanceOf(MissingDependencyError)
+    clearSideBuilds()
   })
 
   it('gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process', async () => {

@@ -27,6 +27,7 @@ import {
   parseCasRef,
   putBlobDag,
   readBlobDag,
+  readBlobDagSync,
   sha1Hex,
   type BlobDagReader,
   type CasPartition,
@@ -53,7 +54,12 @@ import {
   type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
-import { compileWasmContinuationSide, loadWasmContinuationCompiler } from './wasm-continuation-compiler.js'
+import {
+  compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, sideCompileOptions, type WasmContinuationCompileOptions,
+} from './wasm-continuation-compiler.js'
+import {
+  continuationBuildKey, isContinuationBuildOf, sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type ProgramBuilds,
+} from './program-builds.js'
 
 /**
  * Merkle-paged resumable Wasm & WASI continuations for `wasi-proc-v3` and `chronolog/proc-tree`
@@ -384,19 +390,93 @@ function continuationProfile(value: unknown): ContinuationProfile {
   return { compiler: p.compiler, polls: p.polls, optimize: p.optimize }
 }
 
+/** A stored side module build, read synchronously inside `dlopen`: a missing node interrupts the step, which runs again once it is fetched. */
+function storedSideBuild(cas: ContentAddressedStore, manifestHash: string, partition: CasPartition): WasmContinuationProgram {
+  const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
+  const node = cas.getSync(manifestHash, partition) ?? missing(manifestHash)
+  const parsed = continuationManifest(node.bytes)
+  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, missing))
+}
+
 /**
- * Side module builds by their source and the main's profile and limits: every executing replica
- * derives the same program from the same bytes, so a build is made once per replica.
+ * The continuation program `compileWasmContinuation(source, options)` gives, without compiling it
+ * when `builds` holds it (`ProgramBuilds`: this device's builds, the claims it trusts): a found
+ * build is fetched (`fetch`), checked (`isContinuationBuildOf`) and taken; otherwise this device
+ * compiles, stores the program and hands it to `builds`. For a main or job program, a pip-installed
+ * extension, or a sliced run's `io` build. `compiled` says which it was.
+ */
+export async function buildContinuationProgram(options: {
+  readonly cas: ContentAddressedStore
+  readonly partition: CasPartition
+  readonly source: Uint8Array
+  readonly compile: WasmContinuationCompileOptions
+  readonly builds?: ProgramBuilds
+  /** Fetch nodes this device lacks (a session's `fetchContent`); without it a missing node throws `MissingDependencyError`. */
+  readonly fetch?: (hashes: readonly string[]) => Promise<void>
+}): Promise<{ readonly key: string; readonly program: WasmContinuationProgram; readonly programRef: string; readonly compiled: boolean }> {
+  const { cas, partition, source, compile, builds } = options
+  const sourceHash = bytesToHex(sha256Sync(source))
+  const key = continuationBuildKey(sourceHash, compile)
+  const stored = builds?.find(key)
+  if (stored !== undefined) {
+    const programRef = casRef(stored)
+    let program: WasmContinuationProgram | undefined
+    for (let tries = 0; program === undefined && tries < 8; tries++) {
+      try { program = await readContinuationProgram(cas, programRef, partition) } catch (error) {
+        if (!(error instanceof MissingDependencyError) || options.fetch === undefined) {
+          if (error instanceof MissingDependencyError) throw error
+          break
+        }
+        await options.fetch([error.hash])
+      }
+    }
+    if (program !== undefined && isContinuationBuildOf(program, sourceHash, compile)) return { key, program, programRef, compiled: false }
+  }
+  const program = await compileWasmContinuation(source, compile)
+  const programRef = await putWasmContinuationProgram(cas, program, partition)
+  builds?.built(key, programRef, WASM_CONTINUATION_BUILD_FORMAT)
+  return { key, program, programRef, compiled: true }
+}
+
+/**
+ * Side module builds by key (`sideBuildKey`), in memory: every executing replica derives the same
+ * program from the same bytes, so a build is made once per replica, and once per device across
+ * runs when `builds` keeps it.
  */
 const sideBuilds = new Map<string, WasmContinuationProgram>()
-function buildSide(main: WasmContinuationProgram, side: SideModule): WasmContinuationProgram {
-  const key = JSON.stringify([side.hash, main.profile, main.maxMemoryBytes, main.stackMemoryBytes, main.maxCounterBytes])
+/** Builds compiled here that no run has kept yet (one that compiled it was interrupted): the next run keeps them. */
+const unkept = new Set<string>()
+
+/** Forget the side module builds made in this process (tests of `ProgramBuilds`). */
+export function clearSideBuilds(): void {
+  sideBuilds.clear()
+  unkept.clear()
+}
+function buildSide(main: WasmContinuationProgram, side: SideModule, cas: ContentAddressedStore, partition: CasPartition,
+  builds: ProgramBuilds | undefined, compiled: Map<string, WasmContinuationProgram>): WasmContinuationProgram {
+  const key = sideBuildKey(main, side.hash)
   let built = sideBuilds.get(key)
   if (built === undefined) {
-    built = compileWasmContinuationSide(main, side.bytes)
+    const stored = builds?.find(key)
+    if (stored !== undefined) {
+      // A stored build that does not parse, or is another build, is not taken: it never fails the
+      // dlopen or stalls the step. Only a node this device has not fetched yet stops it.
+      let taken: WasmContinuationProgram | undefined
+      try { taken = storedSideBuild(cas, stored, partition) } catch (error) { if (error instanceof MissingDependencyError) throw error }
+      if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken
+    }
+    if (built === undefined) {
+      built = compileWasmContinuationSide(main, side.bytes)
+      unkept.add(key)
+    }
     sideBuilds.set(key, built)
-    if (sideBuilds.size > 64) sideBuilds.delete(sideBuilds.keys().next().value!)
+    if (sideBuilds.size > 64) {
+      const oldest = sideBuilds.keys().next().value!
+      sideBuilds.delete(oldest)
+      unkept.delete(oldest)
+    }
   }
+  if (unkept.has(key)) compiled.set(key, built)
   return built
 }
 
@@ -1985,6 +2065,8 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly queriesLog?: boolean
   /** Answers a topic query in the view the step runs in, as for a one-shot run. */
   readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
+  /** Side module builds kept beyond this run (`ProgramBuilds`). */
+  readonly builds?: ProgramBuilds
 }
 
 interface QuantumResult {
@@ -2056,6 +2138,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
 
   let prevCheckpointCbor: Uint8Array | undefined
   const storedLibraries = new Map<string, WasmContinuationProgram>()
+  /** Side modules this run compiled, by build key: kept (`ProgramBuilds.built`) once the run ends. */
+  const compiledSides = new Map<string, WasmContinuationProgram>()
   let prevMemoryRoot: string | null = null
   let prevMemoryBytes: Uint8Array | null = null
   let prevStepIndex = 0
@@ -2212,7 +2296,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
             readFile: wasiHost.readFile,
             cwd: wasiHost.cwd,
             libraryPath: wasiHost.libraryPath,
-            build: side => buildSide(program, side),
+            build: side => buildSide(program, side, cas, partition, options.builds, compiledSides),
             stored: hash => storedLibraries.get(hash),
           },
         } : {}),
@@ -2233,6 +2317,13 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   }
 
   const { rootRef: memoryRoot, dirtyPages } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemoryBytes, res.memory, partition)
+  // What it compiled outlives the run: the next dlopen of the same build, here or elsewhere, takes it
+  if (options.builds !== undefined) {
+    for (const [key, side] of compiledSides) {
+      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition), WASM_CONTINUATION_BUILD_FORMAT)
+      unkept.delete(key)
+    }
+  }
   const usage: UsageVector = {
     wasmOps: res.quantumFuelUsed,
     jsTicks: 0,

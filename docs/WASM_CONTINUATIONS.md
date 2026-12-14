@@ -322,6 +322,8 @@ own reservation; work already done in a signal handler survives the return.
 
 ## Checkpoint identity and trust
 
+A compiled program is a build with a key (`continuationBuildKey`): devices keep, claim and take builds instead of compiling them again, under the rules in [Dynamic linking](WASI_DYNAMIC_LINKING.md) (builds as claimed derivations).
+
 The canonical checkpoint array commits to its format, prepared program, entry and exact argument
 bits, fuel policy and cap, previous quantum allowance, transition index and cumulative work. It
 contains the guest memory image, private Asyncify memory and complete mutable-global bit image.

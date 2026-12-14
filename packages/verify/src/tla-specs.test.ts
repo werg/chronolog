@@ -334,7 +334,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
-  PendingFold: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  PendingFold: { maxStates: 100_000, maxDepth: 14, minStates: 350 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },

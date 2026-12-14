@@ -21,6 +21,8 @@ import type {
   DerivationClaimIndex,
   DerivationTable,
   DerivationAnswer,
+  ProgramBuilds,
+  WasmContinuationCompileOptions,
 } from '@chronolog/materializer/derivation-table'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
@@ -47,6 +49,8 @@ import {
   publishAttestations,
   verifyForRelease,
   MAX_PENDING_PASSES,
+  policyFor,
+  sampled,
   type DerivationModule,
 } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, syncWithHostOnce } from './log-session-sync.js'
@@ -360,6 +364,83 @@ export class LogSession {
     return hash === undefined || bound === undefined ? [] : [...bound].flatMap(([topic, h]) => h === hash ? [topic] : [])
   }
 
+  /** Builds this device made (build key to the stored program), kept in its store. */
+  readonly #ownBuilds = new Map<string, string>()
+  /** Builds made here that this device claims with its next attestations, by key. */
+  readonly #pendingBuildClaims = new Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>()
+
+  /**
+   * The builds (`ProgramBuilds`, keyed by `buildKey`) a run for `topic` of `domain` takes instead
+   * of compiling: a side module's `dlopen`, a main or job program, a sliced run's `io` build, a
+   * pip-installed extension.
+   *  - `find`: this device's own build, else, under `trust`, the program that enough trusted
+   *    signers (`threshold`, `derivation_deciders`) claimed alike; claims that disagree are not
+   *    taken. The verification policy (`modules.derive.verify`, as for a checkpoint: lazy unless
+   *    set) picks claimed builds to compile anyway.
+   *  - `built`: keep a build made here (local store), report a claim it contradicts
+   *    (`derivationEvidence`, `overturn`), and claim it with the next attestations when this
+   *    device attests (`modules.derive.attest`) on a public domain.
+   * The caller checks what it takes against the key (`isContinuationBuildOf`).
+   */
+  async programBuilds(at: { readonly domain: string; readonly topic: string }): Promise<ProgramBuilds> {
+    if (this.#specOf(at.domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${at.domain}`)
+    await this.#ensureDerivations()
+    return this.#buildsFor(at.domain, at.topic)
+  }
+
+  /**
+   * The continuation program `compileWasmContinuation(source, compile)` gives, taken from
+   * `programBuilds` when it holds it (fetched from the log as needed and checked) and compiled,
+   * kept and claimed otherwise. `compiled` says which.
+   */
+  async buildContinuation(at: { readonly domain: string; readonly topic: string }, source: Uint8Array, compile: WasmContinuationCompileOptions) {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
+    const partition = this.#specOf(at.domain)?.label === 'public' ? 'public' as const : 'private' as const
+    const builds = await this.programBuilds(at)
+    return this.#derivations!.buildContinuationProgram({ cas, partition, source, compile, builds, fetch: async hashes => { await this.fetchContent(hashes) } })
+  }
+
+  #buildsFor(domain: string, topic: string): ProgramBuilds {
+    return {
+      find: key => {
+        const own = this.#ownBuilds.get(key)
+        if (own !== undefined) return own.slice('cas:sha256-'.length)
+        const claimed = this.#claimedBuild(key)
+        if (claimed === null) return undefined
+        const policy = policyFor(this.#deriveOptions?.verify, domain, topic, 'checkpoint')
+        const seed = typeof policy === 'object' ? policy.seed ?? this.identity.publicKeyHex : ''
+        if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined
+        return claimed.outputRoot.slice('cas:sha256-'.length)
+      },
+      built: (key, programRef, format) => {
+        const claimed = this.#claimedBuild(key)
+        if (claimed !== null && claimed.outputRoot !== programRef) {
+          this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
+        }
+        this.#ownBuilds.set(key, programRef)
+        this.#store?.putBuild(key, programRef)
+        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef, format })
+      },
+    }
+  }
+
+  /** The build `key` enough trusted signers claimed alike (`trust` only): null with none, or with claims that disagree. */
+  #claimedBuild(key: string): { readonly outputRoot: string; readonly claimers: readonly string[] } | null {
+    const policy = this.#deriveOptions?.policy
+    if (policy === undefined || policy.mode !== 'trust') return null
+    const byOutput = new Map<string, Set<string>>()
+    for (const c of this.#derivationClaims?.claims(key) ?? []) {
+      if (c.runtime?.startsWith(this.#derivations?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.#claimAllowed(c)) continue
+      if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue
+      let signers = byOutput.get(c.outputRoot)
+      if (signers === undefined) byOutput.set(c.outputRoot, signers = new Set())
+      signers.add(c.signerHex)
+    }
+    const only = byOutput.size === 1 ? [...byOutput][0]! : null
+    return only !== null && only[1].size >= policy.threshold ? { outputRoot: only[0], claimers: [...only[1]].sort() } : null
+  }
+
   /** Whether `factId` is a fact of `domain` another device signed (one this replica may leave pending). */
   #othersFact(domain: string, factId: string): boolean {
     const fact = this.#knownFacts.get(domain)?.get(factId)
@@ -532,6 +613,7 @@ export class LogSession {
             applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),
           } }),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
+          builds: this.#buildsFor(binding.domain, binding.topic),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onAnswer: a => {
@@ -2299,7 +2381,7 @@ export class LogSession {
     // Steps left pending past `deferUnclaimedMs` run here now
     await this.#resolveDuePending()
     // What the fold ran for others, attested and sent in the same sync
-    if (this.#pendingAttestations.size > 0 && (await this.publishAttestations()) > 0) {
+    if ((this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0) && (await this.publishAttestations()) > 0) {
       const next = await this.#syncWithHostOnce()
       return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
     }
@@ -4109,6 +4191,7 @@ export class LogSession {
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
       latestForeignCut: this.#latestForeignCut,
       pendingAttestations: this.#pendingAttestations,
+      pendingBuildClaims: this.#pendingBuildClaims,
       domainSpecs: this.#domainSpecs,
       getGroupKey: (...args) => this.getGroupKey(...args),
       guestCredentialParts: (...args) => this.#guestCredentialParts(...args),
@@ -4376,6 +4459,7 @@ export class LogSession {
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
       foldSnapshots: this.#foldSnapshots,
+      ownBuilds: this.#ownBuilds,
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
       // The store holds only statements this device verified (`restore`)
       takeStoredAnchors: statements => this.#takeAnchors(statements, true),

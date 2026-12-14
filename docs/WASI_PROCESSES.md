@@ -165,9 +165,9 @@ acts on:
   Every content request of a session goes through one path that asks for each node once, however
   many folds, queries and reads want it at the same time (`requestContent`).
 
-A resumed process still loads its whole memory image before it runs: Wasm has no page faults, so
-hydrating pages as a run touches them needs an instrumented runtime (a residency check per memory
-access that traps and resumes, Asyncify, or JS promise integration). The fetch itself is shared
+A resumed process still loads its whole memory image before it runs. Wasm has no page faults, so
+hydrating pages as a run touches them needs a compiled residency check; [lazy process
+memory](LAZY_MEMORY.md) compares the ways to do it and recommends one. The fetch itself is shared
 and bounded as above.
 
 ## Descriptor and execution

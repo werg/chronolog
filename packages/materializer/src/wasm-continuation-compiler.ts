@@ -121,13 +121,37 @@ export async function compileWasmContinuation(source: Uint8Array, options: WasmC
   return compileWasmContinuationSync(source, options)
 }
 
+/** Compile options with every default filled in: two option sets that resolve alike build the same program. */
+export type ResolvedContinuationCompileOptions = Required<Omit<WasmContinuationCompileOptions, 'optimize'>> & { readonly optimize: ContinuationProfile['optimize'] }
+
+export function resolveContinuationCompileOptions(options: WasmContinuationCompileOptions): ResolvedContinuationCompileOptions {
+  return {
+    maxMemoryBytes: options.maxMemoryBytes,
+    stackMemoryBytes: options.stackMemoryBytes ?? DEFAULT_STACK_BYTES,
+    maxCounterBytes: options.maxCounterBytes ?? 32,
+    allowWasi: options.allowWasi ?? false,
+    side: options.side ?? false,
+    polls: options.polls ?? 'fuel',
+    optimize: options.optimize === undefined || options.optimize === 'auto' ? 'fast' : options.optimize,
+  }
+}
+
+/** The options a side module of `main` is built with: the main's limits and profile. */
+export function sideCompileOptions(main: WasmContinuationProgram): WasmContinuationCompileOptions {
+  if (main.profile === undefined) throw new Error('WASM_CONTINUATION_NO_PROFILE')
+  if (main.profile.compiler !== WASM_CONTINUATION_COMPILER) throw new Error('WASM_CONTINUATION_OTHER_COMPILER')
+  return {
+    side: true, maxMemoryBytes: main.maxMemoryBytes, stackMemoryBytes: main.stackMemoryBytes,
+    maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: main.profile.optimize,
+  }
+}
+
 /** `compileWasmContinuation` once `loadWasmContinuationCompiler` has finished. */
 export function compileWasmContinuationSync(source: Uint8Array, options: WasmContinuationCompileOptions): WasmContinuationProgram {
   const binaryen = loaded
   if (binaryen === undefined) throw new Error('WASM_CONTINUATION_COMPILER_NOT_LOADED')
   const raw = new Uint8Array(source)
-  const { maxMemoryBytes, stackMemoryBytes = DEFAULT_STACK_BYTES, maxCounterBytes = 32, allowWasi = false, polls = 'fuel' } = options
-  const optimize = options.optimize === undefined || options.optimize === 'auto' ? 'fast' : options.optimize
+  const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, polls, optimize } = resolveContinuationCompileOptions(options)
   if (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < PAGE || maxMemoryBytes % PAGE !== 0 ||
       !Number.isSafeInteger(stackMemoryBytes) || stackMemoryBytes < PAGE || stackMemoryBytes % PAGE !== 0 ||
       stackMemoryBytes >= 2 ** 32 || maxMemoryBytes >= 2 ** 32 || raw.length > maxMemoryBytes ||
@@ -541,10 +565,5 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
  * profile and limits alone, so every executing replica builds the same program.
  */
 export function compileWasmContinuationSide(main: WasmContinuationProgram, bytes: Uint8Array): WasmContinuationProgram {
-  if (main.profile === undefined) throw new Error('WASM_CONTINUATION_NO_PROFILE')
-  if (main.profile.compiler !== WASM_CONTINUATION_COMPILER) throw new Error('WASM_CONTINUATION_OTHER_COMPILER')
-  return compileWasmContinuationSync(bytes, {
-    side: true, maxMemoryBytes: main.maxMemoryBytes, stackMemoryBytes: main.stackMemoryBytes,
-    maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: main.profile.optimize,
-  })
+  return compileWasmContinuationSync(bytes, sideCompileOptions(main))
 }

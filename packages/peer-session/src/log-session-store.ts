@@ -47,6 +47,8 @@ export interface LoadedSessionState {
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
+  /** Builds this device made: build key (`buildKey`) to stored program. */
+  readonly builds: ReadonlyMap<string, string>
 }
 
 export class LogSessionStore {
@@ -155,6 +157,11 @@ export class LogSessionStore {
     this.#put(`k/${seg(group)}/${pad(epoch)}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
   }
 
+  /** A build this device made (`buildKey` to the stored program). */
+  putBuild(key: string, programRef: string): void {
+    this.#put(`b/${key}`, programRef)
+  }
+
   async load(): Promise<LoadedSessionState | null> {
     await this.flush()
     const genesisBytes = await this.#store.get(this.#prefix + 'g')
@@ -168,6 +175,7 @@ export class LogSessionStore {
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
+    const builds = new Map<string, string>()
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
       const value = decodeKernelCbor(e.value)
@@ -194,6 +202,9 @@ export class LogSessionStore {
         case 'k':
           groupKeys.push(value as LoadedSessionState['groupKeys'][number])
           break
+        case 'b':
+          if (typeof value === 'string' && /^[0-9a-f]{64}$/u.test(parts[1] ?? '') && /^cas:sha256-[0-9a-f]{64}$/u.test(value)) builds.set(parts[1]!, value)
+          break
         default:
           break
       }
@@ -207,6 +218,7 @@ export class LogSessionStore {
       outbox,
       quotaRefusals,
       groupKeys,
+      builds,
     }
   }
 }
