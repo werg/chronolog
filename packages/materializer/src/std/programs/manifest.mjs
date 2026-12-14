@@ -25,7 +25,6 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/keybox', file: 'keybox.mjs', builtins: [] },
   { name: 'chronolog/publications', file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/retention', file: 'retention.mjs', builtins: ['chronolog:crypto'] },
-  { name: 'chronolog/seals', file: 'seals.mjs', builtins: [] },
   { name: 'chronolog/rls', file: 'rls.mjs', builtins: [] },
   { name: 'chronolog/sql', file: 'sql.mjs', builtins: ['chronolog:sqlite'] },
   { name: 'chronolog/sqlite-helpers', file: 'sqlite-helpers.mjs', builtins: ['chronolog:sqlite'] },

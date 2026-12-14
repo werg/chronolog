@@ -545,51 +545,10 @@ function prove(cur, input, tx, ctx) {
  * sanctioned is pardoned, no one is sanctioned instead, and `faults[fn]` flags every derivation
  * using it for re-verification under the fixed version.
  */
-function isSealedEngineRef(ctx, fnRef) {
-  const seals = ctx.topic('$seals');
-  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return false;
-  for (const topicSpecs of Object.values(seals.specs)) {
-    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
-    for (const spec of Object.values(topicSpecs)) {
-      if (spec && typeof spec === 'object' && (spec.engineRef === fnRef || spec.buildEngineRef === fnRef)) return true;
-    }
-  }
-  return false;
-}
-
-function sealedEngineForChallenge(ctx, c) {
-  const seals = ctx.topic('$seals');
-  const reducers = ctx.topic('$reducers');
-  if (!seals || typeof seals !== 'object' || !seals.specs || typeof seals.specs !== 'object') return null;
-  if (!reducers || typeof reducers !== 'object' || !reducers.topics || typeof reducers.topics !== 'object') return null;
-  for (const [topic, topicSpecs] of Object.entries(seals.specs)) {
-    if (!topicSpecs || typeof topicSpecs !== 'object') continue;
-    const binding = reducers.topics[topic];
-    if (!binding || typeof binding !== 'object') continue;
-    const modRef = resolvedBindingModule(reducers, binding);
-    for (const [specId, spec] of Object.entries(topicSpecs)) {
-      if (!spec || typeof spec !== 'object' || spec.governance !== 'sealed') continue;
-      if (binding.verifications && typeof binding.verifications === 'object') {
-        const vref = binding.verifications[specId];
-        if (vref && typeof vref === 'object' && vref.drvRef === c.drvRef && vref.outputRef === c.claimedOutput) {
-          return typeof spec.engineRef === 'string' ? spec.engineRef : null;
-        }
-      }
-      if (spec.kind === 'lean-cert' && typeof binding.derivation === 'string' && modRef === c.claimedOutput && binding.derivation === c.drvRef) {
-        return typeof spec.buildEngineRef === 'string' ? spec.buildEngineRef : '';
-      }
-    }
-  }
-  return null;
-}
-
-function fault(cur, input, tx, ctx) {
+function fault(cur, input, tx) {
   if (typeof input.fn !== 'string' || !CAS_REF.test(input.fn)) return { ok: false, code: 'invalid_fault_fn' };
   const ids = Array.isArray(input.challenges) ? input.challenges : [];
   if (ids.length > 256) return { ok: false, code: 'invalid_fault_challenges' };
-  if (ids.length === 0 && isSealedEngineRef(ctx, input.fn)) {
-    return { ok: false, code: 'fault_requires_challenges_for_sealed_engine' };
-  }
   if (input.notes !== undefined && (typeof input.notes !== 'string' || input.notes.length > 1024)) return { ok: false, code: 'invalid_fault_notes' };
   if (Object.keys(cur.faults).length >= MAX_FAULTS && !Object.prototype.hasOwnProperty.call(cur.faults, input.fn)) return { ok: false, code: 'fault_limit' };
   const next = { ...cur, challenges: { ...cur.challenges } };
@@ -599,10 +558,6 @@ function fault(cur, input, tx, ctx) {
     const c = next.challenges[id];
     if (c.status === 'open') return { ok: false, code: 'challenge_open' };
     if (c.status === 'faulted') continue;
-    const requiredEngine = sealedEngineForChallenge(ctx, c);
-    if (requiredEngine !== null && requiredEngine !== input.fn) {
-      return { ok: false, code: 'fault_engine_mismatch' };
-    }
     liftVerdict(next, events, c, 'fault', tx);
     const prevRounds = Array.isArray(c.rounds) ? c.rounds : [];
     const archivedRound = {
@@ -635,7 +590,7 @@ export const attestedBuilders = {
     if (action === 'reopen') return reopen(cur, input, tx, ctx);
     if (action === 'prove') return prove(cur, input, tx, ctx);
     if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
-    if (action === 'fault') return fault(cur, input, tx, ctx);
+    if (action === 'fault') return fault(cur, input, tx);
     if (action === 'pardon') {
       if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
       const next = { ...cur };

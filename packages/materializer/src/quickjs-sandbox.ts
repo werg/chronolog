@@ -556,7 +556,7 @@ export interface ReducerInvocationInput {
   /** Include deterministic `UsageVector` on `ReducerInvocationResult` (always enabled when `costSchedule` is set). */
   readonly reportUsage?: boolean
   /**
-   * Run unmetered (`fuel-policy.ts`): `maxFuel` is ignored, the invocation keeps the deterministic
+   * Run unmetered: `maxFuel` is ignored, the invocation keeps the deterministic
    * memory and stack limits, and a LOCAL wall-clock watchdog (`unmeteredWatchdogMs`) stops a
    * consensus call that hangs with `ReducerStuckError` (never an outcome).
    */

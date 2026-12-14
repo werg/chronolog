@@ -30,7 +30,7 @@ test('requires all applicable layers and distinguishes runnable variants from un
   assert.deepEqual(gaps(['packages/materializer/src/std/programs/interpretation.mjs'], [evidence]),
     ['state machine', 'core laws'])
   assert.deepEqual(gaps(['specs/lean/wasi-checker/src/main.rs']), ['Lean verifier'])
-  assert.deepEqual(gaps(['packages/materializer/src/std/programs/seals.mjs'], ['packages/verify/src/tla-specs.test.ts']),
+  assert.deepEqual(gaps(['packages/materializer/src/std/programs/builders.mjs'], ['packages/verify/src/tla-specs.test.ts']),
     ['implementation', 'state machine'])
 })
 

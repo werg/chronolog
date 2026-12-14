@@ -33,9 +33,9 @@ export function requirements(changed, evidence) {
     /^packages\/materializer\/src\/(?:scoped-interpretation|std\/programs\/interpretation)\./u,
     /^packages\/kernel\/src\/domain-fold/u,
     /^packages\/materializer\/src\/(?:kernel(?:-seals)?\.|partition-|replay-|interpretation-)/u,
-    /^packages\/materializer\/src\/std\/programs\/(?:admission|builders|groups|seals|branches)\./u,
+    /^packages\/materializer\/src\/std\/programs\/(?:admission|builders|groups|branches)\./u,
     /^packages\/peer-session\/src\/(?:datalog-authority|admission\.|key-groups\.|snapshot-fsm|log-session\.|control-plane)/u,
-    /^packages\/protocol\/src\/(?:partition|interpretation|seals-|builders-)/u,
+    /^packages\/protocol\/src\/(?:partition|interpretation|builders-)/u,
   ], model, 'update the TLA+ model and its mutation checks')
   requireFor('symbolic protocol', [
     /^packages\/crypto\/src\//u,

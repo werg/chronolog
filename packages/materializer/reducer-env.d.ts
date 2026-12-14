@@ -315,13 +315,6 @@ declare module 'chronolog/retention' {
   export default retentionModule
 }
 
-declare module 'chronolog/seals' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const monotonicSeals: BuiltReducer
-  export const privateSeals: BuiltReducer
-  export default monotonicSeals
-}
-
 declare module 'chronolog/rls' {
   import type { SqliteDb } from 'chronolog:sqlite'
   export function applyRls(db: SqliteDb, policies: Readonly<Record<string, unknown>>): void
