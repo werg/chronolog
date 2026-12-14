@@ -6,7 +6,7 @@
  */
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
-import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
+import { createWasiRunLane, type WasiRunLane } from '../../materializer/src/wasi-run-lane.js'
 
 /** Name prefix of a reducer worker (`<prefix><pool index>`). */
 export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'

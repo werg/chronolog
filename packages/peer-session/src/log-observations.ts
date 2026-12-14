@@ -10,7 +10,10 @@ import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 
 import { computeFactId } from '@chronolog/kernel'
 import { canonicalJson, signMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
-import { isDisclosedAuthentication, readPageSequenceJournal, type PageDisclosedAuthentication, type PageSequenceProofBundle, type ReducerSandbox } from '@chronolog/materializer'
+import type { ReducerSandbox } from '@chronolog/materializer'
+// The module itself, not the package index: the index loads the reducer runtime (QuickJS), which a
+// passive page or worker entry must not load before it runs a program.
+import { isDisclosedAuthentication, readPageSequenceJournal, type PageDisclosedAuthentication, type PageSequenceProofBundle } from '../../materializer/src/page-sequence-proof.js'
 import { proofVerifierAt } from './page-observation-registry.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSession } from './log-session.js'
