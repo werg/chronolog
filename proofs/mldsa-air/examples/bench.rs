@@ -1,16 +1,24 @@
 //! Measure setup, witness, prove and verify time and proof size for batches.
-//! `cargo run --release --example bench -- 1 10 13`
+//! `cargo run --release --example bench -- 1 10 13 13k1`: `13` is 13 signatures under distinct
+//! keys, `13k1` 13 signatures by one key (the single-key shape), `26/13` 26 signatures as
+//! proofs of at most 13.
 use std::time::Instant;
 
+use chronolog_mldsa_air::layout::Shape;
 use chronolog_mldsa_air::mldsa;
 use chronolog_mldsa_air::prover::{self, Params, Setup};
 use ml_dsa::{signature::Keypair, MlDsa65, Seed, SigningKey};
 
 fn entries(n: usize) -> Vec<(Vec<u8>, [u8; 64], Vec<u8>)> {
+    entries_by(n, n)
+}
+
+/// `n` signatures by `keys` signers, round-robin.
+fn entries_by(n: usize, keys: usize) -> Vec<(Vec<u8>, [u8; 64], Vec<u8>)> {
     (0..n)
         .map(|i| {
             let mut seed = [0u8; 32];
-            seed[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            seed[..8].copy_from_slice(&((i % keys) as u64 + 1).to_le_bytes());
             let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
             let pk = sk.verifying_key().encode().to_vec();
             let msg = format!("chronolog/fact/v1 ballot {i}").into_bytes();
@@ -38,10 +46,19 @@ fn main() {
             sharded(total.parse().unwrap(), shard.parse().unwrap(), params);
             continue;
         }
-        let n: usize = arg.parse().unwrap();
-        let es = entries(n);
+        // `13k1`: 13 signatures by one key; `13`: 13 keys.
+        let (n, keys): (usize, usize) = match arg.split_once('k') {
+            Some((n, k)) => (n.parse().unwrap(), k.parse().unwrap()),
+            None => (arg.parse().unwrap(), arg.parse().unwrap()),
+        };
+        let shape = match keys {
+            1 => Shape::single_key(n),
+            k if k == n => Shape::distinct(n),
+            _ => panic!("{arg}: the pinned shapes are n keys or one key"),
+        };
+        let es = entries_by(n, keys);
         let t = Instant::now();
-        let setup = Setup::new(n, params);
+        let setup = Setup::new(shape, params);
         let setup_s = t.elapsed().as_secs_f64();
         if std::env::var("SHAPE").is_ok() {
             for ((name, h, w, pw), l) in setup.shape().into_iter().zip(setup.lookup_columns()) {
@@ -49,7 +66,7 @@ fn main() {
             }
         }
         let t = Instant::now();
-        let batch = prover::batch(&es).unwrap();
+        let batch = prover::batch_for(shape, &es).unwrap();
         let ts = prover::traces(&setup, &batch);
         let wit_s = t.elapsed().as_secs_f64();
         let t = Instant::now();
@@ -65,7 +82,8 @@ fn main() {
             for t in r.conjectured.terms() { eprintln!("    conj {} {:.1}", t.label, t.bits.bits()); }
         }
         if let Ok(dir) = std::env::var("MLDSA_OUT") {
-            let base = format!("{dir}/{}-n{n}", setup.params.name);
+            let k = if shape.single_key { "k1" } else { "" };
+            let base = format!("{dir}/{}-n{n}{k}", setup.params.name);
             std::fs::write(format!("{base}.proof"), &bytes).unwrap();
             std::fs::write(format!("{base}.digest"), hex::encode(batch.digest)).unwrap();
         }
@@ -76,7 +94,7 @@ fn main() {
         prover::verify(&setup, &proof, &batch.digest).unwrap();
         let verify_s = t.elapsed().as_secs_f64();
         println!(
-            "n={n} perms={} setup={setup_s:.2}s witness+traces={wit_s:.2}s prove={prove_s:.2}s ({:.2}s/sig) proof={} B verify={verify_s:.3}s",
+            "n={arg} perms={} setup={setup_s:.2}s witness+traces={wit_s:.2}s prove={prove_s:.2}s ({:.2}s/sig) proof={} B verify={verify_s:.3}s",
             setup.layout.perms(),
             prove_s / n as f64,
             bytes.len()
