@@ -137,6 +137,12 @@ describe('programs started by their path', () => {
     (func (export "_start") (local $rc i32) ${spawns}))`)
 
   async function setup() {
+    // Names with `+` are in the grammar: a descriptor naming them is valid (checked here, so a
+    // grammar without `+` fails these tests through an assertion).
+    expect(() => validateWasiProcV3Descriptor({
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: `cas:sha256-${'a'.repeat(64)}`, maxMemoryBytes: MEMORY, maxFuel: 1,
+      packages: { 'c++': `cas:sha256-${'a'.repeat(64)}`, 'clang++': `cas:sha256-${'a'.repeat(64)}` },
+    })).not.toThrow()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const hello = child('hi')
     const pkg = await putPackageDag(cas, {
@@ -189,6 +195,7 @@ describe('programs started by their path', () => {
     const descriptor = (packages: Record<string, string>) => validateWasiProcV3Descriptor({
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: `cas:sha256-${'a'.repeat(64)}`, maxMemoryBytes: MEMORY, maxFuel: 1, packages,
     })
+    expect(() => descriptor({ 'g++': `cas:sha256-${'a'.repeat(64)}` })).not.toThrow()
     expect(descriptor({ 'g++': `cas:sha256-${'a'.repeat(64)}` }).packages).toEqual({ 'g++': `cas:sha256-${'a'.repeat(64)}` })
     expect(() => descriptor({ 'g/+': `cas:sha256-${'a'.repeat(64)}` })).toThrow('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
   })
@@ -232,8 +239,8 @@ describe('cold package and drive trees', () => {
 
     const cold = new ContentAddressedStore({ store, maxCacheBytes: 256 * 1024 })
     const faults = vi.spyOn(cold, 'ensureLoaded')
-    const result = await run(cold)
-    expect(result).toEqual(warm)
+    // A run that restarts once per node runs out of attempts: assert it finishes.
+    await expect(run(cold)).resolves.toEqual(warm)
     // One restart per tree (the program, the package, the drive's directory nodes, the file),
     // not one per node: 400 package files alone would exceed the 256-attempt bound.
     expect(faults.mock.calls.length).toBeLessThanOrEqual(8)
@@ -248,7 +255,7 @@ describe('cold package and drive trees', () => {
     const partWarm = await part(cas)
     const bounded = new ContentAddressedStore({ store, maxCacheBytes: 256 * 1024, maxRetainedBytes: 512 * 1024 })
     const boundedFaults = vi.spyOn(bounded, 'ensureLoaded')
-    expect(await part(bounded)).toEqual(partWarm)
+    await expect(part(bounded)).resolves.toEqual(partWarm)
     expect(boundedFaults.mock.calls.length).toBeLessThanOrEqual(60)
   }, 120_000)
 })
