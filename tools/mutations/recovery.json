@@ -62,5 +62,13 @@
     "replace": "    if (done) break\n    parts.push(value)",
     "suite": "packages/peer-session/src/log-service-deadline.test.ts",
     "test": "finishes an answer that keeps arriving for longer than the deadline"
+  },
+  {
+    "id": "recovery-signal-stream-fixed-reconnect",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "await this.#waitForSignalRetry(backoffMs(streamDrops, { baseMs: 1_000, maxMs: 60_000 }))",
+    "replace": "await this.#waitForSignalRetry(1_000)",
+    "suite": "packages/peer-session/src/log-signal-reconnect.test.ts",
+    "test": "reconnects later and later while the service keeps closing streams right after they open"
   }
 ]

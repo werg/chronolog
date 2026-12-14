@@ -71,6 +71,7 @@ import {
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
 import type { DomainFinality } from './log-session-types.js'
+import { backoffMs } from './backoff.js'
 
 export interface LogMember {
   readonly principalHex: string
@@ -498,6 +499,8 @@ const SIGNAL_READ_HIDDEN_MS = 60_000
  * several round trips through the relay), it reads every `SIGNAL_READ_ACTIVE_MS`.
  */
 const SIGNAL_READ_ACTIVE_WINDOW_MS = 30_000
+/** A pushed stream open at least this long ended normally; one that closed sooner counts as a failed attempt. */
+const SIGNAL_STREAM_STABLE_MS = 30_000
 const SIGNAL_READ_ACTIVE_MS = 1_000
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
@@ -3367,6 +3370,8 @@ export class LogApplicationSession {
     // the loop reads by plain request meanwhile, so neither signals nor change notices stop
     let pollUntil = 0
     let streamFailures = 0
+    /** Streams in a row that closed soon after they opened (a server that keeps closing them). */
+    let streamDrops = 0
     let failures = 0
     /** Whether the relay answered this loop yet (a stream opened or a read returned). */
     let reached = false
@@ -3396,8 +3401,10 @@ export class LogApplicationSession {
           // Pushed by the service until the stream ends; then reconnect from the cursor
           const stop = new AbortController()
           this.#signalWatchStop = stop
+          let openedAt = 0
           try {
             await this.session.watchSignals({ ring, after }, batch => {
+              if (openedAt === 0) openedAt = Date.now()
               ring = batch.ring
               after = batch.cursor
               // The first batch answers the stream's signed request: it is open. Back after a drop,
@@ -3415,7 +3422,10 @@ export class LogApplicationSession {
             this.#signalWatchStop = null
             this.#setPushed(false)
           }
-          await this.#waitForSignalRetry(1_000)
+          // Reconnect soon after a stream that lived, later and later while streams keep closing
+          // early; spread out, so pages dropped together do not all come back in the same second
+          streamDrops = Date.now() - openedAt >= SIGNAL_STREAM_STABLE_MS ? 0 : streamDrops + 1
+          await this.#waitForSignalRetry(backoffMs(streamDrops, { baseMs: 1_000, maxMs: 60_000 }))
           continue
         }
         const res = await this.session.readSignals({ ring, after })
