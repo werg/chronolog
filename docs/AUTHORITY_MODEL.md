@@ -1,0 +1,830 @@
+# One authority model
+
+Status: design, for approval before implementation (2026-12-14). It replaces the fixed role set
+(`AuthorityRole` = owner / admin / key-courier / writer / reader, `ROLE_RANK`, `STRONG_ROLES`)
+and every parallel permission system. It is the one permissions model for Chronolog, Tendriller
+(server and pages), Chronolog OS and the ledger. It builds on [SOVEREIGN_DOMAINS.md](SOVEREIGN_DOMAINS.md):
+the rule set is still the `authority_rules` CAS ref with optional narrowing hooks (§5 there), and
+rotation still takes effect behind the authority domain's final cut.
+
+Summary:
+
+- **Principals**: device keys, accounts, pseudonyms and named groups, plus three built-in sets
+  (`@anyone`, `@signed-in`, attested organization groups).
+- **Capabilities**: ten runtime capabilities the kernel enforces, plus program capabilities that
+  programs declare (`os.login`, `escrow.arbiter`).
+- **Roles**: named capability sets, declared as data. The standard roles ship as data too. One
+  role is stronger than another when its set contains the other's. No rank table.
+- **Grants**: a subject gets a role on a target, optionally until a time. A grant needs `admit`
+  on the target plus every capability of the role (dominance). This one rule replaces
+  `STRONG_ROLES`.
+- **Answer**: the rule set derives `subject_cap(Subject, Capability, Target, Until)`. The one
+  shared evaluator answers `can(principal, capability, target, at)` by lookup. Chronolog's
+  authority fold, `ctx.can`, SQL `chronolog_can()`, Tendriller's server, Chronolog OS's machine
+  reducers and the ledger's caps snapshot all ask it.
+- **Handles**: each principal has a handle, a signed fact unique per page. It becomes the Linux
+  user name, with a stable uid in log order. Roles and groups become Linux groups.
+
+## 1. Consumers checked, and what each needs
+
+| Consumer | Today | Needs from the model |
+|---|---|---|
+| Chronolog authority fold (`datalog-authority.ts` `applyAuthorityFact`) | `has(action)` over the derived `can(Device, Action, LogId)`, with one target (the log). Roles are computed in TS beside Datalog (`effectiveRole`, `groupAdmits`, `quorumApproves`). The admin/admit choice is `STRONG_ROLES` (lines 3209, 3270, 3303, 3522, 3532, 3680). | One check per assertion: `can(author, cap, target, t)`. Dominance for grants. Targets finer than the log (domain, key group, branch, topic). |
+| Programs (`quickjs-sandbox.ts` `ctx.can`, SQL `chronolog_can()`, `log-programs.ts`) | A fixed word list (`reader member writer publisher administrator agent`, `LOG_PROGRAM_CAPABILITIES`). The answer comes from `authorityGrants`, a table of all members × words rebuilt per authority change (`LogAuthorityView.grants`) and copied into every program read context. | A lazy host call `ctx.can(cap, principal, target?)` answered from the index. Program-declared names. `ctx.principal(p)` for kind, handle and uid. |
+| Chronolog `admission.mjs` std program (v2) | `scope:<name>`, `guardian`, signal capability words, host passes. | Nothing. It is deleted (§12). |
+| Tendriller server (`access.ts`, `page.ts`, `agent-grants.ts`, `teams.ts`, `log-service.ts`, `branch-delivery.ts`, `mcp-participant.ts`, `org-groups.ts`, `team-roster.ts`) | Two systems. The log fold for data. A host ACL beside it: link/session roles `owner/guest/display`, `guest_accounts`, agent scopes, MCP allowlists, team roles `owner/admin/member/billing`, plus mirrors of log state (`member_account_ids`, `open_readers`, `onlog_group_rules`). Bridges map host scopes into log roles (`agentLogAccounts`, `hostedLogAccounts`, `ROSTER_PAGE_ROLE`). | The same evaluator over the page's authority replica for every page decision. Program capabilities for host features. A clear line between authority (in the log) and host gates (plan, rate limits, abuse, operator credentials, custody), which may only refuse. |
+| Tendriller pages (templates, reducers, UI) | `ctx.can('writer'/'administrator'/'agent'/'publisher')`, `app.can('admit'/'bind'/…)`. Pickers offer Can read / Can edit / Administrator, Owner / Key courier on Home, and Owner / Admin / Member / Billing on teams. | Standard roles with the same one-click labels, custom roles in the same picker, `ctx.can` over declared names. |
+| Chronolog OS (`packages/vm/src/vm-topic.mjs`, `machines.mjs`, `packages/wasm-os/src/accounts.mjs`, `chronolog-execd.py`, the 9P `server.mjs`, `nscd.rs`) | Binding config `owners: [{account}\|{key}]` (`mayWrite`). `isAdmin` = `ctx.can('administrator')`, which is true when `ctx.can` is missing. Names are suggested on first run (`freeName`), anonymous names generated. Uids are reducer state in fold order, from 1001. Every user is gid 1000. GECOS carries `chronolog=<account id>`. No group lookups, ownership derived from paths, `chown` ignored, and an empty `account` runs as root. | `os.*` capabilities on the machine's topic. Handle, uid and supplementary gids per principal at the run's authority position. Group tables served as recorded reads. |
+| Ledger (`chronolog-ledger`: `ctxHasCap`, `LedgerProgramConfig.caps`, `packages/runtime/src/authority.ts`) | `ctxHasCap(principal, tag)` is a linear search over at most 256 `(principalId32, tag)` pairs in the CBOR `TransitionContext`, the same in TS, Rust and Lean. The pairs come from binding config (`caps`, `revokedPrincipals`, `authorityHeight`), changed by rebinding. There is a duplicate authority model in `runtime/src/authority.ts`. | The caps snapshot computed from `can` at the pinned authority cut, for the batch's signers and the program's declared capabilities. Proofs of `can` against `authorityRoot` (spec 05). Object capabilities (Mint/Burn/Spend/Release) stay native. |
+
+## 2. The model
+
+### 2.1 Principals
+
+| Principal | Id | Comes from |
+|---|---|---|
+| Device key | `pid:<principalId>`: SHA-256(`chronolog/principal/v1` ‖ ML-DSA-65 key), 32 bytes. This is the ledger's id and the one `authority-hooks.ts` already uses. | `join`, `admit`, invite redemption, `recover` |
+| Account | `acct:<accountId>` | A join attestation from a trusted issuer binds a device to it (`acts_as`). An agent account is an account whose issuer marks it `agent`. |
+| Pseudonym | `pn:<id>` | A key group's pseudonym list (`group_pseudonyms`). It acts only inside that key group's domains (§6.4). |
+| Group | `grp:<name>` | `group` and `group_member` facts. Members are principals or other groups. Nesting is at most 4 deep and acyclic; the fold refuses a member that would break either. |
+| Built-in sets | `@anyone` (any key), `@signed-in` (any attested account), `org:<kind>:<id>` (organization groups the issuer attested at join: `github-org:acme`, a Google Workspace domain) | Given by the runtime. Not editable. |
+
+A device acts for its account. Grants to the account reach every device of that account that is
+not revoked. Agent is a kind of principal, not a capability: `ctx.principal(p).kind === 'agent'`.
+
+### 2.2 Targets
+
+A target is `page`, `domain:<d>`, `keys:<group>` (a key group), `branch:<b>` or `topic:<t>`.
+Every target has one parent: a topic's parent is its domain, and the parent of a domain, key
+group or branch is `page`. A grant on a target applies to its descendants. A machine is its
+topic (`topic:vm/<name>`). A ledger contract is its topic. No other target kinds are needed. A
+program that needs finer scoping (a document, a method) checks that itself after `ctx.can`.
+
+Inheritance can be cut once per target: `target_policy(T, {inherit: false})`. The cut applies
+only to non-read capabilities (`write`, `admit`, `bind`, program capabilities, and so on). Below
+the cut, grants on ancestors of `T` give those capabilities on `T` only to principals holding
+`govern` on `page`. This covers "private machine, only people added here" (`os.login`).
+
+A read restriction without encryption would be a lie, because anyone holding the domain's data
+can read it. So "only people added here can read" needs a private domain (`DomainPrivacy.content`
+`{group}`, step 6), where the key group enforces it. The evaluator refuses a grant whose role
+gives only `read` on a cut topic or domain that is public, with `AUTHORITY_READ_NOT_PRIVATE`, and
+the UI says why: "Make this private to limit who can read it". A role that gives more than `read`
+(`writer`, or one with `os.login`) is what a cut is for, so it is accepted. Its `read` is inherited
+anyway. A restricted branch (today's `branch_policy`
+`restricted`) therefore lives in a private domain.
+
+### 2.3 Capabilities
+
+There are ten runtime capabilities, and the kernel enforces each one. The coordinator's starting
+set was read, write, change authority, courier keys, seal and sign anchors. I added `admit`,
+`bind`, `decide` and `moderate`. Each one corresponds to a distinct decision today that a page
+gives to different people. Merging any of them would force a page to over-grant.
+
+| Capability | On | Allows | Replaces |
+|---|---|---|---|
+| `read` | domain, key group, branch | key delivery (lockboxes), notices, lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key`, bad-notice reports | action `read` |
+| `write` | domain, topic | authoring facts there | action `write` |
+| `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
+| `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
+| `bind` | page, domain, topic | `bind`, `release`, `unrelease`, `import` | action `bind` |
+| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain lane/finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
+| `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
+| `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
+| `decide` | domain | deciding derivations | `derivation_deciders.roles` |
+| `moderate` | page, domain | `ban`, `withdraw`, `bad_notice_confirm` | `has('admin')` on these |
+
+**Program capabilities** are dotted names `<ns>.<name>`, declared by a `capability` fact:
+
+```
+{ relation: 'capability', name: 'os.login', label: 'Log in', description: '…', defaultRoles: ['writer'] }
+```
+
+Declaring one needs `govern`, and installing a template declares its own. `defaultRoles` adds the
+name to those role definitions as ordinary role data, which can be edited later. A name that is
+neither runtime nor declared is still the program error `capability:unknown`, never a silent no.
+Runtime names have no dot, so the two kinds cannot collide. The standard namespaces are `os.*`
+(Chronolog OS), `tendriller.*` (host features, §7), `escrow.*` and `ledger.*` (contracts).
+
+### 2.4 Roles
+
+```
+{ relation: 'role', name: 'writer', label: 'Can edit', caps: ['read', 'write', 'decide', 'os.login'] }
+```
+
+A role is a set of capabilities. There is no inheritance and no rank: role A dominates role B
+when `caps(A) ⊇ caps(B)`. The UI orders roles by that relation. Defining or changing a role needs
+`govern`. A role definition can be sealed. Removing a role that grants still name is refused, so
+revoke the grants first.
+
+**The standard role set** (`chronolog-standard-roles/v1`) is CAS data that genesis references,
+so every page starts with the same five roles:
+
+| Role | Label | Caps |
+|---|---|---|
+| `owner` | Owner | all ten runtime caps |
+| `admin` | Administrator | `read`, `write`, `decide`, `courier`, `admit`, `bind`, `anchor` |
+| `courier` | Key courier | `read`, `courier` |
+| `writer` | Can edit | `read`, `write`, `decide` |
+| `reader` | Can read | `read` |
+
+These reproduce today's chain: owner > admin > key-courier > writer > reader, with `admin`
+holding `bind`/`admit` and only `owner` holding today's `admin` action. `anchor` goes to owners
+and administrators, as the settlement signers do today (`DEFAULT_SETTLEMENT`: owners and admins).
+`moderate` and `seal` stay owner-only by default, as `ban`, `withdraw` and `seal` are today. A page that wants
+administrators to moderate adds `moderate` to `admin`, which is one data edit. There are two
+differences:
+
+- `courier` no longer implies `write`. The old chain gave couriers write only because ranks are
+  linear. Agents that courier keys and also write get `courier` + `writer`.
+- An administrator may appoint administrators (§2.5).
+
+### 2.5 Grants
+
+```
+{ relation: 'grant', subject: 'acct:alice', role: 'writer', target: 'page', until?: <authority ms> }
+{ relation: 'revoke_grant', subject, role, target }
+```
+
+There is one grant per (subject, role, target). Granting again replaces `until`.
+
+**Dominance.** To grant, change or revoke role `R` on target `T`, the author must hold `admit` on
+`T` and every capability in `R` on `T`. Revoking a device or banning a principal is a whole-subject
+action: the author must hold every capability the subject holds anywhere. Adding a member to
+group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which is small).
+Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
+when they are created.
+
+This reproduces every `STRONG_ROLES` branch:
+
+| Today | Rule |
+|---|---|
+| Giving or removing owner/admin needs `admin` | Dominating `owner` means holding `govern`, which only owners do. Dominating `admin` means holding `admit` and `bind`. So an administrator may appoint another administrator, but never an owner. That is one deliberate change: today only the owner appoints administrators. A page that wants the old rule seals `grants:page` for `admin`, or gates `admin` grants by quorum. |
+| Removing a strong device needs `admin` | Revoking needs dominance over the subject. |
+| Approving a device that inherits a strong role needs `admin` | Approving creates the grant. |
+| Guardians for a strong role need `admin` | Recovery returns the account's grants, so `guardians.role` disappears (§2.8). |
+
+Widening admission (approval mode → attested, `approval_scope` every → unnamed, opening a role to
+`@anyone`) needs `govern`. Tightening needs `admit`. Both are today's asymmetric rules (lines
+3231, 3243).
+
+**Expiry** is judged by authority time: the sequenced clock of the fact being judged for the
+fold, and the authority position's time for programs. It is never a wall clock. Expiry is
+compared at lookup, never derived (§10). That is what keeps a write from re-deriving the roster.
+
+### 2.6 Deriving `can`
+
+The standard rule set (one Datalog program, analyzed like any custom set) has these inputs:
+
+```
+grant(Subject, Role, Target, Until)        role_cap(Role, Cap)
+group_member(Group, Member, Until)         acts_as(Device, Account)
+revoked(Principal)  banned(Principal)      target_parent(Target, Parent)
+target_cut(Target)                         attested_group(Device, OrgGroup, Until)
+```
+
+Its outputs:
+
+```
+subject_cap(Subject, Cap, Target, Until) :- grant(Subject, Role, Target, Until), role_cap(Role, Cap).
+group_closure(G, Ancestor, Until)        // bounded: depth ≤ 4, acyclic by fold guard
+```
+
+The evaluator (§5) answers `can(P, C, T, at)` by lookup:
+
+```
+subjects(P, at) = {P} ∪ {acct(P)} ∪ groups(P or acct(P)) closed over group_closure
+                  ∪ attested org groups ∪ {@signed-in if attested} ∪ {@anyone}
+can(P, C, T, at) = P not revoked/banned at at
+                   ∧ ∃ S ∈ subjects(P, at), T' ∈ ancestors(T) not past a target_cut (unless S holds govern on page):
+                       subject_cap(S, C, T', U) with at ≤ U
+```
+
+`|subjects(P)|` is bounded by the principal's group count plus 4, and `ancestors(T)` by 3. A
+check is O(groups(P)) hash lookups, independent of the member count.
+
+A custom `authority_rules` set has the same inputs and the same output contract
+(`subject_cap/4`). It may derive more tuples, for example "writers of `chat` also courier its key
+group". Optional `authorize`/`post` hooks narrow, exactly as in SOVEREIGN_DOMAINS §5. The
+non-bricking probe is restated: some principal reachable from the registers holds `govern`, or
+`govern` is sealed. A revoked device holds nothing.
+
+### 2.7 Seals
+
+Seals stay, and gain these resources:
+
+- `role:<name>` freezes a definition.
+- `grants:<target>` means no grant on that target changes. Use it for a contract's fixed arbiter,
+  or a sealed sovereign domain.
+- `govern` on `page` freezes the whole authority (a "sealed set").
+
+The existing ones stay: `bind`, `release`, `lane`, `finality`, `privacy`, `authority_rules`,
+`registry:<name>`. Sealing needs `seal` on the target plus dominance over what it freezes.
+
+### 2.8 Admission, invites, delegation, quorum and recovery as data
+
+These stop naming roles in their own fields and become grants:
+
+| Today | Becomes |
+|---|---|
+| attested preset with `defaultSelfAdmitRole` | `grant(@signed-in, writer, page)` |
+| `account_role(A, R)` | `grant(acct:A, R, page)` |
+| `owner_grant` | the creator account's `owner` grant (genesis) |
+| `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none |
+| open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone, reader\|writer, page)`. A device still makes itself known with `join` (key plus wrap key) so it can receive keys. |
+| `org_group_role(G, R)` | `grant(org:G, R, page)` |
+| `group_policy` (roles/owners/accounts/principals/prefixes) | `read` on `keys:<g>`. Account prefixes become an attested org group or a named group. |
+| `branch_policy` read lists | `read` grants on `branch:<b>`, in a private domain (§2.2). `hidden` stays a branch display flag. |
+| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, writer, topic:<t>)`. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. |
+| `derivation_deciders` | `decide` |
+| `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
+| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
+| `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
+
+The admission settings `mode` (`attested`/`approval`) and `approvalScope` remain: they decide how
+keys bind to accounts. They no longer decide what anyone may do.
+
+## 3. Mapping every authority relation
+
+Every assertion has exactly one check, `can(author, cap, target)`, plus dominance where marked
+(D). This table replaces the `has(...)` switch in `applyAuthorityFact`.
+
+| Relation | Capability (target) |
+|---|---|
+| `grant`, `revoke_grant`, `invite`, `revoke_invite`, `approve_join` | `admit` (T) + D |
+| `decline_join`, `member_wrap_key` | `admit` (page) |
+| `revoke_device`, `ban` | `admit` / `moderate` (page) + D over the subject |
+| `group`, `group_member` | `admit` (page) + D over the group |
+| `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| admission tightening | `admit` (page) |
+| `seal` | `seal` (T) + D |
+| `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
+| `import` (relay), `wrap_key`, `display_name`, `handle` (own), `bad_notice` | `read` (page) |
+| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group (today's healing rule) |
+| `withdraw`, `bad_notice_confirm` | `moderate` (domain of the facts / page) |
+| `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
+| `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
+
+## 4. Migrating the presets
+
+There are no compatibility readers. Step 5 deletes `AdmissionPreset`, `genesis.admissionPreset`
+(with the lead's temporary `presetOf`), `ATTESTED_ADMISSION_RULES` and `OPEN_ADMISSION_RULES`.
+This one standard rule set plus genesis data replaces them:
+
+| Was | Genesis now carries |
+|---|---|
+| `attestedAdmission` | standard rules, standard roles, `grant(acct:<creator>, owner, page)`, `grant(@signed-in, <defaultSelfAdmitRole>, page)`, admission `{mode, approvalScope}` |
+| `openAdmission` | standard rules, standard roles, creator `owner` grant, `grant(@anyone, <each open role>, page)` |
+| Home / Team / commons templates | the above plus template-declared program capabilities and roles (Team: `member`, `billing`; §7) |
+
+Most of the existing preset text is dead today, because those relations are never fed
+(`AUTHORITY_INPUTS` passes 10 relations). This includes the Datalog `grant`, `scope_grant`,
+`revoke`, `invite*`, `guardian`, `recovery_*`, `member_removed`/`rotation_cleared`,
+`trust_axis_target` and `device_attestation_record` relations. All of it goes. The standard rule set is the two derivations of §2.6 plus the fold guards.
+
+Existing pages: v3 page logs are already a break (CR-1). This lands before Tendriller ships v3
+pages, so nothing on a log needs converting. If any page must survive, Tendriller's re-genesis
+export (CR-1) writes the table above. There is no on-log reader of old relations.
+
+## 5. One evaluator
+
+`@chronolog/authority` (`packages/authority`, today holding only the v2 `admission.ts` that this
+deletes) becomes the evaluator package. It is pure TypeScript with no Node or DOM imports, so it
+runs in browsers, Workers (Tendriller's server), Node and the kernel worker:
+
+- `AuthorityIndex` holds the base relations and the `subject_cap` / `group_closure` /
+  `acts_as` / `handle` indexes. It is fed incrementally by the authority fold (the same
+  `IncrementalDatalogViews` engine, keyed `${rulesRef}:${logId}`), and committed to the
+  authority checkpoint as prolly trees.
+- `can(p, cap, target, at)`.
+- `capsOf(p, target, at)`, bounded, for the UI, Unix groups and the ledger snapshot.
+- `explain(p, cap, target, at)` returns the grant path: for "why can Alice do this" in the UI, and
+  as the opening list for proofs.
+- `principal(p)` returns `{kind, account?, handle, uid}`.
+- `holders(cap, target, at)` lists who holds a capability, expanded to device keys. It is paged,
+  and is not called per write. It serves three readers:
+  - quorum approvers;
+  - the UI;
+  - finality verifiers' committees, through `holders('anchor', domain:d, cut)`. That read is
+    O(committee) from a per-capability index the fold keeps for `anchor` and `govern`.
+
+  To keep committees bounded, `anchor` may be granted only to keys, accounts and named groups.
+  A grant to `@anyone`, `@signed-in` or an org group is refused with
+  `AUTHORITY_ANCHOR_UNBOUNDED`.
+- `checkGrant(author, assertion, at)` returns the dominance verdict, shared by the fold and by UIs
+  that grey out impossible choices.
+
+Every caller asks the same functions:
+
+- The fold calls `can`/`checkGrant`.
+- `ctx.can(cap, principal, target = the program's topic)` is a host call. The answer enters the
+  program's read set as `(cap, principal, target) → bool` at the pinned authority position.
+- SQL `chronolog_can()` calls the same function.
+- Tendriller's server uses its replica of the page's authority domain.
+- Chronolog OS reducers use `ctx.can`/`ctx.principal`/`ctx.unix` (§6).
+- The ledger uses `capsOf` for the batch snapshot (§8).
+
+## 6. Identity, handles and Unix accounts
+
+### 6.1 Handles are signed self-facts
+
+```
+{ relation: 'handle', handle: 'alice' }                       // authored by the principal
+{ relation: 'handle', subject: 'acct:bob', handle: 'bob2' }   // moderation rename, `moderate` + D
+```
+
+**Chosen: a fact the principal signs itself.** Not host-attested. The reasons:
+
+- **Peer-to-peer.** Every replica verifies the device signature, and no host DB is an authority
+  over page identity.
+- **Privacy.** The page handle is chosen per page. A pseudonym signs its own handle (§6.4), so the
+  account never appears.
+- **Pseudonymous pages need it.** The host cannot rename anyone, and it never learns which handle
+  a pseudonym took.
+
+A verified provider identity is a separate, opt-in claim, never the handle. For example,
+"github:alice" can be carried in the join attestation and shown as a badge.
+
+**Grammar.** `^[a-z][a-z0-9_-]{0,31}$`, the portable POSIX user name. So the Linux name is the
+handle itself, with no second sanitizing step on replicas. Sanitizing happens only on the client
+when it derives a suggestion (below).
+
+**Reserved.** These cannot be claimed:
+
+- `SYSTEM_NAMES` (`accounts.mjs`);
+- the `anon-` prefix, which belongs to generated names;
+- role and group names (§6.3);
+- retired handles.
+
+**Uniqueness.** Within the page, handles, role names and group names share one namespace. A
+claim for a taken or reserved name is not refused, because a refused write would be a lost
+write. The fold assigns the first free `name`, `name2`, `name3`, … (truncated to 32 characters)
+in authority-log order, and the claimant's app sees its assigned handle as a revision. Every
+replica folds the same order, so every replica assigns the same handle.
+
+**Renames** are new `handle` facts. The old handle is retired for everyone else and kept for its
+former holder, who may take it back. So an attacker can never pick up `alice` after Alice renames
+and collect her mentions, `ls -l` output or mail.
+
+**No handle yet.** Until a principal claims one, its effective handle is generated:
+`anon-<adj>-<noun>` from `sha256('chronolog-anon-name/v1:' + principalId)`. This is
+`friendlyAnonName`, moved into the evaluator. Collisions are de-duplicated in uid order. Nothing
+needs to be authored before a first command.
+
+**`display_name` stays separate.** It is free text (1–64 characters, not unique) and is what
+people see. The handle is the `@handle` beside it, and the Linux name.
+
+### 6.2 Tendriller handle and page handle
+
+The Tendriller account name lives in the server DB (`accounts.display_name`, the GitHub login as
+a fallback). It is a suggestion only, and it never reaches replicas. On a normal page, the join
+flow pre-fills the page handle from that name, sanitized: lowercased, other characters replaced
+with `-`, leading non-letters dropped, at most 32 characters. The person confirms or edits it.
+This is the same choice `PageNameChoice` offers for display names: the account's, a page-only
+one, or none. On a pseudonymous page nothing is pre-filled from the account (§6.4). The commons
+template's run passes no name and needs none, because the generated handle applies. Chronolog
+OS's first-command `name` suggestion (`resolveAccountForRun` / `freeName`) is deleted.
+
+### 6.3 Unix mapping
+
+| Linux | From |
+|---|---|
+| user name | the effective handle |
+| uid | `1001 + ordinal` of the principal's first appearance in the authority log (join, admit, grant subject or handle). It is page-wide, so every machine and drive on the page agrees, and the `accountsFrom` workaround goes. It never changes: a rename keeps the uid. |
+| primary group | a user-private group, gid = uid, named after the handle |
+| supplementary groups | each role the principal holds on the machine's target, and each named group containing it, at the run's authority position |
+| role and group gids | `2000 + ordinal` of the `role`/`group` definition in the authority log. The standard roles are defined at genesis in a fixed order, so `owner`=2000 … `reader`=2004 on every page. |
+| group name | the role or group name. It shares the handle namespace, so names never collide with user-private groups. |
+| GECOS | empty. The `chronolog=<account>` field is deleted, because it leaked the account id to every machine user. |
+| home | stored by uid on the drive. The guest sees `/home/<handle>`, mapped through the user table, and every retired handle of the same principal as a symlink to it (§6.5). |
+
+**Machine capabilities** are declared by the vm template:
+
+| Capability | Allows | Replaces |
+|---|---|---|
+| `os.login` | run commands as one's own user | the `owners` list and `mayWrite` |
+| `os.admin` | boot, image, promote, end others' sessions | `isAdmin`, which also wrongly allowed everything when `ctx.can` was missing |
+| `os.claim` | create one's account explicitly | `accounts: 'claimed'` |
+| `os.sudo` | request a root vote | |
+| `os.sudo.approve` | vote on a root request | the sudo quorum's voter set |
+
+The defaults are `os.login` in `writer`, and `os.admin`, `os.sudo` and `os.sudo.approve` in
+`admin`. "Private machine, only people added here" is `target_policy(topic:vm/m, inherit:false)`
+plus grants on that topic. The one-shot root execution (`sudoGrantCode`) stays program data: it
+binds an exact argv and cwd, which is not a standing capability.
+
+**Determinism.** `ctx.unix(principal)` returns `{user, uid, gid, groups[]}` at the authority
+position. The reducer passes it in the run's derive inputs, and `execd` calls `setgroups(groups)`.
+The 9P server's nscd answers `GETPW*`, `GETGR*` and `GETINITGR` as recorded reads, as it does
+for users today. A new grant therefore invalidates only commands that looked up the affected
+group. Drives store uid and gid per inode, and real modes apply: `chmod` is honoured, and
+`chown` works to one's own groups. Path-derived ownership (`driveOwner`) and the forced `0777`
+are deleted. An `execd` request without an account is refused instead of running as root.
+
+### 6.4 Privacy of names
+
+- **Who sees handles.** Handles, grants, groups and role definitions are authority-domain facts.
+  Exactly the readers of the authority domain see them, under that domain's `DomainPrivacy`. The
+  host sees them only on a public authority domain.
+- **A pseudonym's handle** is claimed by a fact in its key group's domain, signed by the
+  pseudonym. It never appears in the authority domain, so authority readers cannot link it.
+  Within that domain it gets a uid from a separate range (`100000 + ordinal` in the domain's
+  log), so authority-ordered uids never shift. Its Linux groups are only the groups derived from
+  that domain (its key group). Account-level roles are never listed for it, because a distinctive
+  set of groups would link it. Its default handle is generated from the pseudonym id, never
+  pre-filled from the account. A machine bound to a domain lists the authority principals plus
+  that domain's pseudonyms. Collisions are resolved deterministically: authority handles win,
+  and a pseudonym gets the suffix.
+- **Group member lists** (`getgrnam` member fields) list only principals holding `os.login` on
+  that machine, never the page roster.
+- **Programs** get booleans from `ctx.can` and only their own `capsOf`. They cannot enumerate the
+  roster.
+
+Pseudonyms are stable across key epochs by default. One pseudonym keeps its handle, uid and
+files, which links its epochs inside the domain but never to the account. Rotating per epoch is
+an explicit opt-in, set per domain or chosen by the member. A rotated pseudonym is a new
+principal with a new generated handle and uid. Files owned by the old uid stay owned by it.
+
+### 6.5 Renames on a machine
+
+A rename is a `handle` fact at authority position `p`. On a machine it behaves like `usermod -l`
+on real Unix. It never re-runs anything.
+
+**Lookups by position.** Every command runs at an authority position. `ctx.unix` and the
+nscd answers (`GETPW*`, `GETGR*`, `GETINITGR`) are recorded reads at that position.
+
+- Commands authored after `p` see the new name in `id`, `whoami`, `ls -l` and `getent`.
+- Commands before `p` keep their recorded lookups. They replay identically, warm or cold, on
+  every replica, and their claims stay valid.
+
+The fold refuses nothing because of a rename, and invalidates nothing before `p`.
+
+**Home directory.** Homes are stored by uid on the drive (`/.homes/<uid>`), and `/home` is a
+synthetic directory the 9P server answers from the user table at the command's position. A
+rename therefore moves no data. There is no copy or CAS move, and no drive write is tied to
+the authority fold. From `p` on:
+
+- `/home/<new>` is the home directory.
+- `/home/<old>` is a symlink to `/home/<new>`, so scripts and configs that name the old path keep
+  working.
+
+Every retired handle of the principal points straight at the current home, not along a chain,
+so no lookup ever nears the kernel's symlink-depth limit. The links live as long as the page.
+That is safe because retired handles are never reassigned on the page (§6.1). If the principal
+takes an old handle back, that name becomes the directory again, and the name it leaves becomes
+a link. Entries in `/home` cannot be created or removed from the guest (`EACCES`, root
+included). The directories' contents are ordinary files, owned by uid. Chronolog OS's
+`/mnt/home/<name>` follows the same rule.
+
+**Environment.** `execd` sets `$USER`, `$LOGNAME` and `$HOME` from `ctx.unix` at each command's
+position, and `~` resolves through the same passwd answer. A machine session that started
+before `p` keeps its environment until its next command or login, as an open shell does after
+`usermod` on real Unix. Inside that shell, `$USER` and `$HOME` still name the old handle, and
+`$HOME` still resolves through the symlink. Its next command gets the new environment. `execd`
+no longer rewrites `/etc/passwd` inside the guest (today it writes the user line, which a
+session checkpoint keeps). Passwd and group answers come only from nscd, so a checkpointed
+session never holds a stale table.
+
+**Ownership.** Files are owned by uid and gid, so `ls -l` shows the new name from `p` on with no
+file touched. A renamed role or named group works the same way: its gid is stable, and a
+retired group name is never reassigned.
+
+**Other per-name state.** The image has none. Busybox gets an explicit applet list without
+`crond`/`crontab`, there is no MTA, and `/var/mail`, `/var/spool` and `/var/run` are plain VFS
+data with no per-user meaning (`packages/wasm-os/README.md`). Shell history and dotfiles live in
+the home, so they move with it. If an image later adds per-name paths (a cron spool, a mail
+spool), they are served the same way: a synthetic directory keyed by uid, with retired names as
+links.
+
+**Pseudonyms.** A pseudonym's rename is a fact in its own domain. Its links appear only on
+machines bound to that domain, and its uid stays in the pseudonym range (§6.4).
+
+**Tests (OS phase).**
+
+- A rename at `p`. A command after `p` sees the new name in `id`, `whoami` and `ls -l`, sees the
+  new `$HOME`, and `cd ~` reaches the same files.
+- The old path still works through the symlink.
+- A command before `p` replays identically, warm and cold, with the same recorded reads and the
+  same claim.
+- A session started before `p` keeps the old `$USER` until its next command.
+- A third principal claiming the retired name gets the de-duplicated `name2`, never the retired
+  name.
+- Renaming back to an old handle swaps directory and link.
+- A role rename keeps its gid.
+- A pseudonym's rename stays inside its domain and uid range.
+
+**Mutations.**
+
+- The user table read at the tip instead of the command's position. The test "a command before
+  `p` replays identically" catches it.
+- The rename applied at `p − 1`.
+- A retired handle released for reuse. The third-principal test catches it.
+- Links chained to the previous name instead of the current home. The test after two renames
+  catches it.
+
+## 7. Tendriller
+
+**Rule:** every decision about what a principal may do on a page comes from `can` over the page's
+authority. Host gates are about the host's own service: plan entitlements (the owner's plan),
+rate limits and traffic budgets, `service_state`, IP blocks, suspension, content-risk gating,
+operator credentials (`ADMIN_API_CREDENTIALS_JSON`, `ADMIN_IDENTITIES`, the broadcast token) and
+OAuth custody. These run before the index and may only refuse, like a narrowing hook. They are
+not principals on the page and do not move into the log.
+
+| Host structure | Becomes |
+|---|---|
+| link and session role `owner/guest/display` (`links`, `page_sessions.role`, `access.ts` actions `page.owner`/`page.write`) | The session carries only the principal. The role comes from the index. Links become on-log invites with a role. A display or kiosk link is a `reader` invite for a fresh key plus a client presentation flag. |
+| `guest_accounts` approvals | on-log `approve_join`/`decline_join` (already exist) |
+| `canManagePage` (owner, team owner/admin, log admin) | `can(p, 'admit', page)` |
+| owner-only routes: central access, Home seal, app definition, asset upload, email invites, lifetime, display links, MCP connect, outbound grants | `govern` (central access, Home seal, lifetime), `bind` (app definition, assets), `admit` (invites, links), `tendriller.mcp`, `tendriller.connect` |
+| `tendrils.owner_account` | Split. Authority is `govern` holders on the log. The host column becomes `payer_account`: whose plan and bill apply. It is a host gate, not a permission. |
+| agent scopes `host:read`, `host:manage`, `participants:connect`, `control:write`, `publication:write`, `notifications:send`; presets participant/operator; `agentLogAccounts`; the DO mirror and revision | Agent accounts are principals with grants of template roles `agent-participant` / `agent-operator`, carrying `tendriller.host.read`, `tendriller.host.manage`, `tendriller.participants`, `tendriller.notify` plus `write`/`bind` as needed. Revocation applies at the authority position, so the mirror, the revision dance and the 5–60 s pinned-grant lag go. |
+| `mcp_connections.capabilities` `{read, write, queries[], commands[]}`, `hostedLogAccounts` | The connection's key gets `reader`/`writer` grants on topics. The query and command allowlists stay as a narrowing host gate on that connection. |
+| `team_members`, `team_invites` with owner/admin/member/billing, `requireTeamRole`, `ROSTER_PAGE_ROLE` | The team log becomes the source of truth, with the standard roles plus `member` (= `writer` label "Member") and `billing` (`tendriller.billing` only). Pages import it through `delegate` with a role map. D1 `team_members`/`team_invites` become a cache and index of the log only. Nothing decides from them that the log would not, and losing them loses nothing. |
+| `open_readers`/`open_writers`, `member_account_ids`, `onlog_group_rules` mirrors | Index lookups (`@anyone`/`@signed-in` grants, `subjects`). The mirrors go. `page_group_rules` stays as a derived fan-out index. |
+| `identity_groups` (TTL) | Stays host data: the source of attested `org:` groups in join attestations. |
+| `effectiveRole`, `defaultJoinRoleOf`, `evaluateBranchRead` imports | `can`, the admission setting, `can(p,'read',branch:b)` |
+
+Paranoid pages, where the authority domain is sealed from the host, get host gates only. They
+already switch off hosted MCP and central access.
+
+## 8. Ledger
+
+- **Snapshot.** The `ledger` topic's program declares its capabilities (`escrow.arbiter`). For
+  each batch, the runtime computes `caps = {(signer, c) | signer ∈ batch signers, c ∈ declared,
+  can(signer, c, topic:ledger, authorityCut)}`, sorted by bytes. A batch whose snapshot would
+  exceed `MAX_CAPS_SNAPSHOT` (256) is refused before execution. `ctxHasCap` is unchanged in TS,
+  Rust and Lean, so there is no formal churn, and the list's byte order stays deterministic.
+  Principals are already 32-byte `principalId`s.
+- **Proofs** (spec 05 `authorityRoot`). The authority checkpoint commits the `subject_cap`,
+  `group_closure`, `acts_as`, `revoked` and `handle` indexes as prolly trees. `explain` yields
+  the openings for one answer: membership, `subject_cap` with `until`, and revocation absence.
+  That is at most `groups(P) + 3` openings. A missing opening is `WITNESS_INCOMPLETE`.
+- **Stays native.** Object capabilities (Mint, Burn, Spend, Release; bearer, budgeted, scoped by
+  object/agreement/recipient, expiring by domain height) do not fit grants and stay in the
+  ledger. The model supplies principal revocation only.
+- **Report to the ledger agent.** `ReleaseCap`'s one-call `scope:arbiter` upgrade
+  (`kernel.ts:300-330`) is missing from the Lean model (`EscrowV1.lean:168`). That is a parity
+  gap.
+- **Offline anchor policies** stay key lists (`ledger-session.ts:153`). `anchor` holders resolve
+  to keys at the pinned cut when a policy is exported.
+
+## 9. UI naming and display
+
+The common cases stay one click:
+
+- **Invite**: Can read / Can edit / Administrator.
+- **Member row**: one role dropdown.
+- **Machine**: "Share this machine" picks people or groups, with a toggle "Only people added here"
+  (`inherit:false`).
+- **Team**: Owner / Admin / Member / Billing.
+
+**Two behaviour changes, for the owner to confirm:**
+
+1. **An administrator may appoint administrators.** Dominance needs only `admit` and `bind` to
+   grant `admin`. Today only the owner appoints administrators. A page that wants the old rule
+   seals `grants:page` for `admin`, or gates `admin` grants by quorum. The member-row dropdown
+   shows Administrator to administrators, and Owner only to owners.
+2. **A key courier is no longer a writer.** `courier` = `read` + `courier`. Today's linear ranks
+   gave couriers write as a side effect. An agent that couriers keys and writes holds both roles,
+   and the agents tab grants both in one click.
+
+Every picker lists the page's roles by `label`. The standard roles come first, ordered by
+dominance, then custom roles. A choice the user cannot grant is shown disabled, with the reason
+from `checkGrant` ("needs Administrator"). The member list shows display name, `@handle`, kind
+(person, agent, guest) and roles. Expiring grants show their end date. Two views sit behind
+"Advanced": a capability checklist per role (runtime capabilities in plain words, program ones
+grouped by namespace with their declared labels), and "Why can X do this?", which renders
+`explain`. Groups appear as members with a count. Org groups appear as "Everyone in acme (GitHub)".
+
+## 10. Performance
+
+**Measured today** (`IncrementalDatalogViews`, Node 24, shared machine; scratch bench
+`sd-jetbench.mts`, ms):
+
+| Preset, members | cold incremental | cold reference | cold Rust jet | one new member, incremental | one new member, jet | revoke, incremental |
+|---|---|---|---|---|---|---|
+| attested 1k | 1777 | 1990 | 2837 | 5.5 | 2124 | 8.3 |
+| attested 5k | 8901 | 8601 | 11933 | 26.6 | 11174 | 39.4 |
+| attested 10k | 21108 | 16745 | 19932 | 48.5 | 13825 | 58.0 |
+| open 1k | 473 | 437 | 354 | 1.2 | 319 | 2.0 |
+| open 5k | 2052 | 2228 | 2585 | 9.8 | 3049 | 12.1 |
+| open 10k | 4684 | 4587 | 5989 | 16.5 | 5932 | 29.0 |
+
+A cold fold of 2,000 attested facts one at a time: incremental 13.2 s in total, against 27.2 s
+for the jet's first 200 facts. Parity held in every case.
+
+**Per-write cost grows linearly today** (5.5 → 48.5 ms per new member from 1k to 10k). There are
+two causes:
+
+1. `config("authority_time", Now)` changes on every fact, and `join_requestable` and
+   `active_grant` depend on it. Every write re-derives every attestation's freshness.
+2. `LogAuthorityView.grants()` rebuilds and sorts a members × words table on every authority
+   change, then copies it into each program read context.
+
+**The design removes both.**
+
+- **Time.** No time in derivations: `until` is compared at lookup, and an attestation's
+  freshness is checked once, when the fold takes the `join`.
+- **Size of a change.**
+  - A new member adds O(1 + its groups) tuples.
+  - A grant adds `|caps(role)|`.
+  - A role edit costs `grants(role) × Δcaps`. It is a `govern` act, rare and expected to cost.
+  - Group nesting lives in `group_closure` over groups only (small), so adding a member never
+    walks other members.
+- **Checks.** A check is O(groups(P)) lookups. `ctx.can` is lazy, and the `authorityGrants`
+  table is gone.
+- **Cold reads** are checkpoint-first: the authority checkpoint holds the index, so a cold open
+  loads it instead of refolding.
+
+**Counters, asserted exactly in tests** at 1k and 10k members:
+
+- `authority.deltaTuples` per new member, grant, revoke and handle. These must be equal at 1k and
+  10k.
+- `authority.lookups` per `can`.
+- `authority.indexBytes`.
+- `pinnedWasm.hookCalls`, which must be 0 on logs without hooks.
+
+The 10k cold open gets a budget test against the numbers above.
+
+**The authority jet: delete it.** The measurement settles the owner's condition:
+
+- **Incremental.** The jet never wins: a new member costs 13.8 s through the jet against 48 ms
+  incrementally at 10k.
+- **Cold evaluation.** The jet wins only for open/1k, by 119 ms, and loses at every other size and
+  preset.
+- **Rotations** under this design are incremental deltas, where the jet is a full re-evaluation.
+
+So the jet is deleted, in its own commit: `wasm-jet.ts`, `loadAuthorityJetModule`, the CDLG
+compiler, their tests, `authority-jet.wasm` and its manifest, `tools/build-authority-jet.mjs` and
+the `rust/authority-jet` crate. The jet's delegation workload stays as `delegation-workload.ts`
+for the Reference vs SQL/DBSP differential tests and the benchmarks. The numbers are in
+[PERFORMANCE.md](PERFORMANCE.md#authority-jet-measured-and-deleted).
+
+## 11. Privacy: the roster and role definitions
+
+- **Roster.** The roster is all grants, groups, handles, role definitions and the capability
+  catalog. It lives in the authority domain, and its `DomainPrivacy` decides who reads it:
+  - public (the default for open pages);
+  - `{group}` for members only (the default for private pages);
+  - sealed from the host (paranoid pages).
+
+  Role definitions are not separable from the roster. A page that wants public roles and a
+  private roster keeps role definitions in genesis (public CAS data) and grants in a sealed
+  authority domain.
+- **The host** evaluates only what `hostView` lets it read. Otherwise it applies host gates only.
+- **Org groups** are visible to authority readers, as today. A page that does not want to reveal
+  org membership grants by account instead.
+- **Pseudonyms** get capabilities from key-group membership, never from roster grants. The roster
+  never lists them (§6.4).
+- **`explain`** reveals the path, so it is answered only for oneself or to holders of `admit`.
+
+## 12. Invariants, TLA+ and mutations
+
+**Invariants restated over capabilities:**
+
+| Invariant | Statement |
+|---|---|
+| NoEscalation | every live grant's role caps ⊆ the granter's caps on the target at grant time |
+| RevokedHoldsNothing | |
+| ExpiryRespected | no `can` past `until` |
+| SealedImmutable | |
+| NeverBricked | some live principal holds `govern`, or `govern` is sealed |
+| GroupsBounded | acyclic, depth ≤ 4 |
+| InheritanceCut | below a cut, only grants at or below the target and `govern` holders count, for non-read capabilities. No read-only grant on a cut target in a public domain. |
+| QuorumGated | no gated capability is exercised without a threshold of distinct accounts |
+| DelegationCapped | imported grants ⊆ `max` |
+| Agreement | equal cuts give equal answers on every replica |
+
+Names and Unix: HandleUnique, UidStable (a rename never changes a uid), RetiredNotReassigned,
+RenamePositional (a lookup at position q answers the handle in force at q),
+PseudonymUnlinked (a pseudonym's groups ⊆ its domain's groups, and its handle never sits in the
+authority domain).
+
+**Specs.**
+
+- New `specs/tla/AuthorityModel.tla` with 2 principals, 1 group, 2 roles, 2 targets with one
+  cut, expiry, revoke and seal. It absorbs DelegatedRoles' `CappedAtMaxRole` (rank → subset) and
+  QuorumGovernance's `GatedRoles`/`ApproverRoles` (roles → gated caps, approver subject). Both
+  older specs are deleted once their invariants are covered.
+- `AuthorityRules.tla` keeps rule rotation and hooks, with NeverBricked restated.
+- New `specs/tla/PrincipalNames.tla` covers handle claims, renames, retirement and uid assignment
+  across replicas with different arrival orders.
+
+**Mutations** (`tools/mutations/authority.json`; TLA mutations in `tla-specs.test.ts`):
+
+- granting without the dominance check, and revoking a stronger subject;
+- adding to a group without dominance over the group;
+- accepting a group cycle;
+- ignoring `until`;
+- ignoring `target_policy`;
+- ignoring a role seal;
+- a quorum counting devices instead of accounts;
+- delegation without the `max` cap;
+- `ctx.can` answering false instead of throwing `capability:unknown`;
+- a handle de-duplicated by arrival order instead of log order;
+- a uid reassigned on rename;
+- a retired handle reassigned;
+- a pseudonym given account-level groups;
+- the vm reducer running without `os.login`;
+- `execd` accepting a request without an account;
+- the snapshot built from a live position instead of the pinned cut;
+- a `read` grant accepted under a cut on a public domain;
+- `anchor` granted to an unbounded subject;
+- a cut applied to `read`, or not applied to `write`.
+
+## 13. Deletion list
+
+**Chronolog (`ledger-cr`):**
+
+- In `datalog-authority.ts`:
+  - `AuthorityRole`, `ROLES`, `ROLE_RANK`, `STRONG_ROLES`, `OPEN_ROLES`, `DelegableRole`,
+    `QUORUM_APPROVER_ROLES`, `isRole`;
+  - `effectiveRole`, `groupAdmits`, `quorumApproves` (role branches);
+  - the relations `admit.role`, `account_role`, `open_join`, `open_roles`, `owner_grant`,
+    `default_join_role` (it becomes an admission setting), `org_group_role`, `group_policy`,
+    `branch_policy` read lists, `guest_writes.who/topics`;
+  - the fields `derivation_deciders.roles`, `guardians.role`, `invite.role` (it becomes a role
+    name), `JoinRequest.role`;
+  - `MAX_ORG_GROUP_RULES`;
+  - registers `roles`, `accountRoles`, `openJoins`, `openRoles`, `ownerGrant`, `groupPolicies`,
+    `orgGroupRoles`.
+- `AuthorityGenesis.defaultSelfAdmitRole` and `openRoles`.
+- `packages/datalog/src/presets.ts`, all of it, including the dead relations listed in §4 and
+  `STANDARD_PRESETS`. The standard rule set replaces it.
+- `packages/protocol/src/standard-constants.ts`: `LOG_AUTHORITY_ACTIONS`,
+  `LOG_PROGRAM_CAPABILITIES`, `LOG_PROGRAM_CAPABILITY_NAMES`, `LOG_CAPABILITIES`,
+  `logCapabilitiesOf`, `HOST_PASS_CAPABILITIES`, `HOST_PASS_SATISFIES` and the
+  `HOST_PASS_*_MAX_AGE_MS` constants.
+- `packages/protocol/src/branch-policy.ts` `evaluateBranchRead`.
+- `packages/authority/src/admission.ts` (v2 host passes) and
+  `packages/materializer/src/std/programs/admission.mjs` (`scope:<name>`, `guardian`,
+  `SIGNAL_CAPABILITIES`, passes), with their tests and the `std-programs.generated.ts` entries.
+- `LogAuthorityView.grants()`, `authorityGrants` in `log-programs.ts`, `log-session.ts`,
+  `log-session-types.ts` and `kernel/src/domain-fold.ts`, and the `quickjs-sandbox.ts` word-list
+  branch.
+- The role-typed APIs in `log-application.ts`: `openRoles`/`setOpenRoles`, `orgGroupRoles`,
+  `ownerGrant`, `defaultJoinRole`, and the `AuthorityRole` parameters (`admitMember`,
+  `createInvite`, `approveJoin`, `enrollKeyring`, `importFamilyFacts`). They become
+  `grant(subject, role, target)`-shaped APIs with role names.
+- The authority jet (§10).
+- The rank-based specs DelegatedRoles and QuorumGovernance, once absorbed.
+
+**Tendriller:**
+
+- `access.ts` roles `owner/guest/display` and the actions `page.owner`/`page.write`;
+- `page_sessions.role` and `links.role`;
+- `guest_accounts`;
+- the agent scope strings and presets, the `agent_grants` DO mirror and revision, and the D1
+  `agent_grants.scopes` column;
+- `agentLogAccounts`, `hostedLogAccounts` and `ROSTER_PAGE_ROLE`;
+- `team_members.role` as the source of truth;
+- the mirrors `member_account_ids`, `open_readers`/`open_writers` and `onlog_group_rules`;
+- `canManagePage`'s three-way check;
+- `tendrils.owner_account` as an authority (renamed `payer_account`);
+- the `effectiveRole`/`defaultJoinRoleOf`/`evaluateBranchRead` imports;
+- `pinned-grants.ts`.
+
+**Chronolog OS:**
+
+- binding config `owners`, `normalizeOwnersConfig`, `mayWrite`, `isAdmin`'s fallback, and
+  `accounts: 'claimed'` (it becomes `os.claim`);
+- `accountsFrom` (uids are page-wide);
+- `freeName` and the first-command `name`;
+- the reducer's `nextUid` and its accounts map (they move to the evaluator's page-wide uid);
+- `SHARED_GID` and the `chronolog:x:1000:` group;
+- the GECOS `chronolog=<principal>`;
+- `driveOwner`'s path rule and the forced `0777`/`0666`;
+- `execd`'s no-account-runs-as-root path and its in-guest `/etc/passwd`/`/etc/shadow` rewrite
+  (nscd answers only, §6.5);
+- `nscd.rs`'s always-empty group answers.
+
+**Ledger (owned by the ledger agent; listed for them):**
+
+- `LedgerProgramConfig.caps`, `revokedPrincipals` and `authorityHeight`, with their readers and
+  fixtures (`reducer.test.ts:21`, `transition-parity.test.ts:213,224`, `ledger-session.ts:267`);
+- the duplicate authority model `packages/runtime/src/authority.ts`;
+- the `scope:arbiter` tag (it becomes `escrow.arbiter`).
+
+`revokedCaps` (object-capability revocation keys) moves to a ledger-domain fact. That one is the
+ledger agent's call.
+
+## 14. Order of work, and open points
+
+1. Evaluator package, standard rules and roles, and the Chronolog fold on capabilities and
+   dominance. This lands with step 5: the `authority_rules` contract changes from `can/3` to
+   `subject_cap/4`, and the analyzer, hooks and `AuthorityRules.tla` carry over. Then `ctx.can`
+   and SQL, then handles and uids in the evaluator.
+2. Chronolog OS: `os.*`, `ctx.unix`, `execd`/nscd groups, drive ownership.
+3. Tendriller server and templates (§7).
+4. Ledger snapshot (§8), by the ledger agent.
+
+Decided (coordinator's defaults; the owner may overrule):
+
+1. `inherit:false` stays, for non-read capabilities only. A read restriction needs a private
+   domain, and a `read` grant on a cut target in a public domain is refused
+   (`AUTHORITY_READ_NOT_PRIVATE`, §2.2).
+2. `seal` stays separate from `govern`. It is irreversible, and "admins govern, only owners seal"
+   is a real policy.
+3. Pseudonyms are stable across key epochs by default. Rotation is an explicit opt-in (§6.4).
+4. Tendriller teams: the log is the source of truth, and D1 is a cache or index only (§7).

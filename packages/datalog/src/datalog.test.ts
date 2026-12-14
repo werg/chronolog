@@ -185,6 +185,27 @@ describe('@chronolog/datalog stratifier and ingress-profile classifier', () => {
     expect(() => analyzeProgram(parseProgram('a(1). a(1, 2).'))).toThrow(SafetyError)
   })
 
+  it('refuses recursion that derives values outside the active domain, and keeps bounded recursion and every standard preset', () => {
+    const code = (source: string): string | null => {
+      try {
+        analyzeProgram(parseProgram(source))
+        return null
+      } catch (err) {
+        return err instanceof SafetyError ? err.code : String(err)
+      }
+    }
+    // Arithmetic, a binding and a constructed value each feed the cycle: refused
+    expect(code('m(X) :- n(X). m(Y) :- m(X), Y = X + 1, Y < 100.')).toBe('UNBOUNDED_RECURSION')
+    expect(code('m(X) :- n(X). m(X + 1) :- m(X), X < 100.')).toBe('UNBOUNDED_RECURSION')
+    expect(code('a(X) :- n(X). b(Y) :- a(X), Y = concat(X, "x"). a(Y) :- b(Y).')).toBe('UNBOUNDED_RECURSION')
+    // The same arithmetic outside any cycle is bounded
+    expect(code('m(Y) :- n(X), Y = X + 1.')).toBeNull()
+    // Transitive closure over held values is bounded
+    expect(code('reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).')).toBeNull()
+    expect(code('r("root"). r(Y) :- r(X), edge(X, Y).')).toBeNull()
+    for (const [name, source] of Object.entries(STANDARD_PRESETS)) expect(code(source), name).toBeNull()
+  })
+
   it('rejects scanning Cartesian joins, unkeyed NOT EXISTS, scanning aggregates, sliding windows, and predicate programs in ingress profile', () => {
     // 1. Cartesian product scan
     expect(() =>

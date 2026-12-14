@@ -14,6 +14,7 @@
     "./protocol-step-journal": "./src/protocol-step-journal.ts",
     "./protocol-artifacts": "./src/protocol-artifacts.generated.ts",
     "./reducer-types": "./src/reducer-types.ts",
+    "./pinned-wasm": "./src/pinned-wasm.ts",
     "./engine.wasm": "./wasm/engine.wasm",
     "./reducer-env": "./reducer-env.d.ts"
   },

@@ -7,7 +7,10 @@
     "./codec": "./src/codec.ts",
     "./definition": "./src/definition.ts",
     "./admission": "./src/admission.ts",
-    "./interpretation": "./src/interpretation.ts"
+    "./interpretation": "./src/interpretation.ts",
+    "./model": "./src/model.ts",
+    "./rules": "./src/rules.ts",
+    "./evaluator": "./src/evaluator.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

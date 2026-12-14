@@ -1,6 +1,9 @@
 export * from './codec.js'
 export * from './definition.js'
 export * from './admission.js'
+export * from './model.js'
+export * from './rules.js'
+export * from './evaluator.js'
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
 export { installMLDSA65Module } from '@chronolog/protocol'

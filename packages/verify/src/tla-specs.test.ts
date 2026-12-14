@@ -68,6 +68,23 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
       'HeightStratifiedVerification',
     ],
   ],
+  AuthorityModel: [
+    ['a grant without dominance', '  /\\ \\A c \\in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])\n  /\\ GovernableIn', '  /\\ GovernableIn', 'NoEscalation'],
+    ['a group member added without dominance over the group', '  /\\ Dominates(p, G)\n  /\\ members\' = members \\cup {q}', '  /\\ members\' = members \\cup {q}', 'NoEscalation'],
+    ['expiry ignored', '/\\ (now = 0 \\/ ~Expiring(grant[<<s, t>>]))) = TRUE', ') = TRUE', 'ExpiryRespected'],
+    ['the inheritance cut ignored', '(~cut \\/ c = "read" \\/ HoldsOn(S, "govern", "page"))', 'TRUE', 'InheritanceCut'],
+    ['the cut applied to read', '(~cut \\/ c = "read" \\/ HoldsOn(S, "govern", "page"))', '(~cut \\/ HoldsOn(S, "govern", "page"))', 'ReadInherits'],
+    ['a grant seal ignored', 'Grant(p, slot, v) ==\n  /\\ slot[2] \\notin sealed', 'Grant(p, slot, v) ==\n  /\\ TRUE', 'SealedImmutable'],
+    ['a revocation that leaves nobody governing', '  /\\ GovernableIn(grant, members, revoked \\cup {q})\n', '', 'NeverBricked'],
+    ['a revoked device keeping its grants', 'SubjectsOf(p) == IF p \\in revoked THEN {} ELSE', 'SubjectsOf(p) == IF FALSE THEN {} ELSE', 'RevokedHoldsNothing'],
+  ],
+  AuthorityRules: [
+    ['a hook that answers instead of the rules', 'Ok(R, f) == RulesAllow(R, f) /\\ f.hook', 'Ok(R, f) == f.hook', 'RulesBound'],
+    ['a hook refusal ignored', 'Ok(R, f) == RulesAllow(R, f) /\\ f.hook', 'Ok(R, f) == RulesAllow(R, f)', 'HookNarrows'],
+    ['a rotation judged by the rules it binds', 'Ok(R, f) == RulesAllow(R, f)', 'Ok(R, f) == RulesAllow(IF f.act = "w" THEN R ELSE Target(f.act), f)', 'RulesBound'],
+    ['a final cut past an unheld fact', '  /\\ (cut[r] + 1) \\in held[r] \\/ (cut[r] + 1) \\in closed\n', '  /\\ TRUE\n', 'DecidedStable'],
+    ['a bricking rule set accepted', ' /\\ (f.act = "w" \\/ Live(Target(f.act)))', '', 'NeverBricked'],
+  ],
   BranchingAndInclusion: [
     ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
     ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
@@ -217,6 +234,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['active wrap-key downgrade', 'IF m \\in members /\\ requested # "mlkem"', 'IF FALSE', 'InvEveryReaderHasPostQuantumKey'],
     ['silently omitted reader', "holders' = members", "holders' = {}", 'InvNoReaderSilentlyDropped'],
   ],
+  PrivacyRotation: [
+    ['host stores without the segment guard', '  /\\ flv[i] = SegAt(ft[i])\n  /\\ stored\' = stored', '  /\\ TRUE\n  /\\ stored\' = stored', 'HostOnlyPublic'],
+    ['rotation behind the authority cut', '  /\\ r > authCut\n', '  /\\ TRUE\n', 'AcceptedMatchesSegment'],
+    ['accept without the segment check', '  /\\ IF flv[i] = SegAt(ft[i])\n', '  /\\ IF TRUE\n', 'AcceptedMatchesSegment'],
+    ['delivery ignores the epoch', '  /\\ p \\in Readers(flv[i], fep[i])\n', '  /\\ TRUE\n', 'ExposureFixed'],
+    ['a host that reads sealed content', '  /\\ seen\' = IF flv[i] = "pub" THEN [seen EXCEPT !["host"]', '  /\\ seen\' = IF TRUE THEN [seen EXCEPT !["host"]', 'HostSeesNoSealed'],
+    ['disclosure without acceptance', '  /\\ i \\in accepted\n  /\\ disclosed\'', '  /\\ ft[i] > 0\n  /\\ disclosed\'', 'NoRefusedDisclosed'],
+  ],
   PrivateProjectionCoverage: [
     ['keeping stale approval after learning a removal', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'AcceptedCoversKnowledge'],
     ['forgetting coverage when a predicate fails', "known' = IF v /\\ q THEN", "known' = IF v /\\ q /\\ p THEN", 'VerifiedCoverageLearned'],
@@ -268,6 +293,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
   AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
+  AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },

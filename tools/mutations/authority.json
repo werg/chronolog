@@ -1,0 +1,90 @@
+[
+  {
+    "id": "authority-unbounded-recursion",
+    "source": "packages/datalog/src/stratify.ts",
+    "find": "      if (arg.kind === 'literal' || (arg.kind === 'var' && atomVars.has(arg.name))) continue",
+    "replace": "      if (arg.kind !== 'wildcard') continue",
+    "suite": "packages/datalog/src/datalog.test.ts",
+    "test": "refuses recursion that derives values outside the active domain, and keeps bounded recursion and every standard preset"
+  },
+  {
+    "id": "authority-grant-without-dominance",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "  for (const cap of caps) {\n    if (!can(state, author, cap, grant.target, at)) {",
+    "replace": "  for (const cap of caps.slice(0, 0)) {\n    if (!can(state, author, cap, grant.target, at)) {",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "needs admit and every capability of the role: an admin appoints admins but never owners"
+  },
+  {
+    "id": "authority-grant-without-admit",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "  if (!can(state, author, 'admit', grant.target, at)) {",
+    "replace": "  if (!can(state, author, 'read', grant.target, at)) {",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "needs admit and every capability of the role: an admin appoints admins but never owners"
+  },
+  {
+    "id": "authority-anchor-to-unbounded",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "  if (caps.includes('anchor') && isUnboundedSubject(grant.subject)) {",
+    "replace": "  if (caps.includes('anchor') && subjectKind(grant.subject) === 'anyone') {",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "refuses anchor to an unbounded subject, and a read grant under a cut in a public domain"
+  },
+  {
+    "id": "authority-read-under-public-cut",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "    if (domain !== undefined && !state.isPrivateDomain(domain)) {",
+    "replace": "    if (domain !== undefined && state.isPrivateDomain(domain)) {",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "refuses anchor to an unbounded subject, and a read grant under a cut in a public domain"
+  },
+  {
+    "id": "authority-expiry-ignored",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "    if (state.subjectCap(s, cap, target).some(u => at <= u)) return s",
+    "replace": "    if (state.subjectCap(s, cap, target).length > 0) return s",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "reaches devices through accounts, sign-ins, organization groups and nested groups, and stops at expiry"
+  },
+  {
+    "id": "authority-cut-ignored",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "    if (aboveCut && cap !== 'read') {",
+    "replace": "    if (aboveCut && cap === '') {",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "an inheritance cut keeps non-read capabilities from above to govern holders, and leaves read alone"
+  },
+  {
+    "id": "authority-cut-applied-to-read",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "    if (aboveCut && cap !== 'read') {",
+    "replace": "    if (aboveCut) {",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "an inheritance cut keeps non-read capabilities from above to govern holders, and leaves read alone"
+  },
+  {
+    "id": "authority-revoked-keeps-grants",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "    if (state.isRevoked(principal) || state.isBanned(principal)) return []",
+    "replace": "    if (state.isBanned(principal)) return []",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "a revoked device, and a banned device or account, holds nothing"
+  },
+  {
+    "id": "authority-subject-undominated",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "      if (!can(state, author, cap, target, at)) return { cap, target }",
+    "replace": "      if (!can(state, author, 'read', target, at)) return { cap, target }",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "whole-subject dominance: an admin removes a writer but not the owner, and not a member of a stronger group"
+  },
+  {
+    "id": "authority-bricking-expiring-govern",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "  return state.holdersOf('govern', PAGE).some(([s, until]) => until === NEVER && alive(s, 0))",
+    "replace": "  return state.holdersOf('govern', PAGE).some(([s]) => alive(s, 0))",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "a page stays governable while a live principal holds govern"
+  }
+]
