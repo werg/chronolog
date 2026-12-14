@@ -195,6 +195,48 @@ honest. It stays safe unless enough of them equivocate to swing a decision. A si
 time. This is the trust the old notary had over inclusion, minus order and authority positions. A
 log that doesn't want that names its admins, or its admins and the notary.
 
+### Guest limits
+
+A log that takes guest writes (`guest_writes`) limits them per window of `limits.windowMs`: each
+guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
+(`perLog`), and each fact's size (`maxFactBytes`). Every replica and the service count the same way
+([`log-guest-quota.ts`](../packages/peer-session/src/log-guest-quota.ts)):
+
+- the guest facts of the log's public domains are counted in windows of their **author time**, in
+  authored order `(authorTime, factId)`;
+- a fact counts when its key, its account and the log's guests are all under their limits among the
+  facts counted before it in its window, and it is not too large; a fact that does not count is
+  **refused as `quota`**, for good, and counts toward nothing;
+- a fact refused for another reason (late, withdrawn, unauthorized) is not counted.
+
+So a fact past a limit is refused on every replica whether it came from the service, over a peer
+link or by restore. A quota refusal is a decision like `late`: the fact does not fold, does not block
+the cut (a signer listing it does not hold the cut back), and a member signing anchor statements
+does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
+so while a log takes guest writes its public domains share one final cut: the least of theirs.
+
+A checkpoint carries the counted guest facts at or before its cut whose window reaches past it
+(`LogCheckpointHeader.guestQuota`, covered by the state root), so a device booted from the
+checkpoint counts them too.
+
+The service applies the rule before it stores a fact, over an index of the guest facts it holds by
+author time (`gq/`, rebuilt by `completeRestore`), so a restart or a restore does not reset it. It
+stores at most twice each limit of a window. A guest's fact authored earlier but delivered later can
+still displace one the service already stored: the replicas then refuse the later-authored one as
+`quota`. Content uploads (`putContent`) are no part of the log: the service counts a guest's uploads
+together with the guest facts of the current window, but uploads never count against facts. A
+guest's deferred claims-only fact is not counted (each claim names one of the guest's commands).
+
+A device whose write is refused as `quota`, by the service or by the fold, writes it again as a new
+fact with the same command id, dated at the start of the next window (or now, if later), and the
+app sees it as a revision of the same operation: `op.inspect().revisions` lists the refused fact and
+its code, `opId` names the new fact, and the local view shows the write provisionally throughout. It
+never waits for finality to do so. A service refusal is recorded in the device store before the
+write leaves the outbox (`StoredQuotaRefusal`), so a restart before the new fact is signed reads it
+back and signs it then, once, under the same operation and command id (it reuses the write's own
+sign-in credential if the device has not signed in again). A fold refusal needs no record: the
+refused fact stays in the store.
+
 ## Policies
 
 The genesis carries the policy. `settlement` applies to every domain, including the authority
@@ -388,7 +430,9 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
 | Notices `receivedAtMs` | `log-session-notices.ts` | Service clock | Local | Unsigned hint |
 | Request freshness, boot proofs, signal nonces | `log-service-runtime.ts`, `log-session-identity.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
-| Ingress rate limit, guest buckets | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
+| Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
+| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
+| Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Unchanged |
 | `serviceNowMs` / skew correction | `log-session.ts` | Service clock | Local | Removed. Authors use their own clock with the anchor clamp |
 | `watermarkLagMs` | genesis | | | Removed. `slackMs` and `intervalMs` replace it |
@@ -484,6 +528,12 @@ Chronolog OS and Tendriller migrate as follows.
   replica against the signers' global chains (2 facts would exceed the checker's state bound, so the
   registered bound uses 1 fact, 3 signers, quorum 2). `PeerFactDelivery.tla` has no notary or watermark:
   peers carry facts and statements, and a member's final cut comes from the statements it holds.
+  [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer: three
+  facts of one account in one window, two of them in one millisecond, submitted to the service in any
+  order, pulled by two replicas or handed to them over links. No replica folds more than the limit,
+  every final prefix is the service log's counted facts, and the service stores only facts that count
+  unless an earlier-authored one reached it later. Its mutations: a fold that ignores the limits, a
+  refused fact counted over a link, and a service that stores past the limit.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
@@ -491,11 +541,21 @@ Chronolog OS and Tendriller migrate as follows.
   policy. Then a notary policy with a relay that reverses entries, drops statements and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
   `log-anchors.test.ts` unit-tests chains, votes, quorums and cuts. `log-peer-facts.test.ts` rejects
-  forged facts and statements from a peer.
+  forged facts and statements from a peer. The `guest limits in the fold` tests in
+  `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
+  owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
+  a third write is re-authored and lands in the next window, also when the device restarts between
+  the refusal and the re-author; the service keeps refusing after a
+  reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
+  writing offline at once converge on the account's earliest facts.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
   refused fact being folded, a signer back from offline vetoing what reached it meanwhile, and a
-  write dated ahead of the service dropped instead of kept queued.
+  write dated ahead of the service dropped instead of kept queued. The `guests` group covers the
+  fold ignoring the limits, counting in arrival order, the service not checking or not rebuilding its
+  index on restore, a signer listing a refused fact, a listing blocking the cut, a checkpoint not
+  carrying counted facts, a dropped refusal, a service refusal not recorded or not read back after a
+restart, a write re-authored twice, and a re-authored write in the same window.
 
 ## Input settlement in ApplicationSession
 

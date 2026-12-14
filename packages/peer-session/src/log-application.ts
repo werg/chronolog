@@ -323,6 +323,12 @@ export interface LogOperationInspection {
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
   readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
   readonly excluded: boolean
+  /**
+   * The facts this write was signed as before, oldest first, each refused for good with its code
+   * (`quota`: past the log's guest limits; the session wrote it again in a later window, as `opId`).
+   * Empty for a write never written again.
+   */
+  readonly revisions: readonly { readonly factId: string; readonly code: string }[]
 }
 
 /** A submitted write: durable here, folded provisionally, final once its domain's signers decide it (docs/FINALITY.md). */
@@ -514,6 +520,8 @@ interface StoredOperation {
   readonly parts: number
   readonly authorTimeMs: number
   readonly visibility: 'public' | 'encrypted'
+  /** Facts it was signed as before (`LogOperationInspection.revisions`). */
+  readonly revisions?: readonly { readonly factId: string; readonly code: string }[]
 }
 
 /** A command `LogApplicationSession.history()` lists: final, or provisional in the current fold. */
@@ -1545,8 +1553,9 @@ export class LogApplicationSession {
     return outcomeOf(record.factId, this.revision, outcomes)
   }
 
-  #operation(operationId: string, record: StoredOperation): LogOperation {
+  #operation(operationId: string, first: StoredOperation): LogOperation {
     const inspect = (): LogOperationInspection => {
+      const { record, revisions } = this.#current(operationId, first)
       const materialized = this.#outcomes(record)
       return {
         applicationId: this.applicationId,
@@ -1562,21 +1571,47 @@ export class LogApplicationSession {
         finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
         status: this.#status(record),
         excluded: false,
+        revisions,
       }
     }
     return {
-      id: record.factId,
+      // The fact it was first signed as, across revisions and reopens
+      id: first.revisions?.[0]?.factId ?? first.factId,
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
       materialized: async () => {
+        const { record } = this.#current(operationId, first)
         const got = this.#outcomes(record)
         if (got !== null) return got
-        return this.#settled(record)
+        return this.#settled(operationId, first)
       },
       retained: () => Promise.resolve([]),
-      finalized: options => this.#settled(record, options?.signal),
+      finalized: options => this.#settled(operationId, first, options?.signal),
     }
+  }
+
+  /**
+   * Where write `first` stands now: a write the guest limits refused (`quota`) is written again as a
+   * new fact by the session (`LogSession.revisedWrite`); the record follows it (and is kept so), and
+   * the facts it replaced are its revisions.
+   */
+  #current(operationId: string, first: StoredOperation): { readonly record: StoredOperation; readonly revisions: readonly { readonly factId: string; readonly code: string }[] } {
+    const known = this.#operations.get(operationId) ?? first
+    const revisions = [...(known.revisions ?? [])]
+    let record = known
+    for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
+      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? 'quota' })
+      const fact = this.session.knownFact(record.domain, next)
+      record = { ...record, factId: next, authorTimeMs: fact?.authorTime ?? record.authorTimeMs, revisions }
+    }
+    if (record !== known) {
+      this.#operations.set(operationId, record)
+      const bytes = utf8(JSON.stringify(record))
+      void this.#store.put(this.#operationKey(operationId), bytes).catch(() => undefined)
+      void this.#store.put(this.#factOperationKey(record.factId), bytes).catch(() => undefined)
+    }
+    return { record, revisions }
   }
 
   /** Where a write of this device stands (`refused`: the service refused it for good, or its signers refused it as late). */
@@ -1586,11 +1621,14 @@ export class LogApplicationSession {
     return status === 'unknown' ? 'provisional' : status
   }
 
-  #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+  #settled(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     // Final, not merely settled: an earlier peer write still to be pulled could change the outcome.
-    // A write the service refused for good is final too: it never reaches the log
+    // A write the service refused for good is final too: it never reaches the log (unless it was
+    // written again in a later window: past the guest limits, `quota`)
     const read = (): LogMaterialized | null => {
+      const { record } = this.#current(operationId, first)
       const refused = this.session.refusalOf(record.factId)
+      if (refused?.code === 'quota' && this.session.requeuePending(record.factId)) return null
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
       return this.session.factStatus(record.domain, record.factId) === 'final' ? this.#outcomes(record) : null
     }

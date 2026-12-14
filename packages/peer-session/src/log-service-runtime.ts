@@ -2,7 +2,7 @@ import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim,
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, settlementPolicyProblem, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, encodeSignedFact, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
@@ -13,6 +13,8 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
+import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
@@ -86,6 +88,8 @@ const EntryKeys = {
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
+  /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
+  guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
 } as const
 
 /** What a `publish_export` request describes: the whole view, or `changes` to its latest cut (O(changed) for the service). */
@@ -207,7 +211,7 @@ export class LogService {
    */
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
-  /** Guests' writes in the current window, by log (`#countGuestWrite`). */
+  /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
   readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -1359,23 +1363,80 @@ export class LogService {
   }
 
   /**
-   * Count a guest's write against the log's guest limits (`guest_writes.limits`): its size, and how
-   * many facts its key, its account and all guests together sent in this window. Kept in memory: a
-   * restarted service starts the window over.
+   * Check a guest's fact against the log's guest limits as every replica counts them
+   * (log-guest-quota.ts): with the guest facts held in the window of its author time, in authored
+   * order. Refused for good (`quota`) when it would be excluded, or when the window already holds
+   * twice a limit's facts of its key, account or of all guests (an author dating facts ever earlier
+   * would otherwise have each stored while pushing a later one out). Kept with the log, so a
+   * restarted service counts the same. Taken: it joins the window's index.
    */
-  #countGuestWrite(log: HostLogState, fact: SignedFact, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
-    const limits = guestLimitsOf(log.authority.guestWrites!)
-    if (encodeSignedFact(fact).byteLength > limits.maxFactBytes) {
-      return { ok: false, code: 'UNAUTHORIZED', reason: `GUEST_FACT_TOO_LARGE: a guest's fact is at most ${limits.maxFactBytes} bytes` }
+  async #checkGuestQuota(log: HostLogState, fact: SignedFact, factId: string, evaluations: Map<number, ReferenceResult>): Promise<SubmitEntryResult | null> {
+    const logId = log.genesis.logId
+    const t = fact.authorTime ?? 0
+    const item = await this.#guestQuotaItemAt(log, factId, fact, evaluations)
+    // A guest's deferred claims-only fact (`attest: 'deferred'`) is not counted: each of its claims
+    // names a command of the same guest, which was (`#guestOf`), so the commands bound them
+    if (item === null && !fact.parts.some(p => p.kind === 'command')) return null
+    if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the fact\'s author time' }
+    const { from, to } = guestQuotaWindow(t, item.limits)
+    const withdrawn = log.authority.withdrawn
+    const held: GuestQuotaItem[] = []
+    const prefix = EntryKeys.guests(logId)
+    for (const row of await this.#scanRange(prefix, logTimeKey(from), logTimeKey(to))) {
+      const c = decodeRecord<GuestQuotaCarried>(row.value)
+      if (c.id === factId || withdrawn.has(c.id)) continue
+      const g = (await this.#registersBefore(log, c.t)).guestWrites
+      if (g !== null) held.push({ ...c, limits: guestLimitsOf(g) })
     }
-    return this.#countGuestRequest(log, keyHex, guest, nowMs)
+    const l = item.limits
+    const crowded = held.length >= 2 * l.perLog || held.filter(h => h.key === item.key).length >= 2 * l.perKey ||
+      (item.account !== null && held.filter(h => h.account === item.account).length >= 2 * l.perAccount)
+    if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
+      return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
+    }
+    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+    return null
   }
 
+  /** `fact` as the guest limits count it, under the authority through its author time (as replicas fold it). */
+  async #guestQuotaItemAt(log: HostLogState, factId: string, fact: SignedFact, evaluations: Map<number, ReferenceResult>): Promise<GuestQuotaItem | null> {
+    const t = fact.authorTime ?? 0
+    const regs = await this.#registersBefore(log, t)
+    if (regs.guestWrites === null) return null
+    const evaluation = await this.#authorityEvalAt(log, t, evaluations)
+    const logId = log.genesis.logId
+    return guestQuotaItem(factId, fact, authorityGenesisOf(log.genesis), regs,
+      (author, topic) => authorityAllows(evaluation, author, 'write', topic) || authorityAllows(evaluation, author, 'write', logId))
+  }
+
+  /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
+  async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
+    const out = new Map<string, Uint8Array>()
+    for await (const row of this.store.iteratePrefix!(prefix, { after: prefix + from })) {
+      const rest = row.key.slice(prefix.length)
+      if (rest < from) continue
+      if (rest >= to) break
+      out.set(row.key, row.value)
+    }
+    for (const [key, value] of this.#tx ?? []) {
+      if (!key.startsWith(prefix)) continue
+      const rest = key.slice(prefix.length)
+      if (rest < from || rest >= to) continue
+      if (value === null) out.delete(key)
+      else out.set(key, value)
+    }
+    return [...out].map(([key, value]) => ({ key, value }))
+  }
+
+
   /**
-   * Count one guest request (a fact, or a `putContent` batch) in this window against the log's
-   * guest limits: its key's, its account's and all guests' together.
+   * Count a guest's content upload (`putContent` batch) against the log's guest limits, in the
+   * current window of this service's clock: with the guest facts the log holds in that window (by
+   * author time) and the uploads it took in it, per key, per account and for all guests. Uploads are
+   * no part of the log, so they never count against facts (replicas could not count them); facts
+   * count against uploads. Uploads are counted in memory.
    */
-  #countGuestRequest(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
+  async #countGuestUpload(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): Promise<SubmitEntryResult | null> {
     const limits = guestLimitsOf(log.authority.guestWrites!)
     const bucket = Math.floor(nowMs / limits.windowMs)
     let w = this.#guestWindows.get(log.genesis.logId)
@@ -1383,10 +1444,16 @@ export class LogService {
       w = { bucket, windowMs: limits.windowMs, counts: new Map() }
       this.#guestWindows.set(log.genesis.logId, w)
     }
+    const facts = new Map<string, number>()
+    const from = bucket * limits.windowMs
+    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(from), logTimeKey(from + limits.windowMs))) {
+      const c = decodeRecord<GuestQuotaCarried>(row.value)
+      for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
+    }
     const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, limits.perKey]]
     if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
     for (const [who, max] of counted) {
-      if ((w.counts.get(who) ?? 0) >= max) {
+      if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
         return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket), expiredTuples: 0 }
       }
     }
@@ -1534,7 +1601,7 @@ export class LogService {
     const nowMs = this.#now()
 
     if (guest !== undefined) {
-      const refused = this.#countGuestWrite(log, params.publicFact!, senderHex, guest, nowMs)
+      const refused = await this.#checkGuestQuota(log, params.publicFact!, factId, evaluations)
       if (refused !== null) return refused
     }
 
@@ -2423,10 +2490,20 @@ export class LogService {
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
       this.#appended.add(logId)
-      if (anchors.length > 0) {
-        const log = await this.#getLog(logId)
-        for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
+      const log = await this.#getLog(logId)
+      // The guest facts the limits count, indexed again (log-guest-quota.ts)
+      const evaluations = new Map<number, ReferenceResult>()
+      for (const { domain, label } of genesis.domains) {
+        if (label !== 'public') continue
+        for (const row of await this.#scan(EntryKeys.entries(logId, domain))) {
+          const fact = decodeRecord<StoredLogEntry>(row.value).publicFact
+          if (fact === undefined) continue
+          const id = computeFactId(fact)
+          const item = await this.#guestQuotaItemAt(log, id, fact, evaluations)
+          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+        }
       }
+      for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
       return genesis
     })
   }
@@ -2605,7 +2682,7 @@ export class LogService {
       // A guest's upload counts against the log's guest limits like a guest's fact: without it,
       // anyone a log lets write as a guest could store and retain content without bound
       if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
-        const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)
+        const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
         if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
       }
       if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))

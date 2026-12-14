@@ -410,6 +410,12 @@ export function decideDomain(input: {
   readonly ceiling?: number
   /** Facts at or before this time are covered by a checkpoint and not held: their listings don't block */
   readonly floor?: number
+  /**
+   * Ids (aliases) of facts this replica holds but decided itself, outside `facts` (refused as past
+   * the guest limits, log-guest-quota.ts): a signer listing one doesn't block the cut, so a fact
+   * the service admitted before an earlier-authored one reached it never stalls finality.
+   */
+  readonly decidedElsewhere?: ReadonlySet<string>
 }): DomainDecisions {
   const { book, policy, segments } = input
   const slack = policy.slackMs
@@ -466,7 +472,7 @@ export function decideDomain(input: {
   // A listed entry this replica does not hold blocks the cut at its listed time (any time, if hidden)
   const held = new Set(facts.flatMap(f => f.aliases))
   for (const [id, times] of book.listed()) {
-    if (held.has(id)) continue
+    if (held.has(id) || input.decidedElsewhere?.has(id) === true) continue
     for (const t of times) {
       if (t !== null && input.floor !== undefined && t <= input.floor) continue
       cut = Math.min(cut, t === null ? Number.NEGATIVE_INFINITY : t - 1)

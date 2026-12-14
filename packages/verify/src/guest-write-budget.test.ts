@@ -1,15 +1,22 @@
 /**
- * Layer 3: a guest's content upload (`putContent`) and a guest's fact draw from one budget. A log's
- * `guest_writes.limits` cap, per fixed window of `windowMs`, how many guest requests each key, each
- * signed-in account (over all its keys) and all guests of the log together may make. A guest's
- * `putContent` batch that stores nodes or retains roots counts as one such request; past a limit
- * the service refuses it with `CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED` before it stores or
- * retains anything. An empty batch, a member's write and an idempotent resubmission of a fact
- * already sequenced count for nothing.
+ * Layer 3: guest facts and guest content uploads (`putContent`) against the log's guest budget. A
+ * log's `guest_writes.limits` cap, per fixed window of `windowMs`, how many guest facts each key,
+ * each signed-in account (over all its keys) and all guests of the log together may write, counted
+ * in windows of their author time among the log's guest facts alone: every replica counts them so
+ * (log-guest-quota.ts), and the service refuses a fact past a limit as `quota`. A guest's upload
+ * that stores nodes or retains roots counts against the same limits together with the guest facts
+ * of the current window; past a limit the service refuses it with
+ * `CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED` before it stores or retains anything. Uploads never
+ * count against facts: they are no part of the log, so no replica could count them. An empty
+ * batch, a member's write and an idempotent resubmission of a fact already sequenced count for
+ * nothing.
  *
  * The model below is independent of the service's counters: it keeps the history of the guest
- * requests it admitted and admits the next one when, among those admitted in the same window, its
- * key, its account and the log each have fewer than their limit. Generated schedules of guest and
+ * facts and uploads it admitted. It admits the next fact when, going through the facts of its window
+ * in authored order (author time, then fact id: facts in one millisecond are ordered by id, so a
+ * fact can come before one admitted earlier) and counting each that finds its key, its account and
+ * the log under their limits, the new fact does too. It admits the next upload when the facts and
+ * uploads of the current window leave its key, account and the log under their limits. Generated schedules of guest and
  * member facts, content batches and clock moves run against the service directly and over the HTTP
  * wire (`createLogServiceHandler`, `connectLogService`); each answer, each node stored and each
  * root retained must match the model.
@@ -17,7 +24,7 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { signFact, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
 import { createAuthorityFact } from '@chronolog/peer-session'
 import {
   connectLogService, createLog, createLogIdentity, createLogServiceHandler, credentialPart, openLogServiceHost, signHostRequest,
@@ -58,18 +65,41 @@ const scenario = fc.record({
 
 /** Window-history model of `guest_writes.limits`: what was admitted, and when. */
 class GuestBudgetModel {
-  readonly #admitted: { readonly window: number; readonly key: number; readonly account: string | null }[] = []
+  readonly #admitted: { readonly window: number; readonly t: number; readonly id: string; readonly key: number; readonly account: string | null; readonly fact: boolean }[] = []
   constructor(readonly limits: Required<Pick<GuestLimits, 'windowMs' | 'perKey' | 'perAccount' | 'perLog'>>) {}
 
-  /** Admit one guest request at `nowMs`, or name the budget it would pass (`guests`, `key:…`, `account:…`). */
-  request(nowMs: number, key: number, keyHex: string): { readonly ok: true } | { readonly ok: false; readonly principal: string } {
+  /** Admit one upload at `nowMs`, or name the budget it would pass (`guests`, `key:…`, `account:…`). */
+  upload(nowMs: number, key: number, keyHex: string): { readonly ok: true } | { readonly ok: false; readonly principal: string } {
     const window = Math.floor(nowMs / this.limits.windowMs)
     const account = GUEST_ACCOUNTS[key]!
     const same = this.#admitted.filter(a => a.window === window)
     if (same.length >= this.limits.perLog) return { ok: false, principal: 'guests' }
     if (same.filter(a => a.key === key).length >= this.limits.perKey) return { ok: false, principal: `key:${keyHex}` }
     if (account !== null && same.filter(a => a.account === account).length >= this.limits.perAccount) return { ok: false, principal: `account:${account}` }
-    this.#admitted.push({ window, key, account })
+    this.#admitted.push({ window, t: nowMs, id: '', key, account, fact: false })
+    return { ok: true }
+  }
+
+  /** Admit one fact authored at `t` with id `id`, or name the budget it would pass. */
+  fact(t: number, id: string, key: number, keyHex: string): { readonly ok: true } | { readonly ok: false; readonly principal: string } {
+    const window = Math.floor(t / this.limits.windowMs)
+    const account = GUEST_ACCOUNTS[key]!
+    const mine = { window, t, id, key, account, fact: true }
+    // The service keeps at most twice each limit of a window's facts (displaced ones included)
+    const held = this.#admitted.filter(a => a.fact && a.window === window)
+    if (held.length >= 2 * this.limits.perLog) return { ok: false, principal: 'guests' }
+    if (held.filter(a => a.key === key).length >= 2 * this.limits.perKey) return { ok: false, principal: `key:${keyHex}` }
+    if (account !== null && held.filter(a => a.account === account).length >= 2 * this.limits.perAccount) return { ok: false, principal: `account:${account}` }
+    const ordered = [...this.#admitted.filter(a => a.fact && a.window === window), mine].sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
+    const counted: typeof ordered = []
+    for (const f of ordered) {
+      const over = counted.length >= this.limits.perLog ? 'guests'
+        : counted.filter(c => c.key === f.key).length >= this.limits.perKey ? `key:${keyHex}`
+          : f.account !== null && counted.filter(c => c.account === f.account).length >= this.limits.perAccount ? `account:${f.account}` : null
+      if (over === null) counted.push(f)
+      else if (f === mine) return { ok: false, principal: over }
+    }
+    this.#admitted.push(mine)
     return { ok: true }
   }
 }
@@ -164,13 +194,13 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
           trace.push(`g${st.guest} fact unauthorized`)
           continue
         }
-        const want = model.request(clock.ms, st.guest, keys[st.guest]!.publicKeyHex)
+        const want = model.fact(facts[j]!.authorTime!, computeFactId(facts[j]!), st.guest, keys[st.guest]!.publicKeyHex)
         if (want.ok) {
           expect(res.ok, JSON.stringify(res)).toBe(true)
           accepted[st.guest]!.push(facts[j]!)
           trace.push(`g${st.guest} fact`)
         } else {
-          expect(res).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: want.principal, bucket: BigInt(Math.floor(clock.ms / s.windowMs)) })
+          expect(res).toMatchObject({ ok: false, code: 'quota' })
           trace.push(`g${st.guest} fact refused ${want.principal.split(':')[0]!}`)
         }
       }
@@ -187,7 +217,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
         await expect(upload).resolves.toEqual({ stored: 0 })
         trace.push(`g${st.guest} empty`)
       } else {
-        const want = model.request(clock.ms, st.guest, k.publicKeyHex)
+        const want = model.upload(clock.ms, st.guest, k.publicKeyHex)
         if (want.ok) {
           await expect(upload).resolves.toEqual({ stored: nodes.length })
           for (const n of nodes) expect(await stored(n.hash)).toBe(true)
@@ -211,7 +241,7 @@ const content = (g: number, shape: Shape = 'node'): Step => ({ kind: 'content', 
 const advance = (ms: number): Step => ({ kind: 'advance', ms })
 const limits = (who: Who, perKey: number, perAccount: number, perLog: number): Scenario => ({ who, windowMs: 60_000, perKey, perAccount, perLog, startOffset: 0 })
 
-describe('Layer 3: guest facts and guest content uploads share the guest write budget', () => {
+describe('Layer 3: guest facts count against the guest budget alone; guest content uploads count with them', () => {
   it('generated schedules of guest facts, content batches, member writes and clock moves match a window-history model of the key, account and log budgets, directly and over HTTP', async () => {
     const result = await fc.check(fc.asyncProperty(scenario, fc.constantFrom<'direct' | 'http'>('direct', 'http'), async ({ s, steps }, transport) => {
       await runScenario(transport, s, steps)
@@ -222,38 +252,38 @@ describe('Layer 3: guest facts and guest content uploads share the guest write b
   // Each schedule below also runs against the model inside `runScenario`; the traces are written out
   // by hand so that a defect shared by the model and the service would still show
   for (const transport of ['direct', 'http'] as const) {
-    it(`${transport}: facts then content, and content then facts, draw from one key's budget; the next window restores it`, async () => {
+    it(`${transport}: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it`, async () => {
       expect(await runScenario(transport, limits('anyone', 2, 10, 10), [
         facts(0, 2), content(0), content(0, 'root'), content(0, 'empty'), content(3), advance(60_000), content(0, 'node-and-root'), facts(0, 2),
       ])).toEqual([
-        'g0 fact', 'g0 fact', 'g0 node refused key', 'g0 root refused key', 'g0 empty', 'g3 node', '+60000', 'g0 node-and-root', 'g0 fact', 'g0 fact refused key',
+        'g0 fact', 'g0 fact', 'g0 node refused key', 'g0 root refused key', 'g0 empty', 'g3 node', '+60000', 'g0 node-and-root', 'g0 fact', 'g0 fact',
       ])
       expect(await runScenario(transport, limits('anyone', 2, 10, 10), [
         content(1, 'node-and-root'), content(1, 'root'), facts(1), { kind: 'member', content: true }, { kind: 'member', content: false },
         advance(59_999), facts(1), content(1), advance(1), facts(1), content(1), content(1),
       ])).toEqual([
-        'g1 node-and-root', 'g1 root', 'g1 fact refused key', 'member content', 'member fact',
-        '+59999', 'g1 fact refused key', 'g1 node refused key', '+1', 'g1 fact', 'g1 node', 'g1 node refused key',
+        'g1 node-and-root', 'g1 root', 'g1 fact', 'member content', 'member fact',
+        '+59999', 'g1 fact', 'g1 node refused key', '+1', 'g1 fact', 'g1 node', 'g1 node refused key',
       ])
     }, 60_000)
 
-    it(`${transport}: one account's keys share its budget across facts and content; unsigned-in guests are refused, not counted, where only signed-in guests write`, async () => {
+    it(`${transport}: one account's keys share its budget, facts counted before content; unsigned-in guests are refused, not counted, where only signed-in guests write`, async () => {
       expect(await runScenario(transport, limits('signed-in', 5, 3, 10), [
         facts(1, 2), content(2), facts(2), content(1), content(1, 'root'), content(3), facts(3),
         content(0), facts(0), content(0, 'empty'), advance(60_000), content(2), facts(1),
       ])).toEqual([
-        'g1 fact', 'g1 fact', 'g2 node', 'g2 fact refused account', 'g1 node refused account', 'g1 root refused account', 'g3 node', 'g3 fact',
+        'g1 fact', 'g1 fact', 'g2 node', 'g2 fact', 'g1 node refused account', 'g1 root refused account', 'g3 node', 'g3 fact',
         'g0 node unauthorized', 'g0 fact unauthorized', 'g0 empty unauthorized', '+60000', 'g2 node', 'g1 fact',
       ])
     }, 60_000)
 
-    it(`${transport}: all guests share the log's budget across facts and content; replays, empty batches and members do not count`, async () => {
+    it(`${transport}: all guests share the log's budget, facts counted before content; replays, empty batches and members do not count`, async () => {
       expect(await runScenario(transport, limits('anyone', 5, 5, 3), [
         facts(0), content(3), content(1, 'root'), facts(2), content(0), content(2, 'node-and-root'), content(0, 'empty'),
-        { kind: 'replay', guest: 0 }, { kind: 'member', content: true }, { kind: 'member', content: false }, advance(60_000), content(2), facts(3, 3),
+        { kind: 'replay', guest: 0 }, { kind: 'member', content: true }, { kind: 'member', content: false }, advance(60_000), content(2), facts(3, 3), advance(1), facts(0),
       ])).toEqual([
-        'g0 fact', 'g3 node', 'g1 root', 'g2 fact refused guests', 'g0 node refused guests', 'g2 node-and-root refused guests', 'g0 empty',
-        'g0 replay', 'member content', 'member fact', '+60000', 'g2 node', 'g3 fact', 'g3 fact', 'g3 fact refused guests',
+        'g0 fact', 'g3 node', 'g1 root', 'g2 fact', 'g0 node refused guests', 'g2 node-and-root refused guests', 'g0 empty',
+        'g0 replay', 'member content', 'member fact', '+60000', 'g2 node', 'g3 fact', 'g3 fact', 'g3 fact', '+1', 'g0 fact refused guests',
       ])
     }, 60_000)
   }

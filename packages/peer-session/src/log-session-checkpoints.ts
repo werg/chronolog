@@ -1,7 +1,7 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
-import type { LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
+import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, effectiveRole, type AuthorityRole } from './datalog-authority.js'
@@ -33,6 +33,8 @@ export interface LogSessionCheckpointsAccess {
   readonly host: LogSession['host']
   logGenesis(): Promise<DomainLogGenesis>
   readonly store: LogSessionStore | null
+  /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
+  guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
@@ -54,7 +56,8 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const { nodes, externalPublicRoots } = await contentClosure(session, state, spec.label === 'public')
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
-        withdrawn: session.authorityView!.latest().registers.withdrawn.size }
+        withdrawn: session.authorityView!.latest().registers.withdrawn.size,
+        ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)) }
       return { header, nodes, externalPublicRoots, stateRoot: checkpointStateRoot(header) }
   })
 }

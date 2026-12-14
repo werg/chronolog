@@ -21,6 +21,21 @@ export interface LogCheckpointHeader {
   readonly state: Omit<DomainFoldState, 'settledHeight'>
   readonly nodes: readonly string[]
   readonly withdrawn?: number
+  /**
+   * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
+   * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
+   * after the cut.
+   */
+  readonly guestQuota?: readonly GuestQuotaCarried[]
+}
+
+/** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */
+export interface GuestQuotaCarried {
+  readonly id: string
+  readonly t: number
+  readonly key: string
+  readonly account: string | null
+  readonly bytes: number
 }
 
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
