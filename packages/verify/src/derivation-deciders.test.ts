@@ -13,7 +13,7 @@ import { describe, expect, it, type TestContext } from 'vitest'
 import { buildClaimPart } from '@chronolog/derivations'
 import { signFact } from '@chronolog/kernel'
 import {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+  QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
@@ -105,12 +105,14 @@ async function openClaimsReader(
   context: TestContext,
   fixture: Awaited<ReturnType<typeof setup>>,
   store: MemoryBytesStore = new MemoryBytesStore(),
+  sandbox?: QuickJsSandbox,
 ) {
   const reader = await LogApplicationSession.open({
     genesis: fixture.genesis,
     identity: createLogIdentity(),
     host: fixture.host,
     store,
+    ...(sandbox === undefined ? {} : { sandbox }),
     syncIntervalMs: 0,
     prefetch: false,
     derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
@@ -246,9 +248,12 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await botApp.sync()
     const updates = [{ topic: 'process', command: 'run', input: { stdin: 'repeatable', stable: true } }]
     expect(await (await botApp.submit({ updates })).finalized()).toMatchObject({ outcome: 'accepted' })
+    // Warm on both reducer paths: the pooled host's derive read resolves before it answers; a bare
+    // sandbox asks the table's answer first, so its own quorum check is all that refuses a stale claim
     const warm = await openClaimsReader(context, fixture)
+    const warmInProcess = await openClaimsReader(context, fixture, new MemoryBytesStore(), new QuickJsSandbox())
     const settled = { count: 1, text: 'echo\0repeatable' }
-    expect(await warm.query('process', null)).toEqual(settled)
+    for (const app of [warm, warmInProcess]) expect(await app.query('process', null)).toEqual(settled)
     // The owner decides too, so from here it acts from a session that executes without attesting
     // (the attesting one would claim the bot's derivation as it folds it): no current decider claims it
     const quiet = await LogApplicationSession.open({ genesis, host, identity: fixture.owner, store: new MemoryBytesStore(),
@@ -263,7 +268,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await quiet.sync()
     const cold = await openClaimsReader(context, fixture)
     await warm.sync()
-    for (const app of [warm, cold]) {
+    await warmInProcess.sync()
+    for (const app of [warm, warmInProcess, cold]) {
       expect(app.session.interruptedFolds.get('os')).toMatchObject({ message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') })
       expect(await app.query('process', null)).toEqual(settled)
     }
