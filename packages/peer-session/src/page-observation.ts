@@ -4,7 +4,7 @@
  * Nothing here reads a notary receipt, a service watermark or a service cursor: order and authority
  * positions come from what the authors signed (`(authorTime, factId)`).
  */
-import { domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
+import { domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, encodeUnsignedFactPayload, verifySignedFact,
   type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
@@ -19,7 +19,9 @@ import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, prepa
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms } from './log-programs.js'
-import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, targetMatchesLog } from './log-session-genesis.js'
+import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
+import type { RegistrySegment } from './program-registry.js'
+import { proofVerifierAt } from './page-observation-registry.js'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { pageConsentProjection, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
 
@@ -64,7 +66,11 @@ export interface PageProofCertificate {
   readonly page: { readonly profile: 'page-proof/v1'; readonly genesisRef: string; readonly domain: string }
   readonly proof: {
     readonly profile: 'risc0-page/v1'
-    /** The pinned verifier (a receiver uses its own copy; packets never carry it). */
+    /**
+     * The proof verifier the receipts were proved under: the source's `risc0-sequence` registry
+     * entry at the coverage (a receiver uses its own copy; packets never carry it). It keeps naming
+     * that ref after a rotation, so the certificate keeps verifying with it.
+     */
     readonly verifierRef: string
     readonly projection: { readonly receiptRef: string; readonly journalRef: string }
     /** Per batch: its authentication receipt, or disclosed signature rows for its commitment. */
@@ -236,14 +242,14 @@ export function normalizePageCertificate(raw: unknown): PageObservationCertifica
     exactKeys(page, ['profile', 'genesisRef', 'domain'])
     const proof = record(c.proof)
     exactKeys(proof, ['profile', 'verifierRef', 'projection', 'authentication'])
-    if (proof.profile !== 'risc0-page/v1' || proof.verifierRef !== SEQUENCE_VERIFIER_CAS_REF || !Array.isArray(proof.authentication) ||
+    if (proof.profile !== 'risc0-page/v1' || !isRef(proof.verifierRef) || !Array.isArray(proof.authentication) ||
         proof.authentication.length < 1 || proof.authentication.length > 16 || result.present !== true) throw new Error('PAGE_OBSERVATION_INVALID')
     const projection = normalizeExportProjection(c.projection)
     if (projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_INVALID')
     return {
       format: 'chronolog-page-observation/v1', source: c.source,
       page: { profile: 'page-proof/v1', genesisRef: page.genesisRef, domain: page.domain },
-      proof: { profile: 'risc0-page/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, projection: receiptRefs(proof.projection), authentication: (proof.authentication as unknown[]).map(batchRefs) },
+      proof: { profile: 'risc0-page/v1', verifierRef: proof.verifierRef, projection: receiptRefs(proof.projection), authentication: (proof.authentication as unknown[]).map(batchRefs) },
       projection, coverage: { facts: coverage.facts, count: coverage.count }, ...tail, result: { present: true, value },
     }
   }
@@ -660,8 +666,11 @@ export async function createPageProofObservation(input: {
   readonly program: PageSequenceProgram
   readonly bundle: PageSequenceProofBundle
   readonly consent?: PageObservationPacket
+  /** The proof verifier the receipts were proved under (default: the source's `risc0-sequence` entry at its genesis). */
+  readonly verifierRef?: string
 }): Promise<PageObservationPacket> {
   const program = normalizePageSequenceProgram(input.program)
+  const verifierRef = input.verifierRef ?? proofVerifierAt(genesisRegistersOf(input.genesis), GENESIS_POSITION).ref
   const spec = domainSpecOf(input.genesis, input.domain)
   const statement = readPageSequenceJournal(input.bundle.projection.journal)
   if (statement.source !== input.genesis.logId) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
@@ -673,7 +682,7 @@ export async function createPageProofObservation(input: {
   return packetOf(cas, normalizePageCertificate({
     format: 'chronolog-page-observation/v1', source: input.genesis.logId,
     page: { profile: 'page-proof/v1', genesisRef: casRef(genesisHash), domain: input.domain },
-    proof: { profile: 'risc0-page/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, ...refs },
+    proof: { profile: 'risc0-page/v1', verifierRef, ...refs },
     projection: { kind: 'page-sequence', program },
     coverage: { facts: coverageDigest(statement.coverage), count: statement.coverage.length },
     ...(consent === undefined ? {} : { consent }),
@@ -776,8 +785,14 @@ export interface VerifyPageObservationOptions {
   readonly cas?: ContentAddressedStore
   /** The sandbox replay runs programs in (default: a QuickJS sandbox with SQLite). */
   readonly sandbox?: ReducerSandbox
-  /** The pinned sequence verifier's bytes, for proof certificates (checked against `SEQUENCE_VERIFIER_CAS_REF`). */
+  /** The proof verifier's bytes, for proof certificates (checked against the resolved registry entry's ref). */
   readonly verifierWasm?: Uint8Array
+  /**
+   * The source's `risc0-sequence` entry for a proof certificate's coverage (its fact ids, from the
+   * unverified journal). Default: the entry the source's genesis seeds, all an outsider can know; a
+   * page that holds the source's authority resolves it at the coverage's position.
+   */
+  readonly resolveVerifier?: (coverage: readonly string[]) => Omit<RegistrySegment, 'from'>
   /** Precompiled verifier modules (static Workers). */
   readonly verifierModules?: Readonly<Record<string, WebAssembly.Module>>
   /** The pinned page-sequence replay module's bytes (checked against `PAGE_REPLAY_CAS_REF`; default: the embedded copy). */
@@ -1000,13 +1015,21 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
       coverage: { ids: [...s.coverage], count: s.coverage.length, digest }, evidence: 'attested', finality }
   } else if (isProof(certificate)) {
-    if (options.verifierModules === undefined) {
-      if (options.verifierWasm === undefined) throw new Error('PAGE_OBSERVATION_VERIFIER_REQUIRED')
-      if (casRef(computeCasHash(options.verifierWasm, [])) !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')
-    }
     const label = domainLabel(domainSpecOf(genesis, certificate.page.domain))
     const fuel = new FuelMeter(8_000_000)
     const bundle = await readPageSequenceProof(cas, certificate.proof, fuel)
+    // The verifier the source's registry names for this coverage: the certificate must name it,
+    // and the bytes run must be it
+    const entry = options.resolveVerifier !== undefined ? options.resolveVerifier(readPageSequenceJournal(bundle.projection.journal).coverage)
+      : proofVerifierAt(genesisRegistersOf(genesis), GENESIS_POSITION)
+    if (entry.registry !== 'proof') throw new Error('REGISTRY_NAME_UNKNOWN')
+    if (certificate.proof.verifierRef !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_UNREGISTERED')
+    // This client embeds one verifier build; another registered one does not run here
+    if (entry.ref !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('PAGE_OBSERVATION_VERIFIER_UNSUPPORTED')
+    if (options.verifierModules === undefined) {
+      if (options.verifierWasm === undefined) throw new Error('PAGE_OBSERVATION_VERIFIER_REQUIRED')
+      if (casRef(computeCasHash(options.verifierWasm, [])) !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')
+    }
     const statement = await verifyPageSequenceProof(bundle, { source: certificate.source, label, program: certificate.projection.program }, {
       fuel, maxMemoryBytes: 32 * 1024 * 1024,
       ...(options.verifierWasm === undefined ? {} : { wasm: options.verifierWasm }),

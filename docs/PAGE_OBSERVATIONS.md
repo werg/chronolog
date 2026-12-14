@@ -191,8 +191,15 @@ counts unless the program's `authors` excludes it. A receiver that must rule out
 the prover (minting keys) checks `authors` against the source's public authority domain; binding
 that check into verification is a follow-up.
 
-**Verification** reads the receipts and journals from content and runs the hash-pinned verifier WASM
-(`SEQUENCE_VERIFIER_CAS_REF`) under a fuel meter (`verifyPageSequenceProof`), with the source and
+**Verification** resolves the proof verifier through the source's registry (`risc0-sequence`,
+docs/SOVEREIGN_DOMAINS.md §4): an outsider takes the entry the genesis seeds, the source's own page
+the entry in force at the certificate's coverage (the latest covered author time). The certificate
+names the ref it was proved under (`proof.verifierRef`), so one proved before a rotation keeps
+verifying; it must equal the resolved ref (`PAGE_OBSERVATION_VERIFIER_UNREGISTERED`), the entry must
+be a proof verifier (`REGISTRY_NAME_UNKNOWN`) and the bytes run must hash to it
+(`PAGE_OBSERVATION_VERIFIER_MISMATCH`); a registered build this client does not embed is
+`PAGE_OBSERVATION_VERIFIER_UNSUPPORTED`. It reads the receipts and journals from content and runs
+that verifier under a fuel meter (`verifyPageSequenceProof`), with the source and
 program from the certificate and the label from the genesis node for the certificate's domain. Then
 the statement's coverage commitment and count and its output must equal the certificate's.
 
@@ -229,7 +236,7 @@ images and selects one by journal format.
 
 - **One receipt encoding: content references.** Page-proof and process-proof certificates link each
   receipt and journal as a public blob DAG (`receiptRef`, `journalRef`) and name the verifier by
-  `SEQUENCE_VERIFIER_CAS_REF`; a packet carries the nodes. Outbox facts stay small, receipts
+  its registered ref (`risc0-sequence`); a packet carries the nodes. Outbox facts stay small, receipts
   deduplicate across certificates, and the certificate id commits to them through the links.
 - **Evidence `process-proof`** (planned) beside `page-proof`: a page certificate whose projection
   names a `wasi-proc-v3` derivation binding and whose result is the disclosed output, verified with

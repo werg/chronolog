@@ -94,5 +94,37 @@
     "replace": "  } else if (profile.kind !== 'authority') invalid()\n  if (p.authors !== undefined) {",
     "suite": "packages/verify/src/proof-authority-qualification.test.ts",
     "test": "rejects historical native authority proof statements in every projection form before they can influence target policy"
+  },
+  {
+    "id": "proofs-page-verifier-ref-unchecked",
+    "source": "packages/peer-session/src/page-observation.ts",
+    "find": "    if (certificate.proof.verifierRef !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_UNREGISTERED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "refuses a certificate naming a ref the registry does not hold at its coverage, and a name that is not a proof verifier"
+  },
+  {
+    "id": "proofs-page-verifier-kind-unchecked",
+    "source": "packages/peer-session/src/page-observation.ts",
+    "find": "    if (entry.registry !== 'proof') throw new Error('REGISTRY_NAME_UNKNOWN')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "refuses a certificate naming a ref the registry does not hold at its coverage, and a name that is not a proof verifier"
+  },
+  {
+    "id": "proofs-page-verifier-bytes-unchecked",
+    "source": "packages/peer-session/src/page-observation.ts",
+    "find": "      if (casRef(computeCasHash(options.verifierWasm, [])) !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "a certificate under the resolved ref passes every registry check and reaches the receipt verifier"
+  },
+  {
+    "id": "proofs-page-verifier-latest-entry",
+    "source": "packages/peer-session/src/page-observation-registry.ts",
+    "find": "registryAt(registers, PAGE_PROOF_VERIFIER, Math.max(position, GENESIS_POSITION))",
+    "replace": "registryAt(registers, PAGE_PROOF_VERIFIER, Math.max(position, GENESIS_POSITION, Number.MAX_SAFE_INTEGER))",
+    "suite": "packages/peer-session/src/page-observation-registry.test.ts",
+    "test": "after a rotation an older certificate still verifies with its old ref; a newer one needs the rotated verifier"
   }
 ]

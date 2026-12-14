@@ -10,8 +10,8 @@ import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 
 import { computeFactId } from '@chronolog/kernel'
 import { canonicalJson, signMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
-import { isDisclosedAuthentication, type PageDisclosedAuthentication, type PageSequenceProofBundle, type ReducerSandbox } from '@chronolog/materializer'
-import { SEQUENCE_VERIFIER_CAS_REF } from '../../materializer/src/sequence-proof-artifact.js'
+import { isDisclosedAuthentication, readPageSequenceJournal, type PageDisclosedAuthentication, type PageSequenceProofBundle, type ReducerSandbox } from '@chronolog/materializer'
+import { proofVerifierAt } from './page-observation-registry.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -360,7 +360,10 @@ export class PageObservations {
     const lib = await observationLib()
     const entry = await this.#export(name)
     if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_PROVABLE')
-    const packet = await lib.createPageProofObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, bundle: input.bundle })
+    // Proved under the verifier this log's registry names at the coverage
+    const coverage = readPageSequenceJournal(input.bundle.projection.journal).coverage
+    const verifierRef = this.#proofVerifier(entry.domain, coverage).ref
+    const packet = await lib.createPageProofObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, bundle: input.bundle, verifierRef })
     const verdict = await this.#verifyPacket(packet, input.verifierWasm === undefined ? {} : { verifierWasm: input.verifierWasm })
     const stored: StoredProof = { domain: entry.domain, program: entry.projection.program, bundle: encodeBundle(input.bundle) }
     await this.#host.store.put(keyOf(this.#host.logId, `proof/${name}`), utf8(JSON.stringify(stored)))
@@ -371,17 +374,37 @@ export class PageObservations {
 
   async #verifyPacket(packet: PageObservationPacket, options: { readonly verifierWasm?: Uint8Array; readonly recipient?: string } = {}): Promise<PageObservationVerdict> {
     const lib = await observationLib()
-    const wasm = options.verifierWasm ?? (await this.#host.cas.get(parseCasRef(SEQUENCE_VERIFIER_CAS_REF), 'public'))?.bytes
+    const certificate = lib.normalizePageCertificate(packet.certificate)
+    // The verifier a proof certificate names, from this page's content (verifyPageObservation checks it is the registered one)
+    const named = 'proof' in certificate ? certificate.proof.verifierRef : null
+    const wasm = options.verifierWasm ?? (named === null ? undefined : (await this.#host.cas.get(parseCasRef(named), 'public'))?.bytes)
+    // Of this log, the registry entry at the certificate's coverage; of another, what its genesis seeds
+    const own = certificate.source === this.#host.logId
     return lib.verifyPageObservation(packet, { sandbox: this.#host.sandbox, ...(wasm === undefined ? {} : { verifierWasm: wasm }),
+      ...(own ? { resolveVerifier: (coverage: readonly string[]) => this.#proofVerifier(certificate.page.domain, coverage) } : {}),
       ...(options.recipient === undefined ? {} : { recipient: options.recipient }) })
   }
 
   /**
-   * Keep the pinned sequence verifier (the bytes of `SEQUENCE_VERIFIER_CAS_REF`, ~1.5 MB) in this
-   * page's content, so proof certificates verify here. Other bytes are refused.
+   * This log's `risc0-sequence` entry at a coverage's position: the latest author time among the
+   * covered facts this device holds (a registry entry authored at `r` applies from `r + 1`).
+   */
+  #proofVerifier(domain: string, coverage: readonly string[]) {
+    const view = this.#host.session.authority
+    if (view === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
+    let position = Number.NEGATIVE_INFINITY
+    for (const id of coverage) position = Math.max(position, this.#host.session.knownFact(domain, id)?.authorTime ?? Number.NEGATIVE_INFINITY)
+    return proofVerifierAt(view.latest().registers, position === Number.NEGATIVE_INFINITY ? Number.MAX_SAFE_INTEGER : position)
+  }
+
+  /**
+   * Keep the proof verifier this log's registry names now (`risc0-sequence`, ~1.5 MB) in this page's
+   * content, so proof certificates verify here. Other bytes are refused.
    */
   async useVerifier(wasm: Uint8Array): Promise<void> {
-    if (casRef(computeCasHash(wasm, [])) !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')
+    const view = this.#host.session.authority
+    if (view === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
+    if (casRef(computeCasHash(wasm, [])) !== proofVerifierAt(view.latest().registers, Number.MAX_SAFE_INTEGER).ref) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')
     await this.#host.cas.put(wasm, [], 'public')
   }
 
