@@ -29,7 +29,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedPartContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
-import { previewPart, type PreviewAttachment } from './log-previews.js'
+import { previewOfPart, previewPart, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
 import { claimContext } from './log-session-derivations.js'
@@ -174,11 +174,14 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     if (p.topic !== params.topic && !(params.more ?? []).some(m => m.topic === p.topic)) throw new Error(`PREVIEW_TOPIC_NOT_WRITTEN:${p.topic}`)
     return previewPart(p)
   })
+  const target: FactTarget = asGuest ? { kind: 'log', logId: session.logId } : (params.target ?? { kind: 'log', logId: session.logId })
+  // A fact for the fork family carries no assertion: its previews go in a companion (`commitAuthored`)
+  const companionPreviews = target.kind === 'log' || previewParts.length === 0 ? undefined : params.previews
   const unsigned: UnsignedFact = {
       v: 1,
       author: session.identity.publicKey,
       authorTime: nowMs,
-      target: asGuest ? { kind: 'log', logId: session.logId } : (params.target ?? { kind: 'log', logId: session.logId }),
+      target,
       label: domainLabel(spec),
       ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
       parts: [
@@ -192,7 +195,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
         },
         // Further commands in the same domain commit with the first, or not at all
         ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: m.input })),
-        ...previewParts,
+        ...(companionPreviews === undefined ? previewParts : []),
         ...credential,
       ],
       ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
@@ -208,6 +211,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
+    ...(companionPreviews !== undefined ? { previews: companionPreviews } : {}),
   })
 }
 
@@ -263,6 +267,14 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly content?: readonly string[]
   /** Abort before the fact is stored (`authorCommand`'s `signal`). */
   readonly signal?: AbortSignal
+  /**
+   * Previews of a write for the fork family, which carries no assertion: they go in a log-targeted
+   * companion fact naming the write's intent id, signed in the same batch as the write and stored
+   * and queued right after it (`previewOfPart`).
+   */
+  readonly previews?: readonly PreviewAttachment[]
+  /** The fact `unsigned` declares, already signed (a companion signed in its write's batch). */
+  readonly signed?: SignedFact
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -294,7 +306,24 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
       candidate = { ...authored, nonce: simulated }
     }
   }
-  let fact = decodeSignedFact(encodeSignedFact(await signAuthored(session, candidate)))
+  // The companion is made from the write as signed (its nonce and declared content are in the
+  // intent id) and queued for signing in the same turn, so one batch signature covers both
+  const writeIntent = options.signed !== undefined || options.previews === undefined || options.previews.length === 0 ? null : computeIntentId(candidate)
+  const companion = writeIntent === null ? null : declare({
+    v: 1,
+    author: candidate.author,
+    authorTime: candidate.authorTime,
+    target: { kind: 'log', logId: session.logId },
+    label: candidate.label,
+    ...(candidate.epoch !== undefined ? { epoch: candidate.epoch } : {}),
+    parts: options.previews!.map(p => previewOfPart(writeIntent, p)),
+    nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+  })
+  const [signedWrite, signedCompanion] = await Promise.all([
+    options.signed ?? signAuthored(session, candidate),
+    companion === null ? null : signAuthored(session, companion),
+  ])
+  let fact = decodeSignedFact(encodeSignedFact(signedWrite))
   const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
     // A command folds on the state every replica reaches: the steps this replica left pending
     // before it run now (the user acts on the domain). Claims and other assertions act on nothing.
@@ -394,6 +423,15 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
   })
   session.notifyAuthored(domain, factId)
+
+  if (companion !== null && signedCompanion !== null) {
+    await commitAuthored(session, domain, companion, {
+      nowMs: options.nowMs,
+      attest: false,
+      ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
+      signed: signedCompanion,
+    })
+  }
 
   if (separateClaims !== null && separateClaims.length > 0) {
     const spec = session.domainSpecs.get(domain)

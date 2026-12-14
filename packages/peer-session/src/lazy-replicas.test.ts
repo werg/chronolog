@@ -8,8 +8,8 @@ import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } 
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
 import { createLiveView } from './live-view.js'
-import { PREVIEW_MAX_BYTES, previewsOf } from './log-previews.js'
-import type { SignedFact } from '@chronolog/kernel'
+import { PREVIEW_MAX_BYTES, previewsOf, previewsOfWrites } from './log-previews.js'
+import { computeFactId, computeIntentId, decodeFactBatchProof, signFact, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -19,6 +19,8 @@ import { notaryPolicy } from './log-anchors.js'
 // of a replica that ran everything, before and after both reopen.
 
 const SLACK_MS = 2_500
+/** A fresh unsigned fact shaped as `fact` (its author, time, target and label), to hand-write a companion. */
+const companionOf = (fact: SignedFact): UnsignedFact => ({ v: 1, author: fact.author, authorTime: fact.authorTime, target: fact.target, label: fact.label, parts: [], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) })
 const TRUST = { policy: { mode: 'trust' as const, trustedSigners: '*' as const, threshold: 1 } }
 const EXECUTE = { policy: { mode: 'execute' as const } }
 
@@ -414,6 +416,63 @@ describe('lazy against eager replicas', () => {
       part(['v1', 'windows', ref, 10, 'image/png']),
       part(['v1', 'windows', ref, 11, 'image/png']),
     ] } as unknown as SignedFact)).toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
+  }, 60_000)
+
+  it('a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['windows', 'other', 'third'] },
+    ] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+    for (const topic of ['windows', 'other', 'third']) expect((await app.session.bindTopic({ domain: 'os', topic, module, initialState: [] })).ok).toBe(true)
+    await app.sync()
+    const thumbnail = new Uint8Array(900).map((_, i) => (i * 7) & 0xff)
+    const pushes = vi.spyOn(host, 'submitEntries')
+    const op = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'notes' } }, { topic: 'other', command: 'open', input: { title: 'side' } }],
+      preview: { bytes: thumbnail, mediaType: 'image/webp' } })
+    expect((await op.materialized()).outcome).toBe('accepted')
+    await app.sync()
+    // Both facts went out in one delivery
+    expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([2])
+    pushes.mockRestore()
+
+    const held = app.session.heldFacts('os')!
+    const write = held.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'windows'))!
+    const companion = held.find(f => f.parts.every(p => p.kind === 'assertion' && p.relation === 'preview'))!
+    // The write stays on its family, clean of assertions; the companion is the log's, bound to its intent id
+    expect(write.target.kind).toBe('family')
+    expect(write.parts.some(p => p.kind === 'assertion')).toBe(false)
+    expect(companion.target).toEqual({ kind: 'log', logId: app.session.logId })
+    expect(companion.authorTime).toBe(write.authorTime)
+    expect(companion.parts).toEqual([{ kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'windows', expect.stringMatching(/^cas:sha256-/u), 900, 'image/webp'] }])
+    // One signature covers both: a batch of two
+    expect(decodeFactBatchProof(write.signature)).toMatchObject({ count: 2 })
+    expect(decodeFactBatchProof(companion.signature)!.signature).toEqual(decodeFactBatchProof(write.signature)!.signature)
+    // A companion naming a write the author never wrote, or a topic the write does not command, shows nothing
+    const ref = previewsOfWrites(companion)[0]!.ref
+    const forged = await host.submitEntries(app.session.logId, { domain: 'os', items: [
+      { kind: 'assertion', relation: 'preview', tuple: ['v1-of', 'c'.repeat(64), 'other', ref, 900, 'image/webp'] },
+      { kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'third', ref, 900, 'image/webp'] },
+    ].map(part => ({ publicFact: signFact({ ...companionOf(companion), parts: [part as FactPart] }, owner.signingSeed) })) })
+    expect(forged.map(r => r.ok)).toEqual([true, true])
+
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    const before = reader.costs()
+    expect(reader.previews.list('other')).toEqual([])
+    expect(reader.previews.list('third')).toEqual([])
+    const listed = reader.previews.list('windows')
+    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: computeFactId(write), authorHex: owner.publicKeyHex, authorTimeMs: write.authorTime }])
+    expect(reader.costs().since(before).nodes).toBe(0)
+    expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
+    // Never state
+    expect(await reader.query('windows', null)).toEqual([{ title: 'notes' }])
+    expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
 
   it('serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client', async context => {

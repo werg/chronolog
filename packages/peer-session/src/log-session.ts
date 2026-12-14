@@ -80,7 +80,7 @@ export interface FactAttestation {
 
 /** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
 const SIMULATION_REUSE_MS = 10_000
-import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
+import { PREVIEW_RELATION, previewedWrite, previewsOf, previewsOfWrites, readPreview, writesByMoment, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -1036,13 +1036,29 @@ export class LogSession {
     for (const [domain, facts] of this.#knownFacts) {
       if (domain === AUTHORITY_DOMAIN || (filter.domain !== undefined && domain !== filter.domain)) continue
       if (domainLabel(this.#domainSpecs.get(domain)) !== 'public') continue
+      const shown = (factId: string) => this.factStatus(domain, factId) !== 'refused' && this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) !== true
+      const listed = new Set<string>()
+      let writes: ReturnType<typeof writesByMoment> | null = null
       for (const [factId, fact] of facts) {
         if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === PREVIEW_RELATION)) continue
         const authorHex = bytesToHex(fact.author)
         if (filter.authorHex !== undefined && authorHex !== filter.authorHex) continue
-        if (this.factStatus(domain, factId) === 'refused' || this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true) continue
+        if (!shown(factId)) continue
         for (const p of previewsOf(fact)) {
-          if (filter.topic === undefined || p.topic === filter.topic) out.push({ ...p, domain, factId, authorHex, authorTimeMs: fact.authorTime })
+          if ((filter.topic === undefined || p.topic === filter.topic) && !listed.has(`${factId}:${p.topic}`)) {
+            listed.add(`${factId}:${p.topic}`)
+            out.push({ ...p, domain, factId, authorHex, authorTimeMs: fact.authorTime })
+          }
+        }
+        // A companion's previews are its write's: held, by the same author at the same time, under
+        // the intent id the companion names, and commanding the previewed topic
+        for (const { intentId, ...p } of previewsOfWrites(fact)) {
+          if (filter.topic !== undefined && p.topic !== filter.topic) continue
+          const write = previewedWrite(writes ??= writesByMoment(facts), fact, intentId)
+          if (write === null || !shown(write.factId) || listed.has(`${write.factId}:${p.topic}`)) continue
+          if (!write.fact.parts.some(part => part.kind === 'command' && part.topic === p.topic)) continue
+          listed.add(`${write.factId}:${p.topic}`)
+          out.push({ ...p, domain, factId: write.factId, authorHex, authorTimeMs: write.fact.authorTime })
         }
       }
     }

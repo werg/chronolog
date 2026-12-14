@@ -248,6 +248,38 @@
     "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
   },
   {
+    "id": "lazy-preview-family-inline",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "const companionPreviews = target.kind === 'log' || previewParts.length === 0 ? undefined : params.previews",
+    "replace": "const companionPreviews = previewParts.length < 0 ? params.previews : undefined",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write"
+  },
+  {
+    "id": "lazy-preview-companion-own-batch",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    companion === null ? null : signAuthored(session, companion),\n",
+    "replace": "    companion === null ? null : new Promise<void>(resolve => setTimeout(resolve, 0)).then(() => signAuthored(session, companion)),\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write"
+  },
+  {
+    "id": "lazy-preview-companion-any-intent",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "    if (id === intentId) return { factId, fact }",
+    "replace": "    if (id !== undefined) return { factId, fact }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write"
+  },
+  {
+    "id": "lazy-preview-companion-any-topic",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          if (!write.fact.parts.some(part => part.kind === 'command' && part.topic === p.topic)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write"
+  },
+  {
     "id": "lazy-disproof-sibling-unfolded",
     "source": "packages/peer-session/src/log-session-persistence.ts",
     "find": "anchored.has(domain) || disproved.has(domain)) {",
