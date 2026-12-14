@@ -130,7 +130,8 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
   // rendezvous reaches a peer and no link forms. Metered as stream frames, not HTTP requests
   methods.relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null) => {
     m.relayed += 1
-    m.relayedBytes += frame.byteLength
+    // The stream message the client sends (log-service.ts `relaySignalFrame`): the frame and its recipient
+    m.relayedBytes += wireBytes({ relay: m.relayed, args: [logId, frame, to] })
     return service.relaySignalFrame(logId, frame, to)
   }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {

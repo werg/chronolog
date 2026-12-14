@@ -338,6 +338,8 @@ export interface PeerFactStats {
   readonly factsReceived: number
   /** Facts this device sent the peer. */
   readonly factsSent: number
+  /** Anchor statements this device sent the peer. */
+  readonly statementsSent: number
   /** Facts or statements the peer sent that failed validation. */
   readonly rejected: number
   /** Program body bytes this device served the peer, and took from it (checked against their refs). */
@@ -412,6 +414,7 @@ export class PeerFactLink {
   #receivedMessages = 0
   #factsReceived = 0
   #factsSent = 0
+  #statementsSent = 0
   #rejected = 0
   #closed = false
   readonly #bodies = new Map<string, BodyRequest>()
@@ -476,7 +479,7 @@ export class PeerFactLink {
 
   get stats(): PeerFactStats {
     return {
-      sentMessages: this.#sentMessages, receivedMessages: this.#receivedMessages, factsReceived: this.#factsReceived, factsSent: this.#factsSent,
+      sentMessages: this.#sentMessages, receivedMessages: this.#receivedMessages, factsReceived: this.#factsReceived, factsSent: this.#factsSent, statementsSent: this.#statementsSent,
       rejected: this.#rejected, bodyBytesSent: this.#bodyBytesSent, bodyBytesReceived: this.#bodyBytesReceived,
       checkpointBytesSent: this.#checkpointBytesSent, checkpointBytesReceived: this.#checkpointBytesReceived,
     }
@@ -629,8 +632,10 @@ export class PeerFactLink {
     await this.#track((async () => {
       const session = this.#o.session
       if (set === 'a') {
-        const statements = session.peerAnchors(domain, ids)
+        // Not the peer's own statements: it holds them
+        const statements = session.peerAnchors(domain, ids).filter(s => s.signer !== this.#o.peerKey)
         for (const id of ids) this.#peerHas.add(`a:${id}`)
+        this.#statementsSent += statements.length
         for (const batch of batches(statements)) this.#send({ v: 2, t: 'anchors', d: domain, statements: batch })
         return
       }
@@ -745,14 +750,14 @@ export class PeerFactLink {
         return
       case 'anchors': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerAnchors(message.d, message.statements)
+        const result = await session.ingestPeerAnchors(message.d, message.statements, this)
         for (const id of result.accepted) this.#peerHas.add(`a:${id}`)
         this.#reject(result.rejected)
         return
       }
       case 'facts': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerFacts(message.d, message.facts)
+        const result = await session.ingestPeerFacts(message.d, message.facts, this)
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected)
@@ -760,7 +765,7 @@ export class PeerFactLink {
       }
       case 'envelopes': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerEnvelopes(message.d, message.envelopes)
+        const result = await session.ingestPeerEnvelopes(message.d, message.envelopes, this)
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected)

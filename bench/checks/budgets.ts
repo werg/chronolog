@@ -22,6 +22,9 @@ export const BUDGET = {
     // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
     presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
     signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 220, wireSent: 8800, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
+    // A signal frame addressed to one member (2026-12-14): the recipient goes up the signal stream as
+    // its key id. 8,704 bytes up per frame with the whole key, 4,864 after
+    signalFrameAddressed: { signs: 1.25, verifiesDeployed: 2.5, relayedBytes: 5_000, pushedBytes: 5_200, noticeTags: 0 },
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
     admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
     admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
@@ -37,13 +40,19 @@ export const BUDGET = {
     // Before, each refresh was a signed frame: 2.5 signs, 608 signed bytes, 4.75 verifications.
     presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
     // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before.
-    // The window also carries whatever presence the link sends meanwhile: 9,800 to 14,900 measured
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 16500, noticeTags: 3 },
+    // Exact (2026-12-14): each write is measured settled (no frame left to send on either end when
+    // it starts or ends), a member sends no fact or statement back over the link it came by and a
+    // signer none of its own statements, and the gate is the fact lane's bytes (`dataLaneBytes`;
+    // presence and signals go on the live lane, reported in `linkLanes`): one fact frame and one
+    // small frame, 4,856 and 4,861 bytes in every run. Before, `linkBytes` of an unsettled window
+    // measured 9.7k to 25k (echoed facts and statements, the last window's statements, presence),
+    // gated at 16,500 and 11,700.
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
     presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
     signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135, noticeTags: 0 },
-    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, linkBytes: 11700, noticeTags: 3 },
+    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, dataLaneBytes: 4861, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
   /**
    * A device the service does not answer joining from a linked peer's checkpoint

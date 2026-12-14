@@ -534,19 +534,31 @@ describe('signals on the mesh and the relay', () => {
     const members = [...Array(10).keys()]
     const page = await meshPage(10, { presenceTtlMs: 60_000 })
     const keys = page.identities.map(id => id.publicKeyHex)
+    // The neighbour ring, and the group rings of the topics members join as their presence shows
+    // them (more links, which may link one member to all): wait until the links stop changing
     const want = expectedLinks(page, members)
-    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 60_000)
-    expect(page.network.links()).toEqual(want)
-    await new Promise(resolve => setTimeout(resolve, 3_000))
+    let seen = '', since = Date.now()
+    await until(() => {
+      const now = JSON.stringify(page.network.links())
+      if (now !== seen) { seen = now; since = Date.now() }
+      return want.every(l => page.network.links().includes(l)) && Date.now() - since >= 3_000
+    }, 60_000)
+    expect(page.network.links()).toEqual(expect.arrayContaining(want))
     // Links only from now on
     for (const gate of page.gates) gate.muted = true
+    // An author some member has no link to: that member can hear it only from a forwarder
+    const links = new Set(page.network.links())
+    const linked = (i: number, j: number) => links.has([String(i), String(j)].sort().join('|'))
+    const author = members.find(i => members.some(j => j !== i && !linked(i, j)))!
+    const others = members.filter(i => i !== author)
+    expect(others.filter(j => !linked(author, j)).length).toBeGreaterThan(0)
     const forwarded = () => page.apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
     const before = forwarded()
-    await page.apps[0]!.presence.set({ status: 'away' })
-    const away = (i: number) => (page.apps[i]!.presence.get(keys[0]!)?.state as { status?: string } | null)?.status === 'away'
-    await until(() => members.slice(1).every(away), 15_000)
-    expect(members.slice(1).filter(i => !away(i))).toEqual([])
-    // Not every member is the author's neighbour: some heard it forwarded
+    await page.apps[author]!.presence.set({ status: 'away' })
+    const away = (i: number) => (page.apps[i]!.presence.get(keys[author]!)?.state as { status?: string } | null)?.status === 'away'
+    await until(() => others.every(away), 15_000)
+    expect(others.filter(i => !away(i))).toEqual([])
+    // Some heard it forwarded
     expect(forwarded() - before).toBeGreaterThan(0)
   }, 120_000)
 

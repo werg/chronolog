@@ -50,8 +50,8 @@
   {
     "id": "peers-relay-frame-misaddressed",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "if (f.to !== null && (to === null || f.to !== signalRecipientDigest(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')",
-    "replace": "if (f.to !== null && to === null) throw new Error('SIGNAL_RECIPIENT_INVALID')",
+    "find": "if (f.to !== null && (recipient === null || f.to !== signalRecipientDigest(recipient))) throw new Error('SIGNAL_RECIPIENT_INVALID')",
+    "replace": "if (f.to !== null && recipient === null) throw new Error('SIGNAL_RECIPIENT_INVALID')",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   },
@@ -1064,6 +1064,38 @@
     "test": "a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry"
   },
   {
+    "id": "peers-fact-echoed-to-source",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "if (link.facts !== event.from) link.facts.push(event.domain, ids)",
+    "replace": "link.facts.push(event.domain, ids)",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member sends no fact back over the link it came by"
+  },
+  {
+    "id": "peers-statement-echoed-to-source",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)",
+    "replace": "for (const d of domains) link.facts.pushAnchors(d)",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member sends no anchor statement back over the link it came by"
+  },
+  {
+    "id": "peers-statement-to-its-signer",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "session.peerAnchors(domain, ids).filter(s => s.signer !== this.#o.peerKey)",
+    "replace": "session.peerAnchors(domain, ids)",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "sends a peer no anchor statement it signed itself"
+  },
+  {
+    "id": "peers-presence-not-forwarded",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (from !== null) this.#diag.forwarded += 1\n      linkSends.push(",
+    "replace": "      if (from !== null) continue\n      linkSends.push(",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
+  },
+  {
     "id": "peers-link-live-forgery-delivered",
     "source": "packages/peer-session/src/log-link.ts",
     "find": "          try { plaintext = await opener.open(record) } catch { plaintext = null }\n          if (plaintext !== null) yield plaintext",
@@ -1354,8 +1386,8 @@
   {
     "id": "peers-relayed-signal-whole-keys",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "from: signalKeyId(author), to: to === null ? null : signalKeyId(to),",
-    "replace": "from: author, to,",
+    "find": "from: signalKeyId(author), to: recipient === null ? null : signalKeyId(recipient),",
+    "replace": "from: author, to: recipient,",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   },
@@ -1534,5 +1566,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-link.test.ts",
     "test": "what went to links alone, unsigned, reaches a sibling tab signed once; a lone tab signs nothing for the channel"
+  },
+  {
+    "id": "peers-addressed-recipient-whole-key",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "id !== null && this.#host.resolveKey(id) === to ? id : to)",
+    "replace": "to)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an addressed frame goes to the relay with a listed recipient's key id, an unlisted one's whole key"
+  },
+  {
+    "id": "peers-addressed-recipient-id-trusted",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "id !== null && this.#host.resolveKey(id) === to ? id : to)",
+    "replace": "id ?? to)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an addressed frame goes to the relay with a listed recipient's key id, an unlisted one's whole key"
+  },
+  {
+    "id": "peers-relay-recipient-id-unlisted",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (to !== null && recipient === null) throw new Error('SIGNAL_RECIPIENT_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   }
 ]

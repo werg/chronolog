@@ -77,6 +77,25 @@ describe('signal frames by key id', () => {
     }
   })
 
+  it('an addressed frame goes to the relay with a listed recipient\'s key id, an unlisted one\'s whole key', async () => {
+    const me = createLogIdentity()
+    const [member, guest] = [createLogIdentity(), createLogIdentity()]
+    const listed = new Map([me, member].map(i => [signalKeyId(i.publicKeyHex), i.publicKeyHex]))
+    const relayed: (string | null)[] = []
+    const lifetime = new AbortController()
+    const signals = new LogSignals({
+      logId: LOG_ID, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => listed.get(keyId) ?? null,
+      seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
+      relay: async (_topic, _frame, to) => { relayed.push(to) }, wakeRelay: () => undefined,
+    })
+    await signals.send('chat', 'hi', { to: member.publicKeyHex })
+    await signals.send('chat', 'hi', { to: guest.publicKeyHex })
+    // 64 hex characters instead of 3,904
+    expect(relayed).toEqual([signalKeyId(member.publicKeyHex), guest.publicKeyHex])
+    lifetime.abort()
+  })
+
   it('an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first', async () => {
     const author = createLogIdentity()
     const listed = new Map<string, string>()

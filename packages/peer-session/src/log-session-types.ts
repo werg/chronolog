@@ -200,6 +200,8 @@ export interface PeerFactEvent {
   readonly factIds: readonly string[]
   /** `author`: this device's new writes; `service`: pulled or acknowledged; `peer`: from a link; `store`: reopened. */
   readonly source: 'author' | 'service' | 'peer' | 'store'
+  /** For `peer`: the link they came by, when the caller named one; the fabric does not send them back over it. */
+  readonly from?: object
 }
 
 /** What a session took of a peer's facts: inner ids it holds now (`accepted`), those new to it (`added`), and those it refused as invalid. */
