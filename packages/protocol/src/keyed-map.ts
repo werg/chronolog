@@ -1,7 +1,7 @@
 /**
- * Bucketed keyed maps: the state shape of `$admission.members` and of each flat key-group epoch's
- * `boxes`. This one implementation serves host code and, bundled by
- * `tools/compile-std-programs.mjs`, the `chronolog/admission` and `chronolog/groups` programs.
+ * Bucketed keyed maps: the state shape of each flat key-group epoch's `boxes`. This one
+ * implementation serves host code and, bundled by `tools/compile-std-programs.mjs`, the
+ * `chronolog/groups` program.
  * Import nothing here but `standard-constants.ts`: reducers bundle this file as is.
  *
  * Shape, a pure function of the key set: while the keys fall in at most `KEYED_MAP_SPLIT` (128)

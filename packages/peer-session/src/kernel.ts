@@ -43,7 +43,7 @@ export {
   type DerivationInputSpec,
 } from '@chronolog/materializer'
 export { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmission, type ResolvedBranch, type BranchReadPrincipal, type BranchPolicyRead, type BranchPolicyLike, type BranchStateLike, type BranchAdmissionMemberLike } from '@chronolog/protocol'
-// Keyed control maps ($admission members, $keys epoch boxes) in every stored form: flat, one
+// Keyed control maps ($keys epoch boxes) in every stored form: flat, one
 // bucket level, or two levels beyond 128 buckets. Hosts read control state with these.
 export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export {

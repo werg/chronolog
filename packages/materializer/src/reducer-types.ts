@@ -75,7 +75,7 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   topic<T extends ReducerJsonValue = ReducerJsonValue>(name: string): T | undefined
   /** Execute a nested read-only query against another visible topic. */
   query<T extends ReducerJsonValue = ReducerJsonValue>(topic: string, input?: ReducerJsonValue): T
-  /** Check whether `actor` (defaults to `tx.author`) holds a capability in `$admission`. */
+  /** Check whether `actor` (defaults to `tx.author`) holds a capability in the log's authority grants. */
   can(capability: ReducerCapability, actor?: string): boolean
   /** Immediately reject the current operation with a deterministic machine code. */
   reject(code: string, detail?: string): never
