@@ -108,12 +108,9 @@ When a link opens, the lower key starts two reconciliations of every domain both
 
 Then each new fact and statement is pushed as it appears, in parallel with the service: this device's own writes and statements when made, and every fact or statement a peer gave this device, to every other link, once (deduplicated per link). A link never sends an item to a peer that is known to hold it.
 
-**Program bodies** ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). Some programs a registry entry names are not embedded in the client and not inline in their entry, such as a rotated finality verifier. A device looks for such a body in this order:
-1. its own copy: inline in the entry, or in its CAS;
-2. each linked peer in turn, with `body-want`;
-3. the host's content fetch, as a fallback only.
+**Program bodies** ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). Some programs a registry entry names are not embedded in the client and not inline in their entry, such as a rotated finality verifier. A device first looks at its own copy: inline in the entry, or in its CAS. Without one, it asks every linked peer (`body-want`) and, as a fallback source only, the host's content fetch, all at once. The first body that hashes to the ref wins, and the other asks are cancelled. A peer's answer that arrives after that is taken and dropped. The device keeps the won body in its CAS, so later segments read it there and it serves the body on from its own copy.
 
-When none of them has the body, the program is `FINALITY_PROGRAM_UNAVAILABLE` at once, and its segment decides nothing. Nothing waits for a peer to appear, and no write waits for the body.
+When every source has answered that it has none, or timed out (one timeout, however many peers), the program is `FINALITY_PROGRAM_UNAVAILABLE`, and its segment decides nothing. Nothing waits for a peer to appear, and no write waits for the body.
 
 A peer serves a body only under these conditions:
 - the log's registry names it, in any entry and at any position;

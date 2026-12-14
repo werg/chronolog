@@ -9,6 +9,12 @@ import { AnchorBook, anchorSignatureCheck, anchorStatementHash, anchorStatementP
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { STANDARD_REGISTRY } from './program-registry.js'
+import { programRef } from './program-bodies.js'
+
+/** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
+interface BodyPeer {
+  fetchBody(ref: string, options?: { readonly signal?: AbortSignal }): Promise<Uint8Array | null>
+}
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
@@ -16,7 +22,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, readBlobDag } from '@chronolog/records'
+import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -2363,11 +2369,11 @@ export class LogSession {
   /** Most bytes a finality verifier program body may have (the pinned-wasm profile caps its memory anyway). */
   static readonly #MAX_PROGRAM_BYTES = 16 << 20
 
-  /** Peer links that serve program bodies (`log-peer-facts.ts`), in the order they attached. */
-  readonly #bodyPeers = new Set<{ fetchBody(ref: string): Promise<Uint8Array | null> }>()
+  /** Peer links that serve program bodies (`log-peer-facts.ts`). */
+  readonly #bodyPeers = new Set<BodyPeer>()
 
   /** A peer link that can serve program bodies; the returned function detaches it. */
-  attachBodyPeer(peer: { fetchBody(ref: string): Promise<Uint8Array | null> }): () => void {
+  attachBodyPeer(peer: BodyPeer): () => void {
     this.#bodyPeers.add(peer)
     return () => { this.#bodyPeers.delete(peer) }
   }
@@ -2391,27 +2397,51 @@ export class LogSession {
     return named ? this.#heldProgramBody(ref) : null
   }
 
+  /** Program bodies being fetched, so concurrent loads of one ref share a fetch. */
+  readonly #bodyFetches = new Map<string, Promise<Uint8Array>>()
+
   /**
    * A program body a registry entry names (§4): inline in its entry or in this device's CAS, else
-   * from a linked peer (each asked in turn, a peer's answer checked against the ref), else from the
-   * host as a fallback. None of them has it: `FINALITY_PROGRAM_UNAVAILABLE` at once, never a wait for
-   * a peer to appear. The runtime checks the bytes against the ref again before it runs them.
+   * from every linked peer and, as a fallback source, the host, all asked at once: the first body
+   * that hashes to the ref wins and the other asks are cancelled. A won body is kept in this
+   * device's CAS (content-addressed, so later segments read it there and this device serves it on
+   * from its own copy). When every source answered none or timed out (one timeout, however many
+   * peers): `FINALITY_PROGRAM_UNAVAILABLE`, never a wait for a peer to appear. The runtime checks
+   * the bytes against the ref again before it runs them.
    */
-  async #loadProgramBody(ref: string): Promise<Uint8Array> {
+  #loadProgramBody(ref: string): Promise<Uint8Array> {
+    let pending = this.#bodyFetches.get(ref)
+    if (pending === undefined) {
+      pending = this.#fetchProgramBody(ref).finally(() => this.#bodyFetches.delete(ref))
+      this.#bodyFetches.set(ref, pending)
+    }
+    return pending
+  }
+
+  async #fetchProgramBody(ref: string): Promise<Uint8Array> {
     const held = await this.#heldProgramBody(ref)
     if (held !== null) return held
-    for (const peer of [...this.#bodyPeers]) {
-      const bytes = await peer.fetchBody(ref)
-      if (bytes !== null) return bytes
-    }
     const cas = this.#modulePrograms?.options.cas
+    const hash = parseCasRef(ref)
+    const cancel = new AbortController()
+    const sources: Promise<Uint8Array | null>[] = [...this.#bodyPeers].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))
     if (cas !== undefined) {
-      const hash = parseCasRef(ref)
-      await this.#fetchContentInto(cas, [hash])
-      const fetched = await readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })
-      if (fetched !== null) return fetched
+      sources.push(this.#fetchContentInto(cas, [hash]).then(() => readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })).catch(() => null))
     }
-    throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`)
+    const bytes = await new Promise<Uint8Array | null>(resolve => {
+      let open = sources.length
+      if (open === 0) resolve(null)
+      for (const source of sources) {
+        void source.then(b => {
+          if (b !== null && programRef(b) === ref) resolve(b)
+          else if (--open === 0) resolve(null)
+        }, () => { if (--open === 0) resolve(null) })
+      }
+    })
+    cancel.abort()
+    if (bytes === null) throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`)
+    if (cas !== undefined) await putBlobDag(cas, bytes, 'public')
+    return bytes
   }
 
   /** The registry entry `name` has at `position`, as this replica's authority view folds it. */

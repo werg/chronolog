@@ -482,8 +482,8 @@
   {
     "id": "peers-body-none-waits",
     "source": "packages/peer-session/src/log-peer-facts.ts",
-    "find": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        request.done(null)\n        return",
-    "replace": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        return",
+    "find": "        this.#bodies.delete(message.ref)\n        request.waiting?.(null)\n        return",
+    "replace": "        this.#bodies.delete(message.ref)\n        return",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
   },

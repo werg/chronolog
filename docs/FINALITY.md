@@ -629,7 +629,9 @@ Chronolog OS and Tendriller migrate as follows.
   batch in program order, finality kept across a reopen from the device store, and a committee
   policy. A late minority listing of a refused fact keeps the cut, warm and after a reopen; with four
   committee members (one equivocator tolerated), a fact whose votes split two and two stays
-  provisional and the cut waits before it; facts dated before the genesis are refused
+  provisional and the cut waits before it; a finality program body only a linked peer holds is fetched
+  from it (a silent source asked alongside holds nothing up), kept and served on, and one nobody
+  holds is unavailable at once while its domain's writes still fold; facts dated before the genesis are refused
   (`before_genesis`) at once on every replica and after a reopen, and a service refuses to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
   `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap

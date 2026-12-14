@@ -196,7 +196,11 @@ export interface PeerFactLinkOptions {
 
 /** A body being received: its chunks in order, and who waits for it. */
 interface BodyRequest {
-  readonly done: (bytes: Uint8Array | null) => void
+  /**
+   * Who waits for it: null once the asker gave up (another source won, or the peer was slow). The
+   * peer still owes its answer, which is then taken and dropped (a later ask of the ref waits for it).
+   */
+  waiting: ((bytes: Uint8Array | null) => void) | null
   chunks: Uint8Array[]
   received: number
   total: number | null
@@ -241,26 +245,43 @@ export class PeerFactLink {
 
   /**
    * Ask the peer for the program body `ref` names: its bytes (checked against `ref`), or null at
-   * once when the peer has none, the link closes, too many bodies are asked for, or the peer stays
-   * silent `timeoutMs`. Never throws.
+   * once when the peer has none, the link closes, too many bodies are asked for, `signal` aborts (a
+   * body arrived from elsewhere), or the peer stays silent `timeoutMs`. Never throws.
    */
-  fetchBody(ref: string, options: { readonly timeoutMs?: number } = {}): Promise<Uint8Array | null> {
-    if (this.#closed || !BODY_REF.test(ref) || this.#bodies.has(ref) || this.#bodies.size >= MAX_BODY_REQUESTS) return Promise.resolve(null)
+  fetchBody(ref: string, options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): Promise<Uint8Array | null> {
+    const owed = this.#bodies.get(ref)
+    if (this.#closed || options.signal?.aborted === true || !BODY_REF.test(ref) || (owed?.waiting ?? null) !== null) return Promise.resolve(null)
+    if (owed === undefined && this.#bodies.size >= MAX_BODY_REQUESTS) return Promise.resolve(null)
     return new Promise<Uint8Array | null>(resolve => {
-      const timer = setTimeout(() => finish(null), options.timeoutMs ?? PEER_BODY_TIMEOUT_MS)
+      const request: BodyRequest = owed ?? { waiting: null, chunks: [], received: 0, total: null }
+      const giveUp = () => {
+        if (request.waiting === finish) request.waiting = null
+        finish(null)
+      }
+      const timer = setTimeout(giveUp, options.timeoutMs ?? PEER_BODY_TIMEOUT_MS)
       ;(timer as { unref?: () => void }).unref?.()
+      options.signal?.addEventListener('abort', giveUp, { once: true })
+      let done = false
       const finish = (bytes: Uint8Array | null) => {
+        if (done) return
+        done = true
         clearTimeout(timer)
-        if (this.#bodies.get(ref)?.done === finish) this.#bodies.delete(ref)
+        options.signal?.removeEventListener('abort', giveUp)
         resolve(bytes)
       }
-      this.#bodies.set(ref, { done: finish, chunks: [], received: 0, total: null })
-      this.#send({ v: 2, t: 'body-want', ref })
+      request.waiting = finish
+      // An answer the peer still owes to an earlier ask serves this one
+      if (owed === undefined) {
+        this.#bodies.set(ref, request)
+        this.#send({ v: 2, t: 'body-want', ref })
+      }
     })
   }
 
   #endBodies(): void {
-    for (const request of [...this.#bodies.values()]) request.done(null)
+    const requests = [...this.#bodies.values()]
+    this.#bodies.clear()
+    for (const request of requests) request.waiting?.(null)
   }
 
   /** Domains both sides of the link read. */
@@ -400,7 +421,8 @@ export class PeerFactLink {
         // An answer only to a body this device asked for
         const request = this.#bodies.get(message.ref)
         if (request === undefined) fail('PEER_FACT_BODY_UNASKED')
-        request.done(null)
+        this.#bodies.delete(message.ref)
+        request.waiting?.(null)
         return
       }
       case 'body':
@@ -489,13 +511,15 @@ export class PeerFactLink {
     const request = this.#bodies.get(message.ref)
     if (request === undefined) fail('PEER_FACT_BODY_UNASKED')
     if ((request.total !== null && request.total !== message.total) || message.at !== request.received) {
-      request.done(null)
+      this.#bodies.delete(message.ref)
+      request.waiting?.(null)
       fail('PEER_FACT_BODY_INVALID')
     }
     request.total = message.total
     request.chunks.push(message.bytes)
     request.received += message.bytes.byteLength
     if (request.received < message.total) return
+    this.#bodies.delete(message.ref)
     const bytes = new Uint8Array(message.total)
     let offset = 0
     for (const chunk of request.chunks) {
@@ -503,12 +527,12 @@ export class PeerFactLink {
       offset += chunk.byteLength
     }
     if (programRef(bytes) !== message.ref) {
-      request.done(null)
+      request.waiting?.(null)
       this.#rejected += 1
       fail('PEER_FACT_BODY_MISMATCH')
     }
     this.#bodyBytesReceived += bytes.byteLength
-    request.done(bytes)
+    request.waiting?.(bytes)
   }
 
   #reject(count: number): void {

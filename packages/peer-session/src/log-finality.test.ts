@@ -4,9 +4,10 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
 import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
-import { MemoryBytesStore } from '@chronolog/records'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
-import { reconcilePeerSessions } from './log-peer-facts.js'
+import { memoryFrameLanePair, PEER_BODY_TIMEOUT_MS, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
@@ -430,6 +431,90 @@ describe('finality verifiers named through the registry', () => {
     expect(a.finalityRecord('other').segments.map(s => s.program)).toEqual([ANCHOR_QUORUM_PROGRAM_REF, absent])
     expect(a.factStatus('other', o)).toBe('provisional')
     expect(liveState(a, 'other', 'secret')).toEqual(['y'])
+  }, 120_000)
+})
+
+describe('finality program bodies from peers', () => {
+  it('a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write', async () => {
+    const clock = { t: 150_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, domains: [DOMAIN, { domain: 'other', topics: ['secret'] }], finality: POLICY })
+    const modules = () => ({ cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() })
+    const o = open(genesis, owner, clock)
+    await o.ingestPeerFacts('authority', facts)
+    const wasm = new Uint8Array(readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm')))
+    // A build of its own, so no other test in this process has compiled it already
+    const variant = withCustomSection(wasm, 'build', 'held by one peer only')
+    const ref = programRef(variant)
+    const absent = programRef(withCustomSection(wasm, 'build', 'held by nobody'))
+    clock.t += 10
+    // Registry entries without inline bodies
+    expect(await o.submitAuthority([
+      { relation: 'registry_entry', registry: 'finality', name: 'aq-peer', ref, profile: ANCHOR_QUORUM_PROFILE },
+      { relation: 'registry_entry', registry: 'finality', name: 'aq-none', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
+    ])).toMatchObject({ ok: true })
+    // The peer holds the body in its own store and knows the registry, but not the bindings (it never runs the build itself)
+    const peerModules = modules()
+    await putBlobDag(peerModules.cas, variant, 'public')
+    const peer = new LogSession({ ...options(genesis, createLogIdentity(), clock), modules: peerModules })
+    const authority = o.peerItems('authority').map(i => i.id)
+    await peer.ingestPeerFacts('authority', (await o.peerFacts('authority', authority)).facts)
+    clock.t += 10
+    expect(await o.submitAuthority([
+      { relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-peer', policy: POLICY } },
+      { relation: 'domain_finality', domain: 'other', verifier: { verifier: 'aq-none', policy: POLICY } },
+    ])).toMatchObject({ ok: true })
+    clock.t += 10
+    const w = await write(o, 'x')
+    const y = await write(o, 'y', undefined, 'other')
+
+    const bModules = modules()
+    const b = new LogSession({ ...options(genesis, createLogIdentity(), clock), modules: bModules })
+    await b.ingestPeerFacts('authority', facts)
+    // A source silent about the peer's body, which gives up after a link's body timeout: asked at the same time as the peer, it holds nothing up
+    let silentAsked = 0
+    b.attachBodyPeer({
+      fetchBody: (asked, opts) => {
+        if (asked !== ref) return Promise.resolve(null)
+        silentAsked += 1
+        return new Promise(done => {
+          const timer = setTimeout(() => done(null), PEER_BODY_TIMEOUT_MS)
+          opts?.signal?.addEventListener('abort', () => { clearTimeout(timer); done(null) }, { once: true })
+        })
+      },
+    })
+    const [left, right] = memoryFrameLanePair()
+    const stop = new AbortController()
+    const violations: string[] = []
+    const serving = new PeerFactLink({ session: peer, lane: left, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal })
+    const asking = new PeerFactLink({ session: b, lane: right, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => violations.push(e.message) })
+    serving.start()
+    asking.start()
+    const started = Date.now()
+    for (let i = 0; i < 4; i++) {
+      clock.t += SLACK + 10
+      await o.publishAnchors()
+      await gossip(o, b)
+      await verifierProgramsSettled()
+    }
+    await settle(clock, SLACK + 10, o, b)
+    // Well inside one body timeout (10 s): neither the silent source nor the peer without `absent` was waited out
+    expect(Date.now() - started).toBeLessThan(8_000)
+    expect(b.finalityRecord('notes').segments.map(s => s.program)).toEqual([ANCHOR_QUORUM_PROGRAM_REF, ref])
+    // Decided by the build the peer gave (the public domains share one final cut, which 'other' holds back)
+    expect(b.finalityRecord('notes').decisions.get(w)).toBe('accepted')
+    expect(b.factStatus('notes', w)).toBe('accepted')
+    expect(silentAsked).toBeGreaterThan(0)
+    expect(asking.stats.bodyBytesReceived).toBe(variant.byteLength)
+    expect(violations).toEqual([])
+    // Kept in this device's store, so it serves the body on from its own copy
+    expect(await readBlobDag(bModules.cas, parseCasRef(ref), 'public')).toEqual(variant)
+    expect(await b.peerProgramBody(ref)).toEqual(variant)
+    // other: nobody holds its build; the segment decides nothing and the write folds, provisional
+    expect(b.finalityRecord('other').segments.map(s => s.program)).toEqual([ANCHOR_QUORUM_PROGRAM_REF, absent])
+    expect(b.factStatus('other', y)).toBe('provisional')
+    expect(liveState(b, 'other', 'secret')).toEqual(['y'])
+    stop.abort()
   }, 120_000)
 })
 
