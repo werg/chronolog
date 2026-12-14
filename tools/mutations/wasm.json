@@ -280,11 +280,11 @@
     "test": "never promotes a warm default cache entry to strict, or relaxes sandbox policy per call"
   },
   {
-    "id": "wasm-v1-runner-registered",
-    "source": "packages/materializer/src/derivation.ts",
-    "find": "    : drv.profile === 'wasi-proc-v2'\n",
-    "replace": "    : drv.profile === 'wasi-proc-v1' || drv.profile === 'wasi-proc-v2'\n",
-    "suite": "packages/materializer/src/wasi-process-runner.test.ts",
-    "test": "decodes a wasi-proc-v1 record but runs it under no runner, not even one registered for v1"
+    "id": "wasm-v1-profile-accepted",
+    "source": "packages/records/src/derivation-shape.ts",
+    "find": "['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v2',",
+    "replace": "['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2',",
+    "suite": "packages/records/src/cas-objects.test.ts",
+    "test": "refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID"
   }
 ]

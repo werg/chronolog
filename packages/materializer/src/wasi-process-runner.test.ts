@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { describe, expect, it, vi } from 'vitest'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import {
@@ -30,19 +31,24 @@ async function blobText(cas: ContentAddressedStore, ref: string): Promise<string
 }
 
 describe('canonical WASI process derivations', () => {
-  it('decodes a wasi-proc-v1 record but runs it under no runner, not even one registered for v1', async () => {
+  it('refuses a wasi-proc-v1 record: it cannot be stored, and one stored raw is refused before any runner', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const current = await descriptor(cas)
-    const currentNode = await putDerivationNode(cas, current)
-    const legacy = await putDerivationNode(cas, { ...current, profile: 'wasi-proc-v1' })
-    expect(legacy.hash).not.toBe(currentNode.hash)
-    expect(decodeDerivationNode((await cas.get(legacy.hash))!.bytes).profile).toBe('wasi-proc-v1')
+    await expect(putDerivationNode(cas, { ...current, profile: 'wasi-proc-v1' } as unknown as typeof current))
+      .rejects.toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
+    // The canonical v2 node's bytes with its profile spelled v1 (same length, still canonical CBOR)
+    const stored = await putDerivationNode(cas, current)
+    const node = (await cas.get(stored.hash))!
+    const at = Buffer.from(node.bytes).indexOf(Buffer.from('wasi-proc-v2'))
+    expect(at).toBeGreaterThan(0)
+    const bytes = Uint8Array.from(node.bytes)
+    bytes.set(new TextEncoder().encode('wasi-proc-v1'), at)
+    expect(() => decodeDerivationNode(bytes, node.links)).toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
+    const legacy = await cas.put(bytes, node.links, 'public')
     const before = cas.listKnownHashes('public').slice().sort()
-    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners }))
-      .rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v1')
-    // No runner registration exists for v1: one supplied under its name is never consulted
-    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners: { 'wasi-proc-v1': { '*': runner } } as unknown as typeof runners }))
-      .rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v1')
+    // Not even a runner supplied under the v1 name is reached
+    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy, runners: { 'wasi-proc-v1': { '*': runner } } as unknown as typeof runners }))
+      .rejects.toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
     expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
   })
 

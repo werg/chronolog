@@ -36,7 +36,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 | Field | Meaning |
 |---|---|
 | `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
-| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3`, `wasi-proc-v1` (decodes, never runs), `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
 | `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
 | `params` | Canonical JSON parameters. |
 | `limits` | `maxMemoryBytes`, `maxFuel`. |
@@ -116,9 +116,9 @@ edge before using its stored step reference as a predecessor.
 
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The older `wasiRunners` option remains a compatibility alias only for `wasi-cas-v1`; it cannot execute a process descriptor. An explicitly supplied profile map replaces that alias, including when the map is empty. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
-The current process runner accepts `wasi-proc-v2` only. v1 records still decode,
-but no runner can be registered for them. Their profile, derivation hash, claims and memo results are never
-silently upgraded to v2. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
+The current process runner accepts `wasi-proc-v2` only. A `wasi-proc-v1` node is
+refused at encode and decode (`DRV_PROFILE_INVALID:wasi-proc-v1`), and a v1 claim or
+memo result never stands for a v2 computation. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
 
 ## Process derivations and views
 
