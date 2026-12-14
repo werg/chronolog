@@ -344,11 +344,30 @@ export class LogService {
     return [...out.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, value]) => ({ key, value }))
   }
 
-  async #nextSeq(): Promise<number> {
-    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? 0
+  /** The next storage position, for a record of log `logId`. */
+  async #nextSeq(logId: string): Promise<number> {
+    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#firstPosition(logId))
     this.#seq += 1
     this.#put(LogStoreKeys.seq, this.#seq)
     return this.#seq
+  }
+
+  /**
+   * Where a store without the sequence record starts: 0, unless it already holds entries of the
+   * log. A store whose positions were counted per domain (each domain's entries from 1, no
+   * `service/seq`) is a layout this service does not read; counting from 0 would write new facts
+   * over its entries, so it is refused with nothing written (one bounded probe per domain).
+   */
+  async #firstPosition(logId: string): Promise<number> {
+    const stored = await this.store.get(LogStoreKeys.meta(logId))
+    if (stored === null || !this.store.iteratePrefix) return 0
+    const { genesis } = decodeRecord<StoredLogMeta>(stored)
+    for (const domain of [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)]) {
+      for await (const _ of this.store.iteratePrefix(EntryKeys.entries(logId, domain), { limit: 1 })) {
+        throw new Error(`LOG_STORE_LAYOUT_UNSUPPORTED: the store holds entries of log ${logId} but no ${LogStoreKeys.seq}; a store kept before positions were counted in one sequence is not read`)
+      }
+    }
+    return 0
   }
 
   #saveMeta(log: HostLogState): void {
@@ -842,7 +861,7 @@ export class LogService {
 
   /** Store an entry at the next storage position, indexed by fact id and by author time. */
   async #storeEntry(logId: string, entry: StoredLogEntry, maxFutureSkewMs: number): Promise<StoredLogEntry> {
-    const seq = await this.#nextSeq()
+    const seq = await this.#nextSeq(logId)
     const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
@@ -1859,7 +1878,7 @@ export class LogService {
     const held = (await this.#get<number>(slotKey)) ?? 0
     if (held >= 2) return 'ANCHOR_SLOT_FULL'
     const v: AnchorStatement = { v: 1, logId: s.logId, domain: s.domain, signer: s.signer, seq: s.seq, prev: s.prev, atMs: s.atMs, covers: s.covers, signature: s.signature }
-    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq()), v)
+    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq(logId)), v)
     this.#put(hashKey, 1)
     this.#put(slotKey, held + 1)
     this.#appended.add(logId)
@@ -2191,7 +2210,7 @@ export class LogService {
   }
 
   async #enqueueNotice(subscriberHex: string, notice: DeliveredNotice): Promise<void> {
-    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq()), notice)
+    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq(notice.logId)), notice)
   }
 
   async #dispatchNoticesForEntry(
