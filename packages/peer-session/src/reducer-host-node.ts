@@ -1,5 +1,6 @@
 /** The Node reducer host (docs/KERNEL_WORKER.md): reducer workers on `worker_threads`. */
 import { Worker } from 'node:worker_threads'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 
 /** The pool's size and timing (`WorkerReducerHostOptions`) pass through unchanged. */
@@ -44,7 +45,12 @@ export function nodeReducerEndpoint(worker: NodeReducerWorker): ReducerWorkerEnd
   }
 }
 
+const NODE_REDUCER_HOST_OPTIONS = optionKeys<NodeReducerHostOptions>()([
+  'workerUrl', 'eval', 'execArgv', 'sqliteWasmModule', 'deferStart', 'maxWorkers', 'nestedWorkers', 'agingMs', 'startupTimeoutMs', 'idleMs', 'spareAfterMs',
+])
+
 export function createNodeReducerHostAt(options: NodeReducerHostOptions): WorkerReducerHost {
+  assertKnownOptions(options, NODE_REDUCER_HOST_OPTIONS, 'createNodeReducerHostAt')
   return createWorkerReducerHost({
     spawn: (index: number) => nodeReducerEndpoint(new Worker(options.workerUrl, {
       name: `chronolog-reducer:${index}`,

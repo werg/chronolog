@@ -22,7 +22,7 @@ import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner } from '@chronolog/kernel'
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65 } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -634,6 +634,29 @@ export interface LogApplicationStatus {
   readonly canRestoreHost: boolean
 }
 
+const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
+  'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence',
+])
+const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs'])
+const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'minIntervalMs'])
+const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
+  'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
+])
+const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(['baseMs', 'maxMs'])
+const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs'])
+
+/** Refuse `LogApplicationSession.open` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
+function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): void {
+  const where = 'LogApplicationSession.open'
+  assertKnownOptions(options, OPEN_LOG_APPLICATION_OPTIONS, where)
+  assertKnownOptions(options.derive, LOG_DERIVE_OPTIONS, `${where} derive`)
+  assertKnownOptions(options.checkpoints, CHECKPOINT_OPTIONS, `${where} checkpoints`)
+  assertKnownOptions(options.peers, PEERS_OPTIONS, `${where} peers`)
+  assertKnownOptions(options.peers?.retry, PEERS_RETRY_OPTIONS, `${where} peers.retry`)
+  assertKnownOptions(options.presence, PRESENCE_OPTIONS, `${where} presence`)
+}
+
 export interface OpenLogApplicationOptions {
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
@@ -999,6 +1022,7 @@ export class LogApplicationSession {
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
   static async open(options: OpenLogApplicationOptions): Promise<LogApplicationSession> {
+    assertOpenLogApplicationOptions(options)
     const derive = captureLogDeriveOptions(options.derive)
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store

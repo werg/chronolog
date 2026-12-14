@@ -1,6 +1,6 @@
 import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
-import { DEFAULT_SETTLEMENT } from './log-anchors.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
+import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
@@ -27,10 +27,28 @@ async function settleAuthorityFact(
  * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
  * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
+const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
+  'finality', 'creator', 'createdAtMs', 'domains', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority',
+])
+const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
+const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex'])
+
+interface GenesisInfo { readonly issuerPublicKeyHex?: string }
+
+/** Refuse `createLog`/`buildLogGenesis` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
+function assertCreateLogOptions(options: CreateDomainLogOptions, where: string): void {
+  assertKnownOptions(options, CREATE_LOG_OPTIONS, where)
+  assertSettlementOptions(options.finality, `${where} finality`)
+  assertKnownOptions(options.ingressRateLimit, INGRESS_RATE_LIMIT_OPTIONS, `${where} ingressRateLimit`)
+}
+
 export function buildLogGenesis(
   options: CreateDomainLogOptions,
-  info: { readonly issuerPublicKeyHex?: string } = {},
+  info: GenesisInfo = {},
 ): { readonly genesis: DomainLogGenesis; readonly facts: readonly SignedFact[] } {
+  assertCreateLogOptions(options, 'buildLogGenesis')
+  assertKnownOptions(info, GENESIS_INFO_OPTIONS, 'buildLogGenesis info')
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const finality = options.finality ?? DEFAULT_SETTLEMENT
@@ -75,13 +93,16 @@ export async function createLog(
     readonly retain?: readonly string[]
   },
 ): Promise<DomainLogGenesis> {
+  const { retain, ...genesisOptions } = options
+  assertCreateLogOptions(genesisOptions, 'createLog')
   const info = await service.info()
-  const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs: options.createdAtMs ?? info.nowMs }, info)
+  const { genesis, facts } = buildLogGenesis({ ...genesisOptions, createdAtMs: options.createdAtMs ?? info.nowMs },
+    info.issuerPublicKeyHex === undefined ? {} : { issuerPublicKeyHex: info.issuerPublicKeyHex })
   return service.openLog({
     genesis,
     facts,
     ...(options.initialLockboxes !== undefined ? { lockboxes: options.initialLockboxes } : {}),
-    ...(options.retain !== undefined && options.retain.length > 0 ? { retain: options.retain } : {}),
+    ...(retain !== undefined && retain.length > 0 ? { retain } : {}),
   })
 }
 

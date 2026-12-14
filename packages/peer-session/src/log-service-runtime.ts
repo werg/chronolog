@@ -1,7 +1,7 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCut, type ExportedViewCut } from './log-entries.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
-import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
@@ -125,6 +125,35 @@ interface SubmitWaiter {
   readonly reject: (err: unknown) => void
 }
 
+/** `new LogService(options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
+export interface LogServiceOptions {
+  readonly identity?: LogPrincipalIdentity
+  readonly store?: BytesStore
+  /** CAS bodies and per-log content markers; a separate store must support deletion for rollback. */
+  readonly casStore?: BytesStore
+  readonly now?: () => number
+  /**
+   * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
+   * requests signed by their devices and writes they author are refused at once
+   * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
+   */
+  readonly suspendedAccount?: (logId: string, accountId: string) => boolean
+  /** Group submits into storage batches under load (0: no delay). */
+  readonly batchWindowMs?: number
+  /**
+   * The heavy builtins a log's page uses, as the hosting service knows it (a SQL page, a VM page):
+   * sent in the boot answer (`BootResponse.prefetch`) so clients start loading them with the boot.
+   */
+  readonly prefetch?: (logId: string) => readonly string[] | undefined
+  /**
+   * Sign anchor statements for logs whose settlement policy names this service's key, after they
+   * change and when a window closes (default true). `false`: only when `anchor` is called.
+   */
+  readonly autoAnchor?: boolean
+}
+
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor'])
+
 /**
  * The service stores and relays signed facts and serves content, checkpoints, views and notices. It
  * orders nothing and finalizes nothing: readers fold facts in authored order and decide finality from
@@ -184,31 +213,8 @@ export class LogService {
   /** The next anchoring pass scheduled per log (`#scheduleAnchor`). */
   readonly #anchorTimers = new Map<string, { readonly at: number; readonly timer: ReturnType<typeof setTimeout> }>()
 
-  constructor(options?: {
-    readonly identity?: LogPrincipalIdentity
-    readonly store?: BytesStore
-    /** CAS bodies and per-log content markers; a separate store must support deletion for rollback. */
-    readonly casStore?: BytesStore
-    readonly now?: () => number
-    /**
-     * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
-     * requests signed by their devices and writes they author are refused at once
-     * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
-     */
-    readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-    /** Group submits into storage batches under load (0: no delay). */
-    readonly batchWindowMs?: number
-    /**
-     * The heavy builtins a log's page uses, as the hosting service knows it (a SQL page, a VM page):
-     * sent in the boot answer (`BootResponse.prefetch`) so clients start loading them with the boot.
-     */
-    readonly prefetch?: (logId: string) => readonly string[] | undefined
-    /**
-     * Sign anchor statements for logs whose settlement policy names this service's key, after they
-     * change and when a window closes (default true). `false`: only when `anchor` is called.
-     */
-    readonly autoAnchor?: boolean
-  }) {
+  constructor(options?: LogServiceOptions) {
+    assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
     this.#now = options?.now ?? Date.now
     this.#autoAnchor = options?.autoAnchor ?? true
     this.#prefetch = options?.prefetch ?? null

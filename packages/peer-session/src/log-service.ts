@@ -4,6 +4,7 @@
  * handler that exposes `LOG_SERVICE_METHODS`; and a client that speaks to it. There is no second
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
@@ -15,11 +16,13 @@ import {
   type RelayedSignal,
   type LogServiceApi,
   type LogServiceMethod,
+  type LogServiceOptions,
 } from './log-session.js'
 
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 
+export type { LogServiceOptions }
 export {
   LOG_SERVICE_METHODS,
   LogService,
@@ -135,6 +138,10 @@ export interface LogServiceHost extends LogServiceApi {
   readonly watchSignals: NonNullable<LogServiceApi['watchSignals']>
 }
 
+const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
+  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor',
+])
+
 /**
  * Host a log service over `store`, optionally keeping CAS content in `casStore`. A host
  * opened again over the same stores (a Durable Object woken from storage or a
@@ -155,6 +162,7 @@ export function openLogServiceHost(options: {
   /** Sign anchors for logs whose settlement policy names this service's key, as they change (default true). */
   readonly autoAnchor?: boolean
 }): LogServiceHost {
+  assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')
   const service = new LogService({
     identity: options.identity,
     store: options.store,
@@ -393,6 +401,16 @@ function reply(status: number, body: unknown, cache = 'no-store'): Response {
   return new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
 }
 
+/** `createLogServiceHandler(host, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
+export interface LogServiceHandlerOptions {
+  readonly prefix?: string
+  /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
+  readonly methods?: readonly LogServiceMethod[]
+  readonly maxBodyBytes?: number
+}
+
+const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes'])
+
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
  * JSON, the answer `{ result }` or `{ error }`. Public pulls and content also accept GET.
@@ -400,13 +418,9 @@ function reply(status: number, body: unknown, cache = 'no-store'): Response {
  */
 export function createLogServiceHandler(
   host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> },
-  options?: {
-    readonly prefix?: string
-    /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
-    readonly methods?: readonly LogServiceMethod[]
-    readonly maxBodyBytes?: number
-  },
+  options?: LogServiceHandlerOptions,
 ): (request: Request) => Promise<Response | null> {
+  assertKnownOptions(options, LOG_SERVICE_HANDLER_OPTIONS, 'createLogServiceHandler')
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
   const allowed = new Set<string>(options?.methods ?? LOG_SERVICE_METHODS)
   return async request => {
@@ -540,33 +554,39 @@ async function readBody(response: Response, alive: () => void): Promise<Uint8Arr
   return out
 }
 
+/** `connectLogService(baseUrl, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
+export interface ConnectLogServiceOptions {
+  readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
+  /**
+   * Signals: a stream at `<base>/signals` (a WebSocket: the realm's, or this constructor) that a
+   * session hears its signals on and sends its frames over. `false`, or a realm without
+   * WebSockets: no signals at all, a session that syncs facts only (no stream, no relay).
+   */
+  readonly signals?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
+  /**
+   * How long one call may wait in silence (for the answer to start, then between parts of its
+   * body) before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A dropped connection then
+   * fails the sync that made it, and the next sync tries again, instead of stalling every later
+   * one behind it; a large answer on a slow link finishes while it keeps arriving.
+   */
+  readonly timeoutMs?: number
+  /**
+   * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
+   * and short unsigned `getContent` and `getStatement` requests as GETs. Only for a base serving
+   * these GETs (`createLogServiceHandler` does): a proxy in front
+   * of another service may take POSTs only.
+   */
+  readonly pullByGet?: boolean
+}
+
+const CONNECT_LOG_SERVICE_OPTIONS = optionKeys<ConnectLogServiceOptions>()(['fetch', 'signals', 'timeoutMs', 'pullByGet'])
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
-  options?: {
-    readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
-    /**
-     * Signals: a stream at `<base>/signals` (a WebSocket: the realm's, or this constructor) that a
-     * session hears its signals on and sends its frames over. `false`, or a realm without
-     * WebSockets: no signals at all, a session that syncs facts only (no stream, no relay).
-     */
-    readonly signals?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
-    /**
-     * How long one call may wait in silence (for the answer to start, then between parts of its
-     * body) before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A dropped connection then
-     * fails the sync that made it, and the next sync tries again, instead of stalling every later
-     * one behind it; a large answer on a slow link finishes while it keeps arriving.
-     */
-    readonly timeoutMs?: number
-    /**
-     * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
-     * and short unsigned `getContent` and `getStatement` requests as GETs. Only for a base serving
-     * these GETs (`createLogServiceHandler` does): a proxy in front
-     * of another service may take POSTs only.
-     */
-    readonly pullByGet?: boolean
-  },
+  options?: ConnectLogServiceOptions,
 ): LogServiceApi {
+  assertKnownOptions(options, CONNECT_LOG_SERVICE_OPTIONS, 'connectLogService')
   const base = baseUrl.replace(/\/$/u, '')
   const doFetch = options?.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
   const timeoutMs = options?.timeoutMs ?? 60_000

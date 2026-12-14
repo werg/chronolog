@@ -11,7 +11,7 @@
  * - `inProcessReducerHost`: a bare `QuickJsSandbox` per kernel (tests and explicit callers).
  */
 import { CasMissingNodeError } from '@chronolog/records'
-import { perfCount } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
 import { applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
@@ -915,6 +915,10 @@ interface Waiter {
  * CAS nodes faulted in from the session, topic mirrors), so a call computes exactly what it
  * computes in process, whichever worker ran it.
  */
+const WORKER_REDUCER_HOST_OPTIONS = optionKeys<WorkerReducerHostOptions>()([
+  'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers',
+])
+
 export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #options: WorkerReducerHostOptions
   /** Live worker threads, oldest first. */
@@ -951,6 +955,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #byPriority: Record<ComputePriority, number> = { own: 0, ingest: 0, verify: 0, long: 0 }
 
   constructor(options: WorkerReducerHostOptions) {
+    assertKnownOptions(options, WORKER_REDUCER_HOST_OPTIONS, 'WorkerReducerHost')
     this.#options = options
     this.#started = options.deferStart !== true
     this.#sqliteWasm = options.sqliteWasmModule ?? null

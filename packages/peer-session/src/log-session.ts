@@ -17,7 +17,7 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { bytesToHex, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
@@ -280,6 +280,7 @@ export {
   LOG_SERVICE_METHODS,
   type LogServiceMethod,
   type LogServiceApi,
+  type LogServiceOptions,
 } from './log-service-runtime.js'
 export {
   createLog,
@@ -320,6 +321,20 @@ const CLOSE_UNSUBSCRIBE_MS = 2_000
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
 /** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
+type SessionModules = NonNullable<LogSessionOptions['modules']>
+const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
+  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'modules', 'onBindings', 'store',
+])
+const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
+const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs'])
+
+/** Refuse `LogSession` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
+function assertLogSessionOptions(options: LogSessionOptions): void {
+  assertKnownOptions(options, LOG_SESSION_OPTIONS, 'LogSession')
+  assertKnownOptions(options.modules, SESSION_MODULES_OPTIONS, 'LogSession modules')
+  assertKnownOptions(options.modules?.derive, SESSION_DERIVE_OPTIONS, 'LogSession modules.derive')
+}
+
 /** Whether two JSON values are the same (canonical CBOR; absent reads as `null`), as the authority compares initial states. */
 const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
 
@@ -429,6 +444,7 @@ export class LogSession {
   readonly #onBindings: (() => void) | undefined
 
   constructor(options: LogSessionOptions) {
+    assertLogSessionOptions(options)
     this.logId = options.logId
     this.identity = options.identity
     this.#host = options.host ?? null

@@ -8,7 +8,8 @@
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
-import { DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 
@@ -186,7 +187,23 @@ export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsPr
 }
 
 /** A domain's record from `createLog`'s options: defaults filled in, then checked (throws its refusal code). */
+const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'lane', 'finality', 'privacy', 'factFuel', 'uses'])
+const DOMAIN_PRIVACY_OPTIONS = optionKeys<DomainPrivacy>()(['content', 'authorTime', 'author', 'hostView', 'disclosure'])
+const CONTENT_GROUP_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
+const DISCLOSURE_OPTIONS = optionKeys<DomainPrivacy['disclosure']>()(['exports'])
+
+/** Refuse a domain's options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
+function assertDomainOptions(options: DomainOptions): void {
+  const where = `domain ${String(options?.domain)}`
+  assertKnownOptions(options, DOMAIN_OPTIONS, where)
+  assertSettlementOptions(options.finality, `${where} finality`)
+  assertKnownOptions(options.privacy, DOMAIN_PRIVACY_OPTIONS, `${where} privacy`)
+  assertKnownOptions(options.privacy?.content, CONTENT_GROUP_OPTIONS, `${where} privacy.content`)
+  assertKnownOptions(options.privacy?.disclosure, DISCLOSURE_OPTIONS, `${where} privacy.disclosure`)
+}
+
 export function domainRecordOf(options: DomainOptions, finality: SettlementPolicy = DEFAULT_SETTLEMENT): DomainRecord {
+  assertDomainOptions(options)
   const record: DomainRecord = {
     domain: options.domain,
     topics: [...options.topics],

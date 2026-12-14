@@ -10,7 +10,7 @@
  * no fact is both on two replicas even when `e` signers show them different chains, and every
  * replica holding the same statements decides the same. Nothing here reads a clock.
  */
-import { bytesToHex, concatBytes, equalBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 
@@ -40,6 +40,17 @@ export type SettlementPolicy =
        */
       readonly equivocators?: number
     }
+
+type SettlementPolicyBag = Exclude<SettlementPolicy, 'none'>
+const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])
+const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'keys'])
+
+/** Refuse a finality policy given as an option with a key it does not know (`OPTION_UNKNOWN:<key>`), its signers included. */
+export function assertSettlementOptions(policy: SettlementPolicy | undefined, where: string): void {
+  if (policy === undefined || policy === 'none') return
+  assertKnownOptions(policy, SETTLEMENT_POLICY_OPTIONS, where)
+  assertKnownOptions(policy.signers, SETTLEMENT_SIGNER_OPTIONS, `${where} signers`)
+}
 
 export interface ResolvedSettlement {
   readonly roles: readonly SettlementSignerRole[]

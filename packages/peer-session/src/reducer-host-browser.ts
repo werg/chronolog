@@ -4,6 +4,7 @@
  * notices the name (`isReducerWorkerScope`) and serves the reducer protocol instead of an owner
  * (`serveTabWorkerOwner` does this itself), so no extra asset or bundle entry is needed.
  */
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 
 /** Name prefix of a reducer worker (`<prefix><pool index>`). */
@@ -42,7 +43,10 @@ export function browserReducerEndpoint(worker: Worker): ReducerWorkerEndpoint {
   }
 }
 
+const BROWSER_REDUCER_HOST_OPTIONS = optionKeys<BrowserReducerHostOptions>()(['url', 'sqliteWasmModule', 'deferStart', 'maxWorkers', 'nestedWorkers', 'agingMs'])
+
 export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}): WorkerReducerHost {
+  assertKnownOptions(options, BROWSER_REDUCER_HOST_OPTIONS, 'createBrowserReducerHost')
   const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
   if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
   return createWorkerReducerHost({

@@ -9,3 +9,4 @@ export * from './perf.js'
 export * from './wasm-compile.js'
 
 export * from './json-limits.js'
+export * from './options.js'

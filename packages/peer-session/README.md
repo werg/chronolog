@@ -9,6 +9,17 @@ and inspect an operation by its original ID after reconnecting.
 Use `LogSession` for direct access to domains, program bindings, group keys and
 authority.
 
+Option bags refuse keys they do not know. `createLog`, `buildLogGenesis`, `LogSession`,
+`LogApplicationSession.open`, `LogService`, `openLogServiceHost`, `connectLogService`,
+`createLogServiceHandler`, the reducer hosts (`createNodeReducerHostAt`,
+`createBrowserReducerHost`, `createWorkerReducerHost`) and each domain's options throw
+`TypeError('OPTION_UNKNOWN:<key> (<where>)')` before doing any work. Nested bags are checked
+at their own level: `finality` and its `signers`, `privacy` and its `content` and `disclosure`,
+`ingressRateLimit`, `modules` and `derive`, `checkpoints`, `peers` and `peers.retry`, and
+`presence`. A known key holding `undefined` is fine. Each entry's known keys are listed once
+with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
+type differ. `assertKnownOptions` applies the same check to your own bags.
+
 ## Application reads and writes
 
 Define named commands and queries with `defineApplication`, `defineCommand` and

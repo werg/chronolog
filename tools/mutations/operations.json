@@ -70,5 +70,21 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "names the keys a device lacks: the current epoch of a group it is entitled to, and the epoch its own queued writes wait for"
+  },
+  {
+    "id": "operations-unknown-option-accepted",
+    "source": "packages/canonical/src/options.ts",
+    "find": "    if (!known.has(key)) throw new TypeError(`OPTION_UNKNOWN:${key} (${where})`)",
+    "replace": "    if (!known.has(key)) continue",
+    "suite": "packages/canonical/src/options.test.ts",
+    "test": "refuses a key outside the known set: TypeError OPTION_UNKNOWN:<key> (<where>)"
+  },
+  {
+    "id": "operations-domain-options-unchecked",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  assertDomainOptions(options)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/option-keys.test.ts",
+    "test": "createLog and buildLogGenesis, their domains, privacy, finality and rate limit"
   }
 ]
