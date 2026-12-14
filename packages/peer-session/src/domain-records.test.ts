@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { ATTESTED_ADMISSION_RULES } from '@chronolog/datalog'
 import { encodeKernelCbor, signFact, type DomainProgram, type FactPart } from '@chronolog/kernel'
-import { MemoryBytesStore } from '@chronolog/records'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   applyAuthorityFact,
   AuthorityRegisters,
@@ -336,4 +337,65 @@ describe('per-domain fact fuel', () => {
     expect(await outcomeWith(3_000_000)).toBe('accepted')
     expect(await outcomeWith(1_500_000)).toBe('fuel_exhausted')
   })
+
+  /**
+   * `(func (export "spin") (param $n i32) (result i32) (local $i i32)
+   *    loop local.get $i i32.const 1 i32.add local.tee $i local.get $n i32.lt_s br_if 0 end local.get $i)`
+   */
+  const SPIN_WASM = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+    0x07, 0x08, 0x01, 0x04, 0x73, 0x70, 0x69, 0x6e, 0x00, 0x00,
+    0x0a, 0x17, 0x01, 0x15, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x48, 0x0d, 0x00, 0x0b, 0x20, 0x01, 0x0b,
+  ])
+  const SPIN_SOURCE = `import { invoke } from 'chronolog:wasm';
+export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload.ref, 'spin', [tx.payload.n]) } } };`
+
+  /** A wasm call of `n` loop rounds folded on a writer (warm) and on a device replaying from an empty store (cold). */
+  const wasmFact = async (factFuel: number | undefined, n: number) => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const genesis = await createLog(host, {
+      creator: owner, finality: 'none',
+      domains: [{ domain: 'app', topics: ['spin'], isDefaultDomain: true, ...(factFuel !== undefined ? { factFuel } : {}) }],
+    })
+    const device = async () => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+      await session.bootFromHost()
+      return { session, cas }
+    }
+    const warm = await device()
+    const ref = `cas:sha256-${await warm.cas.put(SPIN_WASM, [], 'public')}`
+    const module = `cas:sha256-${await warm.cas.put(utf8(SPIN_SOURCE), [], 'public')}`
+    expect((await warm.session.bindTopic({ domain: 'app', topic: 'spin', module, initialState: 0 })).ok).toBe(true)
+    const authored = await warm.session.authorCommand({ domain: 'app', topic: 'spin', command: 'spin', input: { ref, n } })
+    await warm.session.syncWithHost()
+    const cold = await device()
+    await cold.session.syncWithHost()
+    const outcomes = (s: LogSession) => s.getEngine('app').listOutcomes().filter(o => o.topic === 'spin').map(o => ({ status: o.status, usage: o.usage, totalFuel: o.totalFuel }))
+    return { provisional: authored.provisionalOutcome, warm: outcomes(warm.session), cold: outcomes(cold.session), state: [warm.session.getEngine('app').getTopicState('spin'), cold.session.getEngine('app').getTopicState('spin')] }
+  }
+
+  it('charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay', async () => {
+    // ~2.41M metered instructions: 241 units of 10,000 (2.41M fuel at one per instruction, over the
+    // default budget), plus 6 JS ticks at weight 4
+    const atDefault = await wasmFact(undefined, 300_000)
+    const usage = { wasmOps: 241, jsTicks: 6, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 }
+    expect(atDefault.provisional).toMatchObject({ status: 'accepted', usage, totalFuel: 265 })
+    expect(atDefault.warm).toEqual([{ status: 'accepted', usage, totalFuel: 265 }])
+    expect(atDefault.cold).toEqual(atDefault.warm)
+    expect(atDefault.state).toEqual([300_000, 300_000])
+    const cost = 265
+    // A domain that declares just the call's cost admits it; one under it refuses it as fuel exhausted, alike on both
+    const declared = await wasmFact(cost, 300_000)
+    expect(declared.warm).toEqual([{ status: 'accepted', usage, totalFuel: cost }])
+    expect(declared.cold).toEqual(declared.warm)
+    const tight = await wasmFact(cost - 100, 300_000)
+    expect(tight.provisional?.status).toBe('fuel_exhausted')
+    expect(tight.warm).toEqual([{ status: 'fuel_exhausted', usage: expect.anything(), totalFuel: cost - 100 }])
+    expect(tight.cold).toEqual(tight.warm)
+    expect(tight.state).toEqual([0, 0])
+  }, 120_000)
 })

@@ -17,6 +17,7 @@ import {
   isJetOutcome,
   USAGE_COUNTER_KINDS,
   validateCostSchedule,
+  WASM_INSTRUCTIONS_PER_FUEL,
   type ChronologJet,
   type JetOutcome,
   type CostSchedule,
@@ -260,8 +261,8 @@ export function isHostStackOverflow(err: unknown): boolean {
 export const HOST_CALL_FUEL = 1
 /** Bytes processed by a host bridge (hashing, CAS, JSON transfer) per fuel unit. */
 export const HOST_BYTES_PER_FUEL = 32 * 1024
-/** Metered WASM instructions per fuel unit (one QuickJS interrupt tick is ~10k bytecodes). */
-export const WASM_INSTRUCTIONS_PER_FUEL = 10_000
+/** Metered WASM instructions per fuel unit: the kernel's constant, shared with the fold's meter. */
+export { WASM_INSTRUCTIONS_PER_FUEL }
 
 /** Deterministic fuel cost of one host bridge call that processes `bytes` bytes. */
 export function hostBytesFuel(bytes: number): number {

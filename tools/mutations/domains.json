@@ -62,5 +62,13 @@
     "replace": "  return DEFAULT_FACT_FUEL",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "folds a fact under its domain's declared budget: a bigger budget accepts what the default refuses as fuel exhausted"
+  },
+  {
+    "id": "domains-wasm-charged-per-instruction",
+    "source": "packages/peer-session/src/log-programs.ts",
+    "find": "kind === 'wasmOps' ? Math.ceil(n / WASM_INSTRUCTIONS_PER_FUEL) : n",
+    "replace": "n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay"
   }
 ]

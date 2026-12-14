@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
+import { FoldInterruptedError, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
@@ -166,11 +166,16 @@ function partitionOf(label: string): CasPartition {
 
 const USAGE_KINDS: readonly UsageCounterKind[] = ['wasmOps', 'jsTicks', 'sqlSteps', 'pageReads', 'pageWrites', 'casBytes', 'bytesHashed', 'sigVerifies']
 
+/**
+ * Charge a sandbox call's reported usage to the fold's meter. The sandbox reports WASM as metered
+ * instructions and debits them per `WASM_INSTRUCTIONS_PER_FUEL`, so the fold counts them in the
+ * same units: a domain's `factFuel` buys the same WASM work on both meters.
+ */
 function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   if (usage === null || typeof usage !== 'object') return
   for (const kind of USAGE_KINDS) {
     const n = (usage as Record<string, unknown>)[kind]
-    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, n)
+    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, kind === 'wasmOps' ? Math.ceil(n / WASM_INSTRUCTIONS_PER_FUEL) : n)
   }
 }
 
