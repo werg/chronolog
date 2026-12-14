@@ -361,16 +361,36 @@ describe('WASI processes inside the reducer derivation table', () => {
     await expect(table.resolve(request)).rejects.toMatchObject({ name: 'MissingDependencyError', hash: missing })
     expect(table.known(request)).toBeUndefined()
 
+    // Compiled modules are kept per thread, across tables: the fault needs a program this thread
+    // never compiled. A failed compile is never kept, and another program compiles as usual.
+    const uncompiled = await setup(buildInvocationWasiProcWasm(91))
     const compilation = vi.spyOn(WebAssembly, 'compile').mockRejectedValue(new WebAssembly.CompileError('engine unavailable'))
     try {
-      await expect(table.resolve(env.request)).rejects.toThrow('engine unavailable')
-      expect(table.known(env.request)).toBeUndefined()
+      await expect(uncompiled.table.resolve(uncompiled.request)).rejects.toThrow('engine unavailable')
+      expect(uncompiled.table.known(uncompiled.request)).toBeUndefined()
     } finally { compilation.mockRestore() }
+    await uncompiled.table.resolve(uncompiled.request)
+    const ran = uncompiled.table.known(uncompiled.request)?.output as { exitCode?: number } | undefined
+    expect(ran?.exitCode).toBe(91)
     const link = vi.spyOn(WebAssembly, 'instantiate').mockRejectedValue(new WebAssembly.LinkError('linker unavailable'))
     try {
       await expect(table.resolve(env.request)).rejects.toThrow('linker unavailable')
       expect(table.known(env.request)).toBeUndefined()
     } finally { link.mockRestore() }
+  })
+
+  it('tables on one thread share the runner but each reads only its own store', async () => {
+    const a = await setup()
+    await a.table.resolve(a.request)
+    expect(a.table.known(a.request)?.output).toMatchObject({ exitCode: 7 })
+    // Another log's store: its input exists only there, so a run that read through the first
+    // table's store would miss it
+    const b = await setup()
+    const stdin = await putBlobDag(b.cas, utf8('only in the second store'), 'public')
+    expect(await a.cas.get(stdin.hash, 'public')).toBeNull()
+    const request = { ...b.request, inputs: { ...b.request.inputs, inputs: { stdin: `cas:sha256-${stdin.hash}` } } }
+    expect(await b.table.resolve(request).then(() => null, (error: unknown) => String(error))).toBeNull()
+    expect(b.table.known(request)?.output).toMatchObject({ exitCode: 7 })
   })
 
   it('cannot turn backend exception text into a deterministic image-limit refusal', async () => {

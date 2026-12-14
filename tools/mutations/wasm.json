@@ -398,5 +398,21 @@
     "replace": "            else throw err\n",
     "suite": "packages/materializer/src/packages-and-wasm.test.ts",
     "test": "a call reaching more large modules than its restarts compiles the rest synchronously, counted; the result matches the sync-only path"
+  },
+  {
+    "id": "wasm-cas-guard-method-captured-once",
+    "source": "packages/materializer/src/cas-fault-guard.ts",
+    "find": "      let fn = wrapped.get(value)\n",
+    "replace": "      let fn = wrapped.get((target as unknown as Record<PropertyKey, object>)[`__first_${String(prop)}`] ??= value as object)\n",
+    "suite": "packages/materializer/src/wasi-process-derive.test.ts",
+    "test": "refuses runtime overrides and invalid inputs, while missing content and host failures stay unavailable"
+  },
+  {
+    "id": "wasm-cas-guard-shared-across-stores",
+    "source": "packages/materializer/src/cas-fault-guard.ts",
+    "find": "  let guard = byStore.get(base)\n  if (guard === undefined) byStore.set(base, (guard = createGuard(base, sink)))\n",
+    "replace": "  const first = guardedCasOf as unknown as { byOwner?: Map<object, ContentAddressedStore> }\n  first.byOwner ??= new Map()\n  let guard = first.byOwner.get(owner)\n  if (guard === undefined) first.byOwner.set(owner, (guard = createGuard(base, sink)))\n",
+    "suite": "packages/materializer/src/wasi-process-derive.test.ts",
+    "test": "tables on one thread share the runner but each reads only its own store"
   }
 ]
