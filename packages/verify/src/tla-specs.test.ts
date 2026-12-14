@@ -279,20 +279,25 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
   ],
   VerifierFinality: [
-    // The anchor-quorum instance (mode "aq"): today's safety properties, and the refinement
-    // (the guard never drops its proposal: part of FinalStable)
+    // The anchor-quorum instance (mode "aq"): AnchorFinality's mutations, with the same verdicts
+    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
     ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
-    ['refusal with fewer than V vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= V', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    ['refusal with fewer than R vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= R', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    // The refusal quorum n - q + 1 meets an accepting quorum in one signer: an equivocator decides both ways
+    ['a refusal quorum that ignores the tolerated equivocators', 'R == Cardinality(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1', 'DecisionAgreement'],
     ['a final cut past an undecided fact', '/\\ (Accepted(f, sn) \\/ Refused(f, sn) \\/ (~Listed(f, sn) /\\ f \\notin h))', '/\\ TRUE', 'FinalStable'],
-    ['a final cut sealed by fewer than V signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= V', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
-    ['a late listing of a refused fact not held moving the cut back', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'FinalStable'],
+    ['a final cut sealed by fewer than R signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= R', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
+    // A late minority listing of a refused fact the replica never fetched pulls the cut back
+    ['a refused fact\'s listing that holds the cut', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'CutMonotone'],
+    // The refinement: an evaluation whose acceptances are not applied leaves a record that is not the view
+    ['an evaluation that applies no acceptance', '      A == {f \\in h : Accepted(f, sn)} \\ racc\n', '      A == {}\n', 'RecordIsView'],
     // The guard against an adversarial verifier (mode "abs")
     ['the guard letting a cut move back', '  /\\ c >= c0\n', '  /\\ TRUE\n', 'CutMonotone'],
     ['the guard letting a cut pass the authority cut', '  /\\ c <= ceil\n', '  /\\ TRUE\n', 'BehindAuthority'],
     ['the guard letting an accepted fact be refused', '  /\\ Rf \\cap a0 = {}\n', '  /\\ TRUE\n', 'RefusedStaysRefused'],
     ['the guard letting a fact not held be decided', '  /\\ A \\cup Rf \\subseteq h \\cap range\n', '  /\\ A \\cup Rf \\subseteq range\n', 'DecidedHeld'],
     ['the old binding deciding past a rotation not final yet', '  /\\ \\A f \\in A \\cup Rf : at[f] <= ceil\n', '  /\\ TRUE\n', 'DecidedInGoverningSegment'],
-    ['a rotation applied ahead of the authority cut', "  /\\ applied' = (t >= R)\n", "  /\\ applied' = (t + 1 >= R)\n", 'RotationBehindCut'],
+    ['a rotation applied ahead of the authority cut', "  /\\ applied' = (t >= Rot)\n", "  /\\ applied' = (t + 1 >= Rot)\n", 'RotationBehindCut'],
   ],
 }
 
@@ -309,7 +314,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
-  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
+  // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's
+  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },
 }
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {

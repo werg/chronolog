@@ -174,7 +174,7 @@ A signer equivocates when it shows two replicas different chains. Replicas detec
 meet and ignore that signer from the fork on, but until then each replica decides from the chain it
 holds. With `v = n - q + 1`, an accepting and a refusing quorum overlap in one signer, so a single
 equivocator could have one replica accept a fact (it listed it in time there) and another refuse it
-(it passed the window without it there). TLC found this (`specs/tla/AnchorFinality.tla`,
+(it passed the window without it there). TLC found this (`specs/tla/VerifierFinality.tla`,
 `DecisionAgreement`); each tolerated equivocator therefore adds one veto to the refusal quorum.
 
 | Policy | Tolerated `e` (default) |
@@ -530,19 +530,26 @@ Chronolog OS and Tendriller migrate as follows.
   segment that may propose anything, an authority cut that moves up, and a rotation that applies once
   that cut reaches it. The guard keeps each cut monotone and behind the authority cut. A refused
   fact stays refused, only held facts are decided, and every decision stands in the segment whose
-  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier, a refinement check.
-  It models signers' chains, facts with author times, delivery in any order and late injection. A
-  replica evaluates the verifier on each delivery through the guard, and the guard never drops its
-  proposal. Decisions agree with every view of the chains and never change. A fact injected after
-  `v` signers passed its window is never accepted. No fact is both accepted and refused.
+  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier (the former
+  `AnchorFinality.tla`, whole), a refinement check. It models signers' chains, facts with author
+  times, delivery in any order to a replica and late injection. One signer equivocates (`Byz`,
+  tolerated with `E = 1`): the replica sees one chain of it, and any other replica may see that
+  signer vote either way. The replica evaluates the verifier on each delivery through the guard.
+  Decisions agree with what any other replica may decide, final prefixes never change and are held,
+  a fact injected after `v` signers passed its window is accepted nowhere, no fact is both accepted
+  and refused, and the cut never moves back (`CutMonotone`). The guard never drops the proposal and
+  the record is the replica's view (`RecordIsView`).
   - Named mutations of the anchor-quorum instance: coverage counted after the deadline, refusal with
-    fewer than `v` vetoes, a final cut past an undecided fact, a cut sealed by fewer than `v` signers,
-    and a late listing of a refused fact not held moving the cut back.
+    fewer than `v` vetoes, a refusal quorum without the tolerated equivocators (`DecisionAgreement`),
+    a final cut past an undecided fact, a cut sealed by fewer than `v` signers, a refused fact's late
+    listing holding the cut (`CutMonotone`), and an evaluation that applies no acceptance
+    (`RecordIsView`).
   - Named mutations of the guard: a cut moving back or passing the authority cut, an accepted fact
     refused, a fact not held decided, the old binding deciding past a rotation not final yet, and a
     rotation applied ahead of the authority cut.
-  - Bound: the `aq` mode checks one replica against the signers' global chains with 1 fact,
-    3 signers and quorum 2 (2 facts would exceed the checker's state bound). `PeerFactDelivery.tla` has no notary or watermark:
+  - Bound: the `aq` mode checks one replica against what the chains allow elsewhere with 1 fact,
+    3 signers and quorum 2 (2 facts would exceed the checker's state bound); at least 100,000
+    states. `before_genesis` is a function of the fact alone and adds no transition. `PeerFactDelivery.tla` has no notary or watermark:
   peers carry facts and statements, and a member's final cut comes from the statements it holds.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
