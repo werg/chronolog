@@ -35,7 +35,7 @@ The signed operation's `encryptionContext` records its original group and author
 
 ## Partitioned control families
 
-`reducers`, `seals` and `publications` are control families: one public `$<family>` topic and, on private logs, one encrypted `chronolog.<family>.<group>` topic per key group. `controlFamilyTopic(family, group | null)` names a family's topic in a partition (`null` is public) and `controlFamilyOf(topic)` parses one; a private log's application bindings, path seals and private releases live in the group's own family topics.
+`reducers`, `seals` and `publications` are control families: one public `$<family>` topic and, on private logs, one encrypted `chronolog.<family>.<group>` topic per key group. `controlFamilyOf(topic)` parses a family topic into its family and partition (`null` is public); a private log's application bindings, path seals and private releases live in the group's own family topics.
 
 ## Primitives
 

@@ -264,26 +264,6 @@ declare module 'chronolog/schema' {
   export default validate
 }
 
-declare module 'chronolog/admission' {
-  import type { BuiltReducer, ReducerContext, ReducerTx } from 'chronolog/reducer'
-  export interface StandardAdmissionModule extends BuiltReducer {
-    authorize(state: unknown, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-    authorizeLogTarget?(state: unknown, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-    verify?(before: Readonly<Record<string, unknown>>, after: Readonly<Record<string, unknown>>, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-    admit?(state: unknown, input: Record<string, unknown>, ctx: ReducerContext): unknown
-  }
-  export function authorizeLogTarget(state: unknown, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  export function parseCapability(capability: string): { readonly kind: 'role' | 'scope'; readonly value: string } | null
-  export function defineAdmission(options?: Record<string, unknown>): StandardAdmissionModule
-  export const attestedAdmission: StandardAdmissionModule
-  export const openAdmission: StandardAdmissionModule
-  export const multisigAdmission: StandardAdmissionModule
-  export const createAdmission: typeof defineAdmission
-  export const adminOnlyReducers: BuiltReducer
-  export const privateReducers: BuiltReducer
-  export default attestedAdmission
-}
-
 declare module 'chronolog/forks' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const registeredForksComponent: BuiltReducer
@@ -470,36 +450,6 @@ declare module 'chronolog/quotas' {
   export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null }): unknown
   export const tokenBucketQuotas: BuiltReducer
   export default tokenBucketQuotas
-}
-
-declare module 'chronolog/authority' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  import type { StandardAdmissionModule } from 'chronolog/admission'
-  export const authorityComponent: BuiltReducer
-  export const authority: BuiltReducer
-  export function withAuthorityAdmission(base: StandardAdmissionModule, options?: Record<string, unknown>): StandardAdmissionModule
-  export const admission: StandardAdmissionModule
-  export default authority
-}
-
-declare module 'chronolog/interpretation' {
-  export const chronological: { readonly orderKey: (fact: unknown, ctx: unknown) => readonly unknown[] | null }
-  export const settlementOrder: { readonly orderBatch: (facts: readonly unknown[], ctx: unknown) => readonly string[] }
-  export const authorityChronological: { readonly orderKey: (fact: unknown, ctx: unknown) => readonly unknown[] | null }
-  export const proposalOrder: { readonly derive: (input: unknown, ctx: unknown) => { readonly order: readonly string[]; readonly context?: unknown } }
-  export default chronological
-}
-
-declare module 'chronolog/outbox' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  import type { StandardAdmissionModule } from 'chronolog/admission'
-  export const sender: BuiltReducer
-  export function withOutboxAdmission(base: StandardAdmissionModule, options?: Record<string, unknown>): StandardAdmissionModule
-  export const admission: StandardAdmissionModule
-  export function verifyMessage(message: unknown, ctx: unknown): { readonly ok: boolean; readonly code?: string }
-  export const inboxComponent: BuiltReducer
-  export const inbox: BuiltReducer
-  export default sender
 }
 
 declare module 'chronolog/effects' {

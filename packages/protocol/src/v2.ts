@@ -182,8 +182,8 @@ export const DEFAULT_KEY_GROUP = 'default'
  * Partitioned control families. Each family has one public topic, `$<family>` (the `$*` control
  * partition every peer and the blind host replays), and on private logs one encrypted topic per
  * key group, `chronolog.<family>.<group>`, inside that group's own partition:
- * - `reducers`: application topic bindings, schemas and the import map
- *   (`chronolog/admission:privateReducers` in a group; public `$reducers` keeps only `$*` bindings).
+ * - `reducers`: application topic bindings, schemas and the import map (public `$reducers` keeps
+ *   only `$*` bindings).
  * - `seals`: reducer and path seals, enforced by the kernel in the partition that holds them.
  * - `publications`: UI releases and branch views (`chronolog/publications`).
  * The family is the meaning; the partition (`null` for public, else a key group) is where it lives.
@@ -191,13 +191,6 @@ export const DEFAULT_KEY_GROUP = 'default'
 export const CONTROL_FAMILIES = ['reducers', 'seals', 'publications'] as const
 export type ControlFamily = (typeof CONTROL_FAMILIES)[number]
 const PRIVATE_FAMILY_TOPIC_RE = /^chronolog\.(reducers|seals|publications)\.(.+)$/u
-
-/** The topic of `family` in partition `group` (`null`: the public `$<family>` topic). */
-export function controlFamilyTopic(family: ControlFamily, group: string | null): string {
-  if (group === null) return `$${family}`
-  protocolInvariant(isKeyGroupId(group), 'SCHEMA_INVALID', `Invalid key group: ${group}`)
-  return `chronolog.${family}.${group}`
-}
 
 /** The family and partition (`group`, `null` for public) of a control family topic, else null. */
 export function controlFamilyOf(topic: string): { readonly family: ControlFamily; readonly group: string | null } | null {
@@ -207,38 +200,6 @@ export function controlFamilyOf(topic: string): { readonly family: ControlFamily
   }
   const m = PRIVATE_FAMILY_TOPIC_RE.exec(topic)
   return m !== null && isKeyGroupId(m[2]) ? { family: m[1] as ControlFamily, group: m[2] } : null
-}
-
-/** The reducer each family's private topic runs: the standard module and export it is implicitly bound to. */
-const PRIVATE_FAMILY_REDUCERS: Readonly<Record<ControlFamily, { readonly module: string; readonly export: string }>> = {
-  reducers: { module: 'chronolog/admission', export: 'privateReducers' },
-  seals: { module: 'chronolog/seals', export: 'privateSeals' },
-  publications: { module: 'chronolog/publications', export: 'signedReleases' },
-}
-
-/**
- * The implicit binding of `family`'s private topic in key group `group`: its standard reducer, in its
- * own group (publications also name the group whose content their releases hold), or null when
- * `imports` (the public import map) does not provide the module.
- */
-export function privateControlFamilyBinding(
-  family: ControlFamily,
-  group: string,
-  imports: Readonly<Record<string, string>>,
-): { readonly module: string; readonly export: string; readonly group?: string; readonly config?: { readonly contentGroup: string } } | null {
-  const reducer = PRIVATE_FAMILY_REDUCERS[family]
-  if (!Object.hasOwn(imports, reducer.module)) return null
-  return {
-    ...reducer,
-    ...(family === 'publications' ? { config: { contentGroup: group } } : {}),
-    ...(group === DEFAULT_KEY_GROUP ? {} : { group }),
-  }
-}
-
-/** The key group of `topic` when it is `family`'s private topic (`chronolog.<family>.<group>`), else null. */
-export function controlFamilyGroupOf(family: ControlFamily, topic: string): string | null {
-  const of = controlFamilyOf(topic)
-  return of !== null && of.family === family ? of.group : null
 }
 
 /**

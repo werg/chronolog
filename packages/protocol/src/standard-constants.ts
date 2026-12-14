@@ -13,13 +13,7 @@ export const MLDSA65_SEED_BYTES = 32
 export const MLKEM768_PUBLIC_KEY_BYTES = 1184
 export const MLKEM768_ENCAPSULATED_KEY_BYTES = 1088
 
-/**
- * Time window of a host attestation (`chronolog/host-attestation/v2`), checked by
- * `chronolog/admission` against the admitting operation's `authorTimestampMs` only (never a wall
- * clock): `issuedAt - HOST_ATTESTATION_SKEW_MS <= authorTimestampMs < expiresAtMs` and
- * `authorTimestampMs <= issuedAt + HOST_ATTESTATION_MAX_AGE_MS`. The skew bounds how far an
- * admission can be dated before the host issued the attestation; the age bounds how long after.
- */
+/** Host attestation (`chronolog/host-attestation/v2`) domain and time window, read by `@chronolog/authority`'s v2 admission. */
 export const HOST_ATTESTATION_DOMAIN = 'chronolog/host-attestation/v2'
 export const HOST_ATTESTATION_SKEW_MS = 120_000
 export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
@@ -65,20 +59,8 @@ export function logCapabilitiesOf(actions: readonly string[]): string[] {
   return out
 }
 
-/**
- * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and
- * `expiresAtMs`, carried in `OperationCore.attestation` and honoured per operation by
- * `chronolog/admission` under the policy's `passes` (never on a private log: the kernel rejects
- * any op with an attestation there, `attestation_private_log`). A pass may carry only
- * `HOST_PASS_CAPABILITIES` and satisfies only `HOST_PASS_SATISFIES` checks (a writer pass also
- * satisfies `member` and `reader`); it never grants `administrator`, `publisher`, `guardian` or
- * any `scope:*`, and a pass record never admits a member.
- */
+/** The capabilities a host pass may carry (`@chronolog/authority`'s v2 admission). */
 export const HOST_PASS_CAPABILITIES: readonly string[] = Object.freeze(['writer'])
-export const HOST_PASS_SATISFIES: readonly string[] = Object.freeze(['writer', 'member', 'reader'])
-/** Default and largest `passes.maxAgeMs` (how long after `issuedAt` a pass still acts). */
-export const HOST_PASS_DEFAULT_MAX_AGE_MS = 24 * 3_600_000
-export const HOST_PASS_MAX_MAX_AGE_MS = 30 * 24 * 3_600_000
 
 /** Hex shapes of the keys above, for validators on both sides of the log. */
 export const SIGNING_PUBLIC_KEY_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_PUBLIC_KEY_BYTES * 2}}$`, 'u')
@@ -86,9 +68,3 @@ export const SIGNATURE_HEX = new RegExp(`^[0-9a-f]{${MLDSA65_SIGNATURE_BYTES * 2
 export const WRAP_KEY_HEX = new RegExp(`^[0-9a-f]{${MLKEM768_PUBLIC_KEY_BYTES * 2}}$`, 'u')
 export const HASH_HEX = /^[0-9a-f]{64}$/u
 
-/** Maximum bounded delegation depth shared by `$authority` and `$admission` observations. */
-export const MAX_DELEGATION_DEPTH = 4
-/** Shared identifier shapes for authority capabilities, nonces, and outbox channels. */
-export const CAPABILITY_NAME_RE = /^[a-z][a-z0-9:_-]{0,63}$/u
-export const AUTHORITY_NONCE_HEX = /^[0-9a-f]{32}$/u
-export const AUTHORITY_CHANNEL_RE = /^[a-z][a-z0-9_-]{0,63}$/u

@@ -28,24 +28,5 @@ export {
   isSigningPublicKeyHex,
   isSignatureHex,
 } from '@chronolog/protocol/primitives'
-export {
-  MAX_AUTHORITY_DELEGATION_DEPTH,
-  AUTHORITY_PROGRAM_REF,
-  AUTHORITY_INTERPRETATION_REF,
-  OUTBOX_PROGRAM_REF,
-  normalizeAuthorityPolicy,
-  normalizeOutboxPolicy,
-  authorityCommandId,
-  authorityPolicyOf,
-  outboxPolicyOf,
-  authorityDelegation,
-  normalizeAuthorityCommand,
-  normalizeAuthorityQuery,
-  type AuthorityCommand,
-  type AuthorityDelegateGrant,
-  type AuthorityQuery,
-  type AuthorityPolicy,
-} from '@chronolog/protocol'
-
 export * from './application-binding.js'
 

@@ -25,9 +25,6 @@ export const HASH_DOMAINS = Object.freeze({
   history: 'chronolog/history/v2',
   partitionHistory: 'chronolog/partition-history/v1',
   revision: 'chronolog/revision/v1',
-  outboxMessage: 'chronolog/outbox/message/v1',
-  outboxRecipient: 'chronolog/outbox/recipient/v1',
-  authorityCommand: 'chronolog/authority/command/v1',
   interpretation: 'chronolog/interpretation/v1',
 } as const)
 
