@@ -499,6 +499,8 @@ const SIGNAL_READ_HIDDEN_MS = 60_000
  * several round trips through the relay), it reads every `SIGNAL_READ_ACTIVE_MS`.
  */
 const SIGNAL_READ_ACTIVE_WINDOW_MS = 30_000
+/** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
+const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /** A pushed stream open at least this long ended normally; one that closed sooner counts as a failed attempt. */
 const SIGNAL_STREAM_STABLE_MS = 30_000
 const SIGNAL_READ_ACTIVE_MS = 1_000
@@ -3022,9 +3024,12 @@ export class LogApplicationSession {
       await this.#ensureWrapKey()
       await this.#rotateStale()
       await this.#deliverKeys()
-      for (const root of [...this.#unpublished]) {
-        await this.session.publishContent([root])
-        this.#unpublished.delete(root)
+      // What waited (put offline, or refused) goes in few requests, not one per root
+      const waiting = [...this.#unpublished]
+      for (let i = 0; i < waiting.length; i += PUBLISH_ROOTS_PER_REQUEST) {
+        const roots = waiting.slice(i, i + PUBLISH_ROOTS_PER_REQUEST)
+        await this.session.publishContent(roots)
+        for (const root of roots) this.#unpublished.delete(root)
       }
       // Keys that arrived let the next pass read and send what waited for them
       if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
