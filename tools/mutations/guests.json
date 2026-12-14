@@ -214,5 +214,13 @@
     "replace": "      if (false && this.revisedWrite(id) !== undefined) { settled(); continue }",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
+  },
+  {
+    "id": "guests-quota-tip-append-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
+    "replace": "if (false && this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
   }
 ]

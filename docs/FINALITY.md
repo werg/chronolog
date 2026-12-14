@@ -215,6 +215,13 @@ the cut (a signer listing it does not hold the cut back), and a member signing a
 does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
 so while a log takes guest writes its public domains share one final cut: the least of theirs.
 
+The quota decision is made before any fold and only removes facts from what folds, so every way a
+device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
+past a limit is shown at once, then folded out and written again), a fold again from an engine kept
+at most 64 facts back (a late, earlier-authored guest fact that displaces a later one changes the
+facts from its place on), and a fold kept across reopen (restored only while the facts held begin
+with exactly those it folded).
+
 A checkpoint carries the counted guest facts at or before its cut whose window reaches past it
 (`LogCheckpointHeader.guestQuota`, covered by the state root), so a device booted from the
 checkpoint counts them too.
@@ -547,7 +554,10 @@ Chronolog OS and Tendriller migrate as follows.
   a third write is re-authored and lands in the next window, also when the device restarts between
   the refusal and the re-author; the service keeps refusing after a
   reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
-  writing offline at once converge on the account's earliest facts.
+  writing offline at once converge on the account's earliest facts. `on every fold path` compares
+  the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
+  write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
+  device booted from a checkpoint reopening from its kept fold.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
   refused fact being folded, a signer back from offline vetoing what reached it meanwhile, and a
