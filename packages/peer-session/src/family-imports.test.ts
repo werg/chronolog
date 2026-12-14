@@ -139,7 +139,14 @@ describe('fork families: following and merging with the original facts', () => {
     const grandGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(childGenesis) })
     expect(grandGenesis.origin?.familyRootLogId).toBe(root)
     const grand = await bound(host, grandGenesis, owner, now)
-    expect((await grand.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: true, known: false })
+    await post(parent.session, 'after the grand copy', root)
+    await parent.session.syncWithHost()
+    await finalize(parentGenesis.logId)
+    await parent.session.syncWithHost()
+    const newest = parent.session.familyFacts('board').find(f => f.fact.authorTime! >= grandGenesis.createdAtMs)!
+    expect((await grand.session.importFamilyFacts('board', [newest.fact]))[0]).toMatchObject({ ok: true, known: false })
+    // A family fact dated before the copy was created is no fact of the copy: refused, never pending
+    expect((await grand.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
 
     // A log outside the family refuses the facts, in the session and at the service
     const strangerGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })

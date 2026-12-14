@@ -1010,6 +1010,10 @@ export class LogService {
       return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
     }
     const authorTime = fact.authorTime ?? 0
+    // Dated before the log existed: every replica refuses it (`before_genesis`), so it is never stored
+    if (authorTime < log.genesis.createdAtMs) {
+      return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${authorTime}, before the log was created at ${log.genesis.createdAtMs}` }
+    }
     const skew = this.#maxFutureSkewMs(log.genesis, AUTHORITY_DOMAIN)
     if (authorTime > this.#now() + skew) {
       // Held by replicas until due: the author retries then (nothing about it is wrong)
@@ -1486,6 +1490,11 @@ export class LogService {
     // A fact dated further ahead than the domain's policy allows is held by replicas until due: the
     // author retries then. A hidden author time cannot be checked here; replicas hold it all the same.
     const shown = shownAuthorTime(params)
+    // Dated before the log existed: every replica refuses it (`before_genesis`). A hidden time is
+    // refused by the replicas that open it
+    if (shown !== null && shown < log.genesis.createdAtMs) {
+      return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${shown}, before the log was created at ${log.genesis.createdAtMs}` }
+    }
     const skew = this.#maxFutureSkewMs(log.genesis, params.domain)
     if (shown !== null && shown > this.#now() + skew) {
       return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: shown - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }

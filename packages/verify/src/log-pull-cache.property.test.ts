@@ -112,10 +112,10 @@ describe('Layer 3: cached public pulls after notices', () => {
         const settled: string[] = []
         const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
         const authority = async (assertion: Parameters<typeof createAuthorityFact>[0]['assertions'][number]) => {
-          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: 1_000_000 + n++, assertions: [assertion] }))
+          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions: [assertion] }))
           expect(res.ok).toBe(true)
         }
-        const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: 1_000_000 + n++, target: { kind: 'log', logId }, label: 'public',
+        const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: genesis.createdAtMs + n++, target: { kind: 'log', logId }, label: 'public',
           parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, owner.signingSeed)
         const handler = createLogServiceHandler(host, { prefix: '/log' })
         const cache = new Map<string, Response>()

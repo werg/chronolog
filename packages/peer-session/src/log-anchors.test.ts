@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, anchorStatementHash, decideDomain, quorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, anchorStatementHash, committeePolicy, decideDomain, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -104,11 +104,22 @@ describe('anchor statements', () => {
 })
 
 describe('decisions and the final cut', () => {
-  it('quorums intersect', () => {
-    for (let n = 1; n <= 7; n++) for (const q of ['majority', 'all', 'any', 2] as const) {
-      const accept = quorumOf(q, n)
-      expect(accept + (n - accept + 1)).toBeGreaterThan(n)
+  it('an accepting and a refusing quorum share more signers than the policy tolerates equivocating', () => {
+    for (let n = 1; n <= 9; n++) for (const q of ['majority', 'all', 'any', 2] as const) for (const declared of [undefined, 0, 1, 2]) {
+      const p = resolveSettlement({ signers: { roles: ['admin'] }, quorum: q, ...(declared !== undefined ? { equivocators: declared } : {}) })!
+      const e = equivocatorsOf(p, n)
+      expect(quorumOf(q, n) + refuseQuorumOf(p, n)).toBeGreaterThan(n + e)
+      // A fact nobody listed can still be refused
+      expect(refuseQuorumOf(p, n)).toBeLessThanOrEqual(n)
     }
+    // None unless declared, and never q or more (a fact nobody listed must stay refusable)
+    expect([1, 3, 4, 7].map(n => equivocatorsOf(resolveSettlement({ signers: { roles: ['admin'] } })!, n))).toEqual([0, 0, 0, 0])
+    expect([1, 3, 4, 7].map(n => equivocatorsOf(resolveSettlement({ signers: { roles: ['admin'] }, equivocators: 2 })!, n))).toEqual([0, 1, 2, 2])
+    expect(settlementPolicyProblem({ signers: { roles: ['admin'] }, equivocators: -1 })).toMatch(/equivocators/u)
+    // A committee declares floor((n - 1) / 3), as validators do, unless told otherwise
+    const keys = (n: number) => Array.from({ length: n }, (_, i) => String(i))
+    expect([3, 4, 7].map(n => (committeePolicy(keys(n), 'majority') as { equivocators?: number }).equivocators)).toEqual([0, 1, 2])
+    expect((committeePolicy(keys(4), 'majority', { equivocators: 0 }) as { equivocators?: number }).equivocators).toBe(0)
     expect(settlementPolicyProblem({ signers: {} })).toMatch(/at least one/u)
     expect(resolveSettlement('none')).toBeNull()
   })
@@ -150,6 +161,64 @@ describe('decisions and the final cut', () => {
     const h = chain(bob)
     for (const s of [h.next(50, [[id(7), null]]), h.next(500)]) hidden.add(s)
     expect(decideDomain({ ...base, book: hidden, segments: one([bob.publicKeyHex]), facts: [] }).finalThroughMs).toBeNull()
+  })
+
+  it('one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided', () => {
+    const dave = createLogIdentity()
+    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex, dave.publicKeyHex]
+    // Alice and bob list fact 1 in its window, carol passes the window without it; dave signs two
+    // first statements: one listing it (shown to replica 1), one passing the window without it (replica 2)
+    const honest = [chain(alice).next(50, [[id(1), 10]]), chain(bob).next(60, [[id(1), 10]]), chain(carol).next(200)]
+    const forks = [chain(dave).next(70, [[id(1), 10]]), chain(dave).next(300)]
+    const decide = (fork: AnchorStatement) => {
+      const book = new AnchorBook(logId, domain)
+      for (const st of [...honest, fork]) book.add(st)
+      return decideDomain({ book, policy: resolveSettlement({ signers: { roles: ['admin'] }, slackMs: 100, equivocators: 1 })!, facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
+    }
+    // q = 3 of 4, one equivocator declared: refusing takes 3 vetoes, not 2
+    expect(decide(forks[0]!).decisions.get(id(1))).toBe('accepted')
+    const other = decide(forks[1]!)
+    expect(other.decisions.get(id(1))).toBe('undecided')
+    // Undecided, it holds the cut before it (a pending fact, never a refusal)
+    expect(other.finalThroughMs).toBeLessThan(10)
+  })
+
+  it('a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was', () => {
+    const book = new AnchorBook(logId, domain)
+    const [a, b, c] = [chain(alice), chain(bob), chain(carol)]
+    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex]
+    for (const st of [a.next(50, [[id(1), 10]]), a.next(500)]) book.add(st)
+    for (const st of [b.next(60, [[id(1), 10]]), b.next(510)]) book.add(st)
+    const base = { book, policy: policy('majority'), facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY }
+    const before = decideDomain(base).finalThroughMs
+    expect(before).toBe(400)
+    // Carol's first statement lists fact 9 (t = 30) at her deadline: she accepts it, alice and bob
+    // vetoed it. Her statement closes windows through 410; the listing holds nothing back
+    book.add(c.next(520, [[id(9), 30]]))
+    expect(decideDomain(base).decisions.get(id(9))).toBeUndefined()
+    expect(decideDomain(base).finalThroughMs).toBe(410)
+    // A listing of a fact not refused yet (t = 405: alice's window is still open) holds the cut until fetched
+    const open = new AnchorBook(logId, domain)
+    for (const st of [...a.out, ...b.out]) open.add(st)
+    open.add(chain(carol).next(520, [[id(8), 405]]))
+    expect(decideDomain({ ...base, book: open }).finalThroughMs).toBe(404)
+  })
+
+  it('an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time', () => {
+    const [a, b, c] = [chain(alice), chain(bob), chain(carol)]
+    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex]
+    const book = new AnchorBook(logId, domain)
+    for (const st of [a.next(50, [[id(1), 10]]), a.next(500), b.next(60, [[id(1), 10]]), b.next(510)]) book.add(st)
+    const base = { book, policy: policy('majority'), facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY }
+    expect(decideDomain(base).finalThroughMs).toBe(400)
+    // Carol lists a hidden entry late: alice and bob vetoed every time through 400, so the cut stays
+    book.add(c.next(520, [[id(9), null]]))
+    expect(decideDomain(base).finalThroughMs).toBe(400)
+    // Bob lists one after his statement at 300: it may be accepted from 201 on, so the cut holds at 200
+    const b2 = chain(bob)
+    const other = new AnchorBook(logId, domain)
+    for (const st of [...a.out, b2.next(60, [[id(1), 10]]), b2.next(300), b2.next(510, [[id(8), null]])]) other.add(st)
+    expect(decideDomain({ ...base, book: other }).finalThroughMs).toBe(200)
   })
 
   it('signer sets change by segment, and an application domain decides only where its signer sets are known', () => {

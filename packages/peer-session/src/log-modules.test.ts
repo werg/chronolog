@@ -300,17 +300,19 @@ describe('topics bound on-log to pinned modules', () => {
       const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
       expect((await a.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
     }
-    const at = (ms: number) => ({ authorTimeMs: ms })
+    // Explicit author times after the bindings (and never before the genesis)
+    const t0 = Date.now()
+    const at = (ms: number) => ({ authorTimeMs: t0 + ms })
     const tick = await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, ...at(1_000) })
     const asked = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { who: owner.publicKeyHex }, ...at(2_000) })
     expect(asked.provisionalOutcome?.status).toBe('accepted')
     // In the write: the state before it (the author's last write is the tick, the probe has none)
     const before = { counter: tick.factId, probe: null, author: tick.factId }
-    expect(a.session.getEngine('app').getTopicState('probe')).toEqual({ sql: before, vm: { ...before, time: 1_000 } })
+    expect(a.session.getEngine('app').getTopicState('probe')).toEqual({ sql: before, vm: { ...before, time: t0 + 1_000 } })
     // In a read: the state after it, as topicLastOpId reports it
     expect(a.session.topicLastOp('probe')).toBe(asked.factId)
     const after = { counter: tick.factId, probe: asked.factId, author: asked.factId }
-    expect(await a.session.query('app', 'probe', { who: owner.publicKeyHex })).toEqual({ sql: after, vm: { ...after, time: 2_000 } })
+    expect(await a.session.query('app', 'probe', { who: owner.publicKeyHex })).toEqual({ sql: after, vm: { ...after, time: t0 + 2_000 } })
     const never = { counter: tick.factId, probe: asked.factId, author: null }
     expect(await a.session.query('app', 'probe', { who: stranger.publicKeyHex })).toEqual({ sql: never, vm: { ...never, time: null } })
 
