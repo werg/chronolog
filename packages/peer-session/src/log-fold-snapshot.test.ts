@@ -145,17 +145,24 @@ describe('a device keeps its own fold across reopen', () => {
     for (const s of [repaired, refolded]) await s.close()
   }, 120_000)
 
-  it('keeps no fold of a domain below the minimum: a short history folds again on reopen', async () => {
+  it('keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer', async () => {
     const { open } = await page()
     const store = new MemoryBytesStore()
     const app = await open(store)
     for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { i })
     await app.sync()
     await app.close()
-    expect((await store.keys()).some(k => /\/fs\//u.test(k))).toBe(false)
-    const before = reduces()
+    expect((await store.keys()).some(k => /\/fs\//u.test(k))).toBe(true)
+    const before = reduces(), restoredBefore = counter('restored')
     const reopened = await open(store)
-    expect(reduces() - before).toBe(5)
+    expect(reduces() - before).toBe(0)
+    expect(counter('restored') - restoredBefore).toBe(1)
+    expect((await reopened.query<{ n: number }>('counter', null)).n).toBe(5)
+    // Reopening again without a change writes nothing new and still folds nothing
     await reopened.close()
+    const again = reduces()
+    const third = await open(store)
+    expect(reduces() - again).toBe(0)
+    await third.close()
   }, 60_000)
 })

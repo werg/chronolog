@@ -15,8 +15,12 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  */
 export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v1'
 
-/** Below this many folded facts a domain is folded again on reopen rather than kept. */
-export const FOLD_SNAPSHOT_MIN_FACTS = 32
+/**
+ * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a
+ * warm reopen of an unchanged page runs no reducer, however short its history (a threshold of 32
+ * once left every small page refolding on each reload).
+ */
+export const FOLD_SNAPSHOT_MIN_FACTS = 1
 
 /** One engine's fold: the state after `count` facts, and the outcomes of those facts. */
 export interface FoldSnapshotPart {
