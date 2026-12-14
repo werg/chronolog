@@ -10,6 +10,7 @@ export {
   PAGES_IMPORT_MODULE, ALLOWED_PAGES_IMPORTS,
 } from './wasm-instrumentation.js'
 export type { InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
+export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 
 import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'

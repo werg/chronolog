@@ -544,7 +544,7 @@ describe('wasi-proc-v3 exception isolation', () => {
     ['fuel_exhausted', buildEhWasi([...catchAll, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b]), 30],
     ['stack_exhausted', buildEhWasi([...catchAll, 0x10, 1, 0x0b], { recursive: true }), 100_000],
     ['fuel_exhausted', buildEhWasi([...catchAll, 0x41, 0, 0x41, 10, 0x10, 0, 0x1a, 0x0b], { importName: 'random_get' }), 6],
-    ['trapped', buildEhWasi([0x08, 0]), 2],
+    ['trapped', buildEhWasi([0x08, 0]), 20],
     ['trapped', buildEhWasi([0x00]), 2],
   ] as const)('reports wasi:%s for an uncatchable failure (%#)', async (reason, source, fuel) => {
     expect(await runEhWasi(source, fuel)).toEqual({
@@ -555,21 +555,6 @@ describe('wasi-proc-v3 exception isolation', () => {
   it('keeps proc_exit outside guest exception handling', async () => {
     const source = buildEhWasi([...catchAll, 0x41, 7, 0x10, 0, 0x0b], { importName: 'proc_exit' })
     expect((await runEhWasi(source, 100)).output).toMatchObject({ exitCode: 7 })
-  })
-
-  it('rejects the exception profile for continuation quanta', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const source = buildEhWasi(caughtThrow)
-    expectValidEhWasm(source)
-    const result = await executeWasiProcV3({
-      cas, partition: 'public', inputs: { quantum: {} }, context: {},
-      descriptor: {
-        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-        exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
-        program: casRef(await cas.put(source, [], 'public')), maxMemoryBytes: 65_536, maxFuel: 100,
-      },
-    })
-    expect(result.output).toEqual({ rejected: 'wasi:module_rejected' })
   })
 
   it('omits the default descriptor field and rejects unknown exception profiles', () => {

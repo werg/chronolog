@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
@@ -11,7 +12,10 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import {
+  executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE,
+} from './wasi-proc-v3.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -598,4 +602,52 @@ it('refuses /dev/chronolog calls a program may not make, and charges each reques
     return lo
   }
   expect(await least(sqlRequest) - await least(garbled)).toBe(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1)))
+})
+
+it('runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run', async () => {
+  const cxx = readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url))
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const limits = { maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 }
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, exceptions: WASI_PROC_V3_EXCEPTIONS_V1, ...limits,
+    program: await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(cxx, {
+      allowWasi: true, maxMemoryBytes: limits.maxMemoryBytes, stackMemoryBytes: 64 * 1024,
+    }), 'public'),
+  }
+  interface Output { status?: string; stdout?: string; checkpointRoot?: string; cumulativeFuelUsed?: string }
+  const run = async (quantum: Record<string, JsonValue>) => (await executeWasiProcV3({
+    cas, descriptor, partition: 'public', context: {},
+    inputs: { quantum: { entry: '_start', tty: { raw: true }, ...quantum } },
+  })).output as Output
+  const done = 'start\ncleanup:b\ncaught:c\nint ok\n'
+  // It waits before it throws, in a destructor while the exception unwinds, and in the handler.
+  let state = await run({})
+  const stdout = [state.stdout]
+  for (const data of 'abc') {
+    expect(state).toMatchObject({ status: 'suspended', waitReason: 'stdin' })
+    state = await run({ checkpointRoot: state.checkpointRoot!, deliveries: [{ kind: 'stdin', data }] })
+    stdout.push(state.stdout)
+  }
+  expect(stdout).toEqual(['start\n', 'start\n', 'start\ncleanup:b\n', done])
+  expect(state).toMatchObject({ status: 'exited', exitCode: 0 })
+  // Given all input at once, quanta of 150 fuel stop it anywhere, unwinding included. It ends the
+  // same, at the same cost.
+  const whole = await run({ stdin: 'abc' })
+  expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: done })
+  let sliced = await run({ stdin: 'abc', quantumFuel: 150 })
+  let stops = 0
+  while (sliced.status === 'suspended') {
+    stops++
+    sliced = await run({ checkpointRoot: sliced.checkpointRoot!, quantumFuel: 150 })
+  }
+  expect(stops).toBeGreaterThan(40)
+  expect(sliced).toMatchObject({ status: 'exited', exitCode: 0, stdout: done, cumulativeFuelUsed: whole.cumulativeFuelUsed })
+  // The same program as a one-shot run. Nearest refusal: an exception that escapes main is a trap.
+  const oneShot = { ...descriptor, program: casRef(await cas.put(cxx, [], 'public')) }
+  const once = async (stdin: string) => (await executeWasiProcV3({
+    cas, descriptor: oneShot, partition: 'public', context: {}, inputs: { stdinBase64: bytesToBase64(utf8(stdin)) },
+  })).output
+  expect(await once('abc')).toMatchObject({ exitCode: 0, stdout: done })
+  expect(await once('ab!')).toEqual({ rejected: 'wasi:trapped' })
+  expect(await run({ stdin: 'ab!' })).toEqual({ rejected: 'wasi:wasm_continuation_guest_trap' })
 })

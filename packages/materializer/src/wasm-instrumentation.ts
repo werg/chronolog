@@ -2,7 +2,7 @@
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 
 /** Internal transform policy. Only the pinned offline experiment selects native admission. */
-interface InstrumentationPolicy {
+export interface InstrumentationPolicy {
   readonly native: boolean
   readonly allowExceptions?: boolean
   readonly poll?: NativeWasmPollHook | undefined
@@ -102,7 +102,7 @@ export class WasmModuleRejectedError extends Error {
 //   are limited to `chronolog.{sha256,cas_put,cas_get}`.
 // ---------------------------------------------------------------------------------------------
 
-class WasmReader {
+export class WasmReader {
   pos = 0
   constructor(readonly bytes: Uint8Array) {}
   get done(): boolean { return this.pos >= this.bytes.byteLength }
@@ -155,7 +155,7 @@ class WasmReader {
   }
 }
 
-function encodeU32(n: number): number[] {
+export function encodeU32(n: number): number[] {
   const out: number[] = []
   let v = n >>> 0
   do {
@@ -190,7 +190,7 @@ class PackedCode {
   }
 }
 
-function encodeS64(n: bigint): number[] {
+export function encodeS64(n: bigint): number[] {
   const out: number[] = []
   let v = n
   for (;;) {
@@ -352,7 +352,7 @@ function canonicalizeF64(scratch: number): number[] {
 }
 
 /** Skip the immediates of opcode `op` (already consumed). Returns the 0xFC sub-opcode, else -1. */
-function skipImmediates(
+export function skipImmediates(
   r: WasmReader, op: number, policy: InstrumentationPolicy, definedTags = 0, depth = 0,
 ): number {
   const tryTable = op === 0x1f && policy.allowExceptions

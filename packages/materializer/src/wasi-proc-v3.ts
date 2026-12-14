@@ -34,6 +34,7 @@ import {
   HOST_CALL_FUEL,
   hostBytesFuel,
   instrumentWasmModule,
+  lowerWasmExceptions,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
@@ -302,11 +303,12 @@ function compileV3Module(
     compiledV3Cache.set(key, hit)
     return hit
   }
-  const instrumented = instrumentWasmModule(bytes, {
+  // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
+  // and no guest handler can catch a host failure.
+  const instrumented = instrumentWasmModule(allowExceptions ? lowerWasmExceptions(bytes) : bytes, {
     allowWasiImports: true,
     allowPagesImports: true,
     allowProcImports: true,
-    allowExceptions,
     memoryMaxBytes: maxMemoryBytes,
   })
   const mod: CompiledV3Module = { bytes: instrumented.bytes }
@@ -1785,9 +1787,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   }
 
   if (isRecord(inputs.quantum)) {
-    if (descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1) {
-      return { output: { rejected: 'wasi:module_rejected' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
-    }
+    // A continuation program's exceptions were lowered when it was compiled.
     const qRes = await executeWasiProcV3Quantum({
       cas,
       programRef: descriptor.program,
@@ -1797,7 +1797,9 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, (hash, parent) => {
           throw new MissingDependencyError(hash, 'cas', parent)
         }, name)
-        const mod = compileV3Module(exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, false)
+        const mod = compileV3Module(
+          exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
+        )
         return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {} }
       },
       quantum: inputs.quantum,

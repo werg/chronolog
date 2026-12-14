@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it, type TestContext } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -27,12 +28,15 @@ function fence(row: ProcessRow) {
   return { consumedStepId: stepId, expectedCheckpointRoot: checkpointRoot, incarnation }
 }
 
-async function fixture(context: TestContext, wat: string, limits: Record<string, JsonValue> = {}) {
+async function fixture(context: TestContext, wat: string | Uint8Array, limits: Record<string, JsonValue> = {}) {
   clearPureWasiProcV3Memo()
-  const m = binaryen.parseText(wat)
-  m.setFeatures(binaryen.Features.All)
-  const bytes = m.emitBinary()
-  m.dispose()
+  let bytes = wat
+  if (typeof bytes === 'string') {
+    const m = binaryen.parseText(bytes)
+    m.setFeatures(binaryen.Features.All)
+    bytes = m.emitBinary()
+    m.dispose()
+  }
   const program = await compileWasmContinuationPrototype(bytes, {
     maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true,
   })
@@ -427,5 +431,39 @@ describe('process capability attenuation', () => {
     expect(await write('other')).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('vfs:topic_denied') })
     expect(await get()).toBeNull()
     expect(await write('vfs')).toMatchObject({ outcome: 'accepted' })
+  })
+})
+
+describe('proc-tree C++ exceptions', () => {
+  it('forks a process while an exception unwinds, resumes both, and replays them on executing and trusting replicas', async context => {
+    const cxx = readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url))
+    const { get, send, reopen } = await fixture(context, cxx)
+    const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
+    expect(await send('spawn', { entry: '_start', wasi: true, tty: { cols: 80, rows: 24, raw: true } })).toMatchObject({ outcome: 'accepted' })
+    expect(await get()).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: 'start\n' })
+    // The program throws, and a destructor waits for input while the exception unwinds through it.
+    expect(await input('a')).toMatchObject({ outcome: 'accepted' })
+    const unwinding = await get()
+    expect(unwinding).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: 'start\n' })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    for (const data of 'bc') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    expect(done).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'start\ncleanup:b\ncaught:c\nint ok\n' })
+    // The fork resumes the same exception from the checkpoint. Nearest refusal: input that has
+    // the handler rethrow it out of main traps, so that delivery is refused and the fork stays put.
+    expect(await input('x', 'b')).toMatchObject({ outcome: 'accepted' })
+    const handling = await get('b')
+    expect(handling).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: 'start\ncleanup:x\n' })
+    expect(await input('!', 'b')).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:wasi:wasm_continuation_guest_trap' })
+    expect(await get('b')).toEqual(handling)
+    expect(await input('y', 'b')).toMatchObject({ outcome: 'accepted' })
+    const fork = await get('b')
+    expect(fork).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'start\ncleanup:x\ncaught:y\nint ok\n' })
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      for (const [pid, row] of [['a', done], ['b', fork]] as const) {
+        expect(await cold.query('procs', { query: 'get', arguments: { pid } })).toEqual(row)
+      }
+    }
   })
 })

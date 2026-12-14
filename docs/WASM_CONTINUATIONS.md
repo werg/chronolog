@@ -63,7 +63,8 @@ The supported subset is deliberately explicit:
 | Guest host imports, imported memory and shared memory | Rejected before execution |
 | Mutable tables, reference values and external-reference tables | Rejected before execution |
 | Passive data/element segments, `memory.init` and `data.drop` | Rejected before execution |
-| Wasm start functions, SIMD, threads, exceptions, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
+| Exceptions, standard and legacy | Lowered to ordinary Wasm before instrumentation; the in-flight exception is a mutable global ([exceptions](WASI_PROCESSES.md#exceptions)) |
+| Wasm start functions, SIMD, threads, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
 
 Both memories require an engine with Wasm MultiMemory support. A private-stack overflow, guest
 trap, depth exhaustion or hard-fuel failure returns no continuation. The caller's supplied

@@ -2,7 +2,7 @@
 import { WASI_EXT_IMPORT_MODULE } from '../../packages/materializer/src/wasm-instrumentation.js'
 import binaryen from 'binaryen'
 import { bytesToHex, sha256Sync } from '../../packages/canonical/src/index.js'
-import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-sandbox.js'
+import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-sandbox.js'
 import {
   WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, WASM_CONTINUATION_MEMORY,
   WASM_CONTINUATION_PREFIX, WASM_CONTINUATION_STACK, WASM_CONTINUATION_TRANSFORM,
@@ -170,7 +170,8 @@ export function compileWasmContinuationPrototype(
         !Number.isSafeInteger(maxCounterBytes) || maxCounterBytes < 8 || maxCounterBytes > 1024) {
       throw new Error('WASM_CONTINUATION_LIMIT_INVALID')
     }
-    const instrumented = instrumentWasmModule(raw, {
+    // Exceptions become plain control flow first: Asyncify cannot suspend inside a handler.
+    const instrumented = instrumentWasmModule(lowerWasmExceptions(raw), {
       memoryMaxBytes: maxMemoryBytes,
       ...(allowWasi ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
     })
