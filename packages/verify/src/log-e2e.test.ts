@@ -836,20 +836,25 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const simCommits = localSim.engine.getTopicState('commits') as Array<{ text: string }>
     expect(simCommits.map(c => c.text)).toEqual(['initial-commit', 'unsynced-offline-draft'])
 
-    // 6b. Persistent full-history settled fork (`baseCut: 'settled'`) inherits epoch keys
+    // 6b. Persistent full-history fork from the current view (`baseCut: 'current'`) inherits epoch keys
     parentSession.setOnline(true)
     const persistentFork = await parentSession.fork({
       scope: 'log',
       lifetime: 'persistent',
-      baseCut: 'settled',
+      baseCut: 'current',
       following: 'none',
       forkMode: 'full-history',
     })
-    expect(persistentFork.descriptor.provisional).toBe(false)
-    // The fork goes on from the state the parent replayed, never from a root a checkpoint claim
-    // names: this claim's root is not that state, so the fork neither adopts nor retains it
-    const replayed = await parentSession.replaySettledPrefix('repo')
-    expect(persistentFork.descriptor.stateRoot).toBe(replayed.stateRoot)
+    // It starts from what the parent shows, the offline draft included, and names that base
+    expect(persistentFork.descriptor.provisional).toBe(true)
+    expect((persistentFork.engine.getTopicState('commits') as Array<{ text: string }>).map(c => c.text)).toEqual(['initial-commit', 'unsynced-offline-draft'])
+    const forkBase = persistentFork.childGenesis!.origin!.base!
+    expect(forkBase).toMatchObject({ domain: 'repo', tailCount: 2, tailThrough: { authorTimeMs: 1500 } })
+    // The fork goes on from the state the parent folds from that base, never from a root a
+    // checkpoint claim names: this claim's root is not that state, so the fork neither adopts nor retains it
+    const refolded = await parentSession.foldForkBase(forkBase)
+    expect(refolded.kind).toBe('folded')
+    expect(persistentFork.descriptor.stateRoot).toBe(refolded.kind === 'folded' ? refolded.engine.computeStateRoot() : null)
     expect(persistentFork.descriptor.stateRoot).not.toBe(sharedCpRoot)
     expect(persistentFork.childLogId).toBeDefined()
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(1)).toEqual(epoch1Key)
@@ -899,7 +904,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const cleanFork = await cleanParentSession.fork({
       scope: 'log',
       lifetime: 'persistent',
-      baseCut: 'settled',
+      baseCut: 'current',
       following: 'none',
       forkMode: 'clean-fork',
       cleanForkSql: {

@@ -72,6 +72,7 @@ import {
 import type { SignedFact } from '@chronolog/kernel'
 import type { DomainFinality, FactStatus } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
+import { forkStateDigest } from './log-session-branches.js'
 
 export interface LogMember {
   readonly principalHex: string
@@ -3582,11 +3583,14 @@ export class LogApplicationSession {
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
     if (options.shared === true) {
       if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+      // The branch starts from what this device shows now, its base named in the child's genesis;
+      // send this device's writes first, so every participant can fetch the facts it names
+      await this.sync()
       const forked = await this.session.fork({
         domain,
         scope: { domain },
         lifetime: 'ephemeral',
-        baseCut: 'settled',
+        baseCut: 'current',
         following: options.follow === true ? { domain } : 'none',
       })
       if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
@@ -3786,8 +3790,52 @@ export class LogApplicationSession {
       builtins: this.builtins,
       syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
     })
-    await child.sync()
+    try {
+      await child.sync()
+      await this.#checkBranchBase(domain, genesis, child)
+    } catch (err) {
+      await child.close()
+      throw err
+    }
     return this.#wrapSharedBranch(domain, child, genesis)
+  }
+
+  /**
+   * A participant forks from the base the child's genesis names (`ForkBase`), never another: fold
+   * it from this log (syncing once if a fact of it is missing here), and require the child to bind
+   * every topic the base binds, at the state the base folds to. Refuses with
+   * `BRANCH_BASE_MISSING` (no base named, or not a child of this log), `BRANCH_BASE_UNAVAILABLE`
+   * (its facts are not all here after a sync), `BRANCH_BASE_INCOMPLETE` (a topic unbound in the
+   * child) or `BRANCH_BASE_MISMATCH:<topic>`.
+   */
+  async #checkBranchBase(domain: string, genesis: DomainLogGenesis, child: LogApplicationSession): Promise<void> {
+    const base = genesis.origin?.base
+    if (base === undefined || genesis.origin?.parentLogId !== this.logId || base.domain !== domain) throw new Error('BRANCH_BASE_MISSING')
+    const foldBase = async () => {
+      try { return await this.session.foldForkBase(base) } catch (err) {
+        if (err instanceof Error && err.message.startsWith('FORK_BASE_')) return { kind: 'missing' as const }
+        throw err
+      }
+    }
+    let folded = await foldBase()
+    if (folded.kind === 'missing') {
+      await this.sync()
+      folded = await foldBase()
+    }
+    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')
+    const expected = new Map<string, string>()
+    for (const b of this.session.authority?.latest().registers.bindings.values() ?? []) {
+      if (b.domain !== domain) continue
+      const state = folded.engine.getTopicState(b.topic)
+      expected.set(b.topic, forkStateDigest(state === undefined ? b.initialState : state))
+    }
+    const bound = new Map<string, string>()
+    for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) bound.set(b.topic, forkStateDigest(b.initialState))
+    for (const [topic, digest] of expected) {
+      const got = bound.get(topic)
+      if (got === undefined) throw new Error(`BRANCH_BASE_INCOMPLETE:${topic}`)
+      if (got !== digest) throw new Error(`BRANCH_BASE_MISMATCH:${topic}`)
+    }
   }
 
   #wrapSharedBranch(domain: string, child: LogApplicationSession, genesis: DomainLogGenesis): LogBranch {

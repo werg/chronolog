@@ -51,6 +51,24 @@ export interface ForkOriginMetadata {
   readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
   readonly inheritedGroups?: readonly string[]
+  /** What the child forked from, so every participant starts from the same base (`ForkBase`). */
+  readonly base?: ForkBase
+}
+
+/**
+ * A fork's base, named: the parent domain's final prefix through `finalThroughMs`, then the tail of
+ * facts its creator's fold held beyond it, every fact of the domain in authored order up to
+ * `tailThrough`. `tailCount` and `tailDigest` (`forkBaseTailDigest` of their ids) let a participant
+ * check it holds exactly that tail, fetch what it lacks, or refuse; never fork from another base.
+ */
+export interface ForkBase {
+  readonly domain: string
+  /** The parent domain's final cut (null: nothing was final there). */
+  readonly finalThroughMs: number | null
+  /** The last tail fact in authored order (null: no tail). */
+  readonly tailThrough: { readonly authorTimeMs: number; readonly factId: string } | null
+  readonly tailCount: number
+  readonly tailDigest: string
 }
 
 /** Where a session's change came from: its own work (writes, sync), or another session's store writes. */
@@ -505,9 +523,10 @@ export interface ForeignImportActivationResult {
 export interface SessionForkOptions {
   readonly scope: ForkScope
   readonly lifetime: ForkLifetime
+  /** `local`: this device's live fold, in memory. `current`: a child log from this device's current view, its base named (`ForkBase`). */
   readonly baseCut: ForkBaseCut
   readonly following: 'none' | 'all' | { readonly domain: string }
-  /** Only for `baseCut: 'settled'`: O(1) full-history inherited-epoch fork vs. disclosure-scoped clean-fork reconstruction. */
+  /** Only for `baseCut: 'current'`: O(1) full-history inherited-epoch fork vs. disclosure-scoped clean-fork reconstruction. */
   readonly forkMode?: 'full-history' | 'clean-fork'
   /** Domain to fork (defaults to the first domain). */
   readonly domain?: string
