@@ -155,7 +155,7 @@ describe('per-program limits', () => {
     expect(await run({ maxFuel: 10 * RUN_FUEL })).toMatchObject({ exitCode: 0 })
   })
 
-  it('refuses to prove or adopt a proof of a run whose programs have limits', async () => {
+  it('proves a run under its programs\' limits, which the pre-state binds, and adopts no other limits', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const hello = wasm(`(module ${fdWrite} (memory (export "memory") 1) (data (i32.const 16) "hi")
       (func (export "_start") (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const 2))
@@ -166,15 +166,26 @@ describe('per-program limits', () => {
     }) as WasiProcV3Descriptor
     const prove = async (limits?: ChronologProgramLimits) =>
       runWasiProcessForProof({ cas, partition: 'public', context: {}, inputs: { args: ['hello'] }, descriptor: await descriptor(limits) })
-    expect((await prove()).output).toMatchObject({ exitCode: 0, stdout: 'hi' })
-    await expect(prove({ maxFuel: 1_000_000 })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:program_limits')
-    const limited = await descriptor({ maxMemoryBytes: PAGE })
-    const proof = {
-      outputRef: casRef('0'.repeat(64)), readsRef: casRef('0'.repeat(64)),
-      executables: [{ package: limited.program, bin: 'hello', module: casRef('0'.repeat(64)), env: {} }],
-    } as unknown as WasiProcessProof
-    await expect(adoptWasiProcessProof(cas, 'public', limited, { args: ['hello'] }, proof))
-      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:program_limits')
+    const plain = await prove()
+    const limited = await prove({ maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE })
+    // The same work under a budget: the same output and fuel, a pre-state that names the limits.
+    expect([plain.output, limited.output]).toMatchObject([{ exitCode: 0, stdout: 'hi' }, { exitCode: 0, stdout: 'hi' }])
+    expect(limited.statement.fuel).toEqual(plain.statement.fuel)
+    expect(limited.statement.preState).not.toBe(plain.statement.preState)
+    expect([plain.input.programLimits, limited.input.programLimits]).toEqual([undefined, { maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE }])
+    expect([plain.input.executables[0]!.limits, limited.input.executables[0]!.limits]).toEqual([undefined, { maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE }])
+
+    // Adopting: a proof must name the package's own limits, not fewer or others.
+    const d = await descriptor({ maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE })
+    const exe = limited.invocation.executables[0]!
+    const adopt = (executables: unknown) => adoptWasiProcessProof(cas, 'public', d, { args: ['hello'] }, {
+      outputRef: casRef('0'.repeat(64)), readsRef: casRef('0'.repeat(64)), executables,
+    } as unknown as WasiProcessProof)
+    await expect(adopt([{ package: exe.package, bin: exe.bin, module: exe.module, env: exe.env }])).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    await expect(adopt([{ ...exe, limits: { maxFuel: 2_000_000, maxMemoryBytes: 2 * PAGE } }])).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    await expect(adopt([{ ...exe, limits: { maxFuel: 1_000_000 } }])).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    // Its own limits pass this check; this stub then fails for having no journal.
+    await expect(adopt([exe])).rejects.toThrow('WASI_PROCESS_PROOF_FORMAT')
   })
 })
 

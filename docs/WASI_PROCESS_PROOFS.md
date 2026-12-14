@@ -27,7 +27,7 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 | --- | --- |
 | `module` | Blob DAG root of the root module's bytes (`cas:sha256-…`), also when the descriptor names a package |
 | `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when it rejected the module |
-| `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, queriesLog, timeMs, writes})` |
+| `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog, timeMs, writes})` |
 | `input` | `H("chronolog-wasi-input/v1", salt ‖ stdin)` |
 | `reads` | `H("chronolog-wasi-reads/v1", salt ‖ stableJson{entries, dirs, log, pure, users?})`: the read set the run observed, for every outcome |
 | `outputs` | `H("chronolog-wasi-outputs/v1", stableJson(output))`, where `output` is exactly the runtime's result: `{exitCode, stdout, stderr, cwd?, commands, writes, usage}` or `{rejected:"wasi:<outcome>"}` |
@@ -42,9 +42,18 @@ The pre-state names everything a run may depend on besides the drive:
 - `env`: the sorted `K=V` list the guest sees, `PWD` included, after the root package's tool
   defaults;
 - `packages`: the descriptor's package map with valid `inputs.packages` overrides;
-- `executables`: every program the run resolved (`{package, bin, module, env}`: the package
-  reference, the binary name, the wasm blob root and the tool environment), the root included;
+- `executables`: every program the run resolved (`{package, bin, module, env, limits?}`: the
+  package reference, the binary name, the wasm blob root, the tool environment and the
+  package's `tool.limits`), the root included;
+- `programLimits`: the root package's `tool.limits`, which bound the run's first program;
 - `writes`: the topics the run may write.
+
+`limits` and `programLimits` appear only when a package sets limits, so a run without them
+commits the pre-state it committed before limits existed. A program's effective limits follow
+from these and the descriptor's caps ([Program limits](WASI_PROCESSES.md#program-limits)): the
+reference engine meters each program with its own memory maximum and runs it within its own
+fuel budget, so a `SIGXCPU` status in a proven run is proven too. `fuel.used` counts the whole
+run's fuel, also when the root has a budget of its own.
 
 The drive is a committed prolly tree. Its pre-state is bound through the read set: each entry
 the run opened, stat'ed, listed or deleted, with the digest of what it saw (`vfsEntryDigest`:
@@ -103,7 +112,8 @@ The image id never changes with the module, so verifiers pin a single image.
 **Jet** (`guest-jet`). The metered module is translated ahead of time to C with wasm2c and
 compiled for RV32IM with clang, then linked into a guest that shares the host, outcome mapping
 and journal code with the reference. A jet runs one module: a run that spawns a child is
-refused in a jet and proved by the reference image. The image id is bound to the translation:
+refused in a jet and proved by the reference image, as is a run whose root package limits its
+memory below the descriptor's cap (the jet is built for the cap). The image id is bound to the translation:
 - the module's blob DAG root, the metered digest and `maxMemoryBytes` are constants in the binary;
 - the translator pin (`chronolog-wasi-jet-translator/v1`) is a digest over the wasm2c binary and
   version, the clang and llvm-ar binaries, the wasm2c flags, the vendored headers, the jet
@@ -142,7 +152,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - a missing profile guard;
   - listings that do not record their children, and an entry digest without mtime;
   - a `zk_verify` call without its fixed charge;
-  - adoption that does not bind the executables' tool environments;
+  - adoption that does not bind the executables' tool environments or limits;
+  - a pre-state that leaves out a program's limits, and a root budget's reserve counted as fuel used;
   - a jet build record accepted for a module it does not name;
   - a derivation table or log session that does not hand the verifier to `zk_verify`, and
     derive options that drop it.
@@ -162,7 +173,7 @@ certificates, so a certificate is small and its blobs travel as CAS nodes:
     receiptRef: string, journalRef: string,
     jet?: { format: 'chronolog-wasi-jet-build/v2', modules, maxMemoryBytes, translator, imageId },
   },
-  executables: [{ package, bin, module, env }],   // what the pre-state commits
+  executables: [{ package, bin, module, env, limits? }],   // what the pre-state commits
   outputRef?: string,                // disclosed output (stable JSON); must hash to `outputs`
   readsRef?: string,                 // disclosed read set (stable JSON); must hash to `reads`
 }
@@ -192,7 +203,7 @@ No step takes a caller callback.
 A `DerivationTable` with `proofs` takes a proven answer for a `wasi-proc-v3` derivation
 instead of running it, under every policy (no signer is trusted; basis `proven`).
 `adoptWasiProcessProof()` binds the proof to the request on this replica:
-- every committed executable must resolve to the same module and tool environment in this CAS;
+- every committed executable must resolve to the same module, tool environment and limits in this CAS;
 - the root executable must be the descriptor's program;
 - the statement must name the invocation the descriptor and inputs give (zero salt);
 - output and read set must be disclosed.

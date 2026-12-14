@@ -42,8 +42,8 @@ struct State {
 struct NoChildren;
 
 impl Spawner for NoChildren {
-    fn spawn(&mut self, _: &mut Shared, _: usize, _: Process) -> Result<(i32, Process), Stop> {
-        Err(Stop::Unsupported("a child process in a jet (the reference image proves runs with children)".into()))
+    fn spawn(&mut self, _: &mut Shared, _: usize, child: Process) -> (Result<i32, Stop>, Option<Process>) {
+        (Err(Stop::Unsupported("a child process in a jet (the reference image proves runs with children)".into())), Some(child))
     }
 }
 
@@ -134,6 +134,7 @@ fn main() {
     let (inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
     assert!(module.is_empty(), "the jet carries its module");
     assert_eq!(inv.max_memory_bytes, MAX_MEMORY_BYTES, "JET_MEMORY_LIMIT: this jet was built for another maxMemoryBytes");
+    assert_eq!(inv.program_memory(), MAX_MEMORY_BYTES, "JET_MEMORY_LIMIT: the program's package limits its memory below the jet build");
     let (header, mut shared, launch, stdin) = setup(inv);
     let process = root_process(&mut shared, launch, stdin);
     unsafe {

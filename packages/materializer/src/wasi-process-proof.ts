@@ -68,6 +68,14 @@ export interface WasiProcessExecutable {
   readonly bin: string
   readonly module: string
   readonly env: Readonly<Record<string, string>>
+  /** The package's `tool.limits`, when it sets any. */
+  readonly limits?: ChronologProgramLimits
+}
+
+/** `{ maxFuel?, maxMemoryBytes? }` as a statement commits it; undefined when a package sets none. */
+function limitsDoc(l: ChronologProgramLimits | undefined): ChronologProgramLimits | undefined {
+  if (l === undefined || (l.maxFuel === undefined && l.maxMemoryBytes === undefined)) return undefined
+  return { ...(l.maxFuel === undefined ? {} : { maxFuel: l.maxFuel }), ...(l.maxMemoryBytes === undefined ? {} : { maxMemoryBytes: l.maxMemoryBytes }) }
 }
 
 /** The normalized invocation `executeWasiProcV3` derives from a descriptor and inputs. */
@@ -88,6 +96,8 @@ export interface WasiProcessInvocation {
   /** The descriptor's package map with valid `inputs.packages` overrides. */
   readonly packages: Readonly<Record<string, string>>
   readonly executables: readonly WasiProcessExecutable[]
+  /** The limits of the run's first program (its package's `tool.limits`). */
+  readonly programLimits?: ChronologProgramLimits
   readonly writes: readonly string[]
 }
 
@@ -153,7 +163,10 @@ const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 export function normalizeWasiProcessInvocation(
   descriptor: Pick<WasiProcV3Descriptor, 'maxFuel' | 'maxMemoryBytes' | 'packages' | 'queriesLog'>,
   inputs: JsonValue,
-  options: { readonly toolEnv?: Readonly<Record<string, string>>; readonly salt?: Uint8Array; readonly executables?: readonly WasiProcessExecutable[] } = {},
+  options: {
+    readonly toolEnv?: Readonly<Record<string, string>>; readonly salt?: Uint8Array; readonly executables?: readonly WasiProcessExecutable[]
+    readonly programLimits?: ChronologProgramLimits
+  } = {},
 ): WasiProcessInvocation {
   if (!isRecord(inputs)) throw new Error('WASI_PROCESS_INPUT_INVALID')
   if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')
@@ -186,6 +199,7 @@ export function normalizeWasiProcessInvocation(
     queriesLog: descriptor.queriesLog === true,
     packages,
     executables: options.executables ?? [],
+    ...(limitsDoc(options.programLimits) === undefined ? {} : { programLimits: limitsDoc(options.programLimits)! }),
     writes: Array.isArray(inputs.writes) ? [...new Set(inputs.writes.filter((w): w is string => typeof w === 'string'))] : [],
   }
 }
@@ -200,10 +214,16 @@ export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'cwd' | 'env
 export function wasiProcessPreStateDigest(inv: WasiProcessInvocation): string {
   const executables = [...inv.executables]
     .sort((a, b) => jsCompare(a.package, b.package) || jsCompare(a.bin, b.bin))
-    .map(e => ({ bin: e.bin, env: { ...e.env }, module: e.module, package: e.package }))
+    .map(e => {
+      // Limits enter the pre-state only when a package sets them: other runs commit what they did.
+      const limits = limitsDoc(e.limits)
+      return { bin: e.bin, env: { ...e.env }, ...(limits === undefined ? {} : { limits: { ...limits } }), module: e.module, package: e.package }
+    })
+  const programLimits = limitsDoc(inv.programLimits)
   const doc = stableJson({
     args: [...inv.args], cwd: inv.cwd, env: wasiProcessEnvList(inv), executables, intentId: inv.intentId, io: WASI_PROCESS_IO_PROFILE,
     maxFuel: inv.maxFuel, maxMemoryBytes: inv.maxMemoryBytes, packageInodes: inv.packageInodes, packages: { ...inv.packages },
+    ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),
     queriesLog: inv.queriesLog, timeMs: inv.timeMs, writes: [...new Set(inv.writes)].sort(jsCompare),
   })
   return domainHash('chronolog-wasi-pre-state/v2', inv.salt, utf8(doc))
@@ -316,7 +336,11 @@ export interface WasiProcessProofInput {
   readonly packageInodes: boolean
   readonly queriesLog: boolean
   readonly packages: Readonly<Record<string, string>>
-  readonly executables: readonly { readonly package: string; readonly bin: string; readonly module: string; readonly env: Readonly<Record<string, string>> }[]
+  readonly executables: readonly {
+    readonly package: string; readonly bin: string; readonly module: string; readonly env: Readonly<Record<string, string>>
+    readonly limits?: ChronologProgramLimits
+  }[]
+  readonly programLimits?: ChronologProgramLimits
   readonly writes: readonly string[]
   readonly drive: {
     readonly mounted: boolean
@@ -435,8 +459,6 @@ export async function runWasiProcessForProof(
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
-  // The posix/v1 statement names each program's module and environment, not its package's limits.
-  if ([...programs.values()].some(p => p.limits !== undefined)) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_limits')
   // posix/v1 records every write inline: a run whose output the runtime records otherwise
   // (files by reference, or refused as too large) is not provable under it.
   if ((result.output as { rejected?: string }).rejected === 'wasi:output_too_large' ||
@@ -448,19 +470,23 @@ export async function runWasiProcessForProof(
   }
   const out = result.output as { rejected?: string }
   const executables: WasiProcessExecutable[] = [...programs.values()].map(p => ({
-    package: p.ref, bin: p.bin, module: casRef(p.wasmHash), env: { ...p.toolEnv },
+    package: p.ref, bin: p.bin, module: casRef(p.wasmHash), env: { ...p.toolEnv }, ...(p.limits === undefined ? {} : { limits: p.limits }),
   }))
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
   const root = programs.get(`${descriptor.program}\0${args0}`)
   const invocation = normalizeWasiProcessInvocation(descriptor, inputs, {
     executables, ...(root === undefined ? {} : { toolEnv: root.toolEnv }), ...(options.salt === undefined ? {} : { salt: options.salt }),
+    ...(root?.limits === undefined ? {} : { programLimits: root.limits }),
   })
   // The statement names the executed wasm blob, also when the descriptor names a package.
   const moduleRef = root === undefined ? descriptor.program : casRef(root.wasmHash)
   const metered = captured.bytes === undefined ? null : bytesToHex(sha256Sync(captured.bytes))
+  // The root's counter holds what is left of its budget, above the fuel its package's budget keeps back.
+  const rootMaxFuel = invocation.programLimits?.maxFuel
+  const rootFloor = rootMaxFuel !== undefined && rootMaxFuel < invocation.maxFuel ? invocation.maxFuel - rootMaxFuel : 0
   const fuelUsed = out.rejected === 'wasi:fuel_exhausted' ? invocation.maxFuel
     : out.rejected === 'wasi:module_rejected' ? 0
-      : invocation.maxFuel - Number(captured.fuel!.value as bigint)
+      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)
   const journal = wasiProcessJournal({ module: moduleRef, metered, invocation, reads: observed, output: result.output, fuelUsed })
 
   // The witness: committed entries, listings and page files the run opened, answers and accounts.
@@ -490,7 +516,10 @@ export async function runWasiProcessForProof(
     timeMs: invocation.timeMs, intentId: invocation.intentId, maxFuel: invocation.maxFuel, maxMemoryBytes: invocation.maxMemoryBytes,
     saltHex: bytesToHex(invocation.salt), packageInodes: invocation.packageInodes, queriesLog: invocation.queriesLog,
     packages: invocation.packages,
-    executables: [...programs.values()].map(p => ({ package: p.ref, bin: p.bin, module: name(casRef(p.wasmHash), p.bytes), env: p.toolEnv })),
+    executables: [...programs.values()].map(p => ({
+      package: p.ref, bin: p.bin, module: name(casRef(p.wasmHash), p.bytes), env: p.toolEnv, ...(limitsDoc(p.limits) === undefined ? {} : { limits: limitsDoc(p.limits)! }),
+    })),
+    ...(invocation.programLimits === undefined ? {} : { programLimits: invocation.programLimits }),
     writes: invocation.writes,
     drive: { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) },
     answers: [...answers].filter(([key]) => observed.log.some(l => canonicalJson([l.topic, l.query]) === key)).map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
@@ -692,7 +721,16 @@ function parseExecutables(raw: unknown): WasiProcessExecutable[] {
   return raw.map((e: unknown) => {
     if (!isRecord(e) || typeof e.package !== 'string' || typeof e.bin !== 'string' || typeof e.module !== 'string' || !isRecord(e.env) ||
       Object.values(e.env).some(v => typeof v !== 'string')) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
-    return { package: e.package, bin: e.bin, module: e.module, env: e.env as Record<string, string> }
+    let limits: ChronologProgramLimits | undefined
+    if (e.limits !== undefined) {
+      const l = e.limits
+      const int = (v: unknown) => v === undefined || (typeof v === 'number' && Number.isSafeInteger(v) && v > 0)
+      if (!isRecord(l) || Object.keys(l).some(k => k !== 'maxFuel' && k !== 'maxMemoryBytes') || !int(l.maxFuel) || !int(l.maxMemoryBytes)) {
+        throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
+      }
+      limits = limitsDoc(l)
+    }
+    return { package: e.package, bin: e.bin, module: e.module, env: e.env as Record<string, string>, ...(limits === undefined ? {} : { limits }) }
   })
 }
 
@@ -726,14 +764,18 @@ export async function adoptWasiProcessProof(
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {
     const exec = resolveExecutableWasm(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
-    // A proof cannot show that a program ran within its package's limits.
-    if (exec.limits !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_limits')
-    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    // The limits a proof ran each program with must be its package's own.
+    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||
+        stableJson((limitsDoc(exec.limits) ?? null) as JsonValue) !== stableJson((limitsDoc(e.limits) ?? null) as JsonValue)) {
+      throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    }
   }
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
   const root = executables.find(e => e.package === descriptor.program && e.bin === args0)
   if (root === undefined) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
-  const invocation = normalizeWasiProcessInvocation(descriptor, inputs, { toolEnv: root.env, executables })
+  const invocation = normalizeWasiProcessInvocation(descriptor, inputs, {
+    toolEnv: root.env, executables, ...(root.limits === undefined ? {} : { programLimits: root.limits }),
+  })
   const verdict = await verifyWasiProcessProof(cas, proof, {
     ...options, expect: { module: root.module, invocation },
   })

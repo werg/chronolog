@@ -437,9 +437,10 @@ Limits are part of what every replica runs: an executing replica, a replay and a
 replica's checks derive them from the same package and descriptor, and a limit hit is a recorded
 outcome (a failed `memory.grow`, a `SIGXCPU` status). A host that cannot grow a program's memory
 below the program's maximum (it is out of memory itself) raises a host fault in both hosts, and
-the run stays unavailable on that device. A `posix/v1` process proof does not commit packages'
-limits yet, so a run whose programs have limits is not provable (`WASI_PROCESS_NOT_PROVABLE:
-program_limits`), and a proof naming such a package is not adopted.
+the run stays unavailable on that device. A `posix/v1` process proof commits each package's
+limits in its pre-state and the reference engine applies them as the runtime does, so a proven
+run is proven under its limits; adoption requires them to be the packages' own
+([process proofs](WASI_PROCESS_PROOFS.md)).
 
 ## Optional execution engines for wasi-proc-v3
 
