@@ -354,7 +354,7 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
+        runners: { 'wasi-cas-v1': { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) } },
       });
       const result = decodeVerifyResultNode((await cas.get(tla.outputHash, 'public')).bytes);
       if (result.verdict !== expected || (result.counterexampleRef !== null) !== (expected === 'refuted')) {
@@ -378,7 +378,7 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     });
     const fences = await evaluateDerivation({
       drvRefOrHash: fencesDrv.ref, cas, sandbox,
-      wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
+      runners: { 'wasi-cas-v1': { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) } },
     });
     if (qjs.result.verdict !== 'passed-bounded') throw new Error('property_verification_failed');
     const fenceNode = await cas.get(fences.outputHash, 'public');

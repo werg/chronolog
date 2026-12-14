@@ -354,7 +354,7 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { [desc.ref]: createTlaTsDerivationRunner() },
+        runners: { 'wasi-cas-v1': { [desc.ref]: createTlaTsDerivationRunner() } },
       })
       const resultNode = decodeVerifyResultNode((await cas.get(evaluated.outputHash, 'public'))!.bytes)
       expect(resultNode.verdict).toBe('inconclusive')

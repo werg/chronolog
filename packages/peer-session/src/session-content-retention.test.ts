@@ -108,12 +108,12 @@ describe('session content publication ownership', () => {
       limits: { maxMemoryBytes: 1024 * 1024, maxFuel: 1000 },
     }, 'public')
     let runs = 0
-    const wasiRunners = { '*': async (_drv: unknown, _inputs: unknown, cas: ContentAddressedStore) => {
+    const casRunners = { '*': async (_drv: unknown, _inputs: unknown, cas: ContentAddressedStore) => {
       runs++
       return casRef(await cas.put(utf8('verified output'), [], 'public'))
     } }
-    const first = await session.evaluateDerivation(drv.ref, { wasiRunners })
-    const second = await session.evaluateDerivation(drv.ref, { wasiRunners })
+    const first = await session.evaluateDerivation(drv.ref, { runners: { 'wasi-cas-v1': casRunners } })
+    const second = await session.evaluateDerivation(drv.ref, { runners: { 'wasi-cas-v1': casRunners } })
     expect(runs).toBe(2)
     expect(second.fromCache).toBe(false)
     expect(second.outputRef).toBe(first.outputRef)

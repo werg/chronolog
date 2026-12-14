@@ -91,7 +91,6 @@ import {
   type QuickJsSandboxOptions,
   type ReducerHost,
   type TopicKernel,
-  type WasiDerivationRunner,
   type DerivationRunnerRegistry,
 } from '@chronolog/materializer'
 import type { SignalChannel } from '@chronolog/signals'
@@ -266,8 +265,6 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly casMirrors?: readonly (string | CasMirrorClient)[]
   /** Deterministic runners scoped by execution profile and pinned function reference. */
   readonly verificationRunners?: DerivationRunnerRegistry
-  /** Existing wasi-cas-v1 registrations; prefer the profile-scoped `verificationRunners`. */
-  readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   /** Override this client's SemVer used for advisory `$admission.minClientVersion` checks (defaults to `CHRONOLOG_VERSION`). */
   readonly clientVersion?: string
   readonly release: () => void | Promise<void>
@@ -359,7 +356,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   /** Background re-derivation of active `$reducers.topics[*].verifications` (`#maybeAuditVerifications`). */
   #auditingVerifications: Promise<void> | null = null
   #auditVerificationsDirty = false
-  readonly #verificationWasiRunners: Readonly<Record<string, WasiDerivationRunner>> | undefined
   readonly #verificationRunners: DerivationRunnerRegistry | undefined
   readonly #auditedVerificationKeys = new Set<string>()
   readonly #verificationAuditMismatches = new Map<string, TopicVerificationAuditMismatch>()
@@ -621,7 +617,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       serial: work => this.#serial(work),
       rematerialize: () => this.#rematerialize(),
     })
-    this.#verificationWasiRunners = options.verificationWasiRunners
     this.#verificationRunners = options.verificationRunners
     this.derivations = new DerivationVerification({
       buildersState: () => (this.#kernels.control ?? this.#kernel).topic('$builders'),
@@ -1852,7 +1847,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async auditTopicVerifications(options: {
     readonly runners?: DerivationRunnerRegistry
-    readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
     readonly saltKeys?: DerivationSaltKeys
     readonly onlyUnseen?: boolean
   } = {}): Promise<readonly TopicVerificationAuditMismatch[]> {
@@ -1862,7 +1856,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     } | undefined
     const topics = reducers?.topics
     if (topics === undefined || topics === null || typeof topics !== 'object') return []
-    const wasiRunners = options.wasiRunners ?? this.#verificationWasiRunners
     const runners = options.runners ?? this.#verificationRunners
     const saltKeys: DerivationSaltKeys = options.saltKeys ?? ((group, epoch) => this.#keyGroups.groupKey(group, epoch))
     const mismatches: TopicVerificationAuditMismatch[] = []
@@ -1899,7 +1892,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           const ev = await this.evaluateDerivation(vref.drvRef, {
             skipMemo: true,
             ...(runners === undefined ? {} : { runners }),
-            ...(wasiRunners === undefined ? {} : { wasiRunners }),
             saltKeys,
           })
           this.#auditedVerificationKeys.add(key)
@@ -3386,7 +3378,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       readonly partition?: CasPartition
       readonly skipMemo?: boolean
       readonly runners?: DerivationRunnerRegistry
-      readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
       readonly saltKeys?: DerivationSaltKeys
     } = {},
   ): Promise<DerivationEvalResult> {

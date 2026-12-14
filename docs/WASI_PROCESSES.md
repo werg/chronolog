@@ -187,7 +187,7 @@ const check = await verifyDerivationOutput({
 if (!check.valid) throw new Error('process result mismatch')
 ```
 
-The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. The legacy `wasiRunners` registry remains scoped to `wasi-cas-v1`; its wildcard never executes a `wasi-proc-v2` descriptor. Explicit profile maps replace the legacy mapping rather than merging with it.
+The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. A profile's registrations never execute another profile's descriptor.
 
 ## Complete inputs
 
