@@ -10,7 +10,7 @@
   {
     "id": "finality-refusal-without-quorum",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "else if (n > 0 && vetoes >= n - q + 1) decision = 'refused'",
+    "find": "else if (n > 0 && vetoes >= r) decision = 'refused'",
     "replace": "else if (n > 0 && vetoes >= 1) decision = 'refused'",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
@@ -18,10 +18,34 @@
   {
     "id": "finality-cut-past-undecided",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (prefixDecided) cut = Math.min(cut, f.t - 1)",
-    "replace": "if (prefixDecided) cut = Math.min(cut, cut)",
+    "find": "if (firstUndecided === null) cut = Math.min(cut, f.t - 1)",
+    "replace": "if (firstUndecided === null) cut = Math.min(cut, cut)",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
+  },
+  {
+    "id": "finality-refusal-ignores-equivocators",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "  const f = Math.min(n - q, Math.floor((q - 1) / 2))\n  return n + f - q + 1",
+    "replace": "  return n - q + 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "regression: one equivocating signer of four cannot have a fact accepted on one replica and refused on another"
+  },
+  {
+    "id": "finality-late-listing-blocks-cut",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "      if (determined && tally(seg, [id], t).vetoes >= refuseAt(seg)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "regression: a late listing of an entry not held never moves the cut back"
+  },
+  {
+    "id": "finality-cut-moves-back",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "  if (chains.cut !== null && !(cut >= chains.cut)) cut = chains.cut\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "the cut ratchets: a fork that shortens a sealing chain does not move it back"
   },
   {
     "id": "finality-unsigned-statement-taken",

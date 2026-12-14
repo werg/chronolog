@@ -3,7 +3,7 @@ import type { ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
-import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
@@ -2241,8 +2241,17 @@ export class LogSession {
 
   #anchorBook(domain: string): AnchorBook {
     let book = this.#anchors.get(domain)
-    if (book === undefined) this.#anchors.set(domain, book = new AnchorBook(this.logId, domain))
+    if (book === undefined) this.#anchors.set(domain, book = new AnchorBook(this.logId, domain, e => this.#anchorChains(domain).absorb(e)))
     return book
+  }
+
+  /** Per domain, the anchor-quorum verifier's state: the evidence its book linked. */
+  readonly #chains = new Map<string, AnchorChains>()
+
+  #anchorChains(domain: string): AnchorChains {
+    let chains = this.#chains.get(domain)
+    if (chains === undefined) this.#chains.set(domain, chains = new AnchorChains())
+    return chains
   }
 
   /**
@@ -2554,12 +2563,15 @@ export class LogSession {
       if (base && t <= base.throughMs) continue
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
+    this.#anchorBook(domain)
+    const chains = this.#anchorChains(domain)
     const result = decideDomain({
-      book: this.#anchorBook(domain), policy, facts, segments,
+      chains, policy, held: facts, segments,
       signersKnownThrough: policy.roles.length > 0 ? authorityFinal : Number.POSITIVE_INFINITY,
       ceiling: authorityFinal,
       ...(this.#checkpointBases.get(domain) ? { floor: this.#checkpointBases.get(domain)!.throughMs } : {}),
     })
+    chains.cut = result.finalThroughMs
     const base = this.#checkpointBases.get(domain)
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
     const out = { ...result, finalThroughMs }
@@ -2571,14 +2583,19 @@ export class LogSession {
     const policy = this.#settlement(AUTHORITY_DOMAIN)
     const view = this.#authorityView
     if (policy === null || view === null) return null
-    const book = this.#anchorBook(AUTHORITY_DOMAIN)
+    this.#anchorBook(AUTHORITY_DOMAIN)
+    const chains = this.#anchorChains(AUTHORITY_DOMAIN)
     let result: DomainDecisions | undefined
+    // Each round decides afresh from the cut before it: a refused fact leaving the fold changes the signer sets after it
+    const ratchet = chains.cut
     for (let round = 0; round < 8; round++) {
       const facts: HeldFact[] = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
+      chains.cut = ratchet
       result = decideDomain({
-        book, policy, facts, segments: view.signerSegments(policy.roles, policy.keys),
+        chains, policy, held: facts, segments: view.signerSegments(policy.roles, policy.keys),
         signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: policy.roles.length > 0,
       })
+      chains.cut = result.finalThroughMs
       this.#decisions.set(AUTHORITY_DOMAIN, result)
       const refused = new Set([...result.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
       if (!view.exclude(refused)) break

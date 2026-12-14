@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, anchorStatementHash, decideDomain, quorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorStatementHash, decideDomain as decideChains, quorumOf, refuseAtOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -25,6 +25,10 @@ function chain(signer: typeof alice) {
 const policy = (quorum: 'majority' | 'all' | 'any' | number, slackMs = 100) => resolveSettlement({ signers: { roles: ['admin'] }, quorum, slackMs })!
 const fact = (n: number, t: number): HeldFact => ({ id: id(n), aliases: [id(n)], t })
 const one = (signers: readonly string[]) => [{ from: Number.NEGATIVE_INFINITY, signers }]
+const votes = (book: AnchorBook) => AnchorChains.of(book.evidence())
+/** Decide every held fact over the verifier state a book's evidence gives (no earlier cut). */
+const decideDomain = ({ book, facts, ...rest }: Omit<Parameters<typeof decideChains>[0], 'chains' | 'held'> & { readonly book: AnchorBook; readonly facts: readonly HeldFact[] }) =>
+  decideChains({ ...rest, chains: votes(book), held: facts })
 
 describe('anchor statements', () => {
   it('sign and verify, and reject altered fields', () => {
@@ -88,18 +92,18 @@ describe('anchor statements', () => {
     const book = new AnchorBook(logId, domain)
     const a = chain(alice)
     for (const s of [a.next(50, [[id(1), 40]]), a.next(150), a.next(260, [[id(2), 100]])]) book.add(s)
-    expect(book.vote(alice.publicKeyHex, [id(1)], 40, 100)).toBe('accept')
+    expect(votes(book).vote(alice.publicKeyHex, [id(1)], 40, 100)).toBe('accept')
     // Listed at seq 2, but the window of t=100 closed at seq 2 (260 >= 200): listed at the deadline counts
-    expect(book.vote(alice.publicKeyHex, [id(2)], 100, 100)).toBe('accept')
+    expect(votes(book).vote(alice.publicKeyHex, [id(2)], 100, 100)).toBe('accept')
     // A fact dated 30 was not listed by seq 1 (150 >= 130)
-    expect(book.vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
+    expect(votes(book).vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
     // Listed with another time: the listing does not count
-    expect(book.vote(alice.publicKeyHex, [id(1)], 41, 100)).toBe('veto')
+    expect(votes(book).vote(alice.publicKeyHex, [id(1)], 41, 100)).toBe('veto')
     // No deadline yet for t=200 and not listed
-    expect(book.vote(alice.publicKeyHex, [id(4)], 200, 100)).toBe(null)
+    expect(votes(book).vote(alice.publicKeyHex, [id(4)], 200, 100)).toBe(null)
     // Listed after its deadline: still a veto
     book.add(a.next(300, [[id(3), 30]]))
-    expect(book.vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
+    expect(votes(book).vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
   })
 })
 
@@ -150,6 +154,91 @@ describe('decisions and the final cut', () => {
     const h = chain(bob)
     for (const s of [h.next(50, [[id(7), null]]), h.next(500)]) hidden.add(s)
     expect(decideDomain({ ...base, book: hidden, segments: one([bob.publicKeyHex]), facts: [] }).finalThroughMs).toBeNull()
+  })
+
+  it('regression: a late listing of an entry not held never moves the cut back', () => {
+    const book = new AnchorBook(logId, domain)
+    const a = chain(alice)
+    for (const s of [a.next(50, [[id(1), 10]]), a.next(500)]) book.add(s)
+    const base = { policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, held: [fact(1, 10)] }
+    const chains = votes(book)
+    const first = decideChains({ ...base, chains })
+    expect(first.finalThroughMs).toBe(400)
+    chains.cut = first.finalThroughMs
+    // The signer lists an id dated 30 after its window closed (its deadline for 30 was the statement at 500): a veto
+    const late = a.next(600, [[id(9), 30]])
+    expect(book.add(late)).toBe('added')
+    chains.absorb({ kind: 'statement', signer: late.signer, seq: late.seq, atMs: late.atMs, covers: late.covers })
+    const after = decideChains({ ...base, chains })
+    expect(after.finalThroughMs).toBe(500)
+    // Without any earlier cut the same evidence gives the same answer: the refused listing does not block
+    expect(decideChains({ ...base, chains: votes(book) }).finalThroughMs).toBe(500)
+  })
+
+  it('an entry listed in its window and not held still blocks the cut after the window closes', () => {
+    const book = new AnchorBook(logId, domain)
+    const a = chain(alice)
+    for (const s of [a.next(50, [[id(1), 10]]), a.next(500, [[id(9), 450]]), a.next(600)]) book.add(s)
+    const base = { policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY }
+    expect(decideDomain({ ...base, book, facts: [fact(1, 10)] }).finalThroughMs).toBe(449)
+    expect(decideDomain({ ...base, book, facts: [fact(1, 10), fact(9, 450)] }).finalThroughMs).toBe(500)
+  })
+
+  it('the cut ratchets: a fork that shortens a sealing chain does not move it back', () => {
+    const evidence = [
+      { kind: 'statement', signer: 'a', seq: 0, atMs: 50, covers: [[id(1), 10]] },
+      { kind: 'statement', signer: 'a', seq: 1, atMs: 500, covers: [] },
+    ] as const
+    const chains = AnchorChains.of(evidence)
+    const base = { policy: policy(1), segments: one(['a']), signersKnownThrough: Number.POSITIVE_INFINITY, held: [fact(1, 10)] }
+    chains.cut = decideChains({ ...base, chains }).finalThroughMs
+    expect(chains.cut).toBe(400)
+    const undo = chains.absorb({ kind: 'fork', signer: 'a', seq: 1 })
+    expect(chains.latestAtMs('a')).toBe(50)
+    expect(decideChains({ ...base, chains }).finalThroughMs).toBe(400)
+    // Without the earlier cut, the shortened chain seals less
+    expect(decideChains({ ...base, chains: AnchorChains.of([...evidence, { kind: 'fork', signer: 'a', seq: 1 }]) }).finalThroughMs).toBe(-50)
+    undo!()
+    expect(chains.latestAtMs('a')).toBe(500)
+  })
+
+  it('regression: one equivocating signer of four cannot have a fact accepted on one replica and refused on another', () => {
+    const t = 10
+    const signer = (s: string, listed: boolean) => [
+      { kind: 'statement', signer: s, seq: 0, atMs: 50, covers: listed ? [[id(1), t]] : [] },
+      { kind: 'statement', signer: s, seq: 1, atMs: 200, covers: [] },
+    ] as const
+    const base = { policy: policy('majority'), held: [fact(1, t)], segments: one(['a', 'b', 'c', 'd']), signersKnownThrough: Number.POSITIVE_INFINITY }
+    // d signed two statements at seq 0: replica x holds the one listing the fact, replica y the other
+    const x = AnchorChains.of([...signer('a', true), ...signer('b', true), ...signer('c', false), ...signer('d', true)])
+    const y = AnchorChains.of([...signer('a', true), ...signer('b', true), ...signer('c', false), ...signer('d', false)])
+    expect(decideChains({ ...base, chains: x }).decisions.get(id(1))).toBe('accepted')
+    // Two vetoes of four used to refuse (n - q + 1 = 2): now refusing takes n + f - q + 1 = 3
+    expect(decideChains({ ...base, chains: y }).decisions.get(id(1))).toBe('undecided')
+    const z = AnchorChains.of([...signer('a', true), ...signer('b', false), ...signer('c', false), ...signer('d', false)])
+    expect(decideChains({ ...base, chains: z }).decisions.get(id(1))).toBe('refused')
+    // The quorums intersect beyond f equivocators, and honest signers can reach both
+    for (let n = 1; n <= 9; n++) for (let q = 1; q <= n; q++) {
+      const f = Math.min(n - q, Math.floor((q - 1) / 2))
+      expect(q + refuseAtOf(q, n)).toBeGreaterThan(n + f)
+      expect(Math.max(q, refuseAtOf(q, n))).toBeLessThanOrEqual(n - f)
+    }
+    expect([refuseAtOf(1, 1), refuseAtOf(2, 3), refuseAtOf(3, 4), refuseAtOf(3, 5)]).toEqual([1, 2, 3, 4])
+  })
+
+  it('decides only the proposal; with nothing final, waits on signers behind the first held fact; reports where facts are quiet', () => {
+    const book = new AnchorBook(logId, domain)
+    const a = chain(alice)
+    for (const s of [a.next(50, [[id(1), 10]]), a.next(500)]) book.add(s)
+    const r = decideChains({ policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, chains: votes(book), held: [fact(1, 10), fact(2, 20)], proposal: new Set([id(2)]) })
+    expect([...r.decisions]).toEqual([[id(2), 'refused']])
+    expect(r.finalThroughMs).toBe(400)
+    expect(r.quietAboveMs).toBe(400)
+    const none = decideChains({ policy: policy('any'), segments: one([alice.publicKeyHex, bob.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, chains: votes(book), held: [fact(3, 450)] })
+    expect(none.finalThroughMs).toBeNull()
+    expect([...none.waitingOn].sort()).toEqual([alice.publicKeyHex, bob.publicKeyHex].sort())
+    // Nothing held and nothing sealed: every signer is waited on
+    expect(decideChains({ policy: policy('any'), segments: one([alice.publicKeyHex, bob.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, chains: new AnchorChains(), held: [] }).waitingOn).toEqual([alice.publicKeyHex, bob.publicKeyHex])
   })
 
   it('signer sets change by segment, and an application domain decides only where its signer sets are known', () => {
