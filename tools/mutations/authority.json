@@ -230,5 +230,45 @@
     "replace": "        guest = standing",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "on a page open to anyone lands at once as a member's, joins the page under its role, and draws no guest budget"
+  },
+  {
+    "id": "authority-keyring-bound-to-account",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.accountId !== undefined && scope !== undefined) {",
+    "replace": "          if (a.accountId !== undefined && scope !== undefined && false) {",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "never lets a key be both a keyring and an account device, nor change a keyring's scope in place"
+  },
+  {
+    "id": "authority-keyring-admits-account-device",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.keyringScope !== undefined && (a.accountId !== undefined || verified !== undefined)) {",
+    "replace": "          if (a.keyringScope !== undefined && a.accountId !== undefined) {",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "never lets a key be both a keyring and an account device, nor change a keyring's scope in place"
+  },
+  {
+    "id": "authority-keyring-signs-in",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (next.keyringScopes.has(author)) return reject('AUTHORITY_KEYRING_ACCOUNT', 'a keyring acts for no account, so it signs in as none')",
+    "replace": "",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "never lets a key be both a keyring and an account device, nor change a keyring's scope in place"
+  },
+  {
+    "id": "authority-keyring-scope-changes-in-place",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.keyringScope !== undefined && scope !== undefined && scope !== a.keyringScope) {",
+    "replace": "          if (false) {",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "never lets a key be both a keyring and an account device, nor change a keyring's scope in place"
+  },
+  {
+    "id": "authority-keyring-scope-outlives-removal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    next.keyringScopes.delete(device)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "admits a keyring under its scope and no account: it holds its role only, never what an account or @signed-in holds"
   }
 ]

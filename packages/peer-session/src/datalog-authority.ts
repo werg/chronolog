@@ -478,8 +478,11 @@ export type AuthorityAssertion =
    * it acts for. Binding it to an account the page names in a grant, other than the one its attested
    * join request verified, or bringing back a removed device, needs dominance over that account or
    * device (docs/AUTHORITY_MODEL.md §2.5). What the device may do comes from grants (`grant`).
+   * A keyring (a key derived from a secret a person keeps: a passkey's, a recovery code) is admitted
+   * with the scope it serves (`keyringScope`: `recovery`, say) instead of an account: a label only,
+   * through which it holds nothing. A key never has both, and keeps its scope until removed.
    */
-  | { readonly relation: 'admit'; readonly principalHex: string; readonly accountId?: string }
+  | { readonly relation: 'admit'; readonly principalHex: string; readonly accountId?: string; readonly keyringScope?: string }
   /** Remove a device (itself, or with `admit` on the page and dominance over everything it holds). */
   | { readonly relation: 'revoke_device'; readonly principalHex: string }
   /**
@@ -1179,7 +1182,9 @@ function queueJoinRequest(requests: Map<string, JoinRequest>, device: string, re
 function assertionToPart(a: AuthorityAssertion): FactPart {
   switch (a.relation) {
     case 'admit':
-      return { kind: 'assertion', relation: 'admit', tuple: [a.principalHex, a.accountId ?? null] }
+      // A keyring's scope rides as a third element, so an ordinary admit encodes as it always did (one
+      // naming an account too encodes as given, and does not decode)
+      return { kind: 'assertion', relation: 'admit', tuple: a.keyringScope !== undefined ? [a.principalHex, a.accountId ?? null, a.keyringScope] : [a.principalHex, a.accountId ?? null] }
     case 'revoke_device':
       return { kind: 'assertion', relation: 'revoke_device', tuple: [a.principalHex] }
     case 'grant':
@@ -1403,6 +1408,9 @@ const decodedHex = (hex: string): unknown => {
   }
 }
 const isRoleName = (v: unknown): v is string => typeof v === 'string' && ROLE_NAME_RE.test(v)
+/** A keyring's scope: what it is kept for (`recovery`, `invite:<id>`), up to 128 characters. */
+const KEYRING_SCOPE_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/u
+export const isKeyringScope = (v: unknown): v is string => typeof v === 'string' && KEYRING_SCOPE_RE.test(v)
 
 /** Decode one fact part into an authority assertion, or null when it is not one. */
 export function partToAssertion(part: FactPart): AuthorityAssertion | null {
@@ -1410,6 +1418,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
   const t = part.tuple
   switch (part.relation) {
     case 'admit':
+      if (t.length === 3) {
+        if (!isStr(t[0]) || t[1] !== null || !isKeyringScope(t[2])) return null
+        return { relation: 'admit', principalHex: t[0], keyringScope: t[2] }
+      }
       if (t.length !== 2 || !isStr(t[0]) || !(t[1] === null || isStr(t[1]))) return null
       return { relation: 'admit', principalHex: t[0], ...(isStr(t[1]) ? { accountId: t[1] } : {}) }
     case 'revoke_device':
@@ -2142,6 +2154,8 @@ export interface AuthorityRegistersRecord {
   readonly accounts: ReadonlyMap<string, string>
   /** Devices that joined with an attestation (or were let in from a join request), with their account. */
   readonly settledJoins: ReadonlyMap<string, string>
+  /** Each admitted keyring's scope (`admit` with `keyringScope`); left out while there is none. */
+  readonly keyringScopes?: ReadonlyMap<string, string>
   readonly revoked: ReadonlySet<string>
   /** Grants by `grantKey`. */
   readonly grants: ReadonlyMap<string, GrantRegister>
@@ -2481,6 +2495,11 @@ export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boo
  * own) and each of `also` (a role on another target: `{ role: 'reader', target: 'keys:<g>' }`),
  * bound to `accountId` when given: one fact's worth, for `initialAuthority` or `submitAuthority`.
  */
+/** A keyring's admission (`admitAs` with its scope in place of an account). */
+export function admitKeyringAs(principalHex: string, role: string | null, keyringScope: string): AuthorityAssertion[] {
+  return [{ relation: 'admit', principalHex, keyringScope }, ...admitAs(principalHex, role).slice(1)]
+}
+
 export function admitAs(
   principalHex: string,
   role: string | null,
@@ -2609,6 +2628,8 @@ export class AuthorityRegisters {
   readonly accounts = new Map<string, string>()
   /** Devices that joined with an attestation (or were let in from a join request), with their account. */
   readonly settledJoins = new Map<string, string>()
+  /** Each admitted keyring's scope (`admit` with `keyringScope`): a label, not an account. */
+  readonly keyringScopes = new Map<string, string>()
   readonly revoked = new Set<string>()
   /** Grants by `grantKey` (the genesis's, then `grant`/`revoke_grant`). */
   readonly grants = new Map<string, GrantRegister>()
@@ -2718,6 +2739,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.devices) r.devices.set(k, v)
     for (const [k, v] of this.accounts) r.accounts.set(k, v)
     for (const [k, v] of this.settledJoins) r.settledJoins.set(k, v)
+    for (const [k, v] of this.keyringScopes) r.keyringScopes.set(k, v)
     for (const v of this.revoked) r.revoked.add(v)
     for (const [k, v] of this.grants) r.grants.set(k, v)
     for (const [k, v] of this.roleDefs) r.roleDefs.set(k, v)
@@ -2768,6 +2790,8 @@ export class AuthorityRegisters {
       devices: this.devices,
       accounts: this.accounts,
       settledJoins: this.settledJoins,
+      // Left out while empty, so a log without keyrings commits the registers it always did
+      ...(this.keyringScopes.size > 0 ? { keyringScopes: this.keyringScopes } : {}),
       revoked: this.revoked,
       grants: this.grants,
       roleDefs: this.roleDefs,
@@ -2816,6 +2840,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.devices) r.devices.set(k, v)
     for (const [k, v] of record.accounts) r.accounts.set(k, v)
     for (const [k, v] of record.settledJoins) r.settledJoins.set(k, v)
+    for (const [k, v] of record.keyringScopes ?? []) r.keyringScopes.set(k, v)
     for (const v of record.revoked) r.revoked.add(v)
     for (const [k, v] of record.grants) r.grants.set(k, v)
     for (const [k, v] of record.roleDefs) r.roleDefs.set(k, v)
@@ -3003,6 +3028,9 @@ export type AuthorityRejection =
   | 'AUTHORITY_RECOVERY_REQUESTS_FULL'
   /** The recovery keyring signs only `recover`, and only `guardians` changes it. */
   | 'AUTHORITY_RECOVERY_KEYRING'
+  /** A keyring (`admit` with `keyringScope`) acts for no account; it keeps its scope until removed. */
+  | 'AUTHORITY_KEYRING_ACCOUNT'
+  | 'AUTHORITY_KEYRING_SCOPE'
   /** A domain relation names a domain the log does not declare. */
   | 'AUTHORITY_UNKNOWN_DOMAIN'
   /** A lane the runtime cannot fold yet (`settled-sequence`). */
@@ -3169,6 +3197,7 @@ export function applyAuthorityFact(
     next.revoked.add(device)
     next.wrapKeys.delete(device)
     next.settledJoins.delete(device)
+    next.keyringScopes.delete(device)
     next.joinGroups.delete(device)
     next.joinRequests.delete(device)
     next.recoveryRequests.delete(device)
@@ -3232,6 +3261,17 @@ export function applyAuthorityFact(
           // Binding a key to an account gives it everything the account holds: unless its attested
           // join request or its earlier binding verified that account, the admitter must dominate it
           const verified = next.joinRequests.get(a.principalHex)?.accountId ?? next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex)
+          // A keyring acts for no account: it inherits nothing, so a key never is both
+          const scope = next.keyringScopes.get(a.principalHex)
+          if (a.keyringScope !== undefined && (a.accountId !== undefined || verified !== undefined)) {
+            return reject('AUTHORITY_KEYRING_ACCOUNT', 'a keyring acts for no account, and this key acts for one')
+          }
+          if (a.accountId !== undefined && scope !== undefined) {
+            return reject('AUTHORITY_KEYRING_ACCOUNT', 'this key is a keyring, which acts for no account')
+          }
+          if (a.keyringScope !== undefined && scope !== undefined && scope !== a.keyringScope) {
+            return reject('AUTHORITY_KEYRING_SCOPE', `this keyring serves ${scope}: remove it before giving it another scope`)
+          }
           if (a.accountId !== undefined && a.accountId !== verified) {
             const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`)
             if (undom !== null) return undom
@@ -3241,6 +3281,7 @@ export function applyAuthorityFact(
           next.revoked.delete(a.principalHex)
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
+          if (a.keyringScope !== undefined) next.keyringScopes.set(a.principalHex, a.keyringScope)
           adoptRequestName(a.principalHex, request)
           break
         }
@@ -3414,6 +3455,7 @@ export function applyAuthorityFact(
             return reject('AUTHORITY_BANNED', 'this device or account is banned from the log')
           }
           if (next.revoked.has(author)) return reject('AUTHORITY_SELF_ADMISSION_REJECTED', 'this device was removed; an admitter re-admits it')
+          if (next.keyringScopes.has(author)) return reject('AUTHORITY_KEYRING_ACCOUNT', 'a keyring acts for no account, so it signs in as none')
           pendingJoin = {
             device: author,
             account: a.accountId,

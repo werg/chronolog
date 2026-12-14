@@ -29,7 +29,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, type GuestLimits, type HistoryRetention, admitAs, deviceSubjectOf, pageOpensTo, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -82,6 +82,8 @@ export interface LogMember {
   /** The page role whose every capability it holds there (`pageRoleOf`), for display; null: none fits. */
   readonly role: string | null
   readonly accountId?: string
+  /** A keyring's scope (`enrollKeyring`): what it is kept for. A keyring has no `accountId`. */
+  readonly keyringScope?: string
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
@@ -1694,17 +1696,24 @@ export class LogApplicationSession {
     const out: LogMember[] = []
     for (const [principalHex, capabilities] of Object.entries(grants)) {
       const accountId = at.registers.accounts.get(principalHex)
+      const keyringScope = at.registers.keyringScopes.get(principalHex)
       const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
       out.push({
         principalHex,
         role: pageRoleOf(this.#authorityGenesis, at.registers, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
+        ...(keyringScope !== undefined ? { keyringScope } : {}),
         capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
       })
     }
     return out
+  }
+
+  /** The keyrings among the members (`enrollKeyring`), only those kept for `scope` when given. */
+  keyrings(options: { readonly scope?: string } = {}): readonly LogMember[] {
+    return this.members().filter(m => m.keyringScope !== undefined && (options.scope === undefined || m.keyringScope === options.scope))
   }
 
   /**
@@ -2468,9 +2477,10 @@ export class LogApplicationSession {
    * an admin may make admins, only an owner makes owners). `role: null` admits the key with no grant
    * of its own: it holds what its account and the page's grants give it.
    */
-  async admitMember(params: { readonly principalHex: string; readonly role: string | null; readonly accountId?: string; readonly wrapKeyHex?: string }): Promise<void> {
+  async admitMember(params: { readonly principalHex: string; readonly role: string | null; readonly accountId?: string; readonly keyringScope?: string; readonly wrapKeyHex?: string }): Promise<void> {
     await this.#authority([
-      ...admitAs(params.principalHex, params.role, params.accountId),
+      // A keyring kept elsewhere (`keyringScope`, its wrap key below) is admitted as its own key, under no account
+      ...(params.keyringScope !== undefined ? admitKeyringAs(params.principalHex, params.role, params.keyringScope) : admitAs(params.principalHex, params.role, params.accountId)),
       // A member that is not online (a keyring kept elsewhere): its wrap key in the same fact
       ...(params.wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: params.principalHex, wrapKeyHex: params.wrapKeyHex }] : []),
     ])
@@ -2493,20 +2503,23 @@ export class LogApplicationSession {
   /**
    * Enroll a keyring: a member whose keys this device derived (from a passkey's secret, say) and
    * holds only now. A keyring is a backup holder, not one of an account's devices: it is admitted
-   * as its own key, signed in as no account (so it holds nothing an account or `@signed-in` is
-   * granted), as `role` (reader by default: it only holds keys), with its wrap key in the same
-   * fact, and sealed every epoch's key; later rotations seal to it like to any member. A device that
-   * can derive the same keys later takes them with `unlockWith`.
+   * as its own key under the `scope` it is kept for (`recovery`, say; `keyrings({ scope })` lists
+   * them, `removeMember` removes one), signed in as no account (so it holds nothing an account or
+   * `@signed-in` is granted), as `role` (reader by default: it only holds keys; any other role the
+   * enroller must be able to grant), with its wrap key in the same fact, and sealed every epoch's
+   * key; later rotations seal to it like to any member. A device that can derive the same keys later
+   * takes them with `unlockWith`.
    *
    * Enrolling again is safe, and repairs an enrollment that stopped part way (a closed tab, a host
    * that lost its copy): the call returns only once the host holds the keyring's wrap key and a
    * lockbox of every epoch this device holds, each opening, with the keyring's own keys, to the
    * epoch key this device holds. It fills only what is missing: a write-once slot that holds
-   * something else is refused, never replaced (`KEYRING_ACCOUNT_CONFLICT`,
+   * something else is refused, never replaced (`KEYRING_ACCOUNT_CONFLICT`, `KEYRING_SCOPE_CONFLICT`,
    * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`). A delivery the host did not take, or
    * keys it still lacks after one, throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry).
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly role?: string } = {}): Promise<KeyringEnrollment> {
+  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string }): Promise<KeyringEnrollment> {
+    if (!isKeyringScope(options?.scope)) throw keyringError('KEYRING_SCOPE_INVALID', 'name what the keyring is kept for: lowercase letters, digits and . _ : -')
     const principalHex = keyring.publicKeyHex
     const mine = bytesToHex(keyring.wrapPublicKey)
     const existing = this.members().find(m => m.principalHex === principalHex)
@@ -2514,11 +2527,15 @@ export class LogApplicationSession {
     let repaired = false
     if (existing === undefined) {
       await this.#authority([
-        ...admitAs(principalHex, options.role ?? 'reader'),
+        ...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope),
         { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine },
       ])
     } else if (existing.accountId !== undefined) {
       throw keyringError('KEYRING_ACCOUNT_CONFLICT', `the keyring's key is a member as ${existing.accountId}, not a keyring`)
+    } else if (existing.keyringScope !== options.scope) {
+      throw keyringError('KEYRING_SCOPE_CONFLICT', existing.keyringScope === undefined
+        ? "the keyring's key is a member, not a keyring"
+        : `the keyring is kept for ${existing.keyringScope}, not ${options.scope}`)
     }
     const onLog = this.session.authority?.latest().registers.wrapKeys.get(principalHex)
     if (onLog === undefined) {

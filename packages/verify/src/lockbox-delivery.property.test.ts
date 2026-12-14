@@ -141,7 +141,7 @@ describe('concurrent key delivery (Layer 3)', () => {
               await devices[act.by].sync()
               await devices[act.by].admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             } else if (act.kind === 'enroll') {
-              if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring)
+              if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring, { scope: 'recovery' })
             } else {
               // A sync keeps a failed delivery as its error rather than throwing it
               await devices[act.by].sync()

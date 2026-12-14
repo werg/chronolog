@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
 import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
 import { describe, expect, it } from 'vitest'
@@ -13,6 +14,7 @@ import {
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import {
   admitAs,
+  admitKeyringAs,
   applyAuthorityFact,
   authorityEvaluationCounters,
   AuthorityRegisters,
@@ -35,6 +37,7 @@ import {
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, keyFingerprint, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, DelegationViewChanges, HostRequestAction, QuorumConfig, SourceGenesis } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
+import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
   createBootAuthProof,
@@ -1495,6 +1498,75 @@ describe('delegation and quorum votes', () => {
   })
 })
 
+describe('keyrings', () => {
+  // Keys are slow to make: one pool for the block
+  const [keyring, admin, device] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+
+  it('admits a keyring under its scope and no account: it holds its role only, never what an account or @signed-in holds', () => {
+    const s = setup()
+    expect(s.submit(s.owner, [...admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')]).ok).toBe(true)
+    const regs = s.regs()
+    expect(regs.keyringScopes.get(keyring.publicKeyHex)).toBe('recovery')
+    expect(regs.accounts.has(keyring.publicKeyHex)).toBe(false)
+    // The page gives @signed-in writer: the keyring signed in as nothing, so it only reads
+    expect(s.role(keyring)).toBe('reader')
+    expect(s.can(keyring, 'write')).toBe(false)
+    // The scope survives a restore from register rows, and a page with no keyring commits no such row
+    expect(registersFromRows(registerRowChanges(null, regs).map(row => ({ row }))).keyringScopes.get(keyring.publicKeyHex)).toBe('recovery')
+    expect(registerRowChanges(null, setup().regs()).some(row => row.field === 'keyringScopes')).toBe(false)
+    // Removing it drops its scope, and re-admitting it may give another
+    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: keyring.publicKeyHex }]).ok).toBe(true)
+    expect(s.regs().keyringScopes.has(keyring.publicKeyHex)).toBe(false)
+    expect(s.submit(s.owner, [...admitKeyringAs(keyring.publicKeyHex, 'reader', 'account')]).ok).toBe(true)
+    expect(s.regs().keyringScopes.get(keyring.publicKeyHex)).toBe('account')
+    expectReplayAgrees(s)
+  })
+
+  it('never lets a key be both a keyring and an account device, nor change a keyring\'s scope in place', () => {
+    const s = setup()
+    expect(s.submit(s.owner, [...admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery'), ...admitAs(device.publicKeyHex, 'reader', 'acct:owner')]).ok).toBe(true)
+    // A keyring bound to an account later, or signing in as one
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: keyring.publicKeyHex, accountId: 'acct:owner' }])).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    expect(s.join(keyring, 'acct:owner', 1_000, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    // An account's device admitted as a keyring
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: device.publicKeyHex, keyringScope: 'recovery' }])).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    // Both at once does not decode as an admit
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: admin.publicKeyHex, accountId: 'acct:a', keyringScope: 'recovery' }])).toMatchObject({ ok: false })
+    expect(s.regs().devices.has(deviceSubjectOf(admin.publicKeyHex))).toBe(false)
+    // Another scope in place
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: keyring.publicKeyHex, keyringScope: 'account' }])).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_SCOPE' })
+    // The same scope again is a no-op re-admission
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: keyring.publicKeyHex, keyringScope: 'recovery' }]).ok).toBe(true)
+    expect(s.regs().keyringScopes.get(keyring.publicKeyHex)).toBe('recovery')
+    expect(s.regs().accounts.has(keyring.publicKeyHex)).toBe(false)
+    expectReplayAgrees(s)
+  })
+
+  it('enrolls an owner keyring only for an enroller who could grant owner', () => {
+    const s = setup()
+    expect(s.submit(s.owner, [...admitAs(admin.publicKeyHex, 'admin', 'acct:admin')]).ok).toBe(true)
+    expect(s.submit(admin, admitKeyringAs(keyring.publicKeyHex, 'owner', 'recovery')).ok).toBe(false)
+    expect(s.regs().devices.has(deviceSubjectOf(keyring.publicKeyHex))).toBe(false)
+    expect(s.submit(admin, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(deviceSubjectOf(keyring.publicKeyHex), 'owner')]).ok).toBe(true)
+    expect(s.role(keyring)).toBe('owner')
+  })
+
+  it('derives the same keyring from a recovery code whatever account label the identity carries, pinned', () => {
+    // A fixed recovery code: existing codes keep opening what they opened (the digests are the ones
+    // Tendriller's shipping pin, 59b7c6a5, derives)
+    const code = Uint8Array.from({ length: 32 }, (_, i) => i)
+    const salt = Buffer.from('0123456789abcdef'.repeat(4), 'hex')
+    const labelled = deriveLogPrincipal(code, 'tendriller/keyring/v1', { salt, accountId: 'keyring:recovery' })
+    const bare = deriveLogPrincipal(code, 'tendriller/keyring/v1', { salt })
+    expect(bare.publicKeyHex).toBe(labelled.publicKeyHex)
+    expect(bare.wrapPublicKey).toEqual(labelled.wrapPublicKey)
+    const digest = (b: Uint8Array) => createHash('sha256').update(b).digest('hex')
+    expect(digest(bare.publicKey)).toBe('5e32815530d07812a9850c8bc4f3449b3b3bb6a134f178f03895de140b4a829d')
+    expect(digest(bare.wrapPublicKey)).toBe('9b90a413dd2501dceb4bf5243648d0f5b82ef60816b2c1d520ce51a706cdbec8')
+  })
+})
+
 describe('guardian recovery', () => {
   const attest = (issuer: LogPrincipalIdentity, device: LogPrincipalIdentity, accountId: string, issuedAtMs: number) => ({
     issuerHex: issuer.publicKeyHex, issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
@@ -1754,10 +1826,10 @@ describe('the decide capability', () => {
     expect(s.submit(s.owner, [{ relation: 'ban', subject: worker.publicKeyHex, banned: true }]).ok).toBe(true)
     expect(decides(worker)).toBe(false)
 
-    // An open page: @anyone's writer grant decides for any key
+    // An open page: @anyone's writer grant decides for any key, whose first write joins as a writer
     expect(s.submit(s.owner, [grant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(true)
-    expect(guestStanding(s.genesis, s.regs(), { author: anon.publicKey, parts: [], target: { kind: 'log', logId: LOG } }, 'notes', 1_000)).toEqual({ account: null })
+    expect(guestStanding(s.genesis, s.regs(), { author: anon.publicKey, parts: [], target: { kind: 'log', logId: LOG } }, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
     expect(s.submit(s.owner, [revokeGrant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(false)
 
@@ -1792,7 +1864,7 @@ describe('the decide capability', () => {
     const s = setup({ grants: OPEN })
     const guest = createLogIdentity()
     const fact = { author: guest.publicKey, parts: [], target: { kind: 'log' as const, logId: LOG } }
-    expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null })
+    expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
     expect(s.submit(s.owner, [{ relation: 'ban', subject: guest.publicKeyHex, banned: true }]).ok).toBe(true)
     expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toBeUndefined()
   })
