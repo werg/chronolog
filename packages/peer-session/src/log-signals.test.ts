@@ -131,24 +131,33 @@ describe('signals on the mesh and the relay', () => {
 
   it('forwards along a chain to the member its author does not link', async () => {
     const page = await meshPage(3)
+    // Waits, then assertions: a frame or presence that never arrives fails an assertion, not a timeout
     page.network.block('0', '2')
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '1|2'])
     const [a, b, c] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     for (const app of page.apps) app.presence.start()
     // b is in the group too: frames travel between group members
     b.signals.join('room')
-    await expect.poll(() => a.presence.get(c.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(1)
-    await expect.poll(() => b.presence.get(a.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(1)
-    await expect.poll(() => a.presence.get(b.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(2)
-    await expect.poll(() => c.presence.get(b.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(2)
+    await until(() => (a.presence.get(c.publicKeyHex)?.links.length ?? 0) === 1, 15_000)
+    expect(a.presence.get(c.publicKeyHex)?.links.length ?? 0).toBe(1)
+    await until(() => (b.presence.get(a.publicKeyHex)?.links.length ?? 0) === 1, 15_000)
+    expect(b.presence.get(a.publicKeyHex)?.links.length ?? 0).toBe(1)
+    await until(() => (a.presence.get(b.publicKeyHex)?.links.length ?? 0) === 2, 15_000)
+    expect(a.presence.get(b.publicKeyHex)?.links.length ?? 0).toBe(2)
+    await until(() => (c.presence.get(b.publicKeyHex)?.links.length ?? 0) === 2, 15_000)
+    expect(c.presence.get(b.publicKeyHex)?.links.length ?? 0).toBe(2)
     const got: [unknown, string][] = []
     const stop = new AbortController()
     void (async () => { for await (const s of c.signals.subscribe({ topics: ['room'], signal: stop.signal })) got.push([s.payload, s.via]) })()
-    await expect.poll(() => a.presence.get(c.publicKeyHex)?.topics ?? [], { timeout: 10_000 }).toContain('room')
-    await expect.poll(() => a.presence.get(b.publicKeyHex)?.topics ?? [], { timeout: 10_000 }).toContain('room')
+    await until(() => (a.presence.get(c.publicKeyHex)?.topics ?? []).includes('room'), 10_000)
+    expect(a.presence.get(c.publicKeyHex)?.topics ?? []).toContain('room')
+    await until(() => (a.presence.get(b.publicKeyHex)?.topics ?? []).includes('room'), 10_000)
+    expect(a.presence.get(b.publicKeyHex)?.topics ?? []).toContain('room')
     const forwarded = b.signals.diagnostics().forwarded
     await a.signals.send('room', 'over b')
-    await expect.poll(() => got, { timeout: 10_000 }).toEqual([['over b', 'peer']])
+    // Waited for, then asserted: a frame that never arrives fails the assertion, not a timeout
+    await until(() => got.length > 0, 10_000)
+    expect(got).toEqual([['over b', 'peer']])
     expect(b.signals.diagnostics().forwarded - forwarded).toBe(1)
     stop.abort()
   }, 120_000)

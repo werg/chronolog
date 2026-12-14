@@ -26,16 +26,16 @@
   {
     "id": "peers-group-frame-to-everyone",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "if (peer === from || peer === frame.author || (!presence && !recipients.has(peer))) continue",
-    "replace": "if (peer === from || peer === frame.author) continue",
+    "find": "if (member === from || route.peer === frame.author || (!presence && !recipients.has(member))) continue",
+    "replace": "if (member === from || route.peer === frame.author) continue",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "delivers group frames over the links to the group members only, and over the relay to a member no link reaches"
   },
   {
     "id": "peers-keeps-removed-member",
     "source": "packages/peer-session/src/log-peer-mesh.ts",
-    "find": "if (!this.#host.isReader(peer)) { this.#retire(peer, link); continue }",
-    "replace": "if (!this.#host.isReader(peer)) { continue }",
+    "find": "if (!this.#host.isReader(link.peer)) { this.#retire(peer, link); continue }",
+    "replace": "if (!this.#host.isReader(link.peer)) { continue }",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "drops the link to a member removed from the log at once"
   },
@@ -130,18 +130,26 @@
   {
     "id": "peers-presence-links-uncoalesced",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    this.#routeDigests.set(linkDigest(route.peer), route.peer)\n    this.presence.linksChanged()",
-    "replace": "    this.#routeDigests.set(linkDigest(route.peer), route.peer)\n    this.presence.changed()",
+    "find": "    this.#routeDigests.set(digest, member)\n    this.presence.linksChanged()",
+    "replace": "    this.#routeDigests.set(digest, member)\n    this.presence.changed()",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
   },
   {
     "id": "peers-presence-forward-unpruned",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "      if (covered !== null && (this.presence.get(peer)?.links ?? []).some(d => covered.has(d))) continue\n",
+    "find": "      if (covered !== null && (this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))) continue\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
+  },
+  {
+    "id": "peers-presence-overpruned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "(this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))",
+    "replace": "(this.presence.member(route.peer, route.session)?.links ?? []).length > 0",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
   },
   {
     "id": "peers-signal-forged-remembered",
@@ -326,5 +334,45 @@
     "replace": "    for (const [key, b] of view.bindings(Number.MAX_SAFE_INTEGER)) if (b.domain === domain && then.get(key) !== b) return true",
     "suite": "packages/peer-session/src/log-live-fold.test.ts",
     "test": "folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it"
+  },
+  {
+    "id": "peers-session-wanted-by-device",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "for (const member of wantedNeighbours(me, online.map(id), this.#maxNeighbours)) add(member, 'neighbour')",
+    "replace": "for (const member of wantedNeighbours(me, online.filter((e, i) => online.findIndex(o => o.device === e.device) === i).map(id), this.#maxNeighbours)) add(member, 'neighbour')",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "links each session of a device on its own: two sessions sharing one key both receive a third member's signals over their links"
+  },
+  {
+    "id": "peers-session-reach-by-device",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "for (const member of this.#routes.keys()) if (recipients.has(member)) { reached.add(member); queue.push(member) }",
+    "replace": "for (const member of recipients) if ([...this.#routes.keys()].some(r => signalMemberDevice(r) === signalMemberDevice(member))) { reached.add(member); queue.push(member) }",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
+  },
+  {
+    "id": "peers-session-addressed-one-link",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (sent.size > 0 && this.presence.members().every(e => e.device !== toKey || !e.online || sent.has(signalMember(e.device, e.session)))) return",
+    "replace": "if (sent.size > 0) return",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
+  },
+  {
+    "id": "peers-page-connections-by-device",
+    "source": "packages/peer-session/src/worker-transport.ts",
+    "find": "const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`",
+    "replace": "const peerKey = (peerId: string, _peerSession: string | null): string => peerId",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a page holding a Worker's connections lists each session of a device, and a link can be asked for one session"
+  },
+  {
+    "id": "peers-relay-always-by-request",
+    "source": "packages/peer-session/src/log-service.ts",
+    "find": "    if (stream === null) return relayByRequest(args)\n",
+    "replace": "    if (stream === null || stream !== null) return relayByRequest(args)\n",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays frames over an open signal stream with no request, waits for one opening, and goes by request otherwise"
   }
 ]

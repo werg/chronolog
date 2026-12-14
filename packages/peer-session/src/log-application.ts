@@ -12,7 +12,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
+import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
@@ -420,7 +420,7 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
-export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry } from './log-signals.js'
+export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember } from './log-signals.js'
 export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
 
 /**
@@ -435,6 +435,8 @@ export interface LogSignalsApi {
   readonly available: true
   /** `peers` while the session runs the peer mesh (`peers` option), else `relay`. */
   readonly delivery: 'peers' | 'relay'
+  /** This session's id among the device's sessions (each tab or process has its own): signed into its frames. */
+  readonly session: string
   /** Sign and send; resolves once handed to links and the relay (no receipt). */
   send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
   /** Signals of `topics` (every application topic when omitted) until `signal` aborts; joins their groups meanwhile. */
@@ -462,6 +464,8 @@ export interface LogPresenceApi {
   /** Other devices online now. */
   online(): readonly LogPresenceEntry[]
   get(device: string): LogPresenceEntry | undefined
+  /** Each session's presence (a device's tabs and processes each publish their own; `list` merges them per device). */
+  members(): readonly LogPresenceMember[]
   onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void
   readonly ttlMs: number
 }
@@ -472,10 +476,18 @@ export interface LogPeersApi {
   /** Linked peers now. */
   list(): readonly LogPeerInfo[]
   onChange(listener: (peers: readonly LogPeerInfo[]) => void): () => void
-  /** The open link to `peer`: a `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection`. */
-  connection(peer: string): LogPeerLinkConnection | undefined
-  /** Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have room); resolves once open. */
-  connect(peer: string, options?: { readonly signal?: AbortSignal }): Promise<LogPeerLinkConnection>
+  /**
+   * The open link to `peer` (to its `session`, else to the one of its sessions linked longest): a
+   * `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a
+   * `WorkerLogPeerConnection`.
+   */
+  connection(peer: string, session?: string): LogPeerLinkConnection | undefined
+  /**
+   * Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have
+   * room); resolves once open. `session`: that session of `peer` alone (as its presence member
+   * names it), else each of its online sessions.
+   */
+  connect(peer: string, options?: { readonly signal?: AbortSignal; readonly session?: string }): Promise<LogPeerLinkConnection>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
@@ -821,6 +833,8 @@ export class LogApplicationSession {
   #revision = 0
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
   readonly #settleWaiters = new Set<() => void>()
+  /** Callers awaiting a write's local outcome (`materialized`): woken by every change, never a sync. */
+  readonly #foldWaiters = new Set<() => void>()
   #timer: ReturnType<typeof setTimeout> | null = null
   #syncing: Promise<void> | null = null
   #syncAgain = false
@@ -946,6 +960,7 @@ export class LogApplicationSession {
         }
       }
       for (const w of [...this.#settleWaiters]) w()
+      for (const w of [...this.#foldWaiters]) w()
     })
   }
 
@@ -1036,11 +1051,11 @@ export class LogApplicationSession {
         const spec = app.session.peerDomain(domain)
         return spec !== undefined && (spec.label === 'public' || app.session.getGroupKey(spec.label) !== null)
       },
-      connect: async (peer, signal) => {
+      connect: async (peer, peerSession, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
         const common = {
-          peer, signal,
+          peer, peerSession, signal,
           ...(configuration !== undefined ? { configuration } : {}),
           ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         }
@@ -1090,7 +1105,7 @@ export class LogApplicationSession {
       get enabled() { return app.#mesh !== null },
       list: () => app.#mesh?.list() ?? [],
       onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
-      connection: peer => app.#mesh?.connection(peer),
+      connection: (peer, session) => app.#mesh?.connection(peer, session),
       connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
       settled: () => app.#mesh?.settled() ?? Promise.resolve(),
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
@@ -1580,12 +1595,7 @@ export class LogApplicationSession {
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
-      materialized: async () => {
-        const { record } = this.#current(operationId, first)
-        const got = this.#outcomes(record)
-        if (got !== null) return got
-        return this.#settled(operationId, first)
-      },
+      materialized: () => this.#folded(operationId, first),
       retained: () => Promise.resolve([]),
       finalized: options => this.#settled(operationId, first, options?.signal),
     }
@@ -1619,6 +1629,37 @@ export class LogApplicationSession {
     if (this.session.refusalOf(record.factId) !== undefined) return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
+  }
+
+  /**
+   * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
+   * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
+   * way, a fold interrupted before it) answers on the change that brings it. A write refused past
+   * the guest limits and written again in a later window (`quota`) answers for its current revision.
+   */
+  #folded(operationId: string, first: StoredOperation): Promise<LogMaterialized> {
+    const read = (): LogMaterialized | null => {
+      const { record } = this.#current(operationId, first)
+      const refused = this.session.refusalOf(record.factId)
+      if (refused?.code === 'quota' && this.session.requeuePending(record.factId)) return null
+      if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
+      return this.#outcomes(record)
+    }
+    const now = read()
+    if (now !== null) return Promise.resolve(now)
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        const got = read()
+        if (got !== null) {
+          this.#foldWaiters.delete(check)
+          resolve(got)
+        } else if (this.#closed) {
+          this.#foldWaiters.delete(check)
+          reject(new Error('SESSION_CLOSED'))
+        }
+      }
+      this.#foldWaiters.add(check)
+    })
   }
 
   #settled(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
@@ -3501,6 +3542,7 @@ export class LogApplicationSession {
     return this.#signalsApi = {
       available: true,
       get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
+      get session() { return app.#signalsEngine.session },
       send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
       subscribe: (options = {}) => app.#signalsEngine.subscribe(options),
       join: topic => {
@@ -3530,6 +3572,7 @@ export class LogApplicationSession {
       list: () => app.#signalsEngine.presence.entries(),
       online: () => app.#signalsEngine.presence.online(),
       get: device => app.#signalsEngine.presence.get(device),
+      members: () => app.#signalsEngine.presence.members(),
       onChange: listener => app.#signalsEngine.presence.onChange(listener),
       get ttlMs() { return app.#signalsEngine.presence.ttlMs },
     }
@@ -3917,6 +3960,7 @@ export class LogApplicationSession {
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()
+    for (const w of [...this.#foldWaiters]) w()
     await this.session.flush()
     await this.#contentStore.close()
     this.#sandbox.dispose()

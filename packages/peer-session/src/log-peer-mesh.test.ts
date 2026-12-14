@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -183,7 +184,9 @@ describe('the peer mesh of a page log', () => {
       return { dials: d.dials - before[i]!.dials, answered: d.answered - before[i]!.answered }
     })
     for (const { dials, answered } of attempts) {
-      expect(dials).toBeGreaterThan(1)
+      // It keeps trying: its own dials and its answers to the peer's (whichever side's redial comes
+      // first, the other answers it rather than dial too, so either count alone may stay at 1)
+      expect(dials + answered).toBeGreaterThan(2)
       expect(dials).toBeLessThanOrEqual(bound)
       // It answers only the peer's attempts
       expect(answered).toBeLessThanOrEqual(bound)
@@ -193,5 +196,88 @@ describe('the peer mesh of a page log', () => {
     const totalAttempts = attempts.reduce((n, x) => n + x.dials + x.answered, 0)
     console.log(`MESH_BACKOFF ${JSON.stringify({ elapsed, bound, attempts, relayedBytes, frames: page.gates.map(g => g.relayed.frames) })}`)
     expect(relayedBytes).toBeLessThanOrEqual(totalAttempts * 8 * 8_192)
+  }, 120_000)
+
+  /**
+   * Wait until `read()` equals `expected` or `timeoutMs` passes, then assert it (a miss fails as an
+   * assertion, not a poll timeout).
+   */
+  async function settle(read: () => unknown, expected: unknown, timeoutMs: number): Promise<void> {
+    const end = Date.now() + timeoutMs
+    while (Date.now() < end && !isDeepStrictEqual(read(), expected)) await new Promise(resolve => setTimeout(resolve, 100))
+    expect(read()).toEqual(expected)
+  }
+
+  /** Two sessions of device 1 (tabs of one browser profile) subscribed to `topic`, collecting `[payload, via]`. */
+  async function twoSessions(page: Awaited<ReturnType<typeof meshPage>>, topic: string, stop: AbortSignal) {
+    const second = await page.openSession(1, '1b')
+    const sessions = [page.apps[1]!, second] as const
+    const got = sessions.map(() => [] as unknown[])
+    sessions.forEach((app, i) => {
+      void (async () => { for await (const s of app.signals.subscribe({ topics: [topic], signal: stop })) got[i]!.push([s.payload, s.via]) })()
+    })
+    const third = page.apps[0]!
+    // Presence lists the device once, and each of its sessions as a member in the group
+    await settle(() => third.presence.members().filter(e => e.device === second.publicKeyHex && e.topics.includes(topic)).map(e => e.session).sort(), sessions.map(app => app.signals.session).sort(), 20_000)
+    expect(third.presence.online().map(e => e.device)).toEqual([second.publicKeyHex])
+    return { sessions, got, third }
+  }
+
+  it('links each session of a device on its own: two sessions sharing one key both receive a third member\'s signals over their links', async () => {
+    const page = await meshPage(2)
+    const stop = new AbortController()
+    const { sessions, got, third } = await twoSessions(page, 'tunnel', stop.signal)
+    await settle(() => page.network.links(), ['0|1', '0|1b'], 30_000)
+    await settle(() => third.peers.list().map(p => p.session).sort(), sessions.map(app => app.signals.session).sort(), 10_000)
+    const linked = Date.now()
+    const since = third.peers.list().map(p => [p.session, p.since])
+    // The two sessions never link each other (the relay never hands a device its own frames)
+    expect(sessions.map(app => app.peers.list().map(p => p.peer))).toEqual([[third.publicKeyHex], [third.publicKeyHex]])
+    await third.signals.send('tunnel', 'announce')
+    await settle(() => got, [[['announce', 'peer']], [['announce', 'peer']]], 10_000)
+    await third.signals.send('tunnel', 'to the device', { to: sessions[0].publicKeyHex })
+    await settle(() => got.map(list => list.length), [2, 2], 10_000)
+    expect(got.map(list => list[1])).toEqual([['to the device', 'peer'], ['to the device', 'peer']])
+    // Both links stay: each session is wanted, not one per device (an unwanted link the peer
+    // dialed would close within a presence round and three lingers)
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, linked + 5_000 - Date.now())))
+    expect(third.peers.list().map(p => [p.session, p.since])).toEqual(since)
+    stop.abort()
+  }, 120_000)
+
+  it('a page holding a Worker\'s connections lists each session of a device, and a link can be asked for one session', async () => {
+    const page = await meshPage(2, { workers: [0] })
+    const stop = new AbortController()
+    const { sessions, third } = await twoSessions(page, 'tunnel', stop.signal)
+    const device = sessions[0].publicKeyHex
+    const ids = sessions.map(app => app.signals.session)
+    const server = page.served[0]!
+    // The page lists both connections to the device, one per session, and finds each by session
+    await settle(() => server.peers().filter(p => p.peerId === device).map(p => p.peerSession).sort(), [...ids].sort(), 30_000)
+    for (const id of ids) expect(server.getPeer(device, id)?.peerSession).toBe(id)
+    expect(ids).toContain(server.getPeer(device)?.peerSession)
+    expect(new Set(server.peers().map(p => p.connectionId)).size).toBe(server.peers().length)
+    // A call asks for the session in it, and gets the link to that session
+    const held = new AbortController()
+    const link = await third.peers.connect(device, { session: ids[1]!, signal: held.signal })
+    expect(link.peerSession).toBe(ids[1])
+    expect(third.peers.connection(device, ids[1])).toBe(link)
+    await expect(third.peers.connect(device, { session: 'not a session' })).rejects.toMatchObject({ code: 'LOG_RTC_SESSION_INVALID' })
+    held.abort()
+    stop.abort()
+  }, 120_000)
+
+  it('relays a third member\'s signal to a session no link reaches, though another session of its device is linked', async () => {
+    const page = await meshPage(2)
+    page.network.block('0', '1b')
+    const stop = new AbortController()
+    const { got, third } = await twoSessions(page, 'tunnel', stop.signal)
+    await settle(() => page.network.links(), ['0|1'], 30_000)
+    await settle(() => third.presence.get(page.identities[1]!.publicKeyHex)?.links.length ?? 0, 1, 10_000)
+    await third.signals.send('tunnel', 'announce')
+    await settle(() => got, [[['announce', 'peer']], [['announce', 'relay']]], 10_000)
+    await third.signals.send('tunnel', 'to the device', { to: page.identities[1]!.publicKeyHex })
+    await settle(() => got.map(list => list[1]), [['to the device', 'peer'], ['to the device', 'relay']], 10_000)
+    stop.abort()
   }, 120_000)
 })
