@@ -105,6 +105,23 @@ export class LogAuthorityView {
 
   get latestTimeMs(): number { return this.#timeline?.latestTimeMs ?? 0 }
 
+  /** The registers through `timeMs` (`atTime` without evaluating them). */
+  registersAt(timeMs: number): AuthorityRegisters {
+    let registers = this.#initial
+    for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
+      if (ms > timeMs) break
+      registers = snapshot
+    }
+    return registers
+  }
+
+  /** Whether the log took guest writes at any time (`guest_writes`). */
+  everTookGuests(): boolean {
+    if (this.#initial.guestWrites !== null) return true
+    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (snapshot.guestWrites !== null) return true
+    return false
+  }
+
   atTime(timeMs: number): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
     const cached = this.#times.get(timeMs)

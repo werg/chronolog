@@ -2,6 +2,8 @@ import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { AUTHORITY_SPEC, authorityGenesisOf, settlementOf } from './log-session-genesis.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
+import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { LogCheckpointBase } from './log-session-store.js'
@@ -11,7 +13,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, guestLimitsOf, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -2114,12 +2116,15 @@ export class LogSession {
     if (refused !== undefined) return refused
     // Refused as late by its domain's signers (docs/FINALITY.md): it never enters the log
     for (const [domain, decided] of this.#decisions) {
-      if (decided.decisions.get(factId) === 'refused') return { domain, code: 'late', reason: 'authored before a closed window' }
+      if (decided.decisions.get(factId) !== 'refused') continue
+      return this.#quotaRefused.has(factId)
+        ? { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
+        : { domain, code: 'late', reason: 'authored before a closed window' }
     }
     return undefined
   }
 
-  readonly #refusedWrites = new Map<string, { readonly domain: string; readonly code: string; readonly reason?: string }>()
+  readonly #refusedWrites = new Map<string, { readonly domain: string; readonly code: string; readonly reason?: string; readonly commandId?: string }>()
 
   /** Settled entries this session skipped because they could not be read, newest last (bounded). */
   invalidEntries(): readonly InvalidLogEntry[] {
@@ -2436,29 +2441,240 @@ export class LogSession {
   #decide(domain: string): DomainDecisions | null {
     const authority = this.#decideAuthority()
     if (domain === AUTHORITY_DOMAIN) return authority
+    if (this.#settlement(domain) === null) return null
+    if (this.#domainSpecs.get(domain)?.label === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)
+    const out = this.#decideRaw(domain, authority, null)
+    if (out !== null) this.#decisions.set(domain, out)
+    return out
+  }
+
+  /** `domain`'s decisions over the facts it holds, less `excluded` (refused as `quota`). */
+  #decideRaw(domain: string, authority: DomainDecisions | null, excluded: ReadonlySet<string> | null): DomainDecisions | null {
     const policy = this.#settlement(domain)
     if (policy === null) return null
     const view = this.#authorityView
     const segments = view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }]
     const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY
     const facts: HeldFact[] = []
+    const decidedElsewhere = new Set<string>()
+    const base = this.#checkpointBases.get(domain)
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
       const t = fact.authorTime ?? 0
-      const base = this.#checkpointBases.get(domain)
       if (base && t <= base.throughMs) continue
+      if (excluded?.has(id) === true) { for (const alias of this.#aliases(domain, id)) decidedElsewhere.add(alias); continue }
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
     const result = decideDomain({
-      book: this.#anchorBook(domain), policy, facts, segments,
+      book: this.#anchorBook(domain), policy, facts, segments, decidedElsewhere,
       signersKnownThrough: policy.roles.length > 0 ? authorityFinal : Number.POSITIVE_INFINITY,
       ceiling: authorityFinal,
-      ...(this.#checkpointBases.get(domain) ? { floor: this.#checkpointBases.get(domain)!.throughMs } : {}),
+      ...(base ? { floor: base.throughMs } : {}),
     })
-    const base = this.#checkpointBases.get(domain)
+    let decisions = result.decisions
+    if (excluded !== null) {
+      const marked = new Map(decisions)
+      for (const id of this.#knownFacts.get(domain)?.keys() ?? []) if (excluded.has(id)) marked.set(id, 'refused')
+      decisions = marked
+    }
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
-    const out = { ...result, finalThroughMs }
-    this.#decisions.set(domain, out)
+    return { ...result, decisions, finalThroughMs }
+  }
+
+  /** Whether the log takes guest writes (or did, as a checkpoint this device started from says). */
+  #guestQuotaActive(): boolean {
+    const view = this.#authorityView
+    if (view === null) return false
+    if (view.latest().registers.guestWrites !== null || view.everTookGuests()) return true
+    for (const base of this.#checkpointBases.values()) if ((base.guestQuota?.length ?? 0) > 0) return true
+    return false
+  }
+
+  /** Guest facts refused as `quota` by the latest decision (log-guest-quota.ts). */
+  #quotaRefused = new Set<string>()
+  readonly #guestItems = new Map<string, { readonly regs: object; readonly item: GuestQuotaItem | null }>()
+
+  /** `fact` as the guest limits count it (log-guest-quota.ts), under the authority through its time. */
+  #guestItem(id: string, fact: SignedFact): GuestQuotaItem | null {
+    const view = this.#authorityView!
+    const t = fact.authorTime ?? 0
+    const regs = view.registersAt(t)
+    const cached = this.#guestItems.get(id)
+    if (cached !== undefined && cached.regs === regs) return cached.item
+    const item = regs.guestWrites === null ? null
+      : guestQuotaItem(id, fact, authorityGenesisOf(this.#genesis!), regs, (author, topic) => view.can(author, 'write', topic, t))
+    if (this.#guestItems.size > 65_536) this.#guestItems.clear()
+    this.#guestItems.set(id, { regs, item })
+    return item
+  }
+
+  /**
+   * Decide every public domain together when the log takes guest writes: the guest limits count a
+   * guest's facts across them (log-guest-quota.ts), so a fact past a limit is refused as `quota` in
+   * its domain, and the public domains share one final cut (a fact's count needs every earlier fact
+   * of its window decided, whichever domain holds it).
+   */
+  #decidePublic(domain: string, authority: DomainDecisions | null): DomainDecisions | null {
+    const publics = [...this.#domainSpecs.values()].filter(s => s.label === 'public').map(s => s.domain)
+    const view = this.#authorityView!
+    const items: GuestQuotaItem[] = []
+    for (const d of publics) {
+      const raw = this.#decideRaw(d, authority, null)
+      const base = this.#checkpointBases.get(d)
+      for (const [id, fact] of this.#knownFacts.get(d) ?? []) {
+        if (base && (fact.authorTime ?? 0) <= base.throughMs) continue
+        if (raw?.decisions.get(id) === 'refused' || view.withdrawn(id, Number.MAX_SAFE_INTEGER)) continue
+        const item = this.#guestItem(id, fact)
+        if (item !== null) items.push(item)
+      }
+      // The guest facts a checkpoint stands in for that its window still counts
+      for (const c of base?.guestQuota ?? []) {
+        const regs = view.registersAt(c.t)
+        if (regs.guestWrites !== null) items.push({ ...c, limits: guestLimitsOf(regs.guestWrites) })
+      }
+    }
+    const excluded = guestQuotaExcluded(items)
+    this.#quotaRefused = excluded
+    const results = new Map(publics.flatMap(d => { const r = this.#decideRaw(d, authority, excluded); return r === null ? [] : [[d, r] as const] }))
+    // One cut for them all: the least of theirs (a checkpoint's own cut stands)
+    let cut: number | null = Number.POSITIVE_INFINITY
+    for (const r of results.values()) cut = cut === null || r.finalThroughMs === null ? null : Math.min(cut, r.finalThroughMs)
+    let out: DomainDecisions | null = null
+    for (const [d, r] of results) {
+      const floor = this.#checkpointBases.get(d)?.throughMs ?? null
+      const decided = { ...r, finalThroughMs: cut === null ? floor : floor === null ? cut : Math.max(cut, floor) }
+      this.#decisions.set(d, decided)
+      if (d === domain) out = decided
+    }
     return out
+  }
+
+  /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it (a checkpoint carries them). */
+  #guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[] {
+    if (!this.#guestQuotaActive()) return []
+    this.#decide(domain)
+    const view = this.#authorityView!
+    const base = this.#checkpointBases.get(domain)
+    const decisions = this.#decisions.get(domain)?.decisions
+    const out: GuestQuotaCarried[] = []
+    const reaches = (t: number) => {
+      const g = view.registersAt(t).guestWrites
+      return g !== null && guestQuotaWindow(t, guestLimitsOf(g)).to > throughMs
+    }
+    for (const c of base?.guestQuota ?? []) if (c.t <= throughMs && reaches(c.t)) out.push(c)
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      const t = fact.authorTime ?? 0
+      if (t > throughMs || (base && t <= base.throughMs) || decisions?.get(id) === 'refused' || view.withdrawn(id, Number.MAX_SAFE_INTEGER)) continue
+      const item = this.#guestItem(id, fact)
+      if (item !== null && reaches(t)) out.push({ id, t, key: item.key, account: item.account, bytes: item.bytes })
+    }
+    return out.sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
+  }
+
+  /** Writes of this device the guest limits refused, waiting to be written again in a later window. */
+  readonly #quotaBounced = new Map<string, { readonly domain: string; readonly fact: SignedFact }>()
+  #requeueing: Promise<void> | null = null
+
+  /** Write again, in a later window, a write of this device past the guest limits (`quota`). */
+  #requeueQuota(domain: string, factId: string, fact: SignedFact): void {
+    this.#quotaBounced.set(factId, { domain, fact })
+    this.#scheduleRequeue()
+  }
+
+  #scheduleRequeue(): void {
+    if (this.#requeueing !== null) return
+    this.#requeueing = new Promise<void>(resolve => setTimeout(resolve, 0))
+      .then(async () => { await this.#requeueNow() })
+      .catch(() => undefined)
+      .finally(() => { this.#requeueing = null })
+  }
+
+  /** Settle pending requeues now (tests, and before a sync pushes). */
+  async requeueQuotaWrites(): Promise<number> {
+    await this.#requeueing
+    return this.#requeueNow()
+  }
+
+  /**
+   * Each write of this device past the guest limits (refused by the service, or excluded by the
+   * fold) is signed again as a new fact with the same command id, dated at the start of the window
+   * after its own (or now, if later), with this device's current sign-in credential. Its first fact
+   * stays refused (`quota`); `revisedWrite` names the new one. Returns how many it wrote.
+   */
+  async #requeueNow(): Promise<number> {
+    const me = this.identity.publicKeyHex
+    const todo = new Map(this.#quotaBounced)
+    this.#quotaBounced.clear()
+    for (const id of this.#quotaRefused) {
+      for (const [domain, facts] of this.#knownFacts) {
+        const fact = facts.get(id)
+        if (fact !== undefined && bytesToHex(fact.author) === me) todo.set(id, { domain, fact })
+      }
+    }
+    let written = 0
+    for (const [id, { domain, fact }] of todo) {
+      if (this.revisedWrite(id) !== undefined) continue
+      const t = fact.authorTime ?? 0
+      const g = this.#authorityView?.registersAt(t).guestWrites ?? null
+      const spec = this.#domainSpecs.get(domain)
+      // No guest writes any more (or no such domain): the refusal stands
+      if (g === null || spec === undefined) continue
+      const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(g)).to, this.#authorNow(domain))
+      const { signature: _signature, nonce: _nonce, content: _content, ...rest } = fact
+      const unsigned: UnsignedFact = {
+        ...rest,
+        authorTime,
+        commandId: fact.commandId ?? id,
+        parts: [...fact.parts.filter(part => !isEvidenceAssertionPart(part)), ...this.#guestCredentialParts(spec)],
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+      }
+      await commitAuthored(this.#authoringAccess, domain, unsigned, { nowMs: authorTime, attest: false })
+      written++
+    }
+    if (written > 0) this.#notifyChange([...new Set([...todo.values()].map(v => v.domain))])
+    return written
+  }
+
+  /**
+   * The write that stands for this device's write `factId` now: a write past the guest limits is
+   * written again in a later window as a new fact with the same command id (`quota`); the newest
+   * one, or undefined when it was not.
+   */
+  revisedWrite(factId: string): string | undefined {
+    const me = this.identity.publicKeyHex
+    let domain: string | undefined, command: string | undefined, t = Number.NEGATIVE_INFINITY
+    const refused = this.#refusedWrites.get(factId)
+    if (refused !== undefined) { domain = refused.domain; command = refused.commandId }
+    for (const [d, facts] of this.#knownFacts) {
+      const f = facts.get(factId)
+      if (f !== undefined) { domain = d; command = f.commandId ?? factId; t = f.authorTime ?? 0 }
+    }
+    if (domain === undefined || command === undefined) return undefined
+    let newest: { id: string; t: number } | undefined
+    for (const [id, f] of this.#knownFacts.get(domain) ?? []) {
+      if (id === factId || f.commandId !== command || bytesToHex(f.author) !== me) continue
+      const at = f.authorTime ?? 0
+      if (at > t && (newest === undefined || at > newest.t)) newest = { id, t: at }
+    }
+    return newest?.id
+  }
+
+  /** Whether this device's write `factId`, refused as past the guest limits, is still to be written again. */
+  requeuePending(factId: string): boolean {
+    if (this.revisedWrite(factId) !== undefined) return false
+    let fact = this.#quotaBounced.get(factId)?.fact
+    if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
+    if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
+    return this.#authorityView?.registersAt(fact.authorTime ?? 0).guestWrites != null
+  }
+
+  /** A fact of `domain` this device holds, by id. */
+  knownFact(domain: string, factId: string): SignedFact | undefined {
+    return this.#knownFacts.get(domain)?.get(factId)
+  }
+
+  /** Whether the guest limits refused `factId` (`quota`). */
+  quotaRefused(factId: string): boolean {
+    return this.#quotaRefused.has(factId)
   }
 
   #decideAuthority(): DomainDecisions | null {
@@ -2705,6 +2921,8 @@ export class LogSession {
         for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
           const t = fact.authorTime ?? 0
           if (base && t <= base.throughMs) continue
+          // A fact past the guest limits is no part of the log: a signer does not list it
+          if (this.#quotaRefused.has(id)) continue
           consider(id, this.#aliases(domain, id), t)
         }
       }
@@ -2857,6 +3075,11 @@ export class LogSession {
     this.#setInterruption(domain, interruption)
     this.#engines.set(domain, live)
     this.#liveFold.set(domain, { settled: records, settledCount: applied, provisional: rows.slice(final.length, final.length + count - applied).map(r => r.fact) })
+    // A write of this device the guest limits now refuse is written again in a later window
+    if (this.#quotaRefused.size > 0 && [...this.#quotaRefused].some(id => {
+      const f = this.#knownFacts.get(domain)?.get(id)
+      return f !== undefined && bytesToHex(f.author) === this.identity.publicKeyHex && this.revisedWrite(id) === undefined
+    })) this.#scheduleRequeue()
     if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
   }
 
@@ -3292,6 +3515,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       get online() { return session.#online },
       pendingOutbox: this.#pendingOutbox,
+      requeueQuota: (domain, factId, fact) => this.#requeueQuota(domain, factId, fact),
       refusedWrites: this.#refusedWrites,
       knownFacts: this.#knownFacts,
       store: this.#store,
@@ -3412,6 +3636,7 @@ export class LogSession {
       prunedBehind: this.#prunedBehind, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, knownFacts: this.#knownFacts,
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
+      guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },

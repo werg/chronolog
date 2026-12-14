@@ -249,6 +249,11 @@ export type SubmitEntryResult =
    * fact: replicas hold it until due, and the author's session keeps it queued and sends it again.
    */
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
+  /**
+   * Past the log's guest limits in the window of its author time (log-guest-quota.ts), as every
+   * replica counts them: refused for good. The author's session writes it again in a later window.
+   */
+  | { readonly ok: false; readonly code: 'quota'; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
