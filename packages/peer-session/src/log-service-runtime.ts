@@ -107,6 +107,8 @@ export const PUT_ANCHORS_BATCH = 256
 const SEQ_CURSOR = /^s(\d{15})$/u
 const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
 const ANCHOR_CURSOR = /^\d{15}$/u
+/** A key at a storage position: a domain's entry or anchor statement, or a notice. */
+const STORED_POSITION = /^(?:log\/[^/]+\/d\/[^/]+\/[ea]|notice\/[^/]+\/[^/]+)\/(\d{15})$/u
 
 /** The author time an entry shows, or null when its envelope hides it. */
 function shownAuthorTime(entry: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): number | null {
@@ -341,10 +343,28 @@ export class LogService {
   }
 
   async #nextSeq(): Promise<number> {
-    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? 0
+    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#highestStoredPosition())
     this.#seq += 1
     this.#put(LogStoreKeys.seq, this.#seq)
     return this.#seq
+  }
+
+  /**
+   * The highest storage position any entry, anchor statement or notice in the store holds: where a
+   * store without the sequence record goes on from. A store kept before this service counted
+   * positions in one sequence (each domain numbered its entries from 1) holds positions but no
+   * `service/seq`; starting again from 0 would write new facts over its old entries.
+   */
+  async #highestStoredPosition(): Promise<number> {
+    if (!this.store.iteratePrefix) return 0
+    let highest = 0
+    for (const prefix of ['log/', 'notice/']) {
+      for await (const { key } of this.store.iteratePrefix(prefix)) {
+        const position = STORED_POSITION.exec(key)
+        if (position !== null) highest = Math.max(highest, Number(position[1]))
+      }
+    }
+    return highest
   }
 
   #saveMeta(log: HostLogState): void {
