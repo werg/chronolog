@@ -310,5 +310,21 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "a proof run of a large program compiles it asynchronously; the run and its witness match the sync-only path"
+  },
+  {
+    "id": "wasm-quantum-compile-not-restarted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path"
+  },
+  {
+    "id": "wasm-quantum-compile-signal-swallowed",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (err instanceof MissingDependencyError || err instanceof PendingWasmCompileError) throw err\n",
+    "replace": "    if (err instanceof MissingDependencyError) throw err\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path"
   }
 ]

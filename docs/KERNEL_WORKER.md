@@ -333,8 +333,15 @@ a few named fixtures and prototypes excepted):
 Where a synchronous run reaches a module it has not compiled (a `wasi-proc-v3` process spawning
 a `/pkg` child, a quantum child, a proof run's engine), a module past the limit stops the run with
 `PendingWasmCompileError`: the runner compiles it asynchronously and runs again from the start,
-with a fresh meter, exactly as after a missing CAS node. A run's root program compiles before the
-run starts. ML-DSA's module compiles at session open and worker start (`preloadMLDSA65`).
+with a fresh meter, exactly as after a missing CAS node; only the final attempt's charges count. A
+run's root program compiles before the run starts. Children are not compiled ahead (a package can
+name a whole distribution, and only the run knows which binaries it spawns), so a run that first
+reaches K distinct large child modules restarts up to K times; compiled modules stay cached per
+process, so later runs of those programs restart for none (`wasi-proc-v3.compile-restart` counts
+the restarts). An aborted attempt leaves nothing behind
+but content-addressed nodes its `cas_put` calls wrote (as after a missing node): its staged writes,
+reads, output and observer reports are dropped with it. ML-DSA's module compiles at session open
+and worker start (`preloadMLDSA65`).
 
 The bytes decide the module's behaviour however it was compiled, so none of this changes an
 outcome, a fuel count or a receipt: `setSyncWasmCompiles(true)` puts every compile back on the

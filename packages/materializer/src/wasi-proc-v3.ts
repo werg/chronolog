@@ -2044,6 +2044,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
             continue
           }
           if (err instanceof PendingWasmCompileError) {
+            perfCount('wasi-proc-v3.compile-restart')
             await err.compile()
             continue
           }

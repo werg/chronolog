@@ -2,7 +2,7 @@ import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { assertCanonicalCbor, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -1394,7 +1394,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       try {
         return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } })
       } catch (error) {
-        if (error instanceof PendingWasmCompileError) { await error.compile(); continue }
+        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }
         if (!(error instanceof MissingDependencyError) || !await cas.ensureLoaded(error.hash, partition)) throw error
       }
     }

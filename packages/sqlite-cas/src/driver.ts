@@ -146,6 +146,8 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     const staticMod = options.wasmModule ?? await fileWasmModule()
     if (staticMod !== undefined) {
       wasmConfig.instantiateWasm = (imports: WebAssembly.Imports, receiveInstance: (inst: WebAssembly.Instance) => void) => {
+        // Stays synchronous: the module is already compiled (no compile here), and an async callback
+        // that failed would leave the driver promise hanging without an error
         const instance = instantiateWasm(staticMod, imports)
         receiveInstance(instance)
         return instance.exports

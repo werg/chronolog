@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, resetWasmCompileCounters, setSyncWasmCompiles, sha256Sync, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, sha256Sync, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
@@ -744,14 +744,17 @@ describe('wasi-proc-v3: a large module compiles asynchronously, never synchronou
       clearPureWasiProcV3Memo()
       clearCompiledWasiProcV3Modules()
       resetWasmCompileCounters()
+      resetPerfCounters()
       const res = await executeWasiProcV3({
         cas, descriptor, partition: 'public', context: { drive },
         inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '2'.repeat(64) },
         queryTopic: async (topic: string, q: JsonValue) => ({ value: { topic, q } as JsonValue }),
       })
-      return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters } }
+      return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters }, restarts: perfCounters()['wasi-proc-v3.compile-restart'] ?? 0 }
     }
     const prepared = await run()
+    // The root compiled before the run, the child by one restart
+    expect(prepared.restarts).toBe(1)
     const out = prepared.output as unknown as WasiProcV3Output
     const spawned = JSON.parse(out.stdout.trim().split('\n')[4]!) as { ok: boolean; stdoutBase64: string }
     expect(Buffer.from(spawned.stdoutBase64, 'base64').toString('utf8')).toBe('hello-from-a-large-child')
@@ -762,6 +765,7 @@ describe('wasi-proc-v3: a large module compiles asynchronously, never synchronou
     let syncOnly: Awaited<ReturnType<typeof run>>
     try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
     expect(syncOnly.counters).toMatchObject({ async: 0, sync: 2, syncLarge: 1 })
+    expect(syncOnly.restarts).toBe(0)
     // Tier-1: the same output (stdout, writes, usage) and reads either way
     expect(syncOnly.output).toEqual(prepared.output)
     expect(syncOnly.reads).toEqual(prepared.reads)

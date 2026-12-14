@@ -2,14 +2,14 @@ import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -250,4 +250,64 @@ it('pins only the selected account and restores the user lookup output buffer ac
   })
   expect(second.output).toMatchObject({ status: 'exited', stdout: JSON.stringify({ ok: true, value: alice }) })
   expect(second.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+})
+
+it('a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path', async () => {
+  const wat = (text: string): Uint8Array => {
+    const module = binaryen.parseText(text)
+    const bytes = module.emitBinary()
+    module.dispose()
+    return bytes
+  }
+  // The child prints its message; 70 KB of data make it a large module
+  const message = 'hello-from-a-large-quantum-child'
+  const child = wat(`(module
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 2)
+    (data (i32.const 16) "${message}")
+    (data (i32.const 1024) "${'x'.repeat(70_000)}")
+    (func (export "_start")
+      (i32.store (i32.const 0) (i32.const 16))
+      (i32.store (i32.const 4) (i32.const ${message.length}))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  )`)
+  expect(child.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+  const parent = wat(`(module
+    (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 64) "/pkg/child")
+    (func (export "_start")
+      (if (i32.ne (call $spawn (i32.const 64) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 128)) (i32.const 0))
+        (then (unreachable))))
+  )`)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(parent, {
+    allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 1_000_000,
+    packages: { child: casRef(await cas.put(child, [], 'public')) },
+  }
+  const run = async () => {
+    clearPureWasiProcV3Memo()
+    clearCompiledWasiProcV3Modules()
+    resetWasmCompileCounters()
+    resetPerfCounters()
+    // A run that ends in an error is recorded as one, so the comparison below reports it
+    const res = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 500_000 } } })
+      .catch((error: unknown) => ({ output: { error: String(error) } as JsonValue, reads: null }))
+    return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters }, restarts: perfCounters()['wasi-proc-v3.compile-restart'] ?? 0 }
+  }
+  const prepared = await run()
+  expect(prepared.restarts).toBe(1)
+  expect(prepared.output).toMatchObject({ status: 'exited', stdout: message })
+  expect(prepared.counters).toMatchObject({ async: 1, sync: 0, syncLarge: 0 })
+  setSyncWasmCompiles(true)
+  let syncOnly: Awaited<ReturnType<typeof run>>
+  try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+  expect(syncOnly.counters).toMatchObject({ async: 0, sync: 1, syncLarge: 1 })
+  expect(syncOnly.restarts).toBe(0)
+  expect(syncOnly.output).toEqual(prepared.output)
+  expect(syncOnly.reads).toEqual(prepared.reads)
 })
