@@ -321,6 +321,34 @@ describe('QuickJsSandbox signature verification memo', () => {
     expect(await new QuickJsSandbox().invoke(call)).toEqual(first)
     expect((perfCounters()['mldsa65.verify'] ?? 0) - warmed).toBe(1)
   })
+
+  it('verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes', async () => {
+    const { signMLDSA65Sync, mldsa65PublicKeyFromSeedSync } = await import('@chronolog/crypto')
+    const seed = new Uint8Array(32).fill(9)
+    const pub = bytesToHex(mldsa65PublicKeyFromSeedSync(seed))
+    // Bytes that are not valid UTF-8, so no string could stand for them
+    const msg = Uint8Array.from([0xff, 0x00, 0x80, 0x7f, 0xc3, 0x28, 1, 2, 3])
+    const sig = bytesToHex(signMLDSA65Sync(seed, msg))
+    const { input } = await setup(`
+      import { verifyMLDSA65 } from 'chronolog:crypto';
+      export default {
+        reduce(_state, tx) {
+          const { pub, msg, sig, shape } = tx.payload;
+          const bytes = Uint8Array.from(msg);
+          const tampered = Uint8Array.from(msg); tampered[0] ^= 1;
+          const throws = (message) => { try { verifyMLDSA65(pub, message, sig); return 'returned'; } catch (e) { return String(e && e.message); } };
+          if (shape === 'object') return { ok: true, state: [throws({ 0: msg[0] }), throws(msg), throws(null), throws(7)] };
+          return { ok: true, state: [verifyMLDSA65(pub, bytes, sig), verifyMLDSA65(pub, tampered, sig), verifyMLDSA65(pub, bytes.subarray(1), sig)] };
+        },
+      };
+    `)
+    const call = (shape: string) => input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { pub, msg: [...msg], sig, shape } })
+    expect(await new QuickJsSandbox().invoke(call('bytes'))).toMatchObject({ ok: true, value: { state: [true, false, false] } })
+    // An object, a plain array, null and a number: the same error on every run, never `false`
+    const invalid = ['crypto:message_invalid', 'crypto:message_invalid', 'crypto:message_invalid', 'crypto:message_invalid']
+    expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
+    expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
+  })
 })
 
 describe('QuickJsSandbox deterministic fuel', () => {

@@ -123,7 +123,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
 | [reducer](../tools/mutations/reducer.json) | 6 | Empty budgets, shared inputs or results, modified upgrade state and ignored or interfering invariants |
-| [quickjs](../tools/mutations/quickjs.json) | 5 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts |
+| [quickjs](../tools/mutations/quickjs.json) | 8 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts, and an ML-DSA message that is neither a string nor bytes signed as its JSON, or a Uint8Array message verified as its JSON |
 | [recovery](../tools/mutations/recovery.json) | 7 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
 | [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
 | [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |

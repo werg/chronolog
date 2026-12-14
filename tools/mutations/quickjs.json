@@ -46,5 +46,21 @@
     "replace": "            return BLOB_MODULE_SHIM",
     "suite": "packages/materializer/src/vfs-prolly.test.ts",
     "test": "serves chronolog:blob blob@2 with read, and blob-stat@1 with size only"
+  },
+  {
+    "id": "quickjs-mldsa-message-untyped",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "              else throw new Error('crypto:message_invalid')\n",
+    "replace": "              else msgBytes = utf8(JSON.stringify(msgRaw))\n",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-mldsa-bytes-as-json",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "msgBytes = Uint8Array.from(msgRaw as number[])\n              else if (!binary",
+    "replace": "msgBytes = utf8(JSON.stringify(msgRaw))\n              else if (!binary",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes"
   }
 ]

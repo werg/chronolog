@@ -543,7 +543,7 @@ const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.veri
 delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson; delete _h.applicationEffectId; delete _h.commandRequestKey;
 export function sha256(input) { return input instanceof Uint8Array ? _sha256(Array.from(input), true) : _sha256(input); }
 export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
-export function verifyMLDSA65(pubKeyHex, message, sigHex) { return _verifyMLDSA65(pubKeyHex, message, sigHex); }
+export function verifyMLDSA65(pubKeyHex, message, sigHex) { return message instanceof Uint8Array ? _verifyMLDSA65(pubKeyHex, Array.from(message), sigHex, true) : _verifyMLDSA65(pubKeyHex, message, sigHex); }
 export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
 export function canonicalJson(value, limits) { return limits === undefined ? _canonicalJson(value) : _canonicalJson(value, limits); }
 export function applicationEffectId(request, slot, generation = 0) { return _applicationEffectId(request, slot, generation); }
@@ -2047,12 +2047,18 @@ export class QuickJsSandbox {
               return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
             })
 
-            bindFn('verifyMLDSA65', (pubH, msgH, sigH) => {
+            // The message is a string (signed as UTF-8) or a Uint8Array, which the shim hands over
+            // as a byte array with `binary` set; anything else is the program's error, never `false`
+            bindFn('verifyMLDSA65', (pubH, msgH, sigH, binaryH) => {
               const pubHex = exactString(pubH)
               const msgRaw = exactDump(msgH)
               const sigHex = exactString(sigH)
+              const binary = binaryH !== undefined && exactDump(binaryH) === true
+              let msgBytes: Uint8Array
+              if (binary && Array.isArray(msgRaw) && msgRaw.every(v => Number.isInteger(v) && v >= 0 && v <= 255)) msgBytes = Uint8Array.from(msgRaw as number[])
+              else if (!binary && typeof msgRaw === 'string') msgBytes = utf8(msgRaw)
+              else throw new Error('crypto:message_invalid')
               if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
-              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
               fuel.chargeResource('sigVerifies', 1, SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
               // The rule remembers results (and the platform pre-verifies a merge batch into them).

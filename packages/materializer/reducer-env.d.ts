@@ -14,7 +14,8 @@
 declare module 'chronolog:crypto' {
   export function sha256(input: string | Uint8Array): string
   export function hmacSha256(keyHex: string, message: string): string
-  export function verifyMLDSA65(pubKeyHex: string, message: string, sigHex: string): boolean
+  /** `message` is signed as UTF-8 when a string; any other type throws `crypto:message_invalid`. */
+  export function verifyMLDSA65(pubKeyHex: string, message: string | Uint8Array, sigHex: string): boolean
   export function verifyP256(pubKeyHex: string, message: string, sigHex: string, format?: 'der' | 'compact'): boolean
   export function canonicalJson(value: unknown, limits?: { readonly maxDepth?: number; readonly maxBytes?: number }): string
   export function applicationEffectId(
