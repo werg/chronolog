@@ -212,7 +212,7 @@ const MAX_DERIVATIONS_PER_INVOCATION = 64
  * deterministic is the host engine's native stack, which the same frames also consume, by an
  * engine-dependent amount. The budget must therefore stay below the shadow-stack size at which the
  * first host overflows natively, on every host and for every recursion path, across the whole
- * nested chain (48 KiB + 4 x 6 KiB = 72 KiB). Measured safe single-runtime budgets (largest shadow
+ * nested chain (`QUICKJS_CHAIN_STACK_BYTES`, 48 KiB + 4 x 8 KiB = 80 KiB). Measured safe single-runtime budgets (largest shadow
  * budget that still ends in QuickJS's own error; Node 22 / Chromium, Firefox, WebKit):
  *
  *   plain JS recursion   412 KiB | 878 KiB | 630 KiB   (2044 frames would need 352 KiB)
@@ -229,7 +229,30 @@ const MAX_DERIVATIONS_PER_INVOCATION = 64
  * ends uncatchably as `vm:stack_exhausted` and the (then corrupted) QuickJS instance is discarded.
  */
 export const QUICKJS_STACK_BYTES = 48 * 1024
+/** A nested runtime's least stack: what a module of up to 64 KiB of source gets. */
 export const QUICKJS_NESTED_STACK_BYTES = 8 * 1024
+/**
+ * The whole chain's stack: the top-level runtime's and four nested ones at the floor (80 KiB, under
+ * the V8 `JSON.stringify` limit above). A nested runtime never takes more than the chain has left.
+ */
+export const QUICKJS_CHAIN_STACK_BYTES = QUICKJS_STACK_BYTES + 4 * QUICKJS_NESTED_STACK_BYTES
+/** A nested runtime's most stack: all the room the chain has under the top-level runtime. */
+export const QUICKJS_NESTED_STACK_MAX_BYTES = QUICKJS_CHAIN_STACK_BYTES - QUICKJS_STACK_BYTES
+/** Characters of entry-module source per byte of nested stack (a module's initialisers grow with it). */
+export const QUICKJS_SOURCE_CHARS_PER_STACK_BYTE = 8
+
+/**
+ * The stack of a nested `ctx.query()` / `ctx.mountQuery()` runtime whose entry module has
+ * `sourceChars` characters, under runtimes holding `enclosingBytes` of stack: one stack byte per
+ * `QUICKJS_SOURCE_CHARS_PER_STACK_BYTE` source characters, at least `QUICKJS_NESTED_STACK_BYTES`
+ * and at most `QUICKJS_NESTED_STACK_MAX_BYTES`, within what the chain has left. A function of the
+ * module and the chain alone, so every host gives the same stack. Below the floor the nested query
+ * is refused (`TOPIC_QUERY_STACK_EXCEEDED`).
+ */
+export function quickjsNestedStackBytes(sourceChars: number, enclosingBytes: number): number {
+  const wanted = Math.min(QUICKJS_NESTED_STACK_MAX_BYTES, Math.max(QUICKJS_NESTED_STACK_BYTES, Math.floor(sourceChars / QUICKJS_SOURCE_CHARS_PER_STACK_BYTE)))
+  return Math.max(0, Math.min(wanted, QUICKJS_CHAIN_STACK_BYTES - enclosingBytes))
+}
 
 /** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
 const QUICKJS_STACK_ERROR = /^(?:Maximum call stack size exceeded|stack overflow)$/u
@@ -715,10 +738,11 @@ function deriveView(input: ReducerInvocationInput): DeriveView {
   return view
 }
 
-function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
+function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string, enclosingStackBytes: number): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
+  // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
   return JSON.stringify([
-    depth, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
     input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
     '\u0000' + configJson(input.authorityGrants) + '\u0000' + payloadJson
@@ -792,9 +816,9 @@ function withUsage(input: ReducerInvocationInput, result: ReducerInvocationResul
 }
 
 /** Everything phase 1 depends on. */
-function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
+function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null, enclosingStackBytes: number): string {
   return JSON.stringify([
-    depth, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
+    depth, enclosingStackBytes, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
     input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null, input.derive !== undefined,
   ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
 }
@@ -899,10 +923,12 @@ interface StackLatch {
   hostFault: HostFaultError | null
   /** Content outside the invocation's `contentReads` it reached for: the call ends `content:undeclared`. */
   undeclaredContent: string | undefined
+  /** Stack budgets of the runtimes running now, outermost first summed (`quickjsNestedStackBytes`). */
+  stackBytes: number
 }
 
 function newStackLatch(): StackLatch {
-  return { exhausted: false, corrupted: false, forbiddenDependency: undefined, hostFault: null, undeclaredContent: undefined }
+  return { exhausted: false, corrupted: false, forbiddenDependency: undefined, hostFault: null, undeclaredContent: undefined, stackBytes: 0 }
 }
 
 /** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
@@ -943,7 +969,7 @@ export class QuickJsSandbox {
    * Results of pure nested queries: key -> result JSON and the fuel the call consumed. Only
    * successful calls that touched no ctx member or stateful builtin are recorded, so the result is
    * a function of the key alone. Each runtime has its own deterministic stack budget
-   * (`QUICKJS_NESTED_STACK_BYTES`, set at the call site, independent of the caller's depth) and a
+   * (`quickjsNestedStackBytes`: of its module and the enclosing runtimes' budgets, in the key) and a
    * fresh runtime per consensus call, so a hit charges exactly the fuel a cold run would and ends
    * the same way.
    */
@@ -1328,7 +1354,7 @@ export class QuickJsSandbox {
         memoInputJson = JSON.stringify({ ...q, atMs: `len:${String(q.atMs).length}` })
       }
     }
-    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, memoInputJson)
+    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, memoInputJson, stack.stackBytes)
     const memo = this.#nestedMemo ? this.#nestedQueryMemo.get(memoKey) : undefined
     if (memo !== undefined) {
       perfCount('vm.query.memo')
@@ -1382,6 +1408,8 @@ export class QuickJsSandbox {
     purity?: PurityProbe,
   ): ReducerInvocationResult {
     const outerLatch = this.#faultLatch
+    // The runtime adds its stack to the chain's while it runs (`#invokeContext`)
+    const enclosingStackBytes = stack.stackBytes
     this.#faultLatch = stack
     try {
       const result = this.#invokeContext(qjs, input, depth, fuel, stack, purity)
@@ -1401,6 +1429,7 @@ export class QuickJsSandbox {
       return { ok: false, code: 'vm:stack_exhausted' }
     } finally {
       this.#faultLatch = outerLatch
+      stack.stackBytes = enclosingStackBytes
       // A native overflow unwound through QuickJS's WASM frames: never reuse this instance.
       if (depth === 0 && stack.corrupted) retiredQuickJs.add(qjs)
     }
@@ -1417,7 +1446,7 @@ export class QuickJsSandbox {
    */
   #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
     const local = input.local === true
-    const imageKey = this.#vmImages ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null) : null
+    const imageKey = this.#vmImages ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null, stack.stackBytes) : null
     const slot = imageKey === null ? undefined : vmImageSlot(this.#wasmModule, depth)
     let image = slot === undefined ? undefined : touchVmImage<VmShell>(slot, imageKey!)
     if (image !== undefined && !this.#imageModulesAvailable(image.shell.modules, input.cas, input.casPartition === 'public' ? 'public' : 'any')) image = undefined
@@ -1856,10 +1885,24 @@ export class QuickJsSandbox {
           return { error: new Error(`MODULE_NOT_FOUND:${requestedName}`) }
         },
       ]
+      // A nested runtime's stack follows its entry module's source size, within the chain's room
+      // (`quickjsNestedStackBytes`); an image of it was keyed by the same chain (`vmImageKey`)
+      let stackBytes = QUICKJS_STACK_BYTES
+      if (depth > 0) {
+        let sourceChars = 0
+        if (!input.moduleSpecifier.startsWith('chronolog:')) {
+          const entry = normalize(ENTRY_MODULE_NAME, input.moduleSpecifier)
+          const source = typeof entry === 'string' ? load(entry) : null
+          if (typeof source === 'string') sourceChars = source.length
+        }
+        stackBytes = quickjsNestedStackBytes(sourceChars, stack.stackBytes)
+        if (stackBytes < QUICKJS_NESTED_STACK_BYTES) throw new Error('TOPIC_QUERY_STACK_EXCEEDED')
+      }
+      stack.stackBytes += stackBytes
       let ctx: QuickJSContext
       if (image === undefined) {
         runtime.setMemoryLimit(input.maxMemoryBytes)
-        runtime.setMaxStackSize(depth === 0 ? QUICKJS_STACK_BYTES : QUICKJS_NESTED_STACK_BYTES)
+        runtime.setMaxStackSize(stackBytes)
         runtime.setInterruptHandler(() => cell.call.interrupt())
         runtime.setModuleLoader(name => cell.call.load(name), (base, requested) => cell.call.normalize(base, requested))
         perfCount('vm.newContext')

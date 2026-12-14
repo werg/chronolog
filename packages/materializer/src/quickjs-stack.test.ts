@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
+import {
+  QUICKJS_CHAIN_STACK_BYTES, QUICKJS_NESTED_STACK_BYTES, QUICKJS_NESTED_STACK_MAX_BYTES, QUICKJS_STACK_BYTES, QuickJsSandbox, quickjsNestedStackBytes,
+  type ReducerInvocationInput, type ReducerInvocationResult,
+} from './quickjs-sandbox.js'
 import { runStackProbe } from './quickjs-stack-probe.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
@@ -117,6 +120,46 @@ describe('QuickJsSandbox deterministic stack limit', () => {
     }
     expect(level).toBe('leaf:RangeError: Maximum call stack size exceeded')
   })
+
+  it('sizes a nested runtime\'s stack from its module\'s source: a large module\'s initialisers run, past the cap they fail alike on every run', async () => {
+    expect([QUICKJS_NESTED_STACK_BYTES, QUICKJS_NESTED_STACK_MAX_BYTES, QUICKJS_CHAIN_STACK_BYTES]).toEqual([8 * 1024, 32 * 1024, 80 * 1024])
+    expect(quickjsNestedStackBytes(3_000, QUICKJS_STACK_BYTES)).toBe(8 * 1024)
+    expect(quickjsNestedStackBytes(160_000, QUICKJS_STACK_BYTES)).toBe(20_000)
+    expect(quickjsNestedStackBytes(1_000_000, QUICKJS_STACK_BYTES)).toBe(32 * 1024)
+    expect(quickjsNestedStackBytes(160_000, QUICKJS_STACK_BYTES + 20_000)).toBe(80 * 1024 - 48 * 1024 - 20_000)
+    expect(quickjsNestedStackBytes(3_000, QUICKJS_CHAIN_STACK_BYTES)).toBe(0)
+    // A generated module of `chars` characters whose initialiser recurses `depth` frames deep
+    const generated = (chars: number, depth: number, nested = ''): string => {
+      const lines = [`function rec(k) { return k === 0 ? 0 : 1 + rec(k - 1); }`, `const ROOT = rec(${depth});`]
+      for (let i = 0; lines.join('\n').length < chars; i++) lines.push(`export const table_${i} = Object.freeze({ id: ${i}, name: 'entry-${i}-${'p'.repeat(40)}', f(x) { return x * ${i} + ROOT; } });`)
+      lines.push(`export default { query(state, input, ctx) { return ${nested === '' ? '{ root: ROOT }' : `{ root: ROOT, inner: (() => { try { return ctx.query('${nested}', {}); } catch (e) { return String(e && e.message); } })() }`}; } };`)
+      return lines.join('\n')
+    }
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const ref = async (source: string) => `cas:sha256-${await cas.put(utf8(source), [], 'private')}`
+    const caller = await ref(`export default { reduce(s, tx, ctx) { try { return { ok: true, state: ctx.query(tx.payload, {}) }; } catch (e) { return { ok: true, state: String(e && e.message) }; } } };`)
+    // ~160 KB with 100 frames of initialiser (~17.6 KiB): over the 8 KiB floor, under its 20,000 bytes
+    const large = await ref(generated(160_000, 100))
+    // Past the cap: 32 KiB at most, 250 frames need ~44 KiB
+    const huge = await ref(generated(400_000, 250))
+    // At the cap and itself querying: the chain has no room left for a further runtime
+    const greedy = await ref(generated(400_000, 10, 'large'))
+    const topicBindings = { large: { module: large, export: 'default' }, huge: { module: huge, export: 'default' }, greedy: { module: greedy, export: 'default' } }
+    const query = (sandbox: QuickJsSandbox, topic: string) => sandbox.invoke({
+      imports: { 'app/m': caller }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
+      method: 'reduce', state: null, payload: topic, tx: TX, topics: { large: null, huge: null, greedy: null }, topicBindings, cas, casPartition: 'private', readOnly: false,
+      executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 50_000_000, reportUsage: true,
+    })
+    const runs = []
+    for (const sandbox of [new QuickJsSandbox(), new QuickJsSandbox({ vmImages: false, nestedQueryMemo: false })]) {
+      for (let i = 0; i < 2; i++) runs.push({ large: await query(sandbox, 'large'), huge: await query(sandbox, 'huge'), greedy: await query(sandbox, 'greedy') })
+    }
+    expect(runs[0]!.large).toMatchObject({ ok: true, value: { ok: true, state: { root: 100 } } })
+    expect(runs[0]!.huge).toMatchObject({ ok: true, value: { ok: true, state: 'TOPIC_QUERY_FAILED:vm:module_load_error:Maximum call stack size exceeded' } })
+    expect(runs[0]!.greedy).toMatchObject({ ok: true, value: { ok: true, state: { root: 10, inner: 'TOPIC_QUERY_STACK_EXCEEDED' } } })
+    // The same stack, outcome and fuel fresh, memoized, from an image and without either
+    for (const run of runs) expect(run).toEqual(runs[0])
+  }, 120_000)
 
   it('pins the exact trap depths and builtin errors tools/test-quickjs-stack.mjs compares across hosts', async () => {
     const probe = await runStackProbe()

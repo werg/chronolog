@@ -62,5 +62,29 @@
     "replace": "msgBytes = utf8(JSON.stringify(msgRaw))\n              else if (!binary",
     "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
     "test": "verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-nested-stack-fixed-8k",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "        stackBytes = quickjsNestedStackBytes(sourceChars, stack.stackBytes)\n",
+    "replace": "        stackBytes = QUICKJS_NESTED_STACK_BYTES\n",
+    "suite": "packages/materializer/src/quickjs-stack.test.ts",
+    "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
+  },
+  {
+    "id": "quickjs-nested-stack-ignores-chain",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "  return Math.max(0, Math.min(wanted, QUICKJS_CHAIN_STACK_BYTES - enclosingBytes))",
+    "replace": "  return wanted",
+    "suite": "packages/materializer/src/quickjs-stack.test.ts",
+    "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
+  },
+  {
+    "id": "quickjs-nested-stack-refusal-skipped",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "        if (stackBytes < QUICKJS_NESTED_STACK_BYTES) throw new Error('TOPIC_QUERY_STACK_EXCEEDED')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/quickjs-stack.test.ts",
+    "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
   }
 ]

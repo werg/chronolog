@@ -702,7 +702,9 @@ Ideas evaluated and not done:
 
 ## QuickJS stack budget
 
-`QUICKJS_STACK_BYTES` (48 KiB top level, 8 KiB per nested `ctx.query()` runtime, 4 deep) is
+`QUICKJS_STACK_BYTES` (48 KiB top level; a nested `ctx.query()` runtime gets one byte per 8
+characters of its entry module's source, 8–32 KiB, within the 80 KiB the whole chain may hold,
+`quickjsNestedStackBytes`) is
 QuickJS's own shadow-stack limit, so the trap depth is deterministic: 276 plain JS frames at the
 top level (176 B/frame), identical on Node, Chromium, Firefox, WebKit and workerd
 (`pnpm test:quickjs-stack`; pinned in `quickjs-stack.test.ts`). The budget is bounded by
