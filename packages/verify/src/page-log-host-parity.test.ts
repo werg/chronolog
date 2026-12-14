@@ -338,7 +338,10 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     }
   }, 180_000)
 
-  it('the in-process endpoint (a host without workers) folds alike too', async () => {
+  // The in-process endpoint runs a worker's code (`reducer-worker.ts`) on this thread: its host reads go
+  // through the proxies a worker uses (`HOST_READ_PROXIES`), and the sandbox suspends the call until
+  // the session answers. A local-view read, a refused one and a derivation check those proxies here.
+  it('the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation\'s answer comes back', async () => {
     const s = await programSetup()
     const inProcess = new QuickJsSandbox()
     sandboxes.push(inProcess)
@@ -451,8 +454,13 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
       for (const [name, fn] of Object.entries(fns)) {
         const request = { fn, inputs: { args: ['main'], timeMs: 1, intentId: '3'.repeat(64) }, context: null }
         clearPureWasiProcV3Memo()
-        await table.resolve(request, view)
-        out[name] = table.answer(request, view)
+        // A job that throws is compared by its error, as `foldOn` compares a fold's
+        try {
+          await table.resolve(request, view)
+          out[name] = table.answer(request, view)
+        } catch (error) {
+          out[name] = { thrown: (error as Error).name, message: (error as Error).message }
+        }
       }
       return out
     }

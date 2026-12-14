@@ -128,8 +128,20 @@ const wasiCall = (which: 1 | 2): LongCall => ({
   expected: { out: { exitCode: 0, stdout: `spun ${WASI_LOOPS[which]}` } },
 })
 
+/**
+ * A `waitFor` check: the pool has `workers` workers and one listens. A pool that never grows for the long call
+ * fails at once, not at the wait's timeout: nothing may run in process on it, and the long call
+ * must not end first (it ran somewhere else, such as the session thread).
+ */
+const poolGrew = (pool: WorkerReducerHost, workers: number, longDone: () => boolean) => (): boolean => {
+  expect(pool.poolStats().inProcessCalls, 'calls a started pool ran in process').toBe(0)
+  const grown = pool.poolStats().workers >= workers && pool.workersReady
+  if (!grown) expect(longDone(), 'the long call ended before the pool grew for it').toBe(false)
+  return grown
+}
+
 /** A long derivation in `slow`; meanwhile a peer fact, a query and a write in `fast`. Returns when each finished, against the long call. */
-async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, call: LongCall, ready: () => Promise<void>) {
+async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, call: LongCall, ready: (longDone: () => boolean) => Promise<void>) {
   const app = await LogApplicationSession.open({
     genesis: fixture.genesis, identity: fixture.owner, host: fixture.service, store: new MemoryBytesStore(), cas: fixture.cas,
     syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' }, attest: false },
@@ -145,6 +157,9 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
     // Warm: the programs loaded where they run, and a short derivation done
     await write(1)
     await app.session.authorCommand({ domain: 'slow', topic: call.topic, command: 'run', input: call.warm })
+    // On the host the session was given, not some other
+    const warmed = reducerHost.poolStats()
+    expect(warmed.workerCalls + warmed.inProcessCalls, 'calls the session ran on its reducer host').toBeGreaterThan(0)
     const idle: number[] = []
     for (let i = 0; i < 5; i++) idle.push(await write(1))
 
@@ -152,7 +167,7 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
     const t0 = performance.now()
     const slow = app.session.authorCommand({ domain: 'slow', topic: call.topic, command: 'run', input: call.long })
       .then(res => { slowDone = ms(t0); return res })
-    await ready()
+    await ready(() => slowDone >= 0)
     const startedAt = ms(t0)
     const ingested = await app.session.ingestPeerFacts('fast', [fixture.peerFact])
     const ingestAt = ms(t0)
@@ -181,15 +196,15 @@ describe('a long reducer call never stalls the page-log session', () => {
       const warmup = pool.sandbox({})
       await waitFor(() => pool.workersReady, 'the first worker', 60_000, () => pool.poolStats())
       warmup.dispose()
-      const onPool = await duringLongCall(fixture, pool, machineCall(60_000_000), async () => {
+      const onPool = await duringLongCall(fixture, pool, machineCall(60_000_000), async longDone => {
         // The derivation runs on a worker of its own once the pool grew; its spare is ready for the next call
-        await waitFor(() => pool.poolStats().workers >= 3 && pool.workersReady, 'the derivation worker and a spare', 60_000, () => pool.poolStats())
+        await waitFor(poolGrew(pool, 3, longDone), 'the derivation worker and a spare', 60_000, () => pool.poolStats())
         await new Promise(resolve => setTimeout(resolve, 50))
         expect(pool.poolStats().workers).toBeGreaterThanOrEqual(3)
       })
       console.log('[reducer-pool] worker pool', JSON.stringify({ ...onPool, stats: pool.poolStats() }))
       // Everything in `fast` finished before the long call did
-      expect(onPool.slowDone).toBeGreaterThan(onPool.writeAt)
+      expect(onPool.slowDone, JSON.stringify(onPool)).toBeGreaterThan(onPool.writeAt)
       expect(onPool.n).toBe(106)
       expect(onPool.finalN).toBe(111)
       const stats = pool.poolStats()
@@ -221,14 +236,15 @@ describe('a long reducer call never stalls the page-log session', () => {
       const warmup = pool.sandbox({})
       await waitFor(() => pool.workersReady, 'the first worker', 60_000, () => pool.poolStats())
       warmup.dispose()
-      const onPool = await duringLongCall(fixture, pool, wasiCall(2), async () => {
+      const onPool = await duringLongCall(fixture, pool, wasiCall(2), async longDone => {
         // The reduce waits on its derivation, the job runs on another worker, and a spare is up
-        await waitFor(() => pool.poolStats().workers >= 3 && pool.workersReady, 'the job worker and a spare', 60_000, () => pool.poolStats())
-        // Let the spare load its module graph (about 1.5 s from source), so what follows measures calls, not a worker start
-        await new Promise(resolve => setTimeout(resolve, 2_500))
+        await waitFor(poolGrew(pool, 3, longDone), 'the job worker and a spare', 60_000, () => pool.poolStats())
+        // The spare listening (it loads its module graph, about 1.5 s from source), so what follows measures calls, not a
+        // worker start; never a fixed wait, which may outlast the job
+        await waitFor(() => pool.idle > 0, 'the spare to listen', 60_000, () => pool.poolStats())
       })
       console.log('[reducer-pool] wasi job on the pool', JSON.stringify({ ...onPool, stats: pool.poolStats() }))
-      expect(onPool.slowDone).toBeGreaterThan(onPool.writeAt)
+      expect(onPool.slowDone, JSON.stringify(onPool)).toBeGreaterThan(onPool.writeAt)
       expect(onPool.n).toBe(106)
       expect(onPool.finalN).toBe(111)
       const stats = pool.poolStats()

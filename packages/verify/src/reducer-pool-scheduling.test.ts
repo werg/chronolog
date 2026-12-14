@@ -42,6 +42,13 @@ afterAll(async () => {
   for (const h of hosts.splice(0)) await h.close()
 })
 
+/**
+ * Work a test starts and awaits later. Should an assertion fail first, that work is still in flight
+ * when `afterAll` disposes its sandbox and closes its pool, and rejects (`SANDBOX_DISPOSED`,
+ * `REDUCER_HOST_CLOSED`) with nobody awaiting it: marked handled here, so the failure shows as the
+ * assertion alone. A test awaiting the work still sees each rejection.
+ */
+const started = <T>(work: Promise<T>): Promise<T> => { work.catch(() => undefined); return work }
 const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
 const STUCK = 'stuck: waiting for a worker that never frees up'
 /** `promise`'s value, or `STUCK` if it has not settled within `ms` (a call queued where it must not wait). */
@@ -69,7 +76,9 @@ class ScriptedWorker {
 
   /** Answer the oldest held invocation, with what its jets did. */
   answerHeld(jets?: WireJetReport): void {
-    const message = this.heldInvokes.shift()!
+    const message = this.heldInvokes.shift()
+    expect(message, 'a held invocation to answer').toBeDefined()
+    if (message === undefined) return
     this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
   }
 
@@ -107,7 +116,11 @@ class ScriptedWorker {
   }
 
   /** Answer the oldest held task. */
-  release(): void { this.#answer(this.held.shift()!) }
+  release(): void {
+    const message = this.held.shift()
+    expect(message, 'a held task to answer').toBeDefined()
+    if (message !== undefined) this.#answer(message)
+  }
 
   async #invoke(message: Extract<ToWorker, { t: 'invoke' }>): Promise<void> {
     let value: unknown = { ok: true, value: message.input.rest.perfLabel ?? null }
@@ -170,7 +183,7 @@ describe('one pool: scheduling', () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1 })
     await opened(host)
     const done: unknown[] = []
-    const run = (input: string, priority: ComputePriority) => host.runTask('echo', input, { priority }).then(v => { done.push(v) })
+    const run = (input: string, priority: ComputePriority) => started(host.runTask('echo', input, { priority }).then(v => { done.push(v) }))
     const all = [run('long-1', 'long'), run('long-2', 'long'), run('verify-1', 'verify'), run('ingest-1', 'ingest'), run('own-1', 'own'), run('ingest-2', 'ingest')]
     await tick()
     expect(workers[0]!.started).toEqual(['long-1'])
@@ -187,9 +200,9 @@ describe('one pool: scheduling', () => {
   it('keeps one compute chain sequential while other work takes a free worker', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 2 })
     await opened(host)
-    const d1 = host.runTask('echo', 'd1', { chain: 'd' })
-    const d2 = host.runTask('echo', 'd2', { chain: 'd', priority: 'own' })
-    const e1 = host.runTask('echo', 'e1')
+    const d1 = started(host.runTask('echo', 'd1', { chain: 'd' }))
+    const d2 = started(host.runTask('echo', 'd2', { chain: 'd', priority: 'own' }))
+    const e1 = started(host.runTask('echo', 'e1'))
     await tick()
     for (let i = 0; i < 20 && workers.length < 2; i++) await tick()
     for (let i = 0; i < 20 && !workers.some(w => w.started.includes('e1')); i++) await tick()
@@ -205,8 +218,10 @@ describe('one pool: scheduling', () => {
   it('returns a batch in input order whichever part finished first', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 2 })
     await opened(host)
-    const out = host.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, [[], [], [], []].map(() => ({ mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } })), { partSize: 1 })
+    const out = started(host.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, [[], [], [], []].map(() => ({ mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } })), { partSize: 1 }))
     for (let i = 0; i < 20 && workers.filter(w => w.held.length > 0).length < 2; i++) await tick()
+    // Two workers, at the cap, each running one part; the other two parts wait
+    expect(workers.map(w => w.held.length)).toEqual([1, 1])
     for (let round = 0; round < 2; round++) {
       workers[1]!.release(); await tick()
       workers[0]!.release(); await tick()
@@ -218,13 +233,13 @@ describe('one pool: scheduling', () => {
   it('runs own and ingest work in process when every worker the cap allows runs long; backlog work waits', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1, spareAfterMs: 0 })
     await opened(host)
-    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))
     await new Promise(resolve => { setTimeout(resolve, 5) })
     // The in-process endpoint serves the same kernel tasks: the answer is the same
     expect(await settles(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' }))).toEqual([])
     expect(await settles(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'ingest' }))).toEqual([])
     expect(host.poolStats()).toMatchObject({ longInProcess: 2, inProcessCalls: 2, spawned: 1 })
-    const backlog = host.runTask('echo', 'backlog', { priority: 'verify' })
+    const backlog = started(host.runTask('echo', 'backlog', { priority: 'verify' }))
     await tick()
     expect(workers[0]!.started).toEqual(['linux-boot'])
     workers[0]!.release()
@@ -270,7 +285,7 @@ describe('one pool: scheduling', () => {
     const asked = new Promise<void>(resolve => { parentAsked = resolve })
     let childResult: unknown
     let scheduling: DeriveScheduling | undefined
-    const parent = sandbox.invoke({
+    const parent = started(sandbox.invoke({
       cas, topics: {}, state: null, perfLabel: 'parent',
       derive: {
         resolve: async (_request: unknown, _view: unknown, run?: DeriveScheduling) => {
@@ -280,9 +295,9 @@ describe('one pool: scheduling', () => {
         },
         answer: () => childResult,
       },
-    } as never)
+    } as never))
     // Own work queued while the parent holds the only worker the cap allows
-    const own = host.runTask('echo', 'own-1', { priority: 'own' })
+    const own = started(host.runTask('echo', 'own-1', { priority: 'own' }))
     await asked
     // The session's derive read schedules what it runs as the asking call: its priority, waited on
     expect(scheduling).toEqual({ priority: 'ingest', nested: true })
@@ -299,7 +314,7 @@ describe('one pool: scheduling', () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1 })
     const sandbox = await opened(host)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))
     await tick()
     // An input the run refuses at once: in process it answers without a descriptor or a program
     const job = { kind: 'wasi-proc-v3', descriptor: {}, inputs: 5, context: null, partition: 'public' } as never
@@ -307,7 +322,7 @@ describe('one pool: scheduling', () => {
     expect(waitedOn).toMatchObject({ output: { rejected: 'wasi:invalid_input' } })
     expect(host.poolStats()).toMatchObject({ nestedInProcess: 1, inProcessCalls: 1, waited: 0, byPriority: { own: 1 } })
     // Nobody waits on this one: long work, behind the long call
-    const background = sandbox.runJob!(job, { cas })
+    const background = started(sandbox.runJob!(job, { cas }))
     await tick()
     expect(host.poolStats()).toMatchObject({ waited: 1, byPriority: { own: 1 } })
     workers[0]!.release()
@@ -320,11 +335,11 @@ describe('one pool: scheduling', () => {
   it('runs queued own and ingest work in process once every worker the cap allows turns long; queued backlog work keeps waiting', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1, spareAfterMs: 50 })
     await opened(host)
-    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))
     await tick()
     // The worker has been busy for less than spareAfterMs: these queue
-    const own = host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })
-    const backlog = host.runTask('echo', 'backlog', { priority: 'verify' })
+    const own = started(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' }))
+    const backlog = started(host.runTask('echo', 'backlog', { priority: 'verify' }))
     await tick()
     expect(host.poolStats()).toMatchObject({ waited: 2, longInProcess: 0 })
     // Once the long call passes spareAfterMs, the own call runs in process; the backlog keeps waiting
@@ -346,7 +361,7 @@ describe('one pool: scheduling', () => {
     void sandbox.runJob!({ kind: 'wasi-proc-v3', descriptor: {}, inputs: 'hold', context: null, partition: 'public' } as never, { cas }).catch(() => undefined)
     await tick()
     expect(workers[0]!.started).toEqual(['job:wasi-proc-v3'])
-    const own = host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })
+    const own = started(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' }))
     expect(host.poolStats()).toMatchObject({ spawned: 2, waited: 1 })
     // That worker fails before it listens: the own call does not wait for the job to end
     expect(await settles(own)).toEqual([])
@@ -357,14 +372,14 @@ describe('one pool: scheduling', () => {
     const agingMs = 200
     const { host, workers } = scriptedHost({ maxWorkers: 1, agingMs })
     await opened(host)
-    const calls: Promise<unknown>[] = [host.runTask('echo', 'busy', { priority: 'ingest' })]
+    const calls: Promise<unknown>[] = [started(host.runTask('echo', 'busy', { priority: 'ingest' }))]
     await tick()
     const t0 = performance.now()
-    calls.push(host.runTask('echo', 'long-1', { priority: 'long' }))
+    calls.push(started(host.runTask('echo', 'long-1', { priority: 'long' })))
     let startedAt: number | undefined
     // Every 20 ms one more own and one more ingest call arrive, and the worker finishes one call
     for (let n = 0; startedAt === undefined && performance.now() - t0 < 6 * agingMs; n++) {
-      calls.push(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' }), host.runTask('echo', `ingest-${n}`, { priority: 'ingest' }))
+      calls.push(started(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })), started(host.runTask('echo', `ingest-${n}`, { priority: 'ingest' })))
       await new Promise(resolve => setTimeout(resolve, 20))
       workers[0]!.release()
       await tick()
@@ -381,11 +396,11 @@ describe('one pool: scheduling', () => {
   it('never lets urgent work take the last worker a queued long call needs when the cap is two or more', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 2, agingMs: 60_000 })
     await opened(host)
-    const calls: Promise<unknown>[] = [host.runTask('echo', 'busy-0'), host.runTask('echo', 'busy-1')]
+    const calls: Promise<unknown>[] = [started(host.runTask('echo', 'busy-0')), started(host.runTask('echo', 'busy-1'))]
     for (let i = 0; i < 20 && !(workers.length === 2 && workers[1]!.held.length === 1); i++) await tick()
     expect(workers.map(w => w.started)).toEqual([['busy-0'], ['busy-1']])
-    calls.push(host.runTask('echo', 'long-1', { priority: 'long' }))
-    for (let n = 0; n < 3; n++) calls.push(host.runTask('echo', `own-${n}`, { priority: 'own' }), host.runTask('echo', `ingest-${n}`, { priority: 'ingest' }))
+    calls.push(started(host.runTask('echo', 'long-1', { priority: 'long' })))
+    for (let n = 0; n < 3; n++) calls.push(started(host.runTask('echo', `own-${n}`, { priority: 'own' })), started(host.runTask('echo', `ingest-${n}`, { priority: 'ingest' })))
     await tick()
     // The first worker to free up goes to the long call though own work waits: no worker ran long work
     workers[0]!.release()
@@ -402,8 +417,8 @@ describe('one pool: scheduling', () => {
   it('runs calls left waiting in process when the last worker fails and no other can start', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1, failFrom: 1 })
     await opened(host)
-    const first = host.runTask('echo', 'first', { priority: 'verify' })
-    const waiting = host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'verify' })
+    const first = started(host.runTask('echo', 'first', { priority: 'verify' }))
+    const waiting = started(host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'verify' }))
     await tick()
     expect(host.poolStats()).toMatchObject({ waited: 1, strandedInProcess: 0 })
     // The worker dies; its replacement fails before it listens
@@ -425,14 +440,14 @@ describe('one pool: scheduling', () => {
     sandboxes.push(sandbox)
     for (let i = 0; i < 20 && !host.workersReady; i++) await tick()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const aborted = sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'hold' } as never)
+    const aborted = started(sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'hold' } as never))
     await tick()
     // A worker host's sandbox aborts (`ReducerSandbox.abort` is optional for in-process sandboxes only)
     if (sandbox.abort === undefined) throw new Error('a worker host sandbox has no abort')
     sandbox.abort()
     await expect(aborted).rejects.toThrow('REDUCER_CALLS_ABORTED')
     // The worker still runs it: the next call waits instead of being posted there
-    const next = host.runTask('echo', 'next', { priority: 'own' })
+    const next = started(host.runTask('echo', 'next', { priority: 'own' }))
     await tick()
     expect(workers[0]!.started).toEqual(['hold'])
     expect(host.poolStats()).toMatchObject({ waited: 1 })
@@ -478,7 +493,7 @@ describe('one pool: scheduling', () => {
       updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, content: [],
     } as unknown as DomainFoldContext))().catch(() => undefined)
     // Long work holds the only worker; the peer's fact queues first, then this device's write
-    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))
     await tick()
     const folds = [fold(peer), fold(me)]
     await tick()
@@ -495,7 +510,7 @@ describe('one pool: scheduling', () => {
     expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { opportunistic: true })).toEqual([])
     const blocker = scriptedHost({ maxWorkers: 1 })
     await opened(blocker.host)
-    const long = blocker.host.runTask('echo', 'linux-boot', { priority: 'long' })
+    const long = started(blocker.host.runTask('echo', 'linux-boot', { priority: 'long' }))
     await tick()
     expect(await settles(blocker.host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own', opportunistic: true }).catch((error: unknown) => error))).toBeInstanceOf(ComputeSkippedError)
     expect(blocker.host.poolStats()).toMatchObject({ waited: 0, inProcessCalls: 0, longInProcess: 0 })

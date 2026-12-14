@@ -13,7 +13,7 @@
     "find": "error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error",
     "replace": "error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+    "test": "the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation's answer comes back"
   },
   {
     "id": "hosts-read-limit-off-by-all",
@@ -21,7 +21,7 @@
     "find": "if (++hostReads > MAX_HOST_READS_PER_INVOCATION)",
     "replace": "if (++hostReads > 0)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+    "test": "the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation's answer comes back"
   },
   {
     "id": "hosts-session-refusal-swallowed",
@@ -29,7 +29,7 @@
     "find": "    if ('error' in reply) throw fromWireError(reply.error)\n    return reply.value",
     "replace": "    if ('error' in reply) return undefined\n    return reply.value",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+    "test": "the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation's answer comes back"
   },
   {
     "id": "hosts-derive-answer-forgotten",
@@ -37,7 +37,7 @@
     "find": "return reply !== undefined && 'value' in reply ? reply.value as ReturnType<DeriveHost['answer']> : undefined",
     "replace": "return reply !== undefined && 'error' in reply ? reply.value as ReturnType<DeriveHost['answer']> : undefined",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
+    "test": "the in-process endpoint (a host without workers) folds alike too: a host read waits for the session and the guest never catches it pending, a session refusal rethrows, a derivation's answer comes back"
   },
   {
     "id": "hosts-session-error-rewrapped",
