@@ -119,7 +119,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     const binding: BindRegister = {
       topic, domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
-      ...(p.config !== undefined ? { config: p.config } : {}), programHash: bindingProgramHash(p),
+      ...(p.config !== undefined ? { config: p.config } : {}), programHash: bindingProgramHash(p), revision: 0,
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)

@@ -298,8 +298,8 @@
   {
     "id": "authority-rebind-ignores-stale-from",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "          if (bound.programHash !== a.from) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)",
-    "replace": "          if (bound.programHash === undefined) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)",
+    "find": "          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {\n",
+    "replace": "          if (bound.programHash === undefined) {\n",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
   },
@@ -398,5 +398,21 @@
     "replace": "      ...(this.quorum !== null ? { quorum: this.quorum } : {}),\n",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "commits every register, empty or not: one record shape and one row set per state"
+  },
+  {
+    "id": "authority-rebind-ignores-revision",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {\n",
+    "replace": "          if (bound.programHash !== a.from.programHash) {\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
+  },
+  {
+    "id": "authority-rebind-revision-not-incremented",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            revision: bound.revision + 1,\n",
+    "replace": "            revision: bound.revision,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
   }
 ]

@@ -1393,9 +1393,10 @@ export class LogSession {
    * Rebind a bound topic to another pinned program through the log's authority (a `rebind` fact,
    * needs `bind` on the topic). The topic keeps its domain, `initialState` and state, and runs the
    * new program from the fact's authority position on. Idempotent: when the topic already runs the
-   * program (same `bindingProgramHash`) nothing is submitted. Otherwise the fact names the program
-   * the topic runs now as `from`, so a concurrent rebind that settled first makes it a no-op (same
-   * program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of flipping the topic back. Refusals:
+   * program (same `bindingProgramHash`) nothing is submitted. Otherwise the fact names the binding as
+   * this device sees it now (`from`: program hash and revision), so a concurrent rebind that settled
+   * first makes it a no-op (same program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of
+   * flipping the topic back, even when the topic went back to the program in between. Refusals:
    * `AUTHORITY_REBIND_UNBOUND` (no such binding: use `bindTopic`), `AUTHORITY_SEALED`,
    * `AUTHORITY_UNAUTHORIZED`. `initialState`, when given and different, replaces the binding's
    * recorded initial state; the topic's live state is kept (a rebind never re-seeds a topic).
@@ -1428,7 +1429,7 @@ export class LogSession {
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
     if (bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
     if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
-    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: bound.programHash }])
+    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } }])
     return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res as Extract<AuthorityFactResult, { readonly ok: false }>
   }
 

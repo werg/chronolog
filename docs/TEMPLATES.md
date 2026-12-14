@@ -45,10 +45,11 @@ const { submitted, programHash } = await app.rebindTopic({ topic: 'notes', modul
 ```
 
 `rebindTopic` (on `LogApplicationSession`, `LogSession` and the owner worker API) submits a
-`rebind` fact naming the program the topic runs now (`from`). A rebind to the program the topic
+`rebind` fact naming the binding as the device sees it (`from`: its program hash and
+`revision`, which counts the binding's accepted changes from 0). A rebind to the program the topic
 already runs changes nothing, so two devices racing the same upgrade converge. A rebind whose
-`from` the topic no longer runs is refused (`AUTHORITY_REBIND_STALE`), so a stale device cannot
-flip a topic back. An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`; create it with
+`from` is no longer the binding is refused (`AUTHORITY_REBIND_STALE`), so a stale device cannot
+flip a topic back, even after the topic returned to the program it saw (A→B→A). An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`; create it with
 `bindTopic`), as are a sealed binding (`AUTHORITY_SEALED`) and an author without `bind`
 (`AUTHORITY_UNAUTHORIZED`). A rebind may also record a new `initialState` for the binding; the
 topic's live state is kept all the same, since a binding change never re-seeds a topic.

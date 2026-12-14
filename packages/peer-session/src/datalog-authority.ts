@@ -101,6 +101,12 @@ export interface BindRegister {
   readonly config?: unknown
   /** The program's identity: the hash of its module, export, imports, builtins and config. */
   readonly programHash: string
+  /**
+   * How often the binding changed: 0 at its `bind`, one more for each accepted `rebind` that changed
+   * its program or recorded initial state. A rebind names it in `from`, so a binding that went back to
+   * an earlier program (A→B→A) is still told apart from the one its author saw.
+   */
+  readonly revision: number
 }
 
 /** The program hash a binding names: equal bindings run the same program with the same `ctx.config`. */
@@ -644,11 +650,13 @@ export type AuthorityAssertion =
   /**
    * Rebind a bound `topic` to another pinned program (needs `bind` on the topic; refused once `bind`
    * on it is sealed, `AUTHORITY_SEALED`). The topic keeps its domain, its `initialState` and its
-   * state, and runs the new program from this fact's authority position on. `from` is the program
-   * hash (`bindingProgramHash`) the author saw bound. A rebind to the program the topic already runs
-   * is accepted and changes nothing (a repeat, or the twin of a raced rebind); otherwise the topic
-   * must still run `from` (`AUTHORITY_REBIND_STALE`), so concurrent rebinds never flip a topic back
-   * and forth. An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`): `bind` creates topics.
+   * state, and runs the new program from this fact's authority position on. `from` is the binding the
+   * author saw: its program hash (`bindingProgramHash`) and `revision`. A rebind to the program the
+   * topic already runs is accepted and changes nothing (a repeat, or the twin of a raced rebind);
+   * otherwise the binding must still be exactly `from`, program and revision
+   * (`AUTHORITY_REBIND_STALE`), so concurrent rebinds never flip a topic back and forth, not even
+   * through A→B→A. An accepted change increments the revision. An unbound topic is refused
+   * (`AUTHORITY_REBIND_UNBOUND`): `bind` creates topics.
    * `initialState`, when given, replaces the binding's recorded initial state; the topic's live state
    * is kept all the same (a rebind never re-seeds a topic). A rebind is a no-op only when the program
    * and the given initial state are both the current ones.
@@ -662,7 +670,7 @@ export type AuthorityAssertion =
       readonly builtins: Readonly<Record<string, string>>
       readonly config?: unknown
       readonly initialState?: unknown
-      readonly from: string
+      readonly from: { readonly programHash: string; readonly revision: number }
     }
   /**
    * Seal a capability on a resource for good (needs `seal` on its target, and dominance over the role
@@ -1319,7 +1327,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'rebind',
-        tuple: [a.topic, a.module, a.exportName, a.from, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins,
+        tuple: [a.topic, a.module, a.exportName, a.from.programHash, a.from.revision, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins,
           ...(a.config === undefined || a.config === null ? {} : { config: a.config }), ...(a.initialState === undefined ? {} : { initialState: a.initialState }) }))],
       }
     case 'seal':
@@ -1615,9 +1623,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       }
     }
     case 'rebind': {
-      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !MODULE_REF.test(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !HEX32.test(t[3]) || !isStr(t[4])) return null
+      if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !MODULE_REF.test(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !HEX32.test(t[3])
+        || !isInt(t[4]) || t[4] < 0 || !isStr(t[5])) return null
       try {
-        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; config?: unknown; initialState?: unknown }
+        const rest = decodeKernelCbor(hexToBytes(t[5])) as { imports?: unknown; builtins?: unknown; config?: unknown; initialState?: unknown }
         if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
         if (rest.config !== undefined && (rest.config === null || !isBindConfig(rest.config))) return null
         return {
@@ -1629,7 +1638,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           imports: rest.imports,
           builtins: rest.builtins,
           ...(rest.config !== undefined ? { config: rest.config } : {}),
-          from: t[3],
+          from: { programHash: t[3], revision: t[4] },
         }
       } catch {
         return null
@@ -3759,6 +3768,7 @@ export function applyAuthorityFact(
             initialState: a.initialState,
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
             programHash: bindingProgramHash(a),
+            revision: 0,
           })
           break
         }
@@ -3771,7 +3781,9 @@ export function applyAuthorityFact(
           const programHash = bindingProgramHash(a)
           // Already running it: a repeat or a raced twin changes nothing
           if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
-          if (bound.programHash !== a.from) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)
+          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
+            return reject('AUTHORITY_REBIND_STALE', `${a.topic} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
+          }
           next.bindings.set(a.topic, {
             topic: a.topic,
             domain: bound.domain,
@@ -3782,6 +3794,7 @@ export function applyAuthorityFact(
             initialState: a.initialState === undefined ? bound.initialState : a.initialState,
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
             programHash,
+            revision: bound.revision + 1,
           })
           break
         }
