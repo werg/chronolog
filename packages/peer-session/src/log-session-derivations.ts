@@ -159,6 +159,15 @@ export async function attestDerivations(session: LogSessionDerivationsAccess, do
 export const MAX_PENDING_PASSES = 64
 
 /**
+ * What an execution claim says of its run besides the output: the read set (`reads`), and for a
+ * machine run the pages it touched (`hotPages`, advice a replica that runs the next step prefetches
+ * by; no claim key, output or read set commits to it: docs/LAZY_MEMORY.md, D).
+ */
+export function claimContext(a: Pick<DerivationAnswer, 'readsRoot' | 'hotPagesRef'>): { readonly reads: string; readonly hotPages?: string } {
+  return { reads: a.readsRoot, ...(a.hotPagesRef !== undefined ? { hotPages: a.hotPagesRef } : {}) }
+}
+
+/**
  * Sign and queue an execution claim for each derivation this device executed while folding and
  * has not claimed yet (`modules.derive.attest`): one claims-only fact per domain. Returns how
  * many claims it queued.
@@ -179,7 +188,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
       outputRoot: a.outputRoot,
       runtime: a.profile,
       ...(intentId !== undefined ? { intentId } : {}),
-      context: { reads: a.readsRoot },
+      context: claimContext(a),
     }))
   }
   let queued = 0

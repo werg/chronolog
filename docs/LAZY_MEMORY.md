@@ -92,10 +92,41 @@ A checkpoint records the pages the run touched, and a resume prefetches them in 
   everything else. It can travel in the checkpoint node as unhashed advice, or as a separate node
   the checkpoint does not commit to.
 
+## Machines: recorded working sets
+
+Option D is in place for machines.
+
+- **Recording.** A machine records each RAM page it reads or writes through `chronolog_pages`: the
+  first `MACHINE_HOT_PAGES_MAX` (1024 pages, 4 MiB) it touches. The record costs nothing the guest
+  sees. At each checkpoint the sandbox keeps a working set, `{ from, to, pages }`, with the RAM root
+  the machine opened at and the roots it checkpointed to. The sandbox hands the sets to
+  `onMachineWorkingSets` once the invocation ends.
+- **Advice, not state.** `DerivationTable` stores a run's sets as one content node
+  (`chronolog-machine-hot-pages/v1`, at most 64 KiB, pages as runs, roots as bare hashes, no
+  links). The node is not part of the output, the read set or any key. The run's claim names it
+  beside its read set: `context: { reads, hotPages }`. Two replicas that recorded different sets
+  sign different claims of the same run, and those claims agree on everything that counts. Fetching
+  the node never pulls a RAM tree.
+- **Prefetch.** Before a machine run, the table looks at each content root the request names. It
+  finds advice for that root in one of two places:
+  - the claims of this run, which give its exact working set when this replica verifies it;
+  - the claim of the answer whose output named the root, for the next step.
+
+  The table fetches the pages under that root with `prefetchMerklePages`, one request per tree
+  level: the manifest, the interior nodes on the pages' paths, then the leaves. It fetches no
+  sibling and no subtree, and a root it ran from or to is never prefetched again.
+- **Cost.** Without advice, the fold's fault on the RAM root fetched the whole image, then ran
+  again. With advice, the run starts with the touched pages present: no restart, and one request per
+  tree level (five for a 256 MiB machine) after the advice node. A page the advice missed faults in as before.
+- **Determinism.** Fuel charges every node a run visits, whether the node was held or fetched, so
+  a prefetched page costs the guest what a faulted one did. A missing-page stop is never a
+  checkpoint (`MachineCallLog`). The sets stay out of outputs and read sets. Tests in
+  `materializer/src/machine-hot-pages.test.ts` compare the output root and usage vector of an eager
+  cold replica, a cold replica with the advice, and the replica that ran first.
+
 ## Recommendation
 
-- **Machines: D now.** Record `hotPages` in the emulator and prefetch them on resume, within the
-  existing read-ahead bound. It is small, and it removes the per-fault round trips.
+- **Machines: D, done** (above).
 - **Wasm continuations: B, with D's dirty-page prefetch.**
   - Add the residency check in the compiler pass that already inserts fuel guards. Bulk
     operations (`memory.copy`, `memory.fill`) check every page of their range, and pages added by

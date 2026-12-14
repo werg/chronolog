@@ -316,7 +316,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `peer-session/src/log-builtin-hints.ts:217-233` `#scan` | Fetches every module the import map names, for every binding, observed or not (U5) | fixed: each module the walk reaches is fetched alone |
 | `peer-session/src/log-builtin-hints.ts:217-221` | Prefetches the machine emulator for every machine binding under `trust` (U6) | fixed: only under `execute`. A trusting replica fetches images for its own recent runs, or when the service asks |
 | `peer-session/src/log-builtin-hints.ts:142-160` `afterSync` | Treats `attest` as "runs machines" and prefetches images for others' tail commands (U7) | fixed: only `execute` fetches images for others' tail commands |
-| Machine checkpoints (`materializer/src/machine-bridge.ts`) | Name no working set, so a lazy resume cannot prefetch the right pages (U8) | planned: recorded `hotPages` (option D in [lazy memory](LAZY_MEMORY.md)), after leases and stored disproved claims |
+| Machine checkpoints (`materializer/src/machine-bridge.ts`) | Name no working set, so a lazy resume cannot prefetch the right pages (U8) | fixed: a run records the pages it touched and its claim names them as advice (`context.hotPages`); a run here prefetches them first, one request per tree level (option D in [lazy memory](LAZY_MEMORY.md#machines-recorded-working-sets)) |
 | Shared feeds (U12) | A chat or agent feed that shares a topic with other traffic reads its whole history on every change | fixed: `finalCommands` bisects to its place, `history` has `tail` and a cursor, so a change costs only what is new |
 | `peer-session/src/log-application.ts` `onChange` | `changedTopics` names every topic of a changed domain, not only those whose state changed | later: per-topic change from the fold |
 | `defaultSaveData` | Ignores `2g` and `slow-2g` (U11) | fixed |
@@ -348,7 +348,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.
    U9 (the lazy zk verifier and simulation reuse) is done too.
-5. Machine working sets (`hotPages`, option D in [lazy memory](LAZY_MEMORY.md)), then the Wasm
+5. Machine working sets (`hotPages`, option D in [lazy memory](LAZY_MEMORY.md)): done. Next, the Wasm
    options behind a measured gate: one notebook cell with and without, comparing run time, code
    size and nodes fetched.
 6. Proofs carried by facts and given to the derivation tables.

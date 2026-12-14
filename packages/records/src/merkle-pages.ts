@@ -747,6 +747,81 @@ export async function readMerklePageFile(
 }
 
 /**
+ * Bring the nodes that the pages `pageIndices` of the page file `rootHash` read into `cas`: the
+ * manifest, the interior nodes on their paths and their leaves, one tree level at a time. Each
+ * level's missing nodes go to `fetch` in one call, so a cold read of `k` pages costs the depth of
+ * the tree in requests instead of one per node. Nothing else is fetched: no sibling, no subtree.
+ * Best effort: a node `fetch` does not bring is skipped, and a reader that needs it faults on it as
+ * before. Fetching changes what the store holds, never what a read of the file returns or charges.
+ * Returns how many nodes were missing and asked for.
+ */
+export async function prefetchMerklePages(
+  cas: ContentAddressedStore,
+  rootHash: string,
+  pageIndices: readonly number[],
+  options: {
+    readonly partition: CasPartition
+    readonly fetch: (hashes: readonly string[]) => Promise<unknown>
+  },
+): Promise<number> {
+  if (!HEX32.test(rootHash)) return 0
+  const { partition, fetch } = options
+  let asked = 0
+  const held = async (hash: string): Promise<CasNode | null> =>
+    cas.getSyncView(hash, partition) ?? await cas.get(hash, partition)
+  /** The nodes of `hashes`, fetching those the store lacks in one call. */
+  const level = async (hashes: readonly string[]): Promise<Map<string, CasNode>> => {
+    const out = new Map<string, CasNode>()
+    const missing: string[] = []
+    for (const hash of hashes) {
+      const node = await held(hash)
+      if (node === null) missing.push(hash)
+      else out.set(hash, node)
+    }
+    if (missing.length > 0) {
+      asked += missing.length
+      await fetch(missing).catch(() => {})
+      for (const hash of missing) {
+        const node = await held(hash)
+        if (node !== null) out.set(hash, node)
+      }
+    }
+    return out
+  }
+  const manifestNode = (await level([rootHash])).get(rootHash)
+  if (manifestNode === undefined) return asked
+  let manifest: RootManifest
+  try { manifest = parseManifest(manifestNode.bytes) } catch { return asked }
+  if (manifest.treeRoot === null) return asked
+  const livePages = Math.ceil(manifest.byteLength / manifest.pageSize)
+  const wanted = [...new Set(pageIndices.filter(i => Number.isSafeInteger(i) && i >= 0 && i < livePages))]
+  if (wanted.length === 0) return asked
+  // Each node of the current level, with the wanted pages below it
+  let frontier = new Map<string, number[]>([[manifest.treeRoot, wanted]])
+  for (let depth = manifest.depth; depth > 0; depth--) {
+    const nodes = await level([...frontier.keys()])
+    const stride = MERKLE_FANOUT ** (depth - 1)
+    const next = new Map<string, number[]>()
+    for (const [hash, pages] of frontier) {
+      const node = nodes.get(hash)
+      if (node === undefined || node.bytes.byteLength !== INTERIOR_NODE_BYTES) continue
+      for (const page of pages) {
+        const slot = Math.floor(page / stride) % MERKLE_FANOUT
+        const child = bytesToHex(node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
+        if (child === ZERO_HASH) continue
+        let below = next.get(child)
+        if (below === undefined) next.set(child, below = [])
+        below.push(page)
+      }
+    }
+    frontier = next
+  }
+  // The leaves: what they are is all a reader needs of them
+  if (frontier.size > 0) await level([...frontier.keys()])
+  return asked
+}
+
+/**
  * Walk two 64-way Merkle page trees in lockstep, skipping identical subtree hashes in O(1),
  * and return the exact list of added, removed, and modified page indices.
  */

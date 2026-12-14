@@ -27,6 +27,7 @@ import type { LogSessionStore } from './log-session-store.js'
 import { previewPart, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
+import { claimContext } from './log-session-derivations.js'
 import { encodeLogWire } from './log-wire.js'
 import {
   type NotificationViewSpec,
@@ -242,7 +243,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
         const intentId = computeIntentId(fact)
         const claims = [...executions.values()].map(a => buildClaimPart({
           kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
-          runtime: a.profile, intentId, context: { reads: a.readsRoot },
+          runtime: a.profile, intentId, context: claimContext(a),
         }))
         if (fact.target.kind === 'log') {
           fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), session.identity.signingSeed)))

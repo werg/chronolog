@@ -75,7 +75,7 @@ import type { CostSchedule, JetRegistry, UsageCounterKind, UsageVector } from '@
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type PendingMachineCall } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type MachineWorkingSet, type PendingMachineCall } from './machine-bridge.js'
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
@@ -427,6 +427,11 @@ export interface ReducerInvocationInput {
    * the descriptor it runs; a binding's `builtins` never grants it, and nested invocations never inherit it.
    */
   readonly machine?: MachineGrant | undefined
+  /**
+   * Told, once the invocation ends, the RAM pages each machine it checkpointed touched
+   * (`MachineWorkingSet`): a hint for prefetching a later resume, never part of its result.
+   */
+  readonly onMachineWorkingSets?: ((sets: readonly MachineWorkingSet[]) => void) | undefined
   /**
    * `chronolog:derive`: the host that answers this invocation's derivation requests (see
    * `DerivationTable`). Set by the fold for bindings granted derivations; never by `builtins`, and
@@ -1275,7 +1280,9 @@ export class QuickJsSandbox {
       if (fuel.stuck) throw new ReducerStuckError()
       return withUsage(input, result, fuel)
     } finally {
-      this.#machineLogs.get(input)?.reset()
+      const log = this.#machineLogs.get(input)
+      if (log !== undefined && log.workingSets.size > 0) input.onMachineWorkingSets?.([...log.workingSets.values()])
+      log?.reset()
       this.#machineLogs.delete(input)
       release()
     }
@@ -2874,7 +2881,12 @@ export class QuickJsSandbox {
               const id = ctx.getNumber(idH)
               const roots = logged('checkpoint', `${id}`, (list) => {
                 try {
-                  return metered.run(nodesOf(charging(list)), () => machine(id).checkpoint())
+                  const m = machine(id)
+                  const taken = metered.run(nodesOf(charging(list)), () => m.checkpoint())
+                  // Advice for a later resume from either root (docs/LAZY_MEMORY.md, D): never in the output or the reads
+                  const before = log.workingSets.get(id)
+                  log.workingSets.set(id, { from: m.ramRoot, to: [...(before?.to ?? []), taken.ramRoot], pages: m.hotPages() })
+                  return taken
                 } catch (err) {
                   // Stopped part way through its writes: the machine is not to be continued
                   log.reset()
