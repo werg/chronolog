@@ -5,7 +5,7 @@ import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntr
 import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
@@ -69,6 +69,7 @@ import {
 import { type LogSessionNoticesAccess, subscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
 import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
+import { FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, stateDigest, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
   type GroupLockbox,
@@ -797,6 +798,7 @@ export class LogSession {
 
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
+    this.#saveFolds()
     await this.#store?.flush()
   }
 
@@ -2820,6 +2822,104 @@ export class LogSession {
     return this.#newestAuthority.t
   }
 
+  // --- This device's own fold, kept across reopen (log-session-fold-snapshot.ts) ---
+
+  /** Folds reopened from the store, each tried once by its domain's first fold. */
+  readonly #foldSnapshots = new Map<string, LogFoldSnapshot>()
+  /** Each domain's latest fold, as the last rebuild left it, until it is saved. */
+  readonly #foldCaptures = new Map<string, {
+    readonly base: LogCheckpointBase | undefined
+    readonly authorityVersion: number
+    readonly settledItems: readonly FoldItem[]
+    readonly settled: Omit<FoldSnapshotPart, 'count' | 'digest' | 'stateDigest'>
+    readonly provisionalItems: readonly FoldItem[]
+    readonly live: Omit<FoldSnapshotPart, 'count' | 'digest' | 'stateDigest'> | null
+  }>()
+  /** The digests last saved for each domain (`settled live`), so an unchanged fold is not written again. */
+  readonly #foldSaved = new Map<string, string>()
+  #foldSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+  #foldAuthority(): FoldAuthority | null {
+    const view = this.#authorityView
+    if (view === null || this.#authorityChecker !== null) return null
+    return { facts: view.facts(), withdrawn: view.latest().registers.withdrawn }
+  }
+
+  /**
+   * The engines of this device's own fold of `domain`, when its digest matches what is held now:
+   * the settled engine at its count of final facts and, when every final fact is in it, the live
+   * engine at its count of provisional ones. A fold that no longer matches is discarded.
+   */
+  async #restoreFold(domain: string, base: LogCheckpointBase | undefined, final: readonly FoldItem[], provisional: readonly FoldItem[], fresh: () => Promise<DomainFoldEngine>): Promise<{
+    readonly settled: DomainFoldEngine; readonly applied: number; readonly live?: { readonly engine: DomainFoldEngine; readonly count: number }
+  } | null> {
+    const snapshot = this.#foldSnapshots.get(domain)
+    if (snapshot === undefined) return null
+    this.#foldSnapshots.delete(domain)
+    const authority = this.#foldAuthority()
+    const s = snapshot.settled
+    if (authority === null || s.count > final.length || foldDigest(this.logId, domain, base, final.slice(0, s.count), s.count, authority) !== s.digest) {
+      perfCount('session.fold-snapshot.discarded')
+      this.#store?.dropFoldSnapshot(domain)
+      return null
+    }
+    const engineAt = async (part: FoldSnapshotPart, items: readonly FoldItem[]) => {
+      if (part.count === 0 && items.length === 0) return fresh()
+      const engine = this.#freshEngine(domain)
+      await this.#syncBindings(engine, domain, items[items.length - 1]?.t ?? base?.throughMs ?? 0)
+      engine.importState(part.state)
+      engine.restoreHistory(part)
+      return engine
+    }
+    const settled = await engineAt(s, final.slice(0, s.count))
+    let live: { engine: DomainFoldEngine; count: number } | undefined
+    const l = snapshot.live
+    // (Its digest names how many of its facts were final: a fact settled since then discards it too)
+    if (l !== undefined && s.count === final.length && l.count <= provisional.length) {
+      const items = [...final, ...provisional.slice(0, l.count)]
+      if (foldDigest(this.logId, domain, base, items, final.length, authority) === l.digest) live = { engine: await engineAt(l, items), count: l.count }
+    }
+    perfCount('session.fold-snapshot.restored')
+    return { settled, applied: s.count, ...(live !== undefined ? { live } : {}) }
+  }
+
+  /** Keep a rebuild's result to save as this device's own fold (`#saveFolds`, shortly after). */
+  #captureFold(domain: string, base: LogCheckpointBase | undefined, settledItems: readonly FoldItem[], settled: DomainFoldEngine, provisionalItems: readonly FoldItem[], live: DomainFoldEngine): void {
+    if (this.#store === null || this.#authorityView === null || settledItems.length + provisionalItems.length < FOLD_SNAPSHOT_MIN_FACTS) return
+    const of = (engine: DomainFoldEngine) => ({ state: engine.exportState(), outcomes: engine.listOutcomes(), effects: engine.listEffects() })
+    this.#foldCaptures.set(domain, {
+      base, authorityVersion: this.#authorityView.version,
+      settledItems: settledItems.map(r => ({ id: r.id, t: r.t })), settled: of(settled),
+      provisionalItems: provisionalItems.map(r => ({ id: r.id, t: r.t })), live: provisionalItems.length > 0 ? of(live) : null,
+    })
+    if (this.#foldSaveTimer === null) {
+      this.#foldSaveTimer = setTimeout(() => { this.#foldSaveTimer = null; this.#saveFolds() }, 1_000)
+      ;(this.#foldSaveTimer as { unref?: () => void }).unref?.()
+    }
+  }
+
+  /** Write each captured fold whose authority is still the one it was folded under. */
+  #saveFolds(): void {
+    if (this.#foldSaveTimer !== null) { clearTimeout(this.#foldSaveTimer); this.#foldSaveTimer = null }
+    const authority = this.#foldAuthority()
+    for (const [domain, c] of this.#foldCaptures) {
+      this.#foldCaptures.delete(domain)
+      // Folded under an authority since changed: the rebuild that change caused captures again
+      if (authority === null || this.#authorityView!.version !== c.authorityVersion) continue
+      const part = (items: readonly FoldItem[], split: number, fold: NonNullable<typeof c.live>, count: number): FoldSnapshotPart =>
+        ({ count, digest: foldDigest(this.logId, domain, c.base, items, split, authority), stateDigest: stateDigest(fold.state), ...fold })
+      const settled = part(c.settledItems, c.settledItems.length, c.settled, c.settledItems.length)
+      const live = c.live === null ? undefined : part([...c.settledItems, ...c.provisionalItems], c.settledItems.length, c.live, c.provisionalItems.length)
+      const key = `${settled.digest} ${live?.digest ?? ''}`
+      if (this.#foldSaved.get(domain) === key) continue
+      this.#foldSaved.set(domain, key)
+      try {
+        this.#store?.putFoldSnapshot(domain, { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, settled, ...(live !== undefined ? { live } : {}) })
+        perfCount('session.fold-snapshot.saved')
+      } catch { /* A state the store cannot encode is folded again on reopen */ }
+    }
+  }
+
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
     const view = this.#authorityView
     const decided = this.#decide(domain)
@@ -2853,15 +2953,22 @@ export class LogSession {
     }
     const cached = this.#settledEngines.get(domain)
     const previous = this.#settledHistory.get(domain) ?? []
-    const startAt = cached && cached.applied <= final.length && previous.slice(0, cached.applied).every((e, i) => e.factId === final[i]?.id) ? cached.applied : 0
-    const settled = startAt ? cached!.engine : await fresh()
+    let startAt = cached && cached.applied <= final.length && previous.slice(0, cached.applied).every((e, i) => e.factId === final[i]?.id) ? cached.applied : 0
+    // A first fold since reopening starts from this device's own fold when it still holds
+    const kept = startAt === 0 ? await this.#restoreFold(domain, base, final, rows.slice(final.length), fresh) : null
+    if (kept !== null) startAt = kept.applied
+    const settled = kept?.settled ?? (startAt ? cached!.engine : await fresh())
     const applied = startAt + await apply(settled, final.slice(startAt), true)
     this.#settledEngines.set(domain, { engine: settled, applied })
     this.#settledFactIds.set(domain, new Set(final.slice(0, applied).map(r => r.id)))
     const records = final.map(r => ({ factId: r.id, fact: r.fact }))
     this.#settledHistory.set(domain, records)
-    const live = settled.clone()
-    const count = interruption ? applied : applied + await apply(live, rows.slice(final.length), false)
+    // A kept live fold holds the same final facts (restored only then): fold the provisional ones after it
+    const keptLive = kept?.live !== undefined && applied === final.length ? kept.live : null
+    const live = keptLive?.engine ?? settled.clone()
+    const skip = keptLive?.count ?? 0
+    const count = interruption ? applied : applied + skip + await apply(live, rows.slice(final.length + skip), false)
+    this.#captureFold(domain, base, final.slice(0, applied), settled, rows.slice(final.length, final.length + count - applied), live)
     if (view) await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
     this.#setInterruption(domain, interruption)
     this.#engines.set(domain, live)
@@ -3532,6 +3639,7 @@ export class LogSession {
     const session = this
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
+      foldSnapshots: this.#foldSnapshots,
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
       // The store holds only statements this device verified (`restore`)
       takeStoredAnchors: statements => this.#takeAnchors(statements, true),

@@ -605,6 +605,15 @@ export class DomainFoldEngine {
     })
   }
 
+  /**
+   * Put back the outcomes and effects recorded with an exported state: a device keeping its own
+   * fold across reopen (after `importState`), so the facts before it read as folded here.
+   */
+  restoreHistory(history: { readonly outcomes: readonly CommandOutcomeRecord[]; readonly effects: readonly DomainEffect[] }): void {
+    for (const r of history.outcomes) this.#outcomes.set(`${r.factId}:${r.partIndex}`, r)
+    this.#effects.push(...history.effects)
+  }
+
   /** Put an exported state into this engine (its programs must be registered by the caller). */
   importState(state: DomainFoldState): void {
     this.#state.clear()

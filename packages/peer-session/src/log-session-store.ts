@@ -1,4 +1,5 @@
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
@@ -25,6 +26,8 @@ export interface LoadedSessionState {
   readonly received: readonly StoredLogEntry[]
   readonly anchors: readonly AnchorStatement[]
   readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase>
+  /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
+  readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly genesis: unknown
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
@@ -98,6 +101,10 @@ export class LogSessionStore {
   putCheckpointBase(domain: string, base: LogCheckpointBase): void { this.#put(`cb/${seg(domain)}`, base) }
   dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
 
+  /** This device's own fold of a domain, replacing the one before. */
+  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
+  dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
+
   /** An entry as received (a private domain's envelope, an authority fact), keyed by its id. */
   putReceived(entry: StoredLogEntry): void {
     this.#put(`r/${seg(entry.domain)}/${entry.factId}`, entry)
@@ -137,6 +144,7 @@ export class LogSessionStore {
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
     const checkpointBases = new Map<string, LogCheckpointBase>()
+    const foldSnapshots = new Map<string, LogFoldSnapshot>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
@@ -148,6 +156,7 @@ export class LogSessionStore {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), value as LogCheckpointBase); break
+        case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'f': {
           const domain = decodeURIComponent(parts[1]!)
@@ -169,7 +178,7 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, anchors, checkpointBases, serviceCursors,
+      received, anchors, checkpointBases, foldSnapshots, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,

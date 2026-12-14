@@ -7,11 +7,14 @@ import type { LogSessionStore } from './log-session-store.js'
 import type { DomainSpec, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
+import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
 export interface LogSessionPersistenceAccess {
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
+  /** This device's own folds as reopened, each tried once by the domain's first fold. */
+  readonly foldSnapshots: Map<string, LogFoldSnapshot>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
   takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
@@ -66,6 +69,11 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     const known = session.knownFacts.get(domain)
     if (!known) continue
     for (const [id,fact] of facts) if (!known.has(id) && storedFactIntact(id, fact)) { known.set(id,fact); session.ingestClaims(fact) }
+  }
+  // Taken after the facts, so only the fold of everything held tries them
+  for (const [domain, snapshot] of loaded.foldSnapshots) {
+    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)
+    else session.store?.dropFoldSnapshot(domain)
   }
   for (const item of loaded.outbox) {
     session.pendingOutbox.push({

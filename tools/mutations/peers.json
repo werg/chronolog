@@ -254,5 +254,29 @@
     "replace": "    if (fresh.length > 0) this.#refold()",
     "suite": "packages/peer-session/src/log-authority-view.test.ts",
     "test": "folds a fact dated after the others onto the end: the registers of a full fold, the same work at 5 and 45 facts"
+  },
+  {
+    "id": "peers-fold-snapshot-digest-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (authority === null || s.count > final.length || foldDigest(this.logId, domain, base, final.slice(0, s.count), s.count, authority) !== s.digest) {",
+    "replace": "    if (authority === null) {",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
+  },
+  {
+    "id": "peers-fold-snapshot-state-unchecked",
+    "source": "packages/peer-session/src/log-session-fold-snapshot.ts",
+    "find": "      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part.state) !== part.stateDigest) return false",
+    "replace": "      if (!Number.isSafeInteger(part.count) || part.count < 0) return false",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
+  },
+  {
+    "id": "peers-fold-snapshot-unused",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)",
+    "replace": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) void snapshot",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "reopens final facts without folding them again: the same state, outcomes and history as a refold"
   }
 ]
