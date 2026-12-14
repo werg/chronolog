@@ -261,6 +261,33 @@ export async function readPageSequenceProof(cas: ContentAddressedStore, refs: Pa
   return { projection: await read(refs.projection), authentication }
 }
 
+/**
+ * The opening of a records snapshot (`output: { kind: 'snapshot' }`): what the page core commits for
+ * the records `state` it folded over `coverage` under the 32-byte `salt`, as
+ * SHA-256(u32be len ‖ "chronolog/sequence-snapshot/v1" ‖ 0 ‖ canonical JSON [source, coverage,
+ * salt bytes, state]). A disclosed state checks against a verified projection's commitment.
+ */
+export function pageSnapshotCommitment(input: {
+  readonly source: string
+  readonly coverage: readonly string[]
+  readonly state: JsonValue
+  readonly salt: Uint8Array
+}): string {
+  const coverage: readonly string[] = input.coverage
+  if (!HEX.test(input.source) || !Array.isArray(coverage) || coverage.length > PAGE_SNAPSHOT_MAX_COVERAGE ||
+      coverage.some((v, i) => typeof v !== 'string' || !HEX.test(v) || (i > 0 && coverage[i - 1]! >= v)) || input.salt.length !== 32) {
+    throw new Error('PAGE_SEQUENCE_SNAPSHOT_INPUT_INVALID')
+  }
+  const domain = utf8('chronolog/sequence-snapshot/v1')
+  const body = utf8(canonicalJson([input.source, [...input.coverage], [...input.salt], input.state] as JsonValue))
+  const bytes = new Uint8Array(4 + domain.length + 1 + body.length)
+  new DataView(bytes.buffer).setUint32(0, domain.length)
+  bytes.set(domain, 4)
+  bytes.set(body, 5 + domain.length)
+  return bytesToHex(sha256Sync(bytes))
+}
+const PAGE_SNAPSHOT_MAX_COVERAGE = 4096
+
 /** SHA-256 of a page author's key, as page programs name authors (`authors`, the rows' `author`). */
 export function pageAuthorId(publicKey: Uint8Array): string {
   return bytesToHex(sha256Sync(publicKey))

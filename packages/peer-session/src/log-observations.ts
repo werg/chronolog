@@ -336,10 +336,11 @@ export class PageObservations {
 
   /**
    * The witnesses to prove `page-sequence` export `name` from: every fact this device holds of the
-   * export's domain (decrypted), one batch under a fresh salt. They contain the facts: keep them on
+   * export's domain (decrypted), one batch under a fresh salt (a snapshot export: `snapshotSalt`, 32
+   * bytes, salts its commitment). They contain the facts: keep them on
    * the proving device (`tools/prove-page-observation.mjs` proves them; then `attachProof`).
    */
-  async proofWitnesses(name: string, options: { readonly salt?: Uint8Array } = {}): Promise<PageProofWitnesses> {
+  async proofWitnesses(name: string, options: { readonly salt?: Uint8Array; readonly snapshotSalt?: Uint8Array } = {}): Promise<PageProofWitnesses> {
     const lib = await observationLib()
     const entry = await this.#export(name)
     if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_PROVABLE')
@@ -347,7 +348,7 @@ export class PageObservations {
     const facts = this.#host.session.heldFacts(entry.domain)
     if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
     return lib.pageProofWitnesses({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts,
-      ...(options.salt === undefined ? {} : { salt: options.salt }) })
+      ...(options.salt === undefined ? {} : { salt: options.salt }), ...(options.snapshotSalt === undefined ? {} : { snapshotSalt: options.snapshotSalt }) })
   }
 
   /**

@@ -529,6 +529,8 @@ export function pageProofWitnesses(input: {
   readonly facts: readonly SignedFact[]
   /** 32 bytes (default: random). */
   readonly salt?: Uint8Array
+  /** A snapshot program's commitment salt, 32 bytes (default: random); none for other outputs. */
+  readonly snapshotSalt?: Uint8Array
 }): PageProofWitnesses {
   const program = normalizePageSequenceProgram(input.program)
   const { label, facts } = sequenceFacts(input.genesis, input.domain, input.facts, PAGE_PROOF_MAX_FACTS)
@@ -537,10 +539,16 @@ export function pageProofWitnesses(input: {
   if (salt.length !== 32) throw new Error('PAGE_OBSERVATION_PROOF_SALT_INVALID')
   const batch = { salt: [...salt], facts: facts.map(f => ({ payload: [...encodeUnsignedFactPayload(f)], signature: [...f.signature] })) }
   const base = { source: input.genesis.logId, label, batches: [batch], snapshot_salt: [] as number[] }
+  let snapshotSalt: number[] = []
+  if (program.output.kind === 'snapshot') {
+    const salted = input.snapshotSalt ?? globalThis.crypto.getRandomValues(new Uint8Array(32))
+    if (salted.length !== 32) throw new Error('PAGE_OBSERVATION_PROOF_SALT_INVALID')
+    snapshotSalt = [...salted]
+  }
   return {
     source: input.genesis.logId, domain: input.domain, label, program,
     authenticate: { mode: 'authenticate', ...base, program: '' },
-    project: { mode: 'project', ...base, program: JSON.stringify(program) },
+    project: { mode: 'project', ...base, program: JSON.stringify(program), snapshot_salt: snapshotSalt },
   }
 }
 
