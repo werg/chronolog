@@ -9,6 +9,8 @@ import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { accountBanSubject, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { certifyDomain, finalityExclusionCommitment, readFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -658,6 +660,44 @@ describe('guest limits in the fold', () => {
     // And the cut passed the refused fact on both: it holds nothing back
     for (const app of [owned, fresh]) expect(app.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(third.authorTime!)
     await Promise.all([guest.close(), owned.close(), fresh.close()])
+  }, 60_000)
+
+  it('a finality certificate counts the guest limits again from the held facts and commits only to what they exclude', async () => {
+    const { clock, owned, genesis, open } = await limitedPage('owners')
+    // An anonymous guest (no account, so no join): its key may write twice in the window
+    await openGuests(owned, 'anyone', ['book'])
+    const visitor = createLogIdentity()
+    const guest = await open(visitor)
+    for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
+    await guest.sync()
+    clock.t += 10
+    const third = signFact({ v: 1, author: visitor.publicKey, authorTime: clock.t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 'c' }], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+    await owned.sync()
+    await owned.session.ingestPeerFacts('app', [third])
+    // The owner's replica refuses it as the certificate will
+    expect(owned.session.refusalOf(computeFactId(third))).toMatchObject({ code: 'quota' })
+    clock.t += 1_500
+    await owned.session.publishAnchors()
+    await owned.sync()
+    const s = owned.session, thirdId = computeFactId(third)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { certificate, ref } = await certifyDomain(cas, {
+      genesis, domain: 'app', authorityFacts: s.heldFacts(AUTHORITY_DOMAIN)!, facts: s.heldFacts('app')!,
+      authorityStatements: s.anchorStatements(AUTHORITY_DOMAIN), statements: s.anchorStatements('app'),
+    })
+    // The third write is past the key's limit: refused, and the only fact the commitment names
+    expect(certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([thirdId]) })
+    expect(certificate.quota!.facts).toHaveLength(s.heldFacts('app')!.length)
+    const verdict = await verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
+    expect(verdict.decided.refused).toContain(thirdId)
+    expect(verdict.decided.accepted).not.toContain(thirdId)
+    expect(verdict.cut.lane === 'authored-order' && verdict.cut.finalThroughMs).toBeGreaterThanOrEqual(third.authorTime!)
+    // A producer cannot choose the set: naming none, dropping a held fact or omitting the counts refuses
+    await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, excluded: finalityExclusionCommitment([]) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
+    await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, facts: certificate.quota!.facts.slice(1) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-facts')
+    await expect(verifyFinalityCertificate({ ...certificate, quota: null }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota')
+    await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
   it('the third write in a window is refused as quota, shown provisionally, and lands in the next window as a new fact', async () => {

@@ -126,7 +126,7 @@ export * from './log-session.js'
 // beside the authority's `FinalitySegment` register entry
 export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
   finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
-  verifyFinalityCertificate, createFinalityCertificate, certifyDomain,
+  verifyFinalityCertificate, createFinalityCertificate, certifyDomain, finalityExclusionCommitment,
   type FinalityCut, type FinalitySegment as FinalityCertificateSegment, type FinalityCertificate, type FinalityHeldFact, type FinalityVerdict } from './finality-certificate.js'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
