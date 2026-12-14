@@ -130,7 +130,7 @@
   {
     "id": "peers-presence-forward-unpruned",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "      if (covered !== null && (this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))) continue\n",
+    "find": "      if (claimed.length > 0) { this.#holdBack(member, frame, claimed); continue }\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
@@ -242,8 +242,8 @@
   {
     "id": "peers-presence-overpruned",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "(this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))",
-    "replace": "(this.presence.member(route.peer, route.session)?.links ?? []).length > 0",
+    "find": "(this.presence.member(route.peer, route.session)?.links ?? []).filter(d => covered.has(d))",
+    "replace": "(this.presence.member(route.peer, route.session)?.links ?? []).filter(() => true)",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
   },
@@ -542,5 +542,13 @@
     "replace": "      } else if (this.#intervalMs > 0) {",
     "suite": "packages/peer-session/src/log-idle-page.test.ts",
     "test": "costs no host request and no store read once the setup window has closed; one write does"
+  },
+  {
+    "id": "peers-held-back-frame-never-released",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "const kept = held.filter(h => h.untilMs > now && h.claimed.some(d => links.has(d)))",
+    "replace": "const kept = held.filter(h => h.untilMs > now)",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a member whose link to the author just closed hears its presence from the others, though its presence still declares that link"
   }
 ]

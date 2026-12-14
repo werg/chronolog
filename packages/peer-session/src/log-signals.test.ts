@@ -5,6 +5,7 @@ import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
 import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { verifyLogSignalFrame } from './log-signal-frame.js'
+import { linkDigestOf } from './log-signals.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
 closePagesAfterEach()
@@ -433,6 +434,35 @@ describe('signals on the mesh and the relay', () => {
     await until(() => members.slice(1).every(away), 15_000)
     expect(members.slice(1).filter(i => !away(i))).toEqual([])
     // Not every member is the author's neighbour: some heard it forwarded
+    expect(forwarded() - before).toBeGreaterThan(0)
+  }, 120_000)
+
+  it('a member whose link to the author just closed hears its presence from the others, though its presence still declares that link', async () => {
+    const members = [0, 1, 2, 3]
+    const page = await meshPage(4, { presenceTtlMs: 60_000 })
+    const keys = page.identities.map(id => id.publicKeyHex)
+    const digests = page.apps.map((a, i) => linkDigestOf(keys[i]!, a.signals.session))
+    const linked = (i: number) => page.apps[i]!.peers.list().map(p => keys.indexOf(p.peer)).sort()
+    const declared = (by: number, of: number) => (page.apps[by]!.presence.get(keys[of]!)?.links ?? []).map(d => digests.indexOf(d)).sort()
+    // A full mesh, every member's presence declaring the links it holds, as every other member sees it
+    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(expectedLinks(page, members)) &&
+      members.every(of => members.every(by => by === of || JSON.stringify(declared(by, of)) === JSON.stringify(linked(of)))), 60_000)
+    expect(page.network.links()).toEqual(expectedLinks(page, members))
+    // The link 0-3 closes; 3 republishes its links only once its changes settle
+    page.network.block('0', '3')
+    page.network.cut('0', '3')
+    await until(() => !linked(0).includes(3) && !linked(3).includes(0), 10_000)
+    expect([linked(0), linked(3)]).toEqual([[1, 2], [1, 2]])
+    expect(declared(1, 3)).toContain(0)
+    for (const gate of page.gates) gate.muted = true
+    const forwarded = () => page.apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
+    const before = forwarded()
+    await page.apps[0]!.presence.set({ status: 'away' })
+    const away = (i: number) => (page.apps[i]!.presence.get(keys[0]!)?.state as { status?: string } | null)?.status === 'away'
+    // 1 and 2 hold the frame back from 3 while 3 declares the link to 0, and send it once 3 no longer does
+    await until(() => members.slice(1).every(away), 10_000)
+    expect(members.slice(1).filter(i => !away(i))).toEqual([])
+    expect(declared(1, 3)).toEqual([1, 2])
     expect(forwarded() - before).toBeGreaterThan(0)
   }, 120_000)
 })

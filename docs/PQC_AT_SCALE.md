@@ -367,7 +367,8 @@ per key, as the cached verifier does today).
    each direction (181 receptions per presence frame at 30 members, 105 links); a forwarder can
    skip neighbours that the author's or the previous hop's declared links already reach (presence
    carries those link digests), and an older presence frame of a device than the one held need not
-   be forwarded at all.
+   be forwarded at all. A declared link may have just closed: the forwarder holds the skipped frame
+   back and sends it once the neighbour's presence no longer declares that link.
 5. **Lazy verification only where validity does not reach the fold.** A fact's validity changes
    the fold, so folded facts are verified before folding. A device that does not read a domain
    need not fetch it at all; one that forwards facts must verify them first, because a peer that
