@@ -287,11 +287,12 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   ProcessPipes: [
     ['a write that does not wake a waiting reader', "buf' = buf + 1 /\\ sent' = sent + 1 /\\ WakeR", "buf' = buf + 1 /\\ sent' = sent + 1 /\\ UNCHANGED r", 'NoLostWakeup'],
-    ['a writer that ends without waking its reader', "/\\ w' = \"ended\" /\\ wHolds' = FALSE /\\ WakeR\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", "/\\ w' = \"ended\" /\\ wHolds' = FALSE /\\ UNCHANGED r\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", 'NoLostWakeup'],
-    ['a killed writer that keeps its end', "/\\ w /= \"ended\"\n  /\\ w' = \"ended\" /\\ wHolds' = FALSE", "/\\ w /= \"ended\"\n  /\\ w' = \"ended\" /\\ wHolds' = wHolds", 'EndedHoldsNothing'],
-    ['end of file while the writer holds its end', 'ELSE IF wHolds THEN r\' = "wait"', 'ELSE IF FALSE THEN r\' = "wait"', 'EofAtEnd'],
+    ['a writer that ends without waking its reader', "/\\ w' = [w EXCEPT ![i] = \"ended\"] /\\ WakeR\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", "/\\ w' = [w EXCEPT ![i] = \"ended\"] /\\ UNCHANGED r\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", 'NoLostWakeup'],
+    ['a fork that does not hold its process\'s write end', 'AnyWriter == \\E i \\in W : Holds(i)', 'AnyWriter == Holds(1)', 'EofAtEnd'],
+    ['end of file while a writer holds its end', 'ELSE IF AnyWriter THEN r\' = "wait"', 'ELSE IF FALSE THEN r\' = "wait"', 'EofAtEnd'],
     ['a write past the pipe\'s capacity', 'ELSE IF buf < Cap THEN', 'ELSE IF buf <= Cap THEN', 'WithinCap'],
-    ['a killed reader that does not wake its writer', "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ WakeW\n  /\\ UNCHANGED <<buf, sent, got, wHolds>>\n\nNext", "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ UNCHANGED w\n  /\\ UNCHANGED <<buf, sent, got, wHolds>>\n\nNext", 'NoLostWakeup'],
+    ['a killed reader that does not wake its writers', "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ w' = WakeW(w)\n  /\\ UNCHANGED <<buf, sent, got>>\n\nNext", "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ UNCHANGED w\n  /\\ UNCHANGED <<buf, sent, got>>\n\nNext", 'NoLostWakeup'],
+    ['a killed reader that keeps its end', "/\\ r \\notin {\"ended\"}\n  /\\ r' = \"ended\" /\\ rHolds' = FALSE", "/\\ r \\notin {\"ended\"}\n  /\\ r' = \"ended\" /\\ rHolds' = rHolds", 'EndedHoldsNothing'],
   ],
   QuantumSignals: [
     ['a signal delivered while a slice runs', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "running"} /\\ queued < MaxSignals', 'NothingWaitsBehindWork'],

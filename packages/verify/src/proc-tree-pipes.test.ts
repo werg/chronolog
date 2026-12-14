@@ -245,4 +245,28 @@ describe('pipes between processes', () => {
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })
+
+  it('lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go', async context => {
+    const { tree, pipes, row, get, send, spawn, stepWhileBusy, reopen } = await fixture(context)
+    expect(await spawn('cap', 'slow')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('cap')).toMatchObject({ status: 'waiting', waitReason: 'pipe' })
+    // A fork of the writer after its first line holds the write end too, and has a PID of its own.
+    expect(await send('fork', { pid: 'cap.2', childPid: 'twin' })).toMatchObject({ outcome: 'accepted' })
+    expect(await pipes()).toEqual([{ id: 'cap:1', bytes: 0, readers: ['cap'], writers: ['cap.2', 'twin'] }])
+    expect(await get('twin')).toMatchObject({ guestPid: 3, parentPid: 'cap.2' })
+    expect(await get('cap')).toMatchObject({ nextGuestPid: 4 })
+    // Its process writes its second line and exits; the fork still holds the write end, so the reader waits on.
+    await stepWhileBusy('cap.2')
+    expect(await row('cap.2')).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(await row('cap')).toMatchObject({ status: 'waiting', waitReason: 'pipe' })
+    expect(await pipes()).toEqual([{ id: 'cap:1', bytes: 0, readers: ['cap'], writers: ['twin'] }])
+    // The fork goes on from the same point: its second line reaches the reader, then end of file.
+    await stepWhileBusy('twin')
+    expect(await row('twin')).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(await row('cap')).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(await get('cap')).toMatchObject({ stdout: 'got:a\r\nb\r\nb\r\n' })
+    expect(await pipes()).toEqual([])
+    const final = await tree()
+    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  })
 })

@@ -16,6 +16,11 @@ const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 
 const RIGHTS_FD_READ = 2n, RIGHTS_FD_WRITE = 64n, RIGHTS_POLL = 1n << 27n
 const FDFLAGS_NONBLOCK = 4
 const MAX_ENV_BYTES = 65536, MAX_CWD_BYTES = 4096
+/**
+ * Children a process may have that it has not reaped, and the PID past the last one a namespace
+ * gives (Linux's `PID_MAX_LIMIT`). A job's process tree numbers its processes from one counter.
+ */
+const MAX_CHILDREN = 128, PID_MAX = 4_194_304
 
 interface FileDescription {
   readonly kind: string
@@ -275,7 +280,7 @@ export class WasiExt<F extends FileDescription> {
 
   restore(state: StoredWasiExt, load: (id: number) => F | undefined): void {
     if (state.endpoints.length > MAX_ENDPOINTS || state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPPINGS ||
-        state.children.length > 128) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+        state.children.length > MAX_CHILDREN || !(state.nextPid <= PID_MAX)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     this.net.nextId = state.nextId
     this.net.nextPid = Math.max(2, state.nextPid)
     for (const { bytes, ...saved } of state.endpoints) {
@@ -294,6 +299,16 @@ export class WasiExt<F extends FileDescription> {
       const file = shared === undefined ? undefined : load(shared)
       if (shared === undefined || file) this.mappings.set(m.addr, file ? { ...m, shared: file } : m)
     }
+  }
+
+  /** The PID the next spawned child gets. */
+  get nextPid(): number {
+    return this.net.nextPid
+  }
+
+  /** Number new children from `floor` on: PIDs below it belong to other processes of the job's tree. */
+  reservePids(floor: number): void {
+    if (floor > this.net.nextPid && floor <= PID_MAX) this.net.nextPid = floor
   }
 
   /** Whether a read or write on `fd` that cannot go on waits for another process: a blocking end of a pipe between processes. */
@@ -511,7 +526,7 @@ export class WasiExt<F extends FileDescription> {
     this.host.charge()
     if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > 65536 || count < 0 || count > 256) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (this.net.nextPid > 129) return AGAIN
+    if (this.children.size >= MAX_CHILDREN || this.net.nextPid >= PID_MAX) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL

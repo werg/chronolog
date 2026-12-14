@@ -184,6 +184,38 @@
     "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
   },
   {
+    "id": "ecosystem-pids-tree-counter-not-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "numberPids(cur, self, out);",
+    "replace": "void 0;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "ecosystem-pids-parent-always-job",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const ppid = proc.guestPid === undefined ? 0 : (cur.procs[proc.parentPid]?.guestPid ?? 1);",
+    "replace": "const ppid = proc.guestPid === undefined ? 0 : 1;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "ecosystem-fork-drops-pipe-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (source === existing) holdPipesOf(cur, pid, childPid);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
+  },
+  {
+    "id": "ecosystem-fork-shares-its-process-pid",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(guestPid !== undefined ? { guestPid } : {}),",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",
