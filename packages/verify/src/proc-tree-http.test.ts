@@ -1,15 +1,15 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it, type TestContext } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, putWasmContinuationProgram,
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MemoryBytesStore, putTreeDag } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { MemoryBytesStore } from '@chronolog/records'
+import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine.
  * Every step acts on the provisional state: nothing here waits for it to pass (no finality waits). */
@@ -30,9 +30,6 @@ function fence(row: ProcessRow) {
 
 interface FixtureProgram {
   readonly maxMemoryBytes?: number
-  /** More descriptor fields, such as a dynamic main's packages and libraries. */
-  readonly descriptor?: (cas: LogApplicationSession['cas'], limits: { readonly maxMemoryBytes: number; readonly stackMemoryBytes: number }) =>
-    Promise<Record<string, JsonValue>>
 }
 
 async function fixture(context: TestContext, wat: string | Uint8Array, limits: Record<string, JsonValue> = {}, options: FixtureProgram = {}) {
@@ -45,7 +42,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     m.dispose()
   }
   const memory = { maxMemoryBytes: options.maxMemoryBytes ?? 256 * 1024, stackMemoryBytes: 64 * 1024 }
-  const program = await compileWasmContinuationPrototype(bytes, { ...memory, allowWasi: true })
+  const program = await compileWasmContinuation(bytes, { ...memory, allowWasi: true })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
@@ -62,7 +59,6 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const descriptor = await putWasiProcV3Descriptor(app.cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: 100_000,
-    ...(options.descriptor === undefined ? {} : await options.descriptor(app.cas, memory)),
   })
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
@@ -476,28 +472,30 @@ describe('proc-tree C++ exceptions', () => {
 })
 
 describe('proc-tree dynamic linking', () => {
-  it('forks a process with loaded side modules while one waits, resumes both, and replays them on executing and trusting replicas', async context => {
+  it('loads libraries written to the drive after spawn, forks while one waits, and replays on executing and trusting replicas', async context => {
     const file = (name: string) => new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))
-    const names = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']
-    const { get, send, reopen } = await fixture(context, file('main.wasm'), {}, {
-      maxMemoryBytes: 1024 * 1024,
-      descriptor: async (cas, memory) => {
-        const libraries: Record<string, string> = {}
-        for (const name of names.slice(0, 3)) {
-          libraries[bytesToHex(sha256Sync(file(name)))] = await putWasmContinuationProgram(cas,
-            await compileWasmContinuationPrototype(file(name), { ...memory, allowWasi: true, side: true }))
-        }
-        const lib = (await putTreeDag(cas, Object.fromEntries(names.map(name => [name, file(name)])), 'public')).ref
-        return { packages: { lib }, libraries }
-      },
-    })
+    const { app, get, send, reopen } = await fixture(context, file('main.wasm'), {}, { maxMemoryBytes: 1024 * 1024 })
+    const std = await seedStandardModules(app.cas)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    await app.sync()
     const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
     expect(await send('spawn', {
-      entry: '_start', wasi: true, env: { LD_LIBRARY_PATH: '/pkg/lib' }, tty: { cols: 80, rows: 24, raw: true },
+      entry: '_start', wasi: true, env: { LD_LIBRARY_PATH: '/mnt/lib' }, tty: { cols: 80, rows: 24, raw: true },
     })).toMatchObject({ outcome: 'accepted' })
+    // Nearest refusal: before the library is on the drive, its dlopen fails and the process goes on.
+    expect(await input('a')).toMatchObject({ outcome: 'accepted' })
+    const missing = 'start\ndlopen liba.so: liba.so: cannot open shared object file\n'
+    expect(await get()).toMatchObject({ status: 'waiting', stdout: missing })
+    // The libraries arrive after spawn, as a package install writes them; the process builds them
+    // from their bytes when it loads them.
+    for (const name of ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']) {
+      const op = await app.submit({ updates: [{ topic: 'vfs', input: { command: 'writeFile', arguments: { path: `/lib/${name}`, base64: bytesToBase64(file(name)) } } }] })
+      await app.sync()
+      expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+    }
     // libb waits for input inside its own frame; fork there.
     for (const data of 'ab') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
-    const loaded = 'start\na: liba count=1007 main_counter=101\n'
+    const loaded = `${missing}a: liba count=1007 main_counter=101\n`
     expect(await get()).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: loaded })
     expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
     for (const data of 'Xtq') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
@@ -513,7 +511,7 @@ describe('proc-tree dynamic linking', () => {
     expect(fork).toMatchObject({
       status: 'exited', exitCode: 0,
       stdout: `${loaded}b: liba got Y a_count=1008\nb_entry=52 same=1\n` +
-        'dlopen libunresolved.so: /pkg/lib/libunresolved.so: symbol not found: nobody_defines_this\n' +
+        'dlopen libunresolved.so: /mnt/lib/libunresolved.so: symbol not found: nobody_defines_this\n' +
         'a: liba count=1008 main_counter=101\n',
     })
     for (const mode of ['execute', 'trust'] as const) {

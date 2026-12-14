@@ -480,14 +480,6 @@
     "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
   },
   {
-    "id": "wasm-dl-resident-build-other-bytes",
-    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
-    "find": "if (side.sourceHash !== hash) throw new DynamicLinkError('resident build of other bytes')",
-    "replace": "void side.sourceHash",
-    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
-    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
-  },
-  {
     "id": "wasm-dl-side-env-call-unchecked",
     "source": "packages/materializer/src/wasm-exception-lowering.ts",
     "find": "mayThrow: callee => mayThrow.has(callee) || envFunctions.has(callee), globalShift,",
@@ -526,5 +518,109 @@
     "replace": "childImports)",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
+  },
+  {
+    "id": "wasm-dl-stored-build-other-profile",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "\n        side.profile?.optimize !== program.profile?.optimize) {",
+    "replace": "\n        false) {",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-restore-commitment-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "        if (programCommitment(sideProgram(record.hash, linking.stored?.(record.hash))) !== restored.commitments[i]) fail('CHECKPOINT_LINK')\n",
+    "replace": "        sideProgram(record.hash, linking.stored?.(record.hash))\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-checkpoint-builds-unlinked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      linkHash = await cas.put(encodeCanonicalCbor([decoded[12], libraries]), libraries.map(parseCasRef), partition)",
+    "replace": "      linkHash = await cas.put(encodeCanonicalCbor([decoded[12], []]), [], partition)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-checkpoint-library-count",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "refs.length > MAX_LOADED_MODULES || ",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-side-build-other-profile",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: main.profile.optimize,",
+    "replace": "maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: 'none',",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-too-many-modules-allowed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "    if (first + plan.length > MAX_LOADED_MODULES) throw new DynamicLinkError(`${root.path}: too many loaded libraries`)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "refuses a library beyond the most one process loads"
+  },
+  {
+    "id": "wasm-dl-cold-program-refused",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "        if (!isModuleRefusal(error)) throw error\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "fails a dlopen when the compiler refuses the library, and never when the device fails while building it"
+  },
+  {
+    "id": "wasm-cc-asyncify-unoptimized",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "      if (optimize !== 'none') pin(optimize === 'size' ? 2 : 1)\n      module.runPasses(['asyncify'])",
+    "replace": "      module.runPasses(['asyncify'])",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "keeps every function frame small on a program with thousands of call sites that may stop"
+  },
+  {
+    "id": "wasm-cc-function-cleanup-skipped",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "        if (!imported(binaryen.getFunctionInfo(fn))) module.runPassesOnFunction(fn, passes)",
+    "replace": "        void fn",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "keeps every function frame small on a program with thousands of call sites that may stop"
+  },
+  {
+    "id": "wasm-cc-io-waits-unconditionally",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "              module.if(blocked(), interruptible ? module.if(module.call(signals!, [], binaryen.i32), interrupt(), waited) : waited),",
+    "replace": "              interruptible ? module.if(module.call(signals!, [], binaryen.i32), interrupt(), waited) : waited,",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "stops a polls:io program only where a read would block, and makes the read again once resumed"
+  },
+  {
+    "id": "wasm-cc-io-fuel-polls",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "              if (polls === 'fuel') return module.block(null, [expression, poll()])",
+    "replace": "              return module.block(null, [expression, poll()])",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "stops a polls:io program only where a read would block, and makes the read again once resumed"
+  },
+  {
+    "id": "wasm-cc-signal-not-interrupting",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "const interrupt = (): binaryen.ExpressionRef => module.local.set(result, module.i32.const(EINTR))",
+    "replace": "const interrupt = (): binaryen.ExpressionRef => module.nop()",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "raises a queued signal where the program waits, and the interrupted read answers EINTR"
+  },
+  {
+    "id": "wasm-cc-raise-kept",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "        module.removeExport(WASM_CONTINUATION_SIGNAL_EXPORT)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "raises a queued signal where the program waits, and the interrupted read answers EINTR"
   }
 ]

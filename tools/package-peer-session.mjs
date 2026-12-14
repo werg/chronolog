@@ -42,6 +42,8 @@ const pureExternals = [
   'module',
   'quickjs-emscripten-core',
   '@jitl/quickjs-ng-wasmfile-release-sync',
+  // The resumable compiler loads it on first use.
+  'binaryen',
 ];
 
 const bundled = await build({
@@ -115,7 +117,8 @@ assert(
     value.path === 'module' ||
     value.path === './webrtc.mjs' ||
     value.path === 'quickjs-emscripten-core' ||
-    value.path === '@jitl/quickjs-ng-wasmfile-release-sync'),
+    value.path === '@jitl/quickjs-ng-wasmfile-release-sync' ||
+    (value.path === 'binaryen' && value.kind === 'dynamic-import')),
   'The session artifact may import only declared zero-node-gyp runtime dependencies',
 );
 
@@ -290,6 +293,7 @@ files.set('package.json', JSON.stringify({
   dependencies: {
     'quickjs-emscripten-core': '0.32.0',
     '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
+    binaryen: '123.0.0',
   },
   engines: { node: '>=22.15' },
 }, null, 2) + '\n');

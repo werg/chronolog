@@ -1,6 +1,6 @@
 import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
-import { HOST_CALL_FUEL, hostBytesFuel, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
+import { HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   assertCanonicalCbor,
@@ -25,7 +25,6 @@ import {
   parseCasRef,
   putBlobDag,
   readBlobDag,
-  readBlobDagSync,
   sha1Hex,
   type BlobDagReader,
   type CasPartition,
@@ -35,21 +34,24 @@ import {
   digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, PackageMounts, readCommittedVfsFile,
   vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, MissingDependencyError } from './sandbox-errors.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
   chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import {
   runWasmContinuationQuantum,
+  MAX_LINK_BYTES,
   WASM_CONTINUATION_CHECKPOINT,
   WasmContinuationExitSignal,
   type ContinuationEntry,
   type ContinuationGlobal,
+  type ContinuationProfile,
   type WASM_CONTINUATION_TRANSFORM,
   type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
+import { compileWasmContinuationSide, loadWasmContinuationCompiler } from './wasm-continuation-compiler.js'
 
 /**
  * Merkle-paged resumable Wasm & WASI continuations for `wasi-proc-v3` and `chronolog/proc-tree`
@@ -82,6 +84,7 @@ interface StoredContinuationManifest {
   readonly maxStaticFuelDebit: number
   readonly maxFuelDebit: number
   readonly maxCounterBytes: number
+  readonly profile?: ContinuationProfile
 }
 
 export interface ProcInboxDelivery {
@@ -178,8 +181,11 @@ interface StoredMerkleCheckpoint {
   readonly memoryBytes: number
   readonly stackRoot: string
   readonly globalsBase64: string
-  /** A dynamic process's loaded set (docs/WASI_DYNAMIC_LINKING.md), as the runtime encodes it. */
-  readonly linkBase64?: string
+  /**
+   * A dynamic process's loaded set (docs/WASI_DYNAMIC_LINKING.md): canonical CBOR `[link row as the
+   * runtime encodes it, [program ref of each side module, in load order]]`, linking those programs.
+   */
+  readonly linkRoot?: string
   readonly wasiState?: StoredWasiHostState
 }
 
@@ -229,6 +235,7 @@ export async function putWasmContinuationProgram(
     maxStaticFuelDebit: program.maxStaticFuelDebit,
     maxFuelDebit: program.maxFuelDebit,
     maxCounterBytes: program.maxCounterBytes,
+    ...(program.profile !== undefined ? { profile: program.profile } : {}),
   }
   const hash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [moduleCasHash], partition)
   return casRef(hash)
@@ -247,16 +254,6 @@ async function readContinuationProgram(
   const modBytes = await readBlobDag(cas, moduleCasHash, partition)
   if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
   return continuationProgram(parsed, modBytes)
-}
-
-/** A side module's program, read while its `dlopen` runs. A missing block interrupts the step. */
-function readContinuationProgramSync(cas: ContentAddressedStore, programRef: string, partition: CasPartition): WasmContinuationProgram {
-  const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
-  const manifestHash = parseCasRef(programRef)
-  const manifestNode = cas.getSync(manifestHash, partition)
-  if (manifestNode === null) return onMissing(manifestHash)
-  const parsed = continuationManifest(manifestNode.bytes)
-  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, onMissing))
 }
 
 function continuationManifest(bytes: Uint8Array): Partial<StoredContinuationManifest> {
@@ -280,7 +277,33 @@ function continuationProgram(parsed: Partial<StoredContinuationManifest>, modByt
     maxStaticFuelDebit: parsed.maxStaticFuelDebit!,
     maxFuelDebit: parsed.maxFuelDebit!,
     maxCounterBytes: parsed.maxCounterBytes!,
+    ...(parsed.profile !== undefined ? { profile: continuationProfile(parsed.profile) } : {}),
   }
+}
+
+function continuationProfile(value: unknown): ContinuationProfile {
+  const p = value as Partial<ContinuationProfile> | null
+  if (p === null || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length !== 3 || typeof p.compiler !== 'string' ||
+      (p.polls !== 'fuel' && p.polls !== 'io') || (p.optimize !== 'fast' && p.optimize !== 'size' && p.optimize !== 'none')) {
+    throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
+  }
+  return { compiler: p.compiler, polls: p.polls, optimize: p.optimize }
+}
+
+/**
+ * Side module builds by their source and the main's profile and limits: every executing replica
+ * derives the same program from the same bytes, so a build is made once per replica.
+ */
+const sideBuilds = new Map<string, WasmContinuationProgram>()
+function buildSide(main: WasmContinuationProgram, side: SideModule): WasmContinuationProgram {
+  const key = JSON.stringify([side.hash, main.profile, main.maxMemoryBytes, main.stackMemoryBytes, main.maxCounterBytes])
+  let built = sideBuilds.get(key)
+  if (built === undefined) {
+    built = compileWasmContinuationSide(main, side.bytes)
+    sideBuilds.set(key, built)
+    if (sideBuilds.size > 64) sideBuilds.delete(sideBuilds.keys().next().value!)
+  }
+  return built
 }
 
 /**
@@ -1719,8 +1742,6 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly queriesLog?: boolean
   /** Answers a topic query in the view the step runs in, as for a one-shot run. */
   readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
-  /** Resident programs of side modules, by the SHA-256 of the module's bytes (the descriptor's `libraries`). */
-  readonly libraries?: Readonly<Record<string, string>>
 }
 
 interface QuantumResult {
@@ -1775,6 +1796,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   const useWasi = quantum.wasi === true || entryName === '_start'
 
   let prevCheckpointCbor: Uint8Array | undefined
+  const storedLibraries = new Map<string, WasmContinuationProgram>()
   let prevMemoryRoot: string | null = null
   let prevMemoryBytes: Uint8Array | null = null
   let prevStepIndex = 0
@@ -1800,7 +1822,29 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     }
     prevFuelUsed = BigInt(ckpt.cumulativeFuelUsed)
     prevWasiState = ckpt.wasiState
-    if (ckpt.linkBase64 !== undefined && typeof ckpt.linkBase64 !== 'string') return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+    let link: Uint8Array | undefined
+    if (ckpt.linkRoot !== undefined) {
+      if (typeof ckpt.linkRoot !== 'string' || !CAS_REF_RE.test(ckpt.linkRoot)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+      const linkHash = parseCasRef(ckpt.linkRoot)
+      const linkNode = await cas.get(linkHash, partition)
+      if (linkNode === null) throw new MissingDependencyError(linkHash, 'cas')
+      let row: CborValue
+      try {
+        row = assertCanonicalCbor(linkNode.bytes, {
+          ...DEFAULT_DECODE_LIMITS, maxBytes: MAX_LINK_BYTES + 128 * MAX_LOADED_MODULES, maxBlobBytes: MAX_LINK_BYTES,
+          maxArrayItems: Math.max(DEFAULT_DECODE_LIMITS.maxArrayItems, MAX_LOADED_MODULES + 1),
+        })
+      } catch { return { output: { rejected: 'wasi:invalid_checkpoint' }, reads } }
+      const refs = Array.isArray(row) && row.length === 2 && row[0] instanceof Uint8Array && Array.isArray(row[1]) ? row[1] as CborValue[] : null
+      if (refs === null || refs.length > MAX_LOADED_MODULES || refs.some(ref => typeof ref !== 'string' || !CAS_REF_RE.test(ref))) {
+        return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+      }
+      link = (row as CborValue[])[0] as Uint8Array
+      for (const ref of refs as string[]) {
+        const side = await readContinuationProgram(cas, ref, partition)
+        storedLibraries.set(side.sourceHash, side)
+      }
+    }
     const row: readonly CborValue[] = [
       WASM_CONTINUATION_CHECKPOINT,
       ckpt.commitment!,
@@ -1814,7 +1858,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevMemoryBytes,
       stackNode.bytes,
       base64ToBytes(ckpt.globalsBase64!),
-      ...(ckpt.linkBase64 !== undefined ? [base64ToBytes(ckpt.linkBase64)] : []),
+      ...(link !== undefined ? [link] : []),
     ]
     prevCheckpointCbor = encodeCanonicalCbor(row)
   }
@@ -1883,6 +1927,9 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
 
   let res: Awaited<ReturnType<typeof runWasmContinuationQuantum>>
   try {
+    // A dynamic main builds the side modules it loads while it runs, with the compiler its
+    // profile names.
+    if (wasiHost !== null && program.profile !== undefined && isDynamicMain(program.bytes)) await loadWasmContinuationCompiler()
     res = await runWasmContinuationQuantum(
       program,
       {
@@ -1899,10 +1946,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
             readFile: wasiHost.readFile,
             cwd: wasiHost.cwd,
             libraryPath: wasiHost.libraryPath,
-            program: hash => {
-              const ref = options.libraries !== undefined && Object.hasOwn(options.libraries, hash) ? options.libraries[hash]! : null
-              return ref === null ? null : readContinuationProgramSync(cas, ref, partition)
-            },
+            build: side => buildSide(program, side),
+            stored: hash => storedLibraries.get(hash),
           },
         } : {}),
       },
@@ -1910,6 +1955,13 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     )
   } catch (err) {
     if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError) throw err
+    // The engine's own stack ran out below the program's metered depth limit: how deep a host
+    // can go depends on the engine and the thread, so this is the device's failure, never the
+    // process's recorded outcome.
+    if (isHostStackOverflow(err)) throw new HostFaultError('wasm continuation: engine stack exhausted', { cause: err })
+    // Nor a store, allocation or compiler failure, such as building a side module inside dlopen.
+    if (err instanceof HostFaultError) throw err
+    if (isHostAllocationFailure(err)) throw new HostFaultError(`wasm continuation: ${(err as Error).message}`, { cause: err })
     const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
     return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads }
   }
@@ -1935,6 +1987,12 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       maxBignumBytes: program.maxCounterBytes,
     }) as readonly CborValue[]
     const stackHash = await cas.put(decoded[10] as Uint8Array, [], partition)
+    // The loaded set and the side module programs it runs, which the checkpoint links.
+    let linkHash: string | undefined
+    if (decoded[12] instanceof Uint8Array) {
+      const libraries = await Promise.all((res.libraries ?? []).map(side => putWasmContinuationProgram(cas, side, partition)))
+      linkHash = await cas.put(encodeCanonicalCbor([decoded[12], libraries]), libraries.map(parseCasRef), partition)
+    }
     const stored: StoredMerkleCheckpoint = {
       format: WASM_MERKLE_CHECKPOINT_FORMAT,
       commitment: decoded[1] as string,
@@ -1949,10 +2007,11 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       memoryBytes: res.memory.byteLength,
       stackRoot: casRef(stackHash),
       globalsBase64: bytesToBase64(decoded[11] as Uint8Array),
-      ...(decoded[12] instanceof Uint8Array ? { linkBase64: bytesToBase64(decoded[12]) } : {}),
+      ...(linkHash !== undefined ? { linkRoot: casRef(linkHash) } : {}),
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
-    const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)), [parseCasRef(memoryRoot), stackHash], partition)
+    const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)),
+      [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : [])], partition)
     const commands = wasiHost?.stagedCommands() ?? []
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',

@@ -90,12 +90,6 @@ export interface WasiProcV3Descriptor {
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
   readonly exceptions?: typeof WASI_PROC_V3_EXCEPTIONS_V1
-  /**
-   * Resident programs of the side modules a dynamic main may load in a proc-tree process
-   * (docs/WASI_DYNAMIC_LINKING.md): the SHA-256 of a module's bytes to the CAS ref of the program
-   * compiled from them. A one-shot run compiles side modules itself and ignores this.
-   */
-  readonly libraries?: Readonly<Record<string, string>>
   readonly maxMemoryBytes: number
   readonly maxFuel: number
 }
@@ -188,7 +182,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'libraries', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!['format', 'profile', 'program', 'packages', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -218,23 +212,11 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
       packages[name] = ref
     }
   }
-  let libraries: Record<string, string> | undefined
-  if (value.libraries !== undefined) {
-    if (!isRecord(value.libraries)) throw new Error('WASI_PROC_V3_DESCRIPTOR_LIBRARIES_INVALID')
-    const entries = Object.entries(value.libraries)
-    if (entries.length > 4096) throw new Error('WASI_PROC_V3_DESCRIPTOR_LIBRARIES_INVALID')
-    libraries = {}
-    for (const [hash, ref] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      if (!HEX64_RE.test(hash) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) throw new Error('WASI_PROC_V3_DESCRIPTOR_LIBRARIES_INVALID')
-      libraries[hash] = ref
-    }
-  }
   return {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
     profile: WASI_PROC_V3_PROFILE,
     program: value.program,
     ...(packages !== undefined ? { packages } : {}),
-    ...(libraries !== undefined ? { libraries } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
     ...(value.exceptions !== undefined ? { exceptions: value.exceptions } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
@@ -246,9 +228,6 @@ function descriptorLinks(d: WasiProcV3Descriptor): string[] {
   const seen = new Set<string>([parseCasRef(d.program)])
   if (d.packages !== undefined) {
     for (const ref of Object.values(d.packages)) seen.add(parseCasRef(ref))
-  }
-  if (d.libraries !== undefined) {
-    for (const ref of Object.values(d.libraries)) seen.add(parseCasRef(ref))
   }
   return [...seen].sort()
 }
@@ -1839,7 +1818,6 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       },
       quantum: inputs.quantum,
       packages: effectivePackages,
-      ...(descriptor.libraries !== undefined ? { libraries: descriptor.libraries } : {}),
       context,
       ...(descriptor.queriesLog === true ? { queriesLog: true } : {}),
       ...(queryTopic !== undefined ? { queryTopic } : {}),

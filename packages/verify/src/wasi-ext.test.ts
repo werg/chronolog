@@ -7,7 +7,7 @@ import {
 } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -153,7 +153,7 @@ const program = `(module ${io}
 
 async function install(cas: ContentAddressedStore, continuation = false) {
   const source = wasm(program)
-  const ref = continuation ? await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(source, {
+  const ref = continuation ? await putWasmContinuationProgram(cas, await compileWasmContinuation(source, {
     maxMemoryBytes: 131072, allowWasi: true, stackMemoryBytes: 65536,
   }), 'public') : casRef(await cas.put(source, [], 'public'))
   return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref,

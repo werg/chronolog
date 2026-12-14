@@ -1,15 +1,20 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
+import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
+import { WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { compileWasmContinuation, compileWasmContinuationSide, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
+import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
   clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
-import { DynamicLinkError, isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
+import {
+  DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, MAX_LOADED_MODULES, parseSideModule,
+} from './wasm-dynamic-linking.js'
 
 const fixture = (name: string): Uint8Array => new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
 const LIBRARIES = ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']
@@ -112,6 +117,53 @@ describe('dynamic linking', () => {
     expect(() => parseSideModule(sideFromText(wat))).toThrow(new DynamicLinkError(reason))
   })
 
+  it('refuses a library beyond the most one process loads', () => {
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const main = { exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }) } }
+    new TextEncoder().encodeInto('/lib/liba.so\0', new Uint8Array(memory.buffer, 64))
+    const host = {
+      readFile: (path: string) => path === '/lib/liba.so' ? fixture('liba.so') : null, cwd: () => '/', libraryPath: () => [],
+      charge: () => undefined, callGuest: <T>(call: () => T) => call(),
+      compile: (): never => { throw new Error('not reached') }, compiled: (): never => { throw new Error('not reached') },
+    }
+    const loaded = (n: number) => ({
+      ...emptyDynamicLinkState(),
+      modules: Array.from({ length: n }, (_, i) => ({
+        path: `/lib/x${i}.so`, hash: '0'.repeat(64), global: false, refs: 1, memoryBase: 0, tableBase: 0, needed: [], bindings: [],
+      })),
+    })
+    const open = (n: number) => {
+      const linker = new DynamicLinker(host, main, loaded(n))
+      return [linker.imports().dlopen!(64, 2), linker.state.error]
+    }
+    expect(open(MAX_LOADED_MODULES)).toEqual([0, '/lib/liba.so: too many loaded libraries'])
+    // One fewer gets past the limit, to resolving liba's imports against this bare main.
+    expect(open(MAX_LOADED_MODULES - 1)).toEqual([0, '/lib/liba.so: symbol not found: malloc'])
+  })
+
+  it('fails a dlopen when the compiler refuses the library, and never when the device fails while building it', () => {
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const main = { exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }) } }
+    new TextEncoder().encodeInto('/lib/x.so\0', new Uint8Array(memory.buffer, 64))
+    const bare = sideFromText('(module (func (export "f")))', 0)
+    const open = (thrown: Error) => {
+      const linker = new DynamicLinker({
+        readFile: path => path === '/lib/x.so' ? bare : null, cwd: () => '/', libraryPath: () => [],
+        charge: () => undefined, callGuest: call => call(),
+        compile: () => { throw thrown }, compiled: () => { throw thrown },
+      }, main)
+      return [linker.imports().dlopen!(64, 2), linker.state.error]
+    }
+    const refusal = new WasmModuleRejectedError('simd')
+    expect(open(refusal)).toEqual([0, `/lib/x.so: refused (${refusal.message})`])
+    // A store not loaded yet, a host fault, the engine's stack or a missing compiler: the step
+    // stops with the fault, which no replica records, and runs again.
+    for (const fault of [
+      new MissingDependencyError('ab'.repeat(32), 'cas'), new HostFaultError('disk'),
+      new RangeError('Maximum call stack size exceeded'), new Error('WASM_CONTINUATION_COMPILER_NOT_LOADED'),
+    ]) expect(() => open(fault)).toThrow(fault)
+  })
+
   it('refuses a module without dylink.0 and data beyond its declared size', () => {
     expect(() => parseSideModule(fixture('main.wasm'))).toThrow(new DynamicLinkError('missing dylink.0 section'))
     const wat = '(module (import "env" "memory" (memory 1)) (import "env" "__memory_base" (global i32)) (data (global.get 0) "0123456789"))'
@@ -120,31 +172,48 @@ describe('dynamic linking', () => {
   })
 
   it('loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
     const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
-    const resident = async (name: string, side: boolean) =>
-      putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(fixture(name), { ...limits, allowWasi: true, side }), 'public')
-    const libraries: Record<string, string> = {}
-    for (const name of ['liba.so', 'libb.so', 'libthrow.so']) libraries[bytesToHex(sha256Sync(fixture(name)))] = await resident(name, true)
+    const main = await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true })
+    expect(main.profile).toEqual({ compiler: WASM_CONTINUATION_COMPILER, polls: 'fuel', optimize: 'fast' })
     const lib = (await putTreeDag(cas, Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'public')).ref
     const descriptor = {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib }, libraries,
-      program: await resident('main.wasm', false), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib },
+      program: await putWasmContinuationProgram(cas, main, 'public'), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
     } as const
-    interface Output { status?: string; waitReason?: string; stdout?: string; checkpointRoot?: string; cumulativeFuelUsed?: string; rejected?: string }
-    const run = async (quantum: Record<string, JsonValue>, d: typeof descriptor = descriptor) => (await executeWasiProcV3({
-      cas, descriptor: d, partition: 'public', context: {},
+    interface Output {
+      status?: string; waitReason?: string; stdout?: string; checkpointRoot?: string; cumulativeFuelUsed?: string; rejected?: string
+    }
+    const run = async (quantum: Record<string, JsonValue>, d: typeof descriptor = descriptor, on = cas) => (await executeWasiProcV3({
+      cas: on, descriptor: d, partition: 'public', context: {},
       inputs: { quantum: { entry: '_start', tty: { raw: true }, env: { LD_LIBRARY_PATH: '/pkg/lib' }, ...quantum } },
     })).output as Output
     const done = (await runMain('abXtsq')).stdout
     // One byte a step: after `b` the process waits in libb's frame, under main's indirect call.
     let state = await run({})
+    let insideB = ''
     for (const data of 'abXtsq') {
       expect(state).toMatchObject({ status: 'suspended', waitReason: 'stdin' })
       state = await run({ checkpointRoot: state.checkpointRoot!, deliveries: [{ kind: 'stdin', data }] })
-      if (data === 'b') expect(state.stdout).toBe('start\na: liba count=1007 main_counter=101\n')
+      if (data === 'b') {
+        expect(state.stdout).toBe('start\na: liba count=1007 main_counter=101\n')
+        insideB = state.checkpointRoot!
+      }
     }
     expect(state).toMatchObject({ status: 'exited', exitCode: 0, stdout: done })
+    // The process built its libraries from their bytes and the main's profile, and its checkpoint
+    // links those builds.
+    const node = async (ref: string) => (await cas.get(parseCasRef(ref), 'public'))!.bytes
+    const stored = JSON.parse(new TextDecoder().decode(await node(insideB))) as { linkRoot: string } & Record<string, JsonValue>
+    const [linkRow, libraries] = decodeCanonicalCbor(await node(stored.linkRoot), DEFAULT_DECODE_LIMITS) as [Uint8Array, string[]]
+    expect(libraries).toEqual(await Promise.all(['liba.so', 'libb.so'].map(async n =>
+      putWasmContinuationProgram(cas, compileWasmContinuationSide(main, fixture(n)), 'public'))))
+    // A replica whose store has not loaded the checkpoint, its builds or the libraries yet
+    // resumes inside libb with the same output and cost.
+    await cas.looseSettled
+    const rest = { checkpointRoot: insideB, deliveries: [{ kind: 'stdin', data: 'Xtsq' }] }
+    expect(await run(rest, descriptor, new ContentAddressedStore({ store, maxCacheBytes: 64 * 1024 }))).toEqual(await run(rest))
     // All input at once, cut into small quanta: the same output at the same cost.
     const whole = await run({ stdin: 'abXtsq' })
     expect(whole).toMatchObject({ status: 'exited', stdout: done })
@@ -156,16 +225,29 @@ describe('dynamic linking', () => {
     }
     expect(stops).toBeGreaterThan(30)
     expect(sliced).toMatchObject({ status: 'exited', stdout: done, cumulativeFuelUsed: whole.cumulativeFuelUsed })
-    // Nearest refusal: a library without a resident build fails its dlopen, and the process goes on.
-    const { [bytesToHex(sha256Sync(fixture('libthrow.so')))]: _, ...withoutThrow } = libraries
-    expect(await run({ stdin: 'taq' }, { ...descriptor, libraries: withoutThrow })).toMatchObject({
-      status: 'exited',
-      stdout: 'start\ndlopen libthrow.so: /pkg/lib/libthrow.so: no resident build of this library\na: liba count=1007 main_counter=101\n',
+
+    // Nearest refusals. A checkpoint resumes only with builds of the modules it loaded, made with
+    // the main's profile: one missing, one of other code under libb's hash, or one built otherwise.
+    const resume = async (refs: string[]) => {
+      const linkRoot = casRef(await cas.put(encodeCanonicalCbor([linkRow, refs]), [], 'public'))
+      const forged = casRef(await cas.put(utf8(canonicalJson({ ...stored, linkRoot })), [], 'public'))
+      return run({ checkpointRoot: forged, deliveries: [{ kind: 'stdin', data: 'X' }] })
+    }
+    expect(await resume(libraries)).toMatchObject({
+      status: 'suspended', stdout: expect.stringMatching(/\nb: liba got X a_count=1008\nb_entry=52 same=1\n$/u) as unknown,
     })
-    // A build listed under another library's hash is refused.
-    const liba = libraries[bytesToHex(sha256Sync(fixture('liba.so')))]!
-    expect(await run({ stdin: 'tq' }, { ...descriptor, libraries: { ...withoutThrow, [bytesToHex(sha256Sync(fixture('libthrow.so')))]: liba } })).toMatchObject({
-      status: 'exited', stdout: 'start\ndlopen libthrow.so: /pkg/lib/libthrow.so: resident build of other bytes\n',
+    expect(await resume([libraries[0]!])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_library' })
+    expect(await resume(Array.from({ length: MAX_LOADED_MODULES + 1 }, () => libraries[0]!))).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    const liba = compileWasmContinuationSide(main, fixture('liba.so'))
+    const libb = compileWasmContinuationSide(main, fixture('libb.so'))
+    const otherCode = await putWasmContinuationProgram(cas, { ...liba, sourceHash: libb.sourceHash }, 'public')
+    expect(await resume([libraries[0]!, otherCode])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_link' })
+    const otherProfile = await putWasmContinuationProgram(cas, compileWasmContinuationSync(fixture('libb.so'), { ...limits, side: true, optimize: 'none' }), 'public')
+    expect(await resume([libraries[0]!, otherProfile])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_library' })
+    // A main without a profile cannot build libraries: its dlopen fails, and the process goes on.
+    const { profile: _, ...unprofiled } = main
+    expect(await run({ stdin: 'aq' }, { ...descriptor, program: await putWasmContinuationProgram(cas, unprofiled, 'public') })).toMatchObject({
+      status: 'exited', stdout: 'start\ndlopen liba.so: /pkg/lib/liba.so: program has no compiler profile\n',
     })
   })
 
@@ -194,7 +276,7 @@ describe('dynamic linking', () => {
       cas, partition: 'public', context: {}, inputs: { stdin, env },
       descriptor: { ...descriptor, program: casRef(await cas.put(bytes, [], 'public')) },
     })).output
-    const resident = { ...descriptor, program: await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, { ...limits, allowWasi: true }), 'public') }
+    const resident = { ...descriptor, program: await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { ...limits, allowWasi: true }), 'public') }
     const step = async (env: Record<string, string>, stdin = 'abXtsq') => (await executeWasiProcV3({
       cas, partition: 'public', context: {}, descriptor: resident,
       inputs: { quantum: { entry: '_start', stdin, env } },

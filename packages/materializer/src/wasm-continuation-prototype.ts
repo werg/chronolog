@@ -7,10 +7,11 @@ import {
   assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
   equalBytes, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
+import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import {
-  completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, emptyDynamicLinkState,
-  type DynamicLinkState, type LinkedModule,
+  completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isModuleRefusal,
+  type DynamicLinkState, type LinkedModule, type SideModule,
 } from './wasm-dynamic-linking.js'
 
 export const WASM_CONTINUATION_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v1' as const
@@ -21,7 +22,16 @@ export const WASM_CONTINUATION_MEMORY = '__chronolog_continuation_memory'
 export const WASM_CONTINUATION_STACK = '__chronolog_continuation_stack'
 export const WASM_CONTINUATION_PREFIX = '__chronolog_continuation_'
 
+/** The compiler a program's profile names; a process builds side modules only with this one. */
+export const WASM_CONTINUATION_COMPILER = 'chronolog-wasm-continuation-compiler/v1+binaryen-123'
+
 export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64'
+/** How a program was compiled (`compileWasmContinuation`), so its side modules build the same way. */
+export interface ContinuationProfile {
+  readonly compiler: string
+  readonly polls: 'fuel' | 'io'
+  readonly optimize: 'fast' | 'size' | 'none'
+}
 export interface ContinuationGlobal {
   readonly exportName: string
   readonly type: ContinuationNumericType
@@ -49,6 +59,8 @@ export interface WasmContinuationProgram {
   readonly maxFuelDebit: number
   /** Maximum unsigned bytes for cumulative work and transition counters (default 32). */
   readonly maxCounterBytes: number
+  /** The compiler and its options; a dynamic main needs one to load side modules. */
+  readonly profile?: ContinuationProfile
 }
 export interface WasmContinuationQuantumOptions {
   readonly entry: string
@@ -73,11 +85,13 @@ export interface ContinuationLinking {
   readonly readFile: (path: string) => Uint8Array | null
   readonly cwd: () => string
   readonly libraryPath: () => readonly string[]
+  /** Build a side module that `dlopen` loads, from its bytes and the main's profile. */
+  readonly build: (side: SideModule) => WasmContinuationProgram
   /**
-   * The resident program compiled from a side module (`side: true`), by the SHA-256 of the module's
-   * bytes: null when the process has none, which fails that `dlopen`.
+   * The programs a checkpoint's loaded modules run, as the host stored them with the checkpoint,
+   * by the SHA-256 of each module's bytes. The checkpoint's commitments must match.
    */
-  readonly program: (sourceHash: string) => WasmContinuationProgram | null
+  readonly stored?: (sourceHash: string) => WasmContinuationProgram | undefined
 }
 
 export class WasmContinuationExitSignal extends Error {
@@ -98,7 +112,11 @@ interface QuantumObservations {
   readonly cumulativeFuelUsed: bigint
 }
 export type WasmContinuationQuantumResult = QuantumObservations & (
-  | { readonly status: 'suspended'; readonly checkpoint: Uint8Array; readonly checkpointHash: string }
+  | {
+    readonly status: 'suspended'; readonly checkpoint: Uint8Array; readonly checkpointHash: string
+    /** A dynamic process's side module programs, in load order, which its checkpoint needs. */
+    readonly libraries?: readonly WasmContinuationProgram[]
+  }
   | { readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined }
 )
 
@@ -195,6 +213,7 @@ function programCommitment(program: WasmContinuationProgram): string {
     program.globals.map(global => [global.exportName, global.type, global.getBits ?? null, global.setBits ?? null]),
     program.entries.map(entry => [entry.name, entry.params, entry.results]),
     BigInt(program.maxStaticFuelDebit), BigInt(program.maxFuelDebit), BigInt(program.maxCounterBytes),
+    program.profile === undefined ? null : [program.profile.compiler, program.profile.polls, program.profile.optimize],
   ]))
 }
 interface Checkpoint {
@@ -207,7 +226,7 @@ interface Checkpoint {
   readonly link?: Uint8Array
 }
 /** The loaded set travels with every checkpoint of a dynamic process; this bounds it. */
-const MAX_LINK_BYTES = 1 << 22
+export const MAX_LINK_BYTES = 1 << 22
 
 /** The loaded set, each module's program commitment and each module's mutable globals, as CBOR. */
 function encodeLinkRow(state: DynamicLinkState, commitments: readonly string[], globals: readonly Uint8Array[]): Uint8Array {
@@ -378,19 +397,20 @@ export async function runWasmContinuationQuantum(
   const fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
   // A dynamic process: its side modules' programs, by content hash.
   const sidePrograms = new Map<string, WasmContinuationProgram>()
-  const sideProgram = (hash: string): WasmContinuationProgram => {
+  const sideProgram = (hash: string, side: WasmContinuationProgram | undefined): WasmContinuationProgram => {
     const known = sidePrograms.get(hash)
     if (known !== undefined) return known
-    const side = linking!.program(hash)
-    if (side === null) throw new DynamicLinkError('no resident build of this library')
-    // The program must be built from exactly the bytes the process loads.
-    if (side.sourceHash !== hash) throw new DynamicLinkError('resident build of other bytes')
-    if (side.stackMemoryBytes !== program.stackMemoryBytes || side.maxMemoryBytes !== program.maxMemoryBytes) {
-      throw new DynamicLinkError('library built for other limits')
+    // The program must be built from exactly the bytes the process loads, as the main was.
+    if (side === undefined || side.sourceHash !== hash || side.stackMemoryBytes !== program.stackMemoryBytes ||
+        side.maxMemoryBytes !== program.maxMemoryBytes || side.maxCounterBytes !== program.maxCounterBytes ||
+        side.profile?.compiler !== program.profile?.compiler || side.profile?.polls !== program.profile?.polls ||
+        side.profile?.optimize !== program.profile?.optimize) {
+      return fail('CHECKPOINT_LIBRARY')
     }
     sidePrograms.set(hash, side)
     return side
   }
+  const loaded = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   let linker: DynamicLinker | undefined
   if (linking !== undefined) {
     const restored = previous?.link === undefined ? undefined : decodeLinkRow(previous.link)
@@ -400,13 +420,20 @@ export async function runWasmContinuationQuantum(
         fuelGlobal.value = (fuelGlobal.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
         if ((fuelGlobal.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel exhausted')
       },
-      compile: side => compileSide(sideProgram(side.hash)),
-      compiled: hash => {
-        try { return compileSide(sideProgram(hash)) } catch (error) {
-          if (error instanceof DynamicLinkError) return fail('CHECKPOINT_LIBRARY')
-          throw error
+      compile: side => {
+        if (program.profile === undefined) throw new DynamicLinkError('program has no compiler profile')
+        let built = sidePrograms.get(side.hash)
+        try { built ??= linking.build(side) } catch (error) {
+          // A library the compiler refuses fails its dlopen, like one the loader refuses.
+          if (isModuleRefusal(error)) throw new DynamicLinkError(`refused (${(error as Error).message})`)
+          // The compiler failing on this device (out of memory, not loaded, a Binaryen abort, which
+          // is a trap of the compiler's own Wasm) is never the guest's outcome: it stops the step.
+          if (error instanceof HostFaultError || error instanceof MissingDependencyError) throw error
+          throw new HostFaultError(`side module build: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
         }
+        return compileSide(sideProgram(side.hash, built))
       },
+      compiled: hash => compileSide(loaded(hash)),
       extraImports: { [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll } },
       callGuest: call => {
         nested++
@@ -415,12 +442,12 @@ export async function runWasmContinuationQuantum(
     }, instance, restored?.state ?? emptyDynamicLinkState())
     dl.bind(linker)
     if (restored !== undefined) {
-      linker.restore()
+      // Each module's stored build must be the one the checkpoint committed to, before any runs.
       restored.state.modules.forEach((record, i) => {
-        const side = sideProgram(record.hash)
-        if (programCommitment(side) !== restored.commitments[i]) fail('CHECKPOINT_LINK')
-        restoreGlobals(linker!.instances[i]!, side.globals, restored.globals[i]!)
+        if (programCommitment(sideProgram(record.hash, linking.stored?.(record.hash))) !== restored.commitments[i]) fail('CHECKPOINT_LINK')
       })
+      linker.restore()
+      restored.state.modules.forEach((record, i) => restoreGlobals(linker!.instances[i]!, loaded(record.hash).globals, restored.globals[i]!))
     }
   }
   const restoredFuel = fuelGlobal.value as bigint
@@ -445,9 +472,11 @@ export async function runWasmContinuationQuantum(
     } else {
       if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
       if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH) return fail('DEPTH_EXHAUSTED')
+      // The engine's stack or memory, not the program: never an outcome (the host rethrows it as
+      // a device fault). An Asyncify stack too small for the frames is a trap while stopping.
+      if (!(error instanceof WebAssembly.RuntimeError)) throw error
       if (suspended) return fail('STACK_EXHAUSTED')
-      if (error instanceof WebAssembly.RuntimeError) return fail('GUEST_TRAP')
-      throw error
+      return fail('GUEST_TRAP')
     }
   }
   if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('ASYNCIFY_STATE')
@@ -466,10 +495,13 @@ export async function runWasmContinuationQuantum(
     index, cumulativeFuelUsed, memoryImage, new Uint8Array(stack.buffer).slice(), globalsImage,
     ...(linker === undefined ? [] : [encodeLinkRow(
       linker.state,
-      linker.state.modules.map(m => programCommitment(sideProgram(m.hash))),
-      linker.instances.map((side, i) => readGlobals(side, sideProgram(linker.state.modules[i]!.hash).globals)),
+      linker.state.modules.map(m => programCommitment(loaded(m.hash))),
+      linker.instances.map((side, i) => readGlobals(side, loaded(linker.state.modules[i]!.hash).globals)),
     )]),
   ]
   const encoded = encodeCanonicalCbor(row)
-  return { status: 'suspended', checkpoint: encoded, checkpointHash: digest(encoded), ...observations }
+  return {
+    status: 'suspended', checkpoint: encoded, checkpointHash: digest(encoded), ...observations,
+    ...(linker === undefined ? {} : { libraries: linker.state.modules.map(m => loaded(m.hash)) }),
+  }
 }
