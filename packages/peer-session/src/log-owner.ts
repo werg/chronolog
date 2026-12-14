@@ -133,7 +133,7 @@ const READ_METHODS = new Set([
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -372,6 +372,8 @@ export function serveLogApplication(
     rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
     sync: () => session.sync(),
     setOnline: (online: boolean) => session.setOnline(online),
+    'network.pause': () => session.network.pause(),
+    'network.resume': () => session.network.resume(),
     'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
     'content.get': (target: BlobReference | string, getOptions?: ContentGetOptions) => session.content.get(target, getOptions),
     'content.has': (target: BlobReference | string) => session.content.has(target),
@@ -680,6 +682,8 @@ export interface RemoteLogApplication {
   onContentProgress(listener: (progress: ContentProgress) => void): () => void
   sync(): Promise<void>
   setOnline(online: boolean): Promise<void>
+  /** The owner session's `network` (`LogNetworkApi`): `paused` follows `status.network`. */
+  readonly network: { pause(): Promise<void>; resume(): Promise<void>; readonly paused: boolean }
   close(): void
 }
 
@@ -1229,6 +1233,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     },
     sync: () => call('sync'),
     setOnline: online => call('setOnline', online),
+    network: {
+      pause: () => call('network.pause'),
+      resume: () => call('network.resume'),
+      get paused() { return status.network === 'paused' },
+    },
     close() {
       if (lifetime.signal.aborted) return
       lifetime.abort(new Error('LOG_OWNER_CLOSED'))

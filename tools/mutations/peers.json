@@ -1038,5 +1038,69 @@
     "replace": "        const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })\n        session.forgetFolds(domain)\n",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold"
+  },
+  {
+    "id": "peers-tab-frame-forwarded-to-links",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (typeof source === 'object' && !this.#paused) void this.#route(frame, source.link, null).catch(() => undefined)\n",
+    "replace": "    if (source !== 'relay' && !this.#paused) void this.#route(frame, typeof source === 'object' ? source.link : signalMember(frame.author, frame.session), null).catch(() => undefined)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
+  },
+  {
+    "id": "peers-tab-own-frame-not-posted",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)\n    this.#toSiblings(frame)\n",
+    "replace": "    const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
+  },
+  {
+    "id": "peers-tab-hello-unanswered",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (frame !== null) this.#siblings?.postMessage({ v: 1, f: frame.bytes })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
+  },
+  {
+    "id": "peers-network-pause-leaves-mesh-linked",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "  async pause(): Promise<void> {\n    if (this.#paused || this.#stop.signal.aborted) return\n",
+    "replace": "  async pause(): Promise<void> {\n    if (this.#paused || this.#stop.signal.aborted || this.#links.size > 0) return\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-pause-relays-signals",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#paused) await this.#route(frame, null, to)\n",
+    "replace": "    await this.#route(frame, null, to)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-pause-status-online",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',\n",
+    "replace": "      network: this.session.online ? 'online' : 'offline',\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-resume-keeps-mesh-paused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    this.#mesh?.resume()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-online-while-paused-syncs",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    this.session.setOnline(online && !this.#paused)\n",
+    "replace": "    this.session.setOnline(online)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
   }
 ]

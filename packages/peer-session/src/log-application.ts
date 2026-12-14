@@ -15,7 +15,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
+import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -32,7 +32,7 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -469,7 +469,7 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
-export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember } from './log-signals.js'
+export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember, LogSignalSiblings, LogSignalSiblingsFactory } from './log-signals.js'
 export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
 
 /**
@@ -514,9 +514,12 @@ export interface LogPresenceApi {
   readonly state: unknown
   /** Start publishing this device's presence without a state. */
   start(): void
-  /** The latest unexpired presence of every other device (offline ones until they expire). */
+  /**
+   * The latest unexpired presence of every device but this session (offline ones until they
+   * expire), this device's other sessions (tabs) merged into its own entry.
+   */
   list(): readonly LogPresenceEntry[]
-  /** Other devices online now. */
+  /** Devices online now other than this session: this device too while another of its tabs is online. */
   online(): readonly LogPresenceEntry[]
   get(device: string): LogPresenceEntry | undefined
   /** Each session's presence (a device's tabs and processes each publish their own; `list` merges them per device). */
@@ -552,6 +555,20 @@ export interface LogPeersApi {
    * TURN credentials were renewed. Open links keep theirs.
    */
   setIce(ice: LogPeersIce | undefined): void
+}
+
+/**
+ * `app.network`: take this session off the network and back. While paused it holds no peer links
+ * and dials no one, keeps no signal stream, syncs nothing with the service, and sends its signals
+ * and presence to its sibling sessions on this machine alone; writes stay queued
+ * (`status.pendingOperations`) and the state stays readable. `resume` links, announces and syncs
+ * again. `status.network` says which it is.
+ */
+export interface LogNetworkApi {
+  /** Resolves once every peer link closed. */
+  pause(): Promise<void>
+  resume(): void
+  readonly paused: boolean
 }
 
 export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
@@ -632,7 +649,17 @@ export interface LogApplicationStatus {
   readonly phase: 'ready' | 'closed'
   /** The fold's state is readable (always, once open). */
   readonly database: 'ready'
+  /** Whether this session syncs with the service (false while offline or paused). */
   readonly online: boolean
+  /**
+   * `paused` after `app.network.pause()` (no links, no signal stream, no sync), `offline` after
+   * `setOnline(false)` (no sync with the service), else `online`.
+   */
+  readonly network: 'online' | 'offline' | 'paused'
+  /** Peer links open now (0 without the `peers` option, and while paused). */
+  readonly links: number
+  /** Whether the service's signal stream is open (signals, presence and change notices arrive on it). */
+  readonly signalStream: boolean
   /** Writes authored here the service has not settled yet. */
   readonly pendingOperations: number
   readonly lastSyncAtMs: number | null
@@ -684,7 +711,7 @@ const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
 ])
 const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(['baseMs', 'maxMs'])
-const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs'])
+const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs', 'siblings'])
 const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['domain', 'shared', 'scratchpad', 'follow', 'at', 'onRebase'])
 
 /** Refuse `LogApplicationSession.open` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
@@ -762,8 +789,13 @@ export interface OpenLogApplicationOptions {
    * page's `endpoint`. Off by default. See docs/PAGE_PEERS.md.
    */
   readonly peers?: LogPeersOptions
-  /** Presence (`app.presence`): how long a published state lives (default 30 s; refreshed every third of it). */
-  readonly presence?: { readonly ttlMs?: number }
+  /**
+   * Presence (`app.presence`): how long a published state lives (default 30 s; refreshed every third
+   * of it). `siblings`: the channel this session's signals and presence reach the device's other
+   * sessions on this machine by (tabs of a browser profile; default the platform's
+   * `BroadcastChannel`, null for none).
+   */
+  readonly presence?: { readonly ttlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null }
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -1208,6 +1240,14 @@ export class LogApplicationSession {
         return connectLogPeer(app, { ...common, ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}) })
       },
     }, options)
+    // `status.links` follows the links
+    let links = 0
+    this.#mesh.onChange(peers => {
+      if (peers.length === links || this.#closed) return
+      links = peers.length
+      this.#emitStatus()
+    })
+    if (this.#paused) void this.#mesh.pause()
   }
 
   /**
@@ -3241,6 +3281,9 @@ export class LogApplicationSession {
       phase: this.#closed ? 'closed' : 'ready',
       database: 'ready',
       online: this.session.online,
+      network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',
+      links: this.#mesh?.list().length ?? 0,
+      signalStream: this.#pushed,
       pendingOperations: this.session.pendingCount,
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
@@ -3287,10 +3330,50 @@ export class LogApplicationSession {
 
   #authoritySeen = -1
 
+  /** Sync with the service (true) or not (false); while the network is paused, takes effect on `resume`. */
   setOnline(online: boolean): void {
-    this.session.setOnline(online)
+    this.#wantOnline = online
+    this.session.setOnline(online && !this.#paused)
     this.#emitStatus()
-    if (online) this.#kick(0)
+    if (online && !this.#paused) this.#kick(0)
+  }
+
+  #wantOnline = true
+  #paused = false
+  #networkApi: LogNetworkApi | null = null
+
+  get network(): LogNetworkApi {
+    if (this.#networkApi !== null) return this.#networkApi
+    const app = this
+    return this.#networkApi = {
+      pause: () => app.#pauseNetwork(),
+      resume: () => { app.#resumeNetwork() },
+      get paused() { return app.#paused },
+    }
+  }
+
+  async #pauseNetwork(): Promise<void> {
+    if (this.#paused || this.#closed) return
+    this.#paused = true
+    this.session.setOnline(false)
+    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#signalEngine?.setPaused(true)
+    // Ends the open signal stream (or its retry wait); the loop does not start again while paused
+    this.#signalWatchStop?.abort()
+    this.#emitStatus()
+    await this.#mesh?.pause()
+    this.#emitStatus()
+  }
+
+  #resumeNetwork(): void {
+    if (!this.#paused || this.#closed) return
+    this.#paused = false
+    this.session.setOnline(this.#wantOnline)
+    this.#signalEngine?.setPaused(false)
+    this.#mesh?.resume()
+    if (this.#relayWanted()) this.#startSignalLoop()
+    this.#emitStatus()
+    if (this.#wantOnline) this.#kick(0)
   }
 
   /** The root log of this log's fork family (itself unless it is a copy). */
@@ -3805,7 +3888,11 @@ export class LogApplicationSession {
         return sent.then(() => undefined)
       },
       wakeRelay: () => app.#startSignalLoop(),
-    }, this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {})
+    }, {
+      ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
+      ...(this.#openOptions.presence?.siblings !== undefined ? { siblings: this.#openOptions.presence.siblings } : {}),
+    })
+    if (this.#paused) this.#signalEngine.setPaused(true)
     return this.#signalEngine
   }
 
@@ -3861,7 +3948,7 @@ export class LogApplicationSession {
 
   /** Whether the relay loop has something to deliver to (signals, presence or change notices) over a connection that carries signals. */
   #relayWanted(): boolean {
-    return this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
+    return !this.#paused && this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
   }
 
   /**
@@ -3881,6 +3968,7 @@ export class LogApplicationSession {
   #setPushed(pushed: boolean): void {
     if (this.#pushed === pushed) return
     this.#pushed = pushed
+    if (!this.#closed) this.#emitStatus()
     // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
     if (pushed) this.#kick(0)
     else if (this.#intervalMs > 0 && this.#syncing === null && this.#timer === null) this.#kick(this.#fallbackDelay())
