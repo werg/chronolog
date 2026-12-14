@@ -86,5 +86,13 @@
     "replace": "[{ relation: 'admit', principalHex, role }], {})",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
+  },
+  {
+    "id": "finality-provisional-waits-for-final",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "materialized: options => this.#folded(record, options?.signal),",
+    "replace": "materialized: options => this.#settled(record, options?.signal),",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "fences HTTP deliveries across a fork, preserves queued inputs and resumes with only the recorded bytes"
   }
 ]

@@ -334,8 +334,8 @@ export interface LogOperation {
   readonly operationId: string
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
-  /** The outcome of folding it here (local first; the final outcome can differ). */
-  materialized(): Promise<LogMaterialized>
+  /** Its outcome as folded here, once folded (never waits for finality; the final outcome can differ). */
+  materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
   /** Retention receipts from peers (none: anchor statements, not retention, make a write final). */
   retained(): Promise<readonly never[]>
   /** The outcome once it is final (or `rejected` with `late` or the service's code if refused). */
@@ -1581,11 +1581,7 @@ export class LogApplicationSession {
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
-      materialized: async () => {
-        const got = this.#outcomes(record)
-        if (got !== null) return got
-        return this.#settled(record)
-      },
+      materialized: options => this.#folded(record, options?.signal),
       retained: () => Promise.resolve([]),
       finalized: options => this.#settled(record, options?.signal),
     }
@@ -1598,13 +1594,23 @@ export class LogApplicationSession {
     return status === 'unknown' ? 'provisional' : status
   }
 
+  /** Its outcome as folded here, once this device has folded it (never waits for finality). */
+  #folded(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+    return this.#whenOutcome(record, () => this.#outcomes(record), signal)
+  }
+
   #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
-    // Final, not merely settled: an earlier peer write still to be pulled could change the outcome.
+    // Final, not merely settled: an earlier peer write still to be pulled could change the outcome
+    return this.#whenOutcome(record, () =>
+      this.session.factStatus(record.domain, record.factId) === 'final' ? this.#outcomes(record) : null, signal)
+  }
+
+  #whenOutcome(record: StoredOperation, outcome: () => LogMaterialized | null, signal?: AbortSignal): Promise<LogMaterialized> {
     // A write the service refused for good is final too: it never reaches the log
     const read = (): LogMaterialized | null => {
       const refused = this.session.refusalOf(record.factId)
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
-      return this.session.factStatus(record.domain, record.factId) === 'final' ? this.#outcomes(record) : null
+      return outcome()
     }
     const now = read()
     if (now !== null) return Promise.resolve(now)
