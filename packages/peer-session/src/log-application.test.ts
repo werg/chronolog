@@ -601,11 +601,13 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       for (let i = 0; i < 2; i++) await (await app.write('notes', 'add', { i })).materialized()
       await expect.poll(latest, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
       const first = (await latest())!
+      expect(app.checkpointedCount('notes')).toBe(2)
       // Two more turn final inside the interval: held back, and nothing comes after them
       for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
       await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 250 }).toBe(4)
       expect(await latest()).toBe(first)
       await expect.poll(latest, { timeout: 10_000, interval: 250 }).toBeGreaterThan(first)
+      expect(app.checkpointedCount('notes')).toBe(4)
     } finally { await app.close() }
   }, 40_000)
 })

@@ -918,8 +918,18 @@ export class LogApplicationSession {
   readonly #checkpointTime = new Map<string, number>()
   /** Each domain's settled entry count at the last checkpoint this device published or started from. */
   readonly #checkpointedAt = new Map<string, number>()
+  /** Each domain's settled entry count in the newest checkpoint this device published or started from (not a failed attempt). */
+  readonly #checkpointCovers = new Map<string, number>()
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
+
+  /**
+   * How many of `domain`'s settled facts the newest checkpoint this device published or started
+   * from covers (0: none), so a caller can tell how far behind the log's final facts it is.
+   */
+  checkpointedCount(domain: string): number {
+    return this.#checkpointCovers.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0
+  }
   readonly #unsubscribe: () => void
   readonly content: LogContent
   readonly #contentStore: ApplicationContent
@@ -3512,6 +3522,7 @@ export class LogApplicationSession {
       const base = this.session.checkpointBaseOf(d)
       if (base !== undefined) {
         this.#checkpointedAt.set(d, base.entryCount)
+        this.#checkpointCovers.set(d, base.entryCount)
         this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
       }
     }
@@ -3574,6 +3585,7 @@ export class LogApplicationSession {
         bundle: { roots, refs },
       }))
       this.#checkpointedAt.set(d, bundle.header.entryCount)
+      this.#checkpointCovers.set(d, bundle.header.entryCount)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
     }
     return out
