@@ -256,6 +256,8 @@ export default {
         // A claimer that ran without the rule: the output an unrestricted run gives
         const output: JsonValue = { seen: mode === 'none' || mode === 'forged-by-reducer' ? null : 2 * 'drive page'.length, names: namesCheckpoint ? ref(checkpoint) : null }
         const claim: DerivationClaim = {
+          // Claims name their profile (`runtime`); an untagged one counts for nothing (f24c45c9)
+          runtime: MACHINE_PROFILE,
           signerHex: SIGNER,
           outputRoot: ref(await put(output, claimLinks ? contentResourceHashes([output]) : [])),
           readsRoot: ref(await put({})),
@@ -281,7 +283,11 @@ export default {
         }
         if (mode === 'declared' || mode === 'none') expect(ran.kind).toBe('ok')
       },
-    ), { numRuns: 40 })
+    ), {
+      numRuns: 40,
+      // Seed 864652252, path "2:1": a claim with no runtime, never taken, left the trusting replica waiting
+      examples: [['undeclared-in-run', false, false]],
+    })
     sandbox.dispose()
   }, 600_000)
 })
