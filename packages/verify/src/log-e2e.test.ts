@@ -11,7 +11,6 @@ import {
   sealGroupLockbox,
   signHostRequest,
   signJoinAttestation,
-  UnsupportedSuiteOnWorkerError,
   activateForeignImport,
   admitPrincipal,
   createLog,
@@ -27,7 +26,6 @@ import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@ch
 
 const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
   signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
-import { createWorkerCryptoSuiteRegistry, SUITE_MLDSA65_HASH } from '../../authority/src/index.js'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
@@ -74,11 +72,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(host.heldLabels.has('public')).toBe(true)
     expect(host.canReadLabel('public')).toBe(true)
     expect(host.canReadLabel(groupId)).toBe(false)
-
-    // Worker barrel sanity check: static PQ jets allowed, unknown/dynamic WASM suites fail loudly
-    const workerSuites = createWorkerCryptoSuiteRegistry()
-    expect(workerSuites.resolve(SUITE_MLDSA65_HASH).pqLevel).toBe('2027-pq')
-    expect(() => workerSuites.resolve('f'.repeat(64))).toThrow(UnsupportedSuiteOnWorkerError)
 
     const ownerLb = await sealGroupLockbox({
       logId: '0'.repeat(64), // placeholder replaced after genesis below

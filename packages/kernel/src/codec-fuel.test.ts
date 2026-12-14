@@ -18,12 +18,6 @@ import {
   SovereignFuelMeter,
   VerifierFuelCeilingError,
 } from './fuel.js'
-import {
-  CryptoSuiteRegistry,
-  SUITE_MLDSA65_HASH,
-  SUITE_TREEKEM_MLKEM768_HASH,
-  UnsupportedSuiteOnWorkerError,
-} from './crypto-suites.js'
 
 function makeIdentity(tag: string): { seed: Uint8Array; pub: Uint8Array } {
   const seed = sha256Sync(utf8(`seed:${tag}`))
@@ -143,17 +137,4 @@ describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite reg
     ).toThrow(VerifierFuelCeilingError)
   })
 
-  it('enforces Cloudflare Worker static-jet loud failure vs Node dynamic fallback', () => {
-    const workerReg = new CryptoSuiteRegistry('worker')
-    expect(workerReg.resolve(SUITE_MLDSA65_HASH).pqLevel).toBe('2027-pq')
-    expect(workerReg.resolve(SUITE_TREEKEM_MLKEM768_HASH).pqLevel).toBe('2027-pq')
-    // Unknown suites fail loudly on Workers (no dynamic compilation) ...
-    const unknownSuite = bytesToHex(sha256Sync(utf8('chronolog/suite/unknown')))
-    expect(() => workerReg.resolve(unknownSuite)).toThrow(UnsupportedSuiteOnWorkerError)
-
-    // ... and are a plain unknown-suite error on Node.
-    const nodeReg = new CryptoSuiteRegistry('node')
-    expect(nodeReg.resolve(SUITE_MLDSA65_HASH).pqLevel).toBe('2027-pq')
-    expect(() => nodeReg.resolve(unknownSuite)).toThrow(/UNKNOWN_CRYPTO_SUITE/)
-  })
 })

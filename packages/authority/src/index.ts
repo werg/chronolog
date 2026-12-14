@@ -20,14 +20,3 @@ export {
   DEFAULT_COST_SCHEDULE as DATALOG_DEFAULT_COST_SCHEDULE,
   computeTotalFuel as computeDatalogFuel,
 } from '@chronolog/datalog'
-
-import { CryptoSuiteRegistry } from '@chronolog/kernel'
-
-/**
- * Create a Cloudflare Worker execution-tier crypto suite registry that bundles only
- * static PQ jets (ML-DSA-65 + TreeKEM) and fails loudly with `UnsupportedSuiteOnWorkerError`
- * on unrecognized or dynamic WASM suites.
- */
-export function createWorkerCryptoSuiteRegistry(): CryptoSuiteRegistry {
-  return new CryptoSuiteRegistry('worker')
-}
