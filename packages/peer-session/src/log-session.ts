@@ -4614,6 +4614,8 @@ export class LogSession {
       pendingOutbox: this.#pendingOutbox,
       disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
+      // As an overturn here does: the kept folds took the claim now disproved
+      dropFolds: domain => { this.#settledEngines.delete(domain); this.#liveFolds.delete(domain); this.#foldSnapshots.delete(domain) },
       setGroupKey: (...args) => this.setGroupKey(...args),
       get changeSource() { return session.#changeSource },
       set changeSource(value) { session.#changeSource = value },

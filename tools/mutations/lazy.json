@@ -205,7 +205,7 @@
     "find": "if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue",
     "replace": "if (this.#disproved.has(key)) continue",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
-    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   },
   {
     "id": "lazy-disproof-unstored",
@@ -213,7 +213,7 @@
     "find": "            this.#store?.putDisproof({ disproof: o.disproof, domain: binding.domain, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, claimers: o.claimers })\n",
     "replace": "",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
-    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   },
   {
     "id": "lazy-disproof-unrestored",
@@ -221,7 +221,7 @@
     "find": "  for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)\n",
     "replace": "",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
-    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   },
   {
     "id": "lazy-preview-size-unchecked",
@@ -246,5 +246,29 @@
     "replace": "p.bytes < 1) return 'bytes'",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-disproof-sibling-unfolded",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "anchored.has(domain) || disproved.has(domain)) {",
+    "replace": "anchored.has(domain)) {",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-held-answer",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "(a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined",
+    "replace": "(a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-kept-fold",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "        if (disproved.has(domain)) session.dropFolds(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   }
 ]

@@ -160,7 +160,7 @@ describe('lazy against eager replicas', () => {
     expect(JSON.parse(run.lazy.domains['os']!)).toMatchObject({ topics: [['process', expect.any(String), [1, 2]]] })
   }, 60_000)
 
-  it('a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again', async context => {
+  it('a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again', async context => {
     const lying = new QuickJsSandbox()
     context.onTestFinished(() => lying.dispose?.())
     const honest = lying.invoke.bind(lying)
@@ -184,10 +184,17 @@ describe('lazy against eager replicas', () => {
 
     const store = new MemoryBytesStore()
     const lazy = await open(TRUST)(store)
+    // A sibling tab over the same store, open while the first verifies
+    const sibling = await open(TRUST)(store)
+    context.onTestFinished(() => sibling.close())
     expect(await lazy.query('process', null)).toEqual([99, 2])
+    expect(await sibling.query('process', null)).toEqual([99, 2])
     expect(await lazy.session.verify()).toEqual({ verified: 2, overturned: 1 })
     expect(await lazy.query('process', null)).toEqual([1, 2])
     await lazy.close()
+    // The sibling takes the disproof from the store and stops showing the claim, without verifying
+    expect(await sibling.session.syncFromStore()).toContain('os')
+    expect(await sibling.query('process', null)).toEqual([1, 2])
     // Reopened from its store: the disproved claim is not taken again, so the step runs here
     const reopened = await open(TRUST)(store)
     context.onTestFinished(() => reopened.close())

@@ -367,11 +367,16 @@ export class DerivationTable implements DeriveHost {
     if (d === undefined) return undefined
     const execKey = this.#keys(request, d).execKey
     const a = this.#answers.get(execKey)
-    if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined
+    if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
     if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
     return { output: a.output }
+  }
+
+  /** A claimed answer disproved after it was taken, as by a sibling over the same store (`isDisproved`). */
+  #disprovedSince(a: DerivationAnswer): boolean {
+    return a.basis === 'claimed' && this.#options.isDisproved?.(claimKey(a.keys, a.readsRoot, a.outputRoot)) === true
   }
 
   /** What this replica knows of a request: its output, how it knows it, and the claim key. */
@@ -442,6 +447,12 @@ export class DerivationTable implements DeriveHost {
     for (;;) {
       const known = this.#answers.get(keys.execKey)
       if (known === undefined) break
+      // A claim disproved since it was taken (by a sibling over the same store): never used again
+      if (this.#disprovedSince(known)) {
+        this.#answers.delete(keys.execKey)
+        this.#validIn.delete(keys.execKey)
+        break
+      }
       if (known.basis === 'claimed' && !this.#hasCurrentClaimQuorum(known)) {
         // Future uses need a fresh decision; already folded results remain eligible for
         // independent checking by verifyClaimed(), not an automatic policy-driven rewind.
