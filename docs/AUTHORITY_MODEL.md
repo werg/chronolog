@@ -108,6 +108,18 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
 | `moderate` | page, domain | `ban`, `withdraw`, `bad_notice_confirm` | `has('admin')` on these |
 
+**`decide` judges a claim under the latest authority, on purpose.** A replica takes an execution
+claim only while its signer holds `decide` on the domain under the latest authority it holds. The
+claim's author time is used only for credential and grant expiry. So once a signer loses `decide`,
+replicas stop taking its past claims as well (`claimAllowed` in `log-session-derivations.ts`; the
+mutation `authority-replica-claim-judged-at-author-time` keeps it that way). Do not change it to
+"held `decide` at author time": that would make a bad attester's claims impossible to withdraw.
+The rule cannot change an outcome. A claim only lets a replica skip running the derivation, and an
+executing replica computes the same output without it. The cost is liveness: after a revocation, a
+claims-only replica answers `DERIVATION_AWAITING_ATTESTATION` until a current decider attests
+again. Ingress agrees with this rule. It keeps a member's command whatever its claims, and it
+refuses a claim only from a key that has not joined and may not sign it.
+
 **Program capabilities** are dotted names `<ns>.<name>`, declared by a `capability` fact:
 
 ```
