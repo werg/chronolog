@@ -14,6 +14,7 @@ import { LogApplicationSession, type LogOperation } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from './log-session.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore } from '@chronolog/records'
+import { notaryPolicy } from './log-anchors.js'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
 
 // A process step: the reducer derives a bounded WASI run (`echo` of its stdin)
@@ -268,5 +269,91 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     expect(at.at.pending).toEqual([{ domain: 'd', factId: step, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
     expect(runs.count).toBe(before)
     expect(at.snapshot.domains.get('d')!.states.get('kv')).toEqual({ n: 64 })
+  })
+
+  it('starts a read of the past from a published checkpoint, and serves a checkpoint\'s own cut before this device\'s history', async context => {
+    const clock = { offsetMs: 0 }
+    const now = () => Date.now() + clock.offsetMs
+    const notary = createLogIdentity()
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, {
+      creator: owner, settlement: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sandbox = new QuickJsSandbox()
+    context.onTestFinished(() => sandbox.dispose())
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox }, now })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: null })).ok).toBe(true)
+    const open = async (options: { readonly store?: MemoryBytesStore; readonly identity?: typeof owner; readonly trust?: 'none' } = {}) => {
+      const app = await LogApplicationSession.open({ genesis, identity: options.identity ?? createLogIdentity(), host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0, now, ...(options.trust ? { checkpoints: { trust: options.trust } } : {}) })
+      context.onTestFinished(() => app.close())
+      await app.sync()
+      return app
+    }
+    const writer = await open({ identity: owner })
+    const settle = async () => {
+      await writer.sync()
+      await host.anchor()
+      clock.offsetMs += 1_001
+      await host.anchor()
+      await writer.sync()
+      await writer.sync()
+    }
+    const ids: string[] = []
+    const add = async (count: number) => {
+      for (let i = 0; i < count; i++) ids.push((await writer.write('counter', 'add', {})).id)
+      await settle()
+    }
+    await add(3)
+    const [first] = await writer.publishCheckpoint('app')
+    await add(2)
+    const [second] = await writer.publishCheckpoint('app')
+    await add(2)
+    expect(second!.throughMs).toBeGreaterThan(first!.throughMs)
+    const seen = async (app: LogApplicationSession, target: { readonly atMs: number } | { readonly factId: string }) => {
+      const view = await app.readViewAt(target)
+      try { return { n: view.topic('counter'), root: view.stateRoot, cost: view.cost } } finally { view.release() }
+    }
+    const atFirst = await seen(writer, { atMs: first!.throughMs })
+    const atSecond = await seen(writer, { atMs: second!.throughMs })
+    expect([atFirst.n, atSecond.n]).toEqual([{ n: 3 }, { n: 5 }])
+
+    // A device with the whole history starts at a checkpoint it kept, not at the genesis, and sees the same
+    const replay = await open({ trust: 'none' })
+    expect(replay.session.checkpointBaseOf('app')).toBeUndefined()
+    const sixth = await seen(replay, { factId: ids[5]! })
+    expect(sixth).toMatchObject({ n: { n: 6 }, cost: { reused: 0, folded: 6 } })
+    expect(await replay.keepPastCheckpoints([second!])).toEqual({ kept: ['app'], refused: [] })
+    expect(await seen(replay, { factId: ids[5]! })).toEqual({ ...sixth, cost: { reused: 5, folded: 1 } })
+
+    // A device that started from the newest checkpoint holds no history before it: it serves the
+    // checkpoint's own cut, and an earlier published checkpoint's cut once it keeps that one
+    const store = new MemoryBytesStore()
+    const reader = await open({ store })
+    expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(second!.throughMs)
+    expect(await seen(reader, { atMs: second!.throughMs })).toEqual({ ...atSecond, cost: { reused: 0, folded: 0 } })
+    await expect(reader.readViewAt({ atMs: first!.throughMs })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
+    await expect(reader.readViewAt({ atMs: second!.throughMs - 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
+    const forged = { ...first!, claim: { ...first!.claim, throughMs: first!.throughMs + 1 } }
+    expect(await reader.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }] })
+    expect(await reader.keepPastCheckpoints([first!])).toEqual({ kept: ['app'], refused: [] })
+    expect(await seen(reader, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
+    if (first!.throughMs + 1 < second!.throughMs) {
+      await expect(reader.readViewAt({ atMs: first!.throughMs + 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
+    }
+    await reader.close()
+    const reopened = await open({ store })
+    expect(reopened.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([first!.throughMs])
+    expect(await seen(reopened, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
+
+    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, and the fact counts for nothing
+    await writer.withdraw([ids[0]!])
+    await settle()
+    await replay.sync()
+    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 6 } })
   })
 })

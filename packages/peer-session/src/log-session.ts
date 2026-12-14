@@ -62,7 +62,7 @@ import {
   fetchFamilyFacts,
   importFamilyFacts,
 } from './log-session-foreign.js'
-import { type LogSessionCheckpointsAccess, exportCheckpoint, installCheckpoints } from './log-session-checkpoints.js'
+import { type LogSessionCheckpointsAccess, addPastCheckpoints, exportCheckpoint, installCheckpoints } from './log-session-checkpoints.js'
 import {
   type LogSessionAuthoringAccess,
   authorCommand,
@@ -132,7 +132,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
 } from './log-session-wire-limits.js'
-import { type LogCheckpointBundle, sameCheckpointBase } from './log-session-checkpoint-format.js'
+import { type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, encodeCheckpointHeader, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -141,6 +141,10 @@ const LIVE_KEEP_EVERY = 64
 const LIVE_KEPT_COPIES = 8
 /** Reads of the past keep their own copies (every LIVE_KEEP_EVERY facts), the last this many per domain. */
 const PAST_KEPT_COPIES = 16
+/** Published checkpoints a domain keeps as starting points for reads of the past (the newest). */
+const PAST_CHECKPOINTS = 8
+/** The cut of a read at a time (`atMs`): after every fact at that time (fact ids are lowercase hex). */
+const AFTER_EVERY_FACT = '\uffff'
 
 /** A refused read of the past, with its code. */
 function timeTravelError(code: string, why: string): Error {
@@ -1070,6 +1074,34 @@ export class LogSession {
     },
   ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
     return installCheckpoints(this.#checkpointsAccess, candidates, options)
+  }
+
+  /**
+   * Keep published checkpoints (each a claim and its bundle, checked as `installCheckpoints` checks
+   * them) as starting points for reads of the past, whatever history their domains hold: a read at
+   * or after one starts from it rather than from the genesis, and a read at its exact cut (`atMs`)
+   * is served even before this device's own checkpoint base. A domain keeps the newest
+   * `PAST_CHECKPOINTS`, across reopen.
+   */
+  addPastCheckpoints(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+    return addPastCheckpoints(this.#checkpointsAccess, candidates)
+  }
+
+  /** The published checkpoints kept as starting points for reads of the past, by cut. */
+  pastCheckpointsOf(domain: string): readonly LogCheckpointBase[] {
+    return this.#pastCheckpoints.get(domain) ?? []
+  }
+
+  #keepPastCheckpoint(base: LogCheckpointBase): void {
+    const list = (this.#pastCheckpoints.get(base.domain) ?? []).filter(c => c.throughMs !== base.throughMs)
+    list.push(base)
+    list.sort((a, b) => a.throughMs - b.throughMs)
+    for (const dropped of list.splice(0, Math.max(0, list.length - PAST_CHECKPOINTS))) this.#store?.dropPastCheckpoint(dropped.domain, dropped.throughMs)
+    this.#pastCheckpoints.set(base.domain, list)
+    if (!list.includes(base)) return
+    const { stateRoot, ...header } = base
+    const text = encodeCheckpointHeader(header)
+    if (checkpointStateRoot(text) === stateRoot) this.#store?.putPastCheckpoint(base.domain, base.throughMs, checkpointBaseRecord(stateRoot, text))
   }
 
   /** Number of currently pinned immutable snapshots (prevents premature CAS GC while handles are open). */
@@ -3500,6 +3532,8 @@ export class LogSession {
   #pastPrograms: ModulePrograms | null = null
   /** Copies of engines reads of the past folded, every LIVE_KEEP_EVERY facts, under the authority they folded with. */
   readonly #pastKept = new Map<string, { readonly ids: readonly string[]; readonly authorityVersion: number; readonly engine: DomainFoldEngine }[]>()
+  /** Published checkpoints kept as starting points for reads of the past, by domain, oldest first. */
+  readonly #pastCheckpoints = new Map<string, LogCheckpointBase[]>()
 
   /**
    * The programs reads of the past fold with: the log's bindings, whose derivations answer only
@@ -3595,9 +3629,16 @@ export class LogSession {
     if (settled !== undefined && !this.#folding.has(domain) && prefix((this.#settledHistory.get(domain) ?? []).map(r => r.factId), settled.applied)) {
       consider(settled.applied, () => settled.engine)
     }
-    const from: { readonly count: number; readonly engine: DomainFoldEngine } = best.start ?? { count: 0, engine: await (async () => {
+    // The latest checkpoint at or before the cut (this domain's base, or a published one kept for
+    // the past that no withdrawal since outdates) starts the fold where it covers more of it than
+    // any kept engine. Before the base only a checkpoint's own cut is read (`#momentOf` refuses
+    // the rest): the facts between it and the base are not held here.
+    const start = this.#checkpointStart(domain, cut)
+    const after = start === undefined ? -1 : rows.findIndex(r => r.t > start.throughMs)
+    const covered = start === undefined ? 0 : after < 0 ? rows.length : after
+    const from: { readonly count: number; readonly engine: DomainFoldEngine } = best.start !== null && best.start.count >= covered ? best.start : { count: covered, engine: await (async () => {
       const engine = this.#freshEngine(domain)
-      if (base) { await this.#syncBindings(engine, domain, base.throughMs, past); engine.importState({ ...base.state, settledHeight: -1 }) }
+      if (start) { await this.#syncBindings(engine, domain, start.throughMs, past); engine.importState({ ...start.state, settledHeight: -1 }) }
       return engine
     })() }
     const engine = from.engine
@@ -3627,6 +3668,18 @@ export class LogSession {
     return { engine, folded, pending, reused: from.count, refolded }
   }
 
+  /** The latest checkpoint at or before `cut` a read of the past may start `domain` from. */
+  #checkpointStart(domain: string, cut: { readonly t: number }): LogCheckpointBase | undefined {
+    const base = this.#checkpointBases.get(domain)
+    const withdrawn = this.#authorityView?.latest().registers.withdrawn.size ?? 0
+    let start: LogCheckpointBase | undefined
+    for (const c of [...(base ? [base] : []), ...(this.#pastCheckpoints.get(domain) ?? [])]) {
+      if (c.throughMs > cut.t || (c !== base && (c.withdrawn ?? 0) < withdrawn)) continue
+      if (start === undefined || c.throughMs > start.throughMs) start = c
+    }
+    return start
+  }
+
   #keepPast(domain: string, ids: readonly string[], authorityVersion: number, engine: DomainFoldEngine): void {
     const kept = (this.#pastKept.get(domain) ?? []).filter(k => k.authorityVersion === authorityVersion && k.ids.length !== ids.length)
     kept.push({ ids, authorityVersion, engine })
@@ -3644,8 +3697,7 @@ export class LogSession {
     const cut = ((): { readonly t: number; readonly id: string } => {
       if (!('factId' in target)) {
         if (!Number.isSafeInteger(target.atMs) || target.atMs < 0) throw new Error('TIME_TRAVEL_TARGET_INVALID')
-        // After every fact at that time: fact ids are lowercase hex
-        return { t: target.atMs, id: '\uffff' }
+        return { t: target.atMs, id: AFTER_EVERY_FACT }
       }
       const id = target.factId
       for (const [domain, facts] of this.#knownFacts) {
@@ -3660,10 +3712,12 @@ export class LogSession {
     if (createdAtMs !== undefined && cut.t < createdAtMs) {
       throw timeTravelError('TIME_TRAVEL_BEFORE_HISTORY', `${new Date(cut.t).toISOString()} is before the log began (${new Date(createdAtMs).toISOString()})`)
     }
+    // A domain started from a checkpoint holds no facts at or before its cut: a moment there is
+    // served only at the exact cut of a checkpoint it holds (its base, or a published one it kept)
     for (const [domain, base] of this.#checkpointBases) {
-      if (cut.t <= base.throughMs) {
-        throw timeTravelError('TIME_TRAVEL_BEFORE_HISTORY', `domain ${domain} starts here from a checkpoint through ${new Date(base.throughMs).toISOString()}: its history before then is not held on this device`)
-      }
+      if (cut.t > base.throughMs) continue
+      if (cut.id === AFTER_EVERY_FACT && this.#checkpointStart(domain, cut)?.throughMs === cut.t) continue
+      throw timeTravelError('TIME_TRAVEL_BEFORE_HISTORY', `domain ${domain} starts here from a checkpoint through ${new Date(base.throughMs).toISOString()}: its history before then is not held on this device, and no checkpoint it holds is cut at ${new Date(cut.t).toISOString()}`)
     }
     const me = this.identity.publicKeyHex
     const withheld: { domain: string; access: 'then' | 'now' }[] = []
@@ -4395,6 +4449,7 @@ export class LogSession {
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
+      keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },
@@ -4509,6 +4564,7 @@ export class LogSession {
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
       foldSnapshots: this.#foldSnapshots,
+      keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
       // The store holds only statements this device verified (`restore`)
       takeStoredAnchors: statements => this.#takeAnchors(statements, true),

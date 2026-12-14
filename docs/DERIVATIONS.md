@@ -116,7 +116,7 @@ application just after that write in this device's fold order (or after every wr
 that time), with `at: { factId, authorTimeMs, final, pending, withheld }` and `cost: { reused,
 folded }`. Each domain goes on from the furthest engine this device kept at or before the moment
 (a copy of the live fold kept every 64 facts, the live or settled fold, a copy an earlier read of
-the past kept, else the checkpoint or genesis) and folds the facts after it with the answers this
+the past kept, else the latest checkpoint at or before the moment, or the genesis) and folds the facts after it with the answers this
 device recorded (executed or proved) and the claims it trusts. A session that executes trusts its
 own claims there, so its answers outlive a reopen. Nothing runs (an engine it reuses from the live fold gets programs that never run first): a step neither answers stays
 pending (`at.pending` names it, and its domain shows the state before its fact), and content is
@@ -124,10 +124,15 @@ fetched as the fold asks for it, as in any fold. The view commits to the authori
 of the moment and to no local view, so its state root and query answers are those of a replica that
 folded exactly up to the moment, also after a reopen and on a cold replica. It refuses with
 `TIME_TRAVEL_UNKNOWN_FACT`, `TIME_TRAVEL_BEFORE_HISTORY` (before the log, or before a domain's
-checkpoint, whose history this device does not hold) and `TIME_TRAVEL_NO_ACCESS` (a write in a
+checkpoint, whose history this device does not hold, other than at a checkpoint's own cut) and `TIME_TRAVEL_NO_ACCESS` (a write in a
 private domain this device could not read then or cannot now; `access` says which). Other private
 domains it cannot read are left out and listed in `at.withheld`. The owner port serves it
-(`RemoteLogApplication.readViewAt`). It is a read: it adds no transition to the fold, so the
+(`RemoteLogApplication.readViewAt`). `app.keepPastCheckpoints(checkpoints)` keeps published
+checkpoints (checked as a checkpoint to start from is, and outdated by a later withdrawal) as
+starting points, the newest eight per domain, across reopen: a read at or after one starts there
+rather than at the genesis, and a device that started from a newer checkpoint reads the state at an
+older one's exact cut (`{ atMs: checkpoint.throughMs }`); moments between them stay before its
+history. It is a read: it adds no transition to the fold, so the
 bounded fold models are unchanged.
 
 `app.branch({ domain, shared, follow: false, at: { factId } })` starts a branch from that moment,

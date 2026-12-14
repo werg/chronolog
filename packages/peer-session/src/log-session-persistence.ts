@@ -13,6 +13,8 @@ export interface LogSessionPersistenceAccess {
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
+  /** Keep a checked checkpoint as a starting point for reads of the past. */
+  keepPastCheckpoint(base: LogCheckpointBase): void
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
@@ -66,6 +68,12 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     for (const [d, b] of loaded.checkpointBases) {
       if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
+    }
+    // A kept starting point for the past this version cannot read, or whose state no longer hashes
+    // to its root, is dropped
+    for (const { domain, throughMs, base } of loaded.pastCheckpoints) {
+      if (base !== null && base.format === LOG_CHECKPOINT_FORMAT && base.logId === session.logId && base.domain === domain && base.throughMs === throughMs) session.keepPastCheckpoint(base)
+      else session.store?.dropPastCheckpoint(domain, throughMs)
     }
     session.takeStoredAnchors(loaded.anchors)
     for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
