@@ -155,8 +155,8 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
   const rebase = options?.rebase ?? new Set<string>()
   const refused: { domain: string; reason: string }[] = []
   const installed: string[] = []
-  const host = session.host
-  if (!host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }
+  // Everything checked here is on this device (the claim, the authority at its cut, the bundle):
+  // a replica with no service (peers only) installs a checkpoint a peer handed it alike
   const genesis = await session.logGenesis()
   for (const { checkpoint, bundle } of candidates) {
       let domain = '?'

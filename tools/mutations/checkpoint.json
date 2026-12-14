@@ -22,5 +22,29 @@
     "replace": ") && typeof",
     "suite": "packages/kernel/src/domain-fold-interruption.test.ts",
     "test": "a missing prolly node (ProllyMissingNodeError) stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does"
+  },
+  {
+    "id": "checkpoint-install-needs-host",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "  // Everything checked here is on this device (the claim, the authority at its cut, the bundle):\n",
+    "replace": "  if (!session.host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }\n  // Everything checked here is on this device (the claim, the authority at its cut, the bundle):\n",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
+  },
+  {
+    "id": "checkpoint-install-claimer-unchecked",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "(role !== 'admin' && role !== 'owner')) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')",
+    "replace": "(role !== 'admin' && role !== 'owner')) void 'CHECKPOINT_CLAIMER_UNTRUSTED'",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
+  },
+  {
+    "id": "checkpoint-bind-needs-host",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (this.host) await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))",
+    "replace": "    await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
   }
 ]

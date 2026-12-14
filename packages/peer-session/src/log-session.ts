@@ -1263,7 +1263,8 @@ export class LogSession {
 
   /**
    * Bind a topic to a pinned module on-log: puts the module and its imports on the host, then
-   * settles a `bind` authority fact (needs `bind`).
+   * settles a `bind` authority fact (needs `bind`). With no service the fact is authored here and
+   * passed to peers, who fetch the content it declares from this device's store.
    */
   async bindTopic(params: {
     readonly domain: string
@@ -1276,13 +1277,12 @@ export class LogSession {
     /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
     readonly config?: unknown
   }): Promise<AuthorityFactResult> {
-    if (!this.host) throw new Error('SESSION_NO_HOST')
     if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
       throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
     }
     const imports = params.imports ?? {}
     // The binding declares what it names: the service settles it only once it holds all of it
-    await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))
+    if (this.host) await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))
     return this.submitAuthority([{
       relation: 'bind',
       topic: params.topic,
