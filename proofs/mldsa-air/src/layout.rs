@@ -271,6 +271,32 @@ pub fn statement_message(wits: &[Witness]) -> Vec<u8> {
     msg
 }
 
+/// The per-signature statement entry `(tr, µ, sd)` with `tr = SHAKE256(pk, 64)` and
+/// `sd = SHAKE256(sig, 64)`.
+pub fn statement_entry(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> [u8; 192] {
+    let mut e = [0u8; 192];
+    e[..64].copy_from_slice(&shake(SHAKE256_RATE, pk, 64).output);
+    e[64..128].copy_from_slice(mu);
+    e[128..].copy_from_slice(&shake(SHAKE256_RATE, sig, 64).output);
+    e
+}
+
+/// `D` over statement entries: `SHAKE256(STMT_DOMAIN ‖ u32le(n) ‖ 0 0 ‖ entries…, 64)`.
+pub fn digest_of_entries(entries: &[[u8; 192]]) -> [u8; 64] {
+    let mut msg = header(entries.len());
+    for e in entries {
+        msg.extend_from_slice(e);
+    }
+    shake(SHAKE256_RATE, &msg, 64).output.try_into().unwrap()
+}
+
+/// One `D` per chunk of `chunk` consecutive entries (the last chunk may be shorter), as the
+/// authenticate journal commits them: one circuit proof per chunk.
+pub fn chunk_digests(entries: &[[u8; 192]], chunk: usize) -> Vec<[u8; 64]> {
+    assert!(chunk >= 1);
+    entries.chunks(chunk).map(digest_of_entries).collect()
+}
+
 /// The digest a verifier recomputes from `(pk, µ, sig)` triples without the circuit.
 pub fn statement_digest(entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> [u8; 64] {
     let mut msg = header(entries.len());
