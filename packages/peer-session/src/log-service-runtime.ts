@@ -14,10 +14,11 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
-import { authorityAllows } from './log-authority-view.js'
+import { resourceTarget } from './log-authority-view.js'
+import { ANYONE, can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
@@ -415,7 +416,7 @@ export class LogService {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
     if (log === null || log.deleted) throw new Error(`LOG_NOT_FOUND:${logId}`)
-    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis),log.authority,this.#now())
+    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
     return log
   }
 
@@ -440,7 +441,7 @@ export class LogService {
       genesis,
       authority,
       // The evaluation the latest authority statement settled, at its time
-      authorityEval: evaluateAuthority(authorityGenesisOf(genesis), authority, this.#now()),
+      authorityEval: evaluateAuthority(authorityGenesisOf(genesis), authority),
       fold: null,
       authorityRoot: auth.root,
       ingressEvents: ingress ?? [],
@@ -533,7 +534,7 @@ export class LogService {
 
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
     const log: HostLogState = {
-      genesis, authority: registers, authorityEval: evaluateAuthority(authorityGenesisOf(genesis), registers, createdAtMs), fold: null,
+      genesis, authority: registers, authorityEval: evaluateAuthority(authorityGenesisOf(genesis), registers), fold: null,
       authorityRoot: '', subscriptions: new Map(), ingressEvents: [], deleted: false,
     }
     this.#touched.add(logId)
@@ -614,7 +615,7 @@ export class LogService {
     const nonceKey = `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
     const fresh = await this.#checkFresh(nonceKey, req.issuedAtMs, readOnly)
     if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
-    if (need !== null && !authorityAllows(log.authorityEval, signerHex, need, log.genesis.logId)) {
+    if (need !== null && !this.#allows(log, signerHex, need, log.genesis.logId)) {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
     this.#useNonce(nonceKey, req.issuedAtMs, readOnly)
@@ -685,9 +686,8 @@ export class LogService {
       if (!checked.ok) return checked
       const lockboxes = request.body.lockboxes
       const canDistribute =
-        authorityAllows(log.authorityEval, checked.signerHex, 'admit', logId) ||
-        authorityAllows(log.authorityEval, checked.signerHex, 'deliver_keys', logId) ||
-        authorityAllows(log.authorityEval, checked.signerHex, 'admin', logId)
+        this.#allows(log, checked.signerHex, 'admit', logId) ||
+        this.#allows(log, checked.signerHex, 'courier', logId)
       for (const lb of lockboxes) {
         if (typeof lb?.recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(lb.recipientHex)) {
           return { ok: false, reason: 'LOCKBOX_RECIPIENT_INVALID' }
@@ -727,7 +727,7 @@ export class LogService {
         if (body?.group !== group || body.epoch !== epoch || body.recipientHex !== recipientHex) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: REQUEST_MISMATCH')
         const checked = await this.#checkRequest(log, reader, 'fetch_lockbox', null)
         if (!checked.ok) throw new Error(checked.reason)
-        if (checked.signerHex !== recipientHex && !authorityAllows(log.authorityEval, checked.signerHex, 'deliver_keys', logId)) {
+        if (checked.signerHex !== recipientHex && !this.#allows(log, checked.signerHex, 'courier', logId)) {
           throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
         }
       }
@@ -746,7 +746,7 @@ export class LogService {
       if (!checked.ok) throw new Error(checked.reason)
       const recipientHex = request.body?.recipientHex
       if (typeof recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(recipientHex)) throw new Error('LOCKBOX_RECIPIENT_INVALID')
-      if (checked.signerHex !== recipientHex && !authorityAllows(log.authorityEval, checked.signerHex, 'deliver_keys', logId)) {
+      if (checked.signerHex !== recipientHex && !this.#allows(log, checked.signerHex, 'courier', logId)) {
         throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
       }
       return this.#lockboxesFor(log, recipientHex)
@@ -767,7 +767,7 @@ export class LogService {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'lockbox_presence', null)
       if (!checked.ok) throw new Error(checked.reason)
-      if (!['admit', 'deliver_keys', 'admin'].some(a => authorityAllows(log.authorityEval, checked.signerHex, a, logId))) {
+      if (!['admit', 'courier'].some(a => this.#allows(log, checked.signerHex, a, logId))) {
         throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
       }
       const epochs: readonly unknown[] = Array.isArray(request.body?.epochs) ? request.body.epochs : []
@@ -815,7 +815,7 @@ export class LogService {
       rateLimit: log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000,
       windowMs: log.genesis.ingressRateLimit?.windowMs ?? DEFAULT_INGRESS_WINDOW_MS,
       badNoticeThreshold: log.genesis.badNoticeThreshold,
-      isActive: p => !log.authority.revoked.has(p) && authorityAllows(log.authorityEval, p, 'read', logId),
+      isActive: p => !log.authority.revoked.has(p) && this.#allows(log, p, 'read', logId),
       events: log.ingressEvents,
       badNotices: log.authority.badNotices.values(),
       badNoticeConfirms: log.authority.badNoticeConfirms.values(),
@@ -940,14 +940,28 @@ export class LogService {
    * dated after every authority fact reads the current evaluation. The service's check only keeps
    * out what no replica would take; replicas decide by their own fold.
    */
-  async #authorityEvalAt(log: HostLogState, t: number, cache: Map<number, ReferenceResult>): Promise<ReferenceResult> {
+  async #registersAt(log: HostLogState, t: number, cache: Map<number, AuthorityRegisters>): Promise<AuthorityRegisters> {
     const fold = await this.#authorityFold(log)
-    if (t > fold.latestTimeMs) return log.authorityEval
+    if (t > fold.latestTimeMs) return log.authority
     const cached = cache.get(t)
     if (cached !== undefined) return cached
-    const evaluation = evaluateAuthority(authorityGenesisOf(log.genesis), await this.#registersBefore(log, t), t)
-    cache.set(t, evaluation)
-    return evaluation
+    const registers = await this.#registersBefore(log, t)
+    cache.set(t, registers)
+    return registers
+  }
+
+  /**
+   * Whether `principalHex` holds `cap` on `resource` (the page, a target, or a topic: `resourceTarget`)
+   * under the latest authority, now. The evaluation is the one kept with the registers.
+   */
+  #allows(log: HostLogState, principalHex: string, cap: string, resource: string): boolean {
+    return canOn(authorityStateOf(authorityGenesisOf(log.genesis), log.authority, log.authorityEval), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
+  }
+
+  /** `#allows` under the registers in force at an authored time (`#registersAt`). */
+  #allowsIn(log: HostLogState, registers: AuthorityRegisters, principalHex: string, cap: string, resource: string): boolean {
+    const evaluation = registers === log.authority ? log.authorityEval : undefined
+    return canOn(authorityStateOf(authorityGenesisOf(log.genesis), registers, evaluation), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
   }
 
   /**
@@ -1034,7 +1048,7 @@ export class LogService {
     const genesis = authorityGenesisOf(log.genesis)
     // Judged where it falls in authored order: under the authority before its author time, at that time
     const prior = await this.#registersBefore(log, authorTime)
-    const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior, authorTime), fact, authorTime)
+    const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior), fact, authorTime)
     if (!res.ok) return res
     const before = log.authority
     // The held facts were checked when admitted, and this one just now
@@ -1044,7 +1058,7 @@ export class LogService {
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
     log.authority = state.registers
-    log.authorityEval = evaluateAuthority(genesis, state.registers, this.#now())
+    log.authorityEval = evaluateAuthority(genesis, state.registers)
     log.fold = null
     this.#saveAuthorityRoot(log)
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
@@ -1100,7 +1114,7 @@ export class LogService {
       readonly accountId: string
       readonly issuedAtMs: number
       readonly ttlMs?: number
-      /** Organization groups the host verified the account belongs to (the log's `org_group_role` rules read them). */
+      /** Organization groups the host verified the account belongs to (grants to `org:<kind>:<id>` read them). */
       readonly groups?: readonly string[]
     },
   ): JoinAttestation {
@@ -1120,8 +1134,8 @@ export class LogService {
 
   /**
    * RTT #2 for brand-new devices: the device's signed `join` fact, carrying an issuer attestation,
-   * is checked by `ATTESTED_ADMISSION_RULES` at the authority clock (§1.1, §11.2). The account's
-   * role comes from the log (`account_role`, else the log's default), never from the device.
+   * is checked by the authority fold at the authority clock (§1.1, §11.2). What the device then
+   * holds comes from the page's grants (to its account, `@signed-in`, its org groups), never from the device.
    */
   selfAdmit(
     logId: string,
@@ -1171,7 +1185,7 @@ export class LogService {
         this.#useNonce(nonceKey, request.authProof.issuedAtMs, true)
         const candidateHex = bytesToHex(request.authProof.principal)
         if (this.#isSuspended(log, candidateHex)) throw new Error('PRINCIPAL_SUSPENDED')
-        if (authorityAllows(log.authorityEval, candidateHex, 'read', request.logId)) {
+        if (this.#allows(log, candidateHex, 'read', request.logId)) {
           authenticated = true
           principalHex = candidateHex
         }
@@ -1305,8 +1319,8 @@ export class LogService {
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
     const nowMs = this.#now()
-    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis),log.authority,nowMs)
-    const evaluations = new Map<number, ReferenceResult>()
+    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
+    const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
     for (const item of items) admitted.push(await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations))
     const pending = [...batch.values()]
@@ -1329,7 +1343,7 @@ export class LogService {
    * topic open to guests, and nothing else in it (no upgrade, no authority assertion but its credential).
    */
   async #guestOf(log: HostLogState, domain: string, fact: SignedFact): Promise<{ readonly account: string | null } | undefined> {
-    if (log.authority.guestWrites === null) return undefined
+    if (!opensWrites(log.authority)) return undefined
     const genesis = authorityGenesisOf(log.genesis)
     let standing: { readonly account: string | null } | undefined
     const claimIntentIds: (string | null)[] = []
@@ -1364,12 +1378,12 @@ export class LogService {
   }
 
   /**
-   * Count a guest's write against the log's guest limits (`guest_writes.limits`): its size, and how
+   * Count a guest's write against the log's guest limits (`guest_limits`): its size, and how
    * many facts its key, its account and all guests together sent in this window. Kept in memory: a
    * restarted service starts the window over.
    */
   #countGuestWrite(log: HostLogState, fact: SignedFact, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
-    const limits = guestLimitsOf(log.authority.guestWrites!)
+    const limits = guestLimitsOf(log.authority.guestLimits)
     if (encodeSignedFact(fact).byteLength > limits.maxFactBytes) {
       return { ok: false, code: 'UNAUTHORIZED', reason: `GUEST_FACT_TOO_LARGE: a guest's fact is at most ${limits.maxFactBytes} bytes` }
     }
@@ -1381,7 +1395,7 @@ export class LogService {
    * guest limits: its key's, its account's and all guests' together.
    */
   #countGuestRequest(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
-    const limits = guestLimitsOf(log.authority.guestWrites!)
+    const limits = guestLimitsOf(log.authority.guestLimits)
     const bucket = Math.floor(nowMs / limits.windowMs)
     let w = this.#guestWindows.get(log.genesis.logId)
     if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {
@@ -1410,7 +1424,7 @@ export class LogService {
       readonly encryptedEnvelope?: EncryptedFactEnvelope
     },
     batch: Map<string, PendingEntry>,
-    evaluations: Map<number, ReferenceResult>,
+    evaluations: Map<number, AuthorityRegisters>,
   ): Promise<SubmitEntryResult | PendingEntry> {
 
     let factId: string
@@ -1507,13 +1521,14 @@ export class LogService {
     }
 
     // Named senders need write at the fact's author time (the authored-order authority fold before
-    // it); a hidden sender proved key-holding with the epoch mailbox tag. A sender without write may
-    // write as a guest (`guest_writes`): replicas decide that from the fact itself, the service checks
-    // first and counts guests against the log's guest limits.
+    // it); a hidden sender proved key-holding with the epoch mailbox tag. A key that has not joined
+    // writes only as a guest, even where `@anyone` holds `write`: replicas decide that from the fact
+    // itself, the service checks first and counts guests against the log's guest limits.
     let guest: { readonly account: string | null } | undefined
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
-      if (!authorityAllows(await this.#authorityEvalAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations), senderHex, 'write', logId)) {
+      const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
+      if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {
         guest = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
         if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
@@ -1616,7 +1631,12 @@ export class LogService {
         || claim.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, params.domain)) throw new Error('CHECKPOINT_CLAIM_INVALID')
       const signer = bytesToHex(claim.signer)
       const at = await this.#authorityAt(log, claim.throughMs)
-      if (![at.registers, log.authority].every(r => ['owner', 'admin'].includes(effectiveRole(r, log.genesis, signer) ?? ''))) throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
+      // Its signer anchors the domain both where the checkpoint stands and now
+      const genesis = authorityGenesisOf(log.genesis)
+      const target = `domain:${params.domain}`
+      if (!capable(genesis, at.registers, signer, 'anchor', target, claim.throughMs) || !capable(genesis, log.authority, signer, 'anchor', target, this.#now())) {
+        throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
+      }
       const cp: LogCheckpoint = { throughMs: claim.throughMs, stateRoot: claim.stateRoot, claim, ...(bundle ? { bundle } : {}) }
       const key = EntryKeys.checkpoint(logId, params.domain)
       const prev = await this.#get<LogCheckpoint>(key)
@@ -1778,8 +1798,9 @@ export class LogService {
     const fold = await this.#authorityFold(log)
     const known = fold.signers.get(signer)
     if (known !== undefined) return known
-    const holds = (r: AuthorityRegisters) => (policy.roles as readonly string[]).includes(effectiveRole(r, log.genesis, signer) ?? '')
-    const result = holds(AuthorityRegisters.initial(authorityGenesisOf(log.genesis))) || fold.registers.some(holds)
+    const genesis = authorityGenesisOf(log.genesis)
+    const holds = (r: AuthorityRegisters) => signsAs(genesis, r, signer, policy.roles)
+    const result = holds(AuthorityRegisters.initial(genesis)) || fold.registers.some(holds)
     if (fold.signers.size < 4096) fold.signers.set(signer, result)
     return result
   }
@@ -2182,7 +2203,7 @@ export class LogService {
 
   #canNotifyAt(log: HostLogState, group: string, senderHex: string, nowMs: number): boolean {
     const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs, senderHex)
-    return authorityAllows(evalRes, senderHex, 'notify', group)
+    return evalRes.contains('can', [vString(senderHex), vString('notify'), vString(group)])
   }
 
   /** How many members confirmed a bad notice from `senderHex` in `group`, and whether its notices are revoked. */
@@ -2443,8 +2464,7 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
       const { genesis } = staged
       const state = await this.#authorityAt({genesis})
-      const evaluation = evaluateAuthority(authorityGenesisOf(genesis), state.registers, this.#now())
-      if (signerHex !== genesis.creatorPublicKeyHex && !authorityAllows(evaluation, signerHex, 'admin', logId)) {
+      if (signerHex !== genesis.creatorPublicKeyHex && !capable(authorityGenesisOf(genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
         throw new Error('RESTORE_UNAUTHORIZED: only the creator or an admin of the restored log opens it')
       }
       for (const {domain} of genesis.domains) {
@@ -2479,7 +2499,7 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.publicKeyHex) {
         const state = await this.#authorityAt(staged)
-        if (signerHex !== staged.genesis.creatorPublicKeyHex && !authorityAllows(evaluateAuthority(authorityGenesisOf(staged.genesis), state.registers, this.#now()),signerHex,'admin',logId)) {
+        if (signerHex !== staged.genesis.creatorPublicKeyHex && !capable(authorityGenesisOf(staged.genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
           throw new Error('RESTORE_UNAUTHORIZED')
         }
       }
@@ -2565,7 +2585,7 @@ export class LogService {
     return this.#run(async () => {
       const logId = request.logId
       const log = await this.#getLog(logId)
-      const checked = await this.#checkRequest(log, request, 'delete_log', 'admin')
+      const checked = await this.#checkRequest(log, request, 'delete_log', 'govern')
       if (!checked.ok) throw new Error(checked.reason)
       for (const e of await this.#scan(LogStoreKeys.log(logId))) this.#del(e.key)
       if (this.#casStore !== this.store && this.#casStore.iteratePrefix) {
@@ -2604,7 +2624,7 @@ export class LogService {
       const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
       let guest: { readonly account: string | null } | undefined
       let guestNowMs = 0
-      if (!authorityAllows(log.authorityEval, checked.signerHex, 'write', log.genesis.logId)) {
+      if (!this.#allows(log, checked.signerHex, 'write', log.genesis.logId)) {
         guestNowMs = this.#now()
         guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
         if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
@@ -2744,8 +2764,8 @@ export class LogService {
 
   #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): boolean {
     if (this.#isSuspended(log, principalHex)) return false
-    if (authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)) return true
-    return (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') && domainLabel(logSignalDomain(log.genesis)) === 'public'
+    if (this.#allows(log, principalHex, 'read', log.genesis.logId)) return true
+    return (action === 'signal_poll' || opensWrites(log.authority, ANYONE)) && domainLabel(logSignalDomain(log.genesis)) === 'public'
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */

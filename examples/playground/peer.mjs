@@ -2,6 +2,7 @@
 import {
   AUTHORITY_DOMAIN, computeFactId, createBuiltinRuntime, createLog, createLogIdentity,
   LogApplicationSession, LogService, MemoryBytesStore, sqliteProvider,
+  admitAs,
 } from '@chronolog/peer-session'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/peer-session/kernel'
 import { reserveSeat } from '../seat-log.mjs'
@@ -56,7 +57,7 @@ async function handle({ action, input }) {
       const genesis = await createLog(host, {
         creator: identity, finality: 'none',
         domains: [{ domain: 'app', isDefaultDomain: true, topics: ['seats'] }],
-        initialAuthority: [{ relation: 'admit', principalHex: input, role: 'writer' }],
+        initialAuthority: admitAs(input, 'writer'),
       })
       const schemas = {}
       for (const policy of policies) {

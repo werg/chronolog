@@ -206,9 +206,7 @@ describe('members name themselves', () => {
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
-      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
-      defaultSelfAdmitRole: 'writer',
     })
     const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>

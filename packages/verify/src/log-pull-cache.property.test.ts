@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { signFact } from '@chronolog/kernel'
-import { createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { admitAs, createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'
 import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
 
 type Domain = 'app' | 'authority'
@@ -111,8 +111,8 @@ describe('Layer 3: cached public pulls after notices', () => {
         let n = 0
         const settled: string[] = []
         const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
-        const authority = async (assertion: Parameters<typeof createAuthorityFact>[0]['assertions'][number]) => {
-          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: 1_000_000 + n++, assertions: [assertion] }))
+        const authority = async (...assertions: Parameters<typeof createAuthorityFact>[0]['assertions'][number][]) => {
+          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: 1_000_000 + n++, assertions }))
           expect(res.ok).toBe(true)
         }
         const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: 1_000_000 + n++, target: { kind: 'log', logId }, label: 'public',
@@ -151,7 +151,7 @@ describe('Layer 3: cached public pulls after notices', () => {
               }
               settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.factId))
             } else if (s.kind === 'admit') {
-              await authority({ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+              await authority(...admitAs(createLogIdentity().publicKeyHex, 'reader'))
             } else if (s.kind === 'withdraw') {
               // The service drops the withdrawn body: a pull's answer changes once the withdrawal is stored
               if (settled.length > 0) await authority({ relation: 'withdraw', factIds: [settled[s.pick % settled.length]!] })

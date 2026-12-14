@@ -51,7 +51,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly attestation?: { readonly payload: ReducerJsonValue; readonly signature: string }
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
-   * Present when the author wrote without joining (a page log's `guest_writes`): the account its
+   * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
    * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
    * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
    */

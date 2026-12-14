@@ -2,6 +2,7 @@ import console from 'node:console'
 import assert from 'node:assert/strict'
 import {
   createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, reconcilePeerSessions,
+  admitAs,
 } from '@chronolog/peer-session'
 
 // Change this function body and run the file again to create a fresh log.
@@ -16,7 +17,7 @@ const bob = createLogIdentity()
 const genesis = await createLog(host, {
   creator: alice,
   domains: [{ domain: 'app', topics: ['score'], isDefaultDomain: true }],
-  initialAuthority: [{ relation: 'admit', principalHex: bob.publicKeyHex, role: 'writer' }],
+  initialAuthority: admitAs(bob.publicKeyHex, 'writer'),
 })
 const peers = []
 try {

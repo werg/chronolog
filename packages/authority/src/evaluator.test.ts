@@ -202,6 +202,29 @@ describe('can', () => {
     expect(can(s, writer, 'write', 'topic:chat', 0)).toBe(true)
   })
 
+  it('a cut on a key group or in a private domain limits read too: only grants below it, or governing the page', () => {
+    const group = `keys:${'c'.repeat(64)}`
+    const member = pid(21)
+    const s = stateOf({
+      ...basePage,
+      grants: [...basePage.grants!, [member, 'reader', group], [member, 'reader', 'topic:chat']],
+      cuts: [group, 'topic:chat', 'topic:vm/box'],
+      privateDomains: ['social'],
+    })
+    // The key group: page readers no longer get its keys, its own reader and the owner do
+    expect(can(s, writer, 'read', group, 0)).toBe(false)
+    expect(can(s, admin, 'read', group, 0)).toBe(false)
+    expect(can(s, member, 'read', group, 0)).toBe(true)
+    expect(can(s, owner, 'read', group, 0)).toBe(true)
+    expect(capsOf(s, writer, group, 0)).toEqual([])
+    // A private topic likewise; a public one (vm/box in machines) still passes read down
+    expect(can(s, writer, 'read', 'topic:chat', 0)).toBe(false)
+    expect(can(s, member, 'read', 'topic:chat', 0)).toBe(true)
+    expect(can(s, writer, 'read', 'topic:vm/box', 0)).toBe(true)
+    // Without the cut, every page reader reads the group
+    expect(can(stateOf(basePage), writer, 'read', group, 0)).toBe(true)
+  })
+
   it('counts lookups exactly, and as many for a page of 10 members as for one of 1,000', () => {
     const big = (n: number): AuthorityState => stateOf({
       ...basePage,

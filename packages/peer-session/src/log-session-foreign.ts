@@ -5,7 +5,7 @@ import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainRecord, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
@@ -305,7 +305,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
 export async function importFamilyFacts(session: LogSessionForeignAccess,
   domain: string,
   facts: readonly SignedFact[],
-  options?: { readonly admitAuthors?: AuthorityRole },
+  options?: { readonly admitAuthors?: string },
 ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const spec = session.domainSpecs.get(domain)
@@ -346,7 +346,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
       }
       const admitted = new Set<string>()
       for (const [principalHex, t] of earliest) {
-        const res = await session.submitAuthority([{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })
+        const res = await session.submitAuthority(admitAs(principalHex, role), { authorTimeMs: Math.max(0, t - 1) })
         if (res.ok) admitted.add(principalHex)
         else for (const { index, fact } of refused) {
           if (bytesToHex(fact.author) === principalHex) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }

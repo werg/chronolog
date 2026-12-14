@@ -23,7 +23,7 @@ import {
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import {
-  admitPrincipal, checkpointStateRoot, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
+  admitAs, admitPrincipal, checkpointStateRoot, deviceSubjectOf, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
   LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeMemberAndRotateGroup,
   sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
@@ -66,7 +66,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const group = bytesToHex(sha256Sync(utf8('traces:key-group')))
     const keys = new Map<number, Uint8Array>([[1, generateEpochKey()]])
     const genesis = await createLog(host, { creator: a, domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
-      initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: [{ relation: 'admit', principalHex: b.publicKeyHex, role: 'writer' }] })
+      initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: admitAs(b.publicKeyHex, 'writer') })
     const seal = (epoch: number, to: readonly LogPrincipalIdentity[]) => Promise.all(to.map(m => sealGroupLockbox({
       logId: genesis.logId, group, epoch, epochKey: keys.get(epoch)!, recipientPublicKeyHex: m.publicKeyHex, recipientWrapPublicKey: m.wrapPublicKey,
     })))
@@ -90,7 +90,8 @@ describe('live page-log traces against the TLA+ specifications', () => {
       const members = [a, b, c]
       const held = await pa.session.lockboxPresence(members.flatMap(m => [0, 1, 2, 3].map(e => ({ group, epoch: e + 1, recipientHex: m.publicKeyHex }))))
       const holds = (m: LogPrincipalIdentity, e: number) => held.has(`${group}@${e + 1}:${m.publicKeyHex}`)
-      const active = members.filter(m => registers.roles.has(m.publicKeyHex) && !(registers.withdrawn?.has(m.publicKeyHex) ?? false))
+      // A removed device stays known to the registers (as removed): active is admitted and not removed
+      const active = members.filter(m => registers.devices.has(deviceSubjectOf(m.publicKeyHex)) && !registers.revoked.has(m.publicKeyHex) && !(registers.withdrawn?.has(m.publicKeyHex) ?? false))
       for (const m of active) everActive.add(m.publicKeyHex)
       const firstHeld = (m: LogPrincipalIdentity) => [0, 1, 2, 3].find(e => holds(m, e))
       const removedAt = (m: LogPrincipalIdentity) => !everActive.has(m.publicKeyHex) || active.includes(m) ? 0

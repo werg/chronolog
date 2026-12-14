@@ -54,7 +54,6 @@ const genesis = await createLog(service, {
     { domain: 'app', isDefaultDomain: true, topics: [] },
     { domain: 'ballots', privacy: { content: { group: GROUP } }, isDefaultDomain: false, topics: ['ballots'] },
   ],
-  initialAuthority: [{ relation: 'group_policy', group: GROUP, policy: { roles: ['writer'] } }],
   initialGroups: [groupEpoch(GROUP, key)],
 })
 const sandbox = new QuickJsSandbox()

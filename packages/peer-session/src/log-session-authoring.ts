@@ -1,3 +1,4 @@
+import { opensWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { ForeignImportCut } from './log-session-types.js'
@@ -140,10 +141,10 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
       ? undefined
       : (params.authoredEpoch ?? session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
 
-  // A device that holds no write here writes as a guest (`guest_writes`): to this log only, with
-  // its sign-in credential when it has one (`writeAsGuest`)
+  // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
+  // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
   const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
-    session.authorityView.latest().registers.guestWrites !== null
+    opensWrites(session.authorityView.latest().registers)
   const credential = session.guestCredentialParts(spec)
   const unsigned: UnsignedFact = {
       v: 1,

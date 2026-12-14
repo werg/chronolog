@@ -1,4 +1,4 @@
-import { domainLabel, domainOptionsOf, foldEngineOptionsOf, presetOf } from './domain-records.js'
+import { domainLabel, domainOptionsOf, foldEngineOptionsOf } from './domain-records.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
@@ -27,7 +27,7 @@ import {
   type UnsignedFact,
 } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { bindingProgramHash, type BindRegister } from './datalog-authority.js'
+import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
@@ -141,7 +141,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
         v: 1,
         author: session.identity.publicKey,
         authorTime: nowMs,
-        target: domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') && session.authorityView?.latest().registers.guestWrites != null
+        target: domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') && session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
           ? { kind: 'log', logId: session.logId } : (options.target ?? { kind: 'log', logId: session.logId }),
         label: domainLabel(spec),
         ...(epoch !== undefined ? { epoch } : {}),
@@ -558,7 +558,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
       creator: session.identity,
       // The child settles, orders and seals as its parent started (the same signers, window and quorum)
       finality: parent.authorityFinality.policy,
-      rules: presetOf(parent.authorityRules),
+      grants: parent.grants,
       domains: [...session.domainSpecs.values()].map(domainOptionsOf),
       origin: {
         parentLogId: session.logId,

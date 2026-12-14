@@ -124,7 +124,8 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
     ],
-    initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+    // Only the writers hold the secret group's keys: its inheritance cut limits read, and each writer is granted it
+    initialAuthority: [{ relation: 'target_policy', target: `keys:${SECRET}`, inherit: false }],
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -137,7 +138,11 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   }
   const writers = options.writers ?? n - 1
   for (let i = 1; i < n; i++) {
-    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i <= writers ? 'writer' : 'reader' })
+    const writer = i <= writers
+    await admitPrincipal(service, genesis.logId, {
+      admitter: owner, principalHex: identities[i]!.publicKeyHex, role: writer ? 'writer' : 'reader',
+      ...(writer ? { also: [{ role: 'reader', target: `keys:${SECRET}` }] } : {}),
+    })
   }
   const network = createMemoryRtcNetwork()
   const watchers = pushHub(service)

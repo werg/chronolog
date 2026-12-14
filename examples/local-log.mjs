@@ -1,4 +1,4 @@
-import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { admitAs, createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 /** One shared log, one independent store per writer. Go offline before experimenting with delivery. */
@@ -7,7 +7,7 @@ export async function openLocalLog({ topics, imports = {}, host = new LogService
   const genesis = await createLog(host, {
     creator: identities[0], finality,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(topics) }],
-    initialAuthority: identities.slice(1).map(peer => ({ relation: 'admit', principalHex: peer.publicKeyHex, role: 'writer' })),
+    initialAuthority: identities.slice(1).flatMap(peer => admitAs(peer.publicKeyHex, 'writer')),
   })
   const peers = []
   try {

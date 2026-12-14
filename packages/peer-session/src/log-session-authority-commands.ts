@@ -2,10 +2,11 @@ import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from '
 import { DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
-import { anchorBinding, assertGenesisRecords, domainRecordOf, STANDARD_RULES } from './domain-records.js'
+import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
+import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
 import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
 
@@ -33,22 +34,19 @@ export function buildLogGenesis(
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const finality = options.finality ?? DEFAULT_SETTLEMENT
-  const rules = options.rules ?? 'attestedAdmission'
-  if (!Object.hasOwn(STANDARD_RULES, rules)) throw new Error(`AUTHORITY_RULES_UNKNOWN: ${String(rules)}`)
   const body: Omit<DomainLogGenesis, 'logId'> = {
     v: 2,
     nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
     creatorPublicKeyHex: options.creator.publicKeyHex,
     createdAtMs,
-    authorityRules: STANDARD_RULES[rules],
+    authorityRules: STANDARD_AUTHORITY_RULES_REF,
+    roles: STANDARD_ROLES_REF,
+    grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     authorityFinality: anchorBinding(finality),
     domains: (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality)),
     badNoticeThreshold: options.badNoticeThreshold ?? 2,
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
-    defaultSelfAdmitRole: options.defaultSelfAdmitRole ?? 'writer',
-    // Only an open-admission log starts open to anyone; an attested log opens roles explicitly (`open_roles`)
-    openRoles: options.openRoles ? [...options.openRoles] : rules === 'openAdmission' ? ['writer', 'reader'] : [],
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : {}),
@@ -111,15 +109,20 @@ export async function publishCheckpointClaim(
   return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, ...(bundle ? { bundle } : {}) })
 }
 
-/** `admitter` signs an `admit` fact for `principalHex`; the service sequences it with any lockboxes. */
+/**
+ * `admitter` signs a fact admitting `principalHex` and granting it `role` on the page (by name: a
+ * standard or page-defined role); the service sequences it with any lockboxes.
+ */
 export async function admitPrincipal(
   service: LogServiceApi,
   logId: string,
   params: {
     readonly admitter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     readonly principalHex: string
-    readonly role: AuthorityRole
+    readonly role: string
     readonly accountId?: string
+    /** Grants on other targets in the same fact (`admitAs`): `{ role: 'reader', target: 'keys:<g>' }`. */
+    readonly also?: readonly { readonly role: string; readonly target: string }[]
     readonly lockboxes?: readonly GroupLockbox[]
     /** The admitter's author time; defaults to the service clock. */
     readonly authorTimeMs?: number
@@ -129,14 +132,7 @@ export async function admitPrincipal(
     logId,
     author: params.admitter,
     authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
-    assertions: [
-      {
-        relation: 'admit',
-        principalHex: params.principalHex,
-        role: params.role,
-        ...(params.accountId !== undefined ? { accountId: params.accountId } : {}),
-      },
-    ],
+    assertions: admitAs(params.principalHex, params.role, params.accountId, params.also),
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
   return { authorityTimeMs: res.entry.authorTime, authorityRoot: res.authorityRoot }

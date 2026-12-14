@@ -85,7 +85,7 @@ export function ingestClaims(session: LogSessionDerivationsAccess, fact: SignedF
   else session.claimBacklog?.push(fact)
 }
 
-/** Whether an indexed claim is authorized by the log's per-log `derivation_deciders` policy. */
+/** Whether an indexed claim's signer held `decide` on the page (`canDecideDerivation`). */
 export function claimAllowed(session: LogSessionDerivationsAccess, claim: { readonly signerHex: string; readonly factId: string }): boolean {
   if (session.authorityView === null) return true
   if (session.authorityView.withdrawn(claim.factId, Number.MAX_SAFE_INTEGER)) return false
@@ -97,7 +97,7 @@ export function claimAllowed(session: LogSessionDerivationsAccess, claim: { read
   )
 }
 
-/** Whether this session's signer is permitted by the log's `derivation_deciders` policy to publish execution claims. */
+/** Whether this session's signer holds `decide` on the page, so it may publish execution claims. */
 export function canIAttest(session: LogSessionDerivationsAccess, fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean {
   if (session.authorityView === null) return true
   return session.authorityView.canDecideDerivation(bytesToHex(session.identity.publicKey), Number.MAX_SAFE_INTEGER, { fact, timeMs })

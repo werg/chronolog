@@ -14,6 +14,7 @@ import {
   UnsupportedSuiteOnWorkerError,
   activateForeignImport,
   admitPrincipal,
+  createAuthorityFact,
   createLog,
   removeMemberAndRotateGroup,
   rotateGroupEpoch,
@@ -93,7 +94,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_000_000)
     const genesis = await createLog(host, {
       creator: owner,
-      rules: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       domains: [
         { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
@@ -482,7 +482,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'writer' })
+    // Confirming a bad notice is moderation (`moderate`, which only owners hold by default): the
+    // captain moderates as well as writes
+    const moderator = createAuthorityFact({
+      logId: genesis.logId, author: alice, authorTimeMs: clock.now(),
+      assertions: [{ relation: 'role', name: 'moderator', label: 'Moderator', caps: ['read', 'write', 'decide', 'moderate'] }],
+    })
+    expect((await host.submitAuthorityFact(genesis.logId, moderator)).ok).toBe(true)
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'moderator' })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: spammer.publicKeyHex, role: 'writer' })
 
     const makeChatPeer = (id: ReturnType<typeof createLogIdentity>) => {

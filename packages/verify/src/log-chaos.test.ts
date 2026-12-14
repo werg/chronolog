@@ -9,6 +9,7 @@ import {
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
+  admitAs,
   buildProllyTree,
   commitAuthorityToProlly,
   computeFactId,
@@ -923,7 +924,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         creator: admin,
         domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
         initialGroups: [groupEpoch(groupId, epoch1Key)],
-        initialAuthority: ids.slice(1).map(member => ({ relation: 'admit' as const, principalHex: member.publicKeyHex, role: 'writer' as const })),
+        initialAuthority: ids.slice(1).flatMap(member => admitAs(member.publicKeyHex, 'writer')),
       })
 
       const makeSession = (identity: ReturnType<typeof createLogIdentity>) => {

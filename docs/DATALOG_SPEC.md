@@ -400,23 +400,24 @@ The `can(principal, action, resource)` query returns:
 
 ---
 
-## 9. Standard Authority Rule Sets
+## 9. Standard Rule Sets
 
-All seven standard presets in `packages/datalog/src/presets.ts` are validated against this
-specification, pass stratification, pass strict `enforceIngressProfile: true` classification, and
-are covered end-to-end in `packages/datalog/src/datalog.test.ts`:
+Two programs run in production, and both are validated against this specification, pass
+stratification and pass strict `enforceIngressProfile: true` classification:
 
-1. `attestedAdmission` — self-admission with `statement.time` freshness, roles/scopes/expiry/logTargets, ranked invites (`maxUses`), guardians/social recovery, rotation-on-removal (TreeKEM lockbox absence & pinned-suite `suite_check`), and Paranoid `subject: 'device'` downgrade guard.
-   A fresh attestation derives `join_requestable(Device, Account)`; it admits (`self_admitted`) unless `config("admission_mode", "approval")`, which keeps it as a join request an admitter approves. `config("owner_grant", Role)` gives the owner account's self-admitted devices `Role` instead of `owner` (absent: `owner`).
+1. The standard authority rule set, `STANDARD_AUTHORITY_RULES` (`packages/datalog/src/standard-authority.ts`,
+   ref `STANDARD_AUTHORITY_RULES_REF`). It derives `subject_cap(Subject, Cap, Target, Until)` from
+   grants, roles, group membership and accounts; the evaluator in `@chronolog/authority` answers
+   `can`, `holders` and dominance over it. A page may bind its own rule set (`authority_rules`),
+   analyzed by the same stratifier with the boundedness check (`UNBOUNDED_RECURSION`). The
+   authority model, with every capability and guard, is `docs/AUTHORITY_MODEL.md`.
+2. The service's intake program, `FUEL_AND_NOTIFICATIONS_RULES` (`packages/datalog/src/fuel-notifications.ts`):
+   `fuel_budget` defaults, the `unmetered` allowlist, tumbling fuel quotas, the prepaid gas check,
+   tumbling ingress rate windows with bucket GC, and the `notify` capability with `bad_notice`
+   K-confirmation revocation. It is host intake data, not authority.
 
-   Key groups are outside the Datalog program: `group_policy(Group, Policy)` (needs `admin`) names who holds a group's keys (roles, the owner accounts, accounts, device keys by fingerprint (`keyFingerprint`: SHA-256 of the key, 64 hex), account prefixes, excluded account prefixes; no policy: every reader). Only a member the policy admits may start the group's epoch (`group_epoch`), members deliver its keys only to admitted members, and a fact after which a member entitled before is not (removed, demoted, left out by a narrower policy) marks the group stale until a new epoch starts. The policy is public metadata on the log; it never names the group's topics' contents.
-
-   `member_wrap_key(Principal, WrapKey)` (needs `admit`, for a current member) records the ML-KEM-768 public key of a member that is not online to publish its own, such as a keyring whose secret is kept elsewhere; members then seal it keys at once. A wrap key the member published itself (`wrap_key`) is never replaced.
-
-   Branch read rules are outside it too: `branch_policy(Branch, Policy)` (needs `admin`) names who a page host serves a published branch to (`read.mode` `all`, `members` or `restricted` with the accounts, device keys, links such as `invite:<id>` and attested org groups it names; `hidden` answers others as not found; a `personal` branch's `owner` always reads it). The host enforces it (a service-enforced read rule, evaluated by `@chronolog/protocol`'s `evaluateBranchRead`); `null` removes it.
-2. `openAdmission` — zero-OAuth public admission with role capabilities, revocations, and seals.
-3. `multisigAdmission` — M-of-N threshold admission and M-of-N revocation.
-4. `settlementAndHistory` — quorum `settled(S)`, all 8 history admission kinds (`open`, `signed-frontier`, `threshold-quorum`, `member-quorum`, `optimistic-challenge`, `merkle-anchor`, `pinned-checkpoint`, `pinnedFrontier`), governed & timed takeover with monotonic `recovery_fence`, competing-takeover conflict detection, committee finality protection, and same-epoch equivocation vs. epoch supersession.
-5. `publishingAndBuilders` — `release`, `route`, `servable`, `service`-enforced branch read ACLs, public retention, and builder `claim`/`challenge`/`sanction`.
-6. `fuelAndNotifications` — `fuel_budget` defaults, `unmetered` allowlist, tumbling fuel quotas, prepaid gas check, tumbling ingress rate windows with bucket GC, and `notify` capability with `bad_notice` K-confirmation revocation.
-7. `paranoidAxes` — 3-axis trust configuration (`admission`, `data_path`, `metadata`), Paranoid preset, axis interaction rules (`arrival` order on blind clocks), service-enforcement refusal, and `subject: 'device'` downgrade guard.
+The engine tests and benches also run richer workload programs
+(`packages/datalog/src/engine-workloads.ts`: ranked invites, M-of-N approval, releases and routes,
+three-axis configuration with `reject` checks) so the Reference interpreter and SQL/DBSP stay
+compared on rank, windows, `min_val` and checks. These are the rule sets authority used before the
+capability model; nothing at runtime loads them and the package does not export them.

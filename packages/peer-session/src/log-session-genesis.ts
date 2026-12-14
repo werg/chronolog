@@ -72,9 +72,9 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     creatorPublicKeyHex: genesis.creatorPublicKeyHex,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
     authorityRules: genesis.authorityRules,
+    roles: genesis.roles,
+    grants: genesis.grants,
     trustedIssuers: genesis.trustedIssuers,
-    defaultSelfAdmitRole: genesis.defaultSelfAdmitRole,
-    openRoles: genesis.openRoles,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
     domains: [authorityRecordOf(genesis), ...genesis.domains],
   }

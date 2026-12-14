@@ -8,8 +8,7 @@ import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { AuthorityRegisters } from './datalog-authority.js'
-import type { StandardRuleSet } from './domain-records.js'
-import type { BindRegister, AuthorityAssertion, AuthorityRejection, AuthorityRole } from './datalog-authority.js'
+import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant } from './datalog-authority.js'
 import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
@@ -105,8 +104,15 @@ export interface DomainLogGenesis {
   readonly nonce: string
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
-  /** The authority rule set the log starts under (a CAS ref: `STANDARD_RULES`). */
+  /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
   readonly authorityRules: string
+  /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
+  readonly roles: string
+  /**
+   * What the page grants from its start, besides the creator's `owner` grant on the page: a
+   * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
+   */
+  readonly grants: readonly GenesisGrant[]
   /** What makes the authority domain final (`authorityRecordOf`). */
   readonly authorityFinality: VerifierBinding
   /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
@@ -114,8 +120,6 @@ export interface DomainLogGenesis {
   readonly badNoticeThreshold: number
   readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
-  readonly defaultSelfAdmitRole: AuthorityRole
-  readonly openRoles: readonly AuthorityRole[]
   readonly maxAttestationSkewMs: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
@@ -130,15 +134,16 @@ export interface CreateDomainLogOptions {
   readonly finality?: SettlementPolicy
   readonly creator: LogPrincipalIdentity
   readonly createdAtMs?: number
-  /** The standard authority rule set the log starts under (default `attestedAdmission`). */
-  readonly rules?: StandardRuleSet
   /** Default: one public domain `public` with topic `app`. */
   readonly domains?: readonly DomainOptions[]
   readonly badNoticeThreshold?: number
   readonly trustedIssuers?: readonly string[]
-  readonly defaultSelfAdmitRole?: AuthorityRole
-  /** Roles anyone may join with: none on an attested log, writer and reader on an open one, unless named. */
-  readonly openRoles?: readonly AuthorityRole[]
+  /**
+   * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
+   * `@signed-in`, every account the trusted issuers attest). An open page grants `@anyone`
+   * (`openGrants`); an invitation-only page grants nothing (`[]`).
+   */
+  readonly grants?: readonly GenesisGrant[]
   readonly maxAttestationSkewMs?: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
@@ -147,8 +152,8 @@ export interface CreateDomainLogOptions {
   readonly initialGroups?: readonly GroupEpochSpec[]
   readonly initialLockboxes?: readonly GroupLockbox[]
   /**
-   * Authority assertions the creator states in its first fact, before its group epochs: who holds
-   * each key group (`group_policy`), say, so no group is ever without its policy.
+   * Authority assertions the creator states in its first fact, before its group epochs: who reads
+   * each key group (`grant` on `keys:<group>`), say, so no group is ever without its holders.
    */
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }

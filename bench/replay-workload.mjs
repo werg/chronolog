@@ -2,7 +2,7 @@
 // A page log's domain folds in authored order: a fact authored before facts this device already
 // folded makes it refold from that place. The workload measures how long an observer takes, from
 // receiving one such fact, to answer a query that includes it, and what it writes to its store.
-import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { admitAs, createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 function countWrites(store) {
@@ -49,7 +49,7 @@ export async function replayWorkload({ length, repeats, runtime = {}, makeStore,
   const genesis = await createLog(host, {
     creator: owner, finality: 'none',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
-    initialAuthority: authors.map(a => ({ relation: 'admit', principalHex: a.publicKeyHex, role: 'writer' })),
+    initialAuthority: authors.flatMap(a => admitAs(a.publicKeyHex, 'writer')),
   })
   const open = (identity, store) => LogApplicationSession.open({ ...runtime, host, genesis, identity, store, syncIntervalMs: 0 })
   // Author times count from just after the binding: an insert at slot i is authored at t0 + i

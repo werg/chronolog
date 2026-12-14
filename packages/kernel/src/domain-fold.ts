@@ -168,7 +168,7 @@ export interface DomainFoldContext {
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
   foldHeads(): DomainFoldHeads
   can(action: string, resource: string, principalHex?: string): boolean
-  /** Present when the author wrote as a guest (`guest_writes`): it holds no role on the log. */
+  /** Present when the author wrote as a guest: a key that has not joined the log. */
   readonly guest?: GuestStanding
   /**
    * The account the author signed in as (`tx.account`): a member device's account, or a signed-in
@@ -213,9 +213,10 @@ export interface AuthorityOracle {
   /** Each principal's capabilities at `position`, as data for sandboxed programs (`ctx.can`). */
   grants?(position: number): Readonly<Record<string, readonly string[]>>
   /**
-   * Whether `fact`'s author, holding no `write` itself, may still write a command to `topic` as a
-   * guest at `position` (the log's `guest_writes`): its sign-in account when its fact carries a valid
-   * credential, `null` when the log takes anyone's writes. `undefined`: no guest write.
+   * Whether `fact`'s author, a key that has not joined, may write a command to `topic` as a guest at
+   * `position` (a grant to `@anyone`, `@signed-in` or its key gives `write` there): its sign-in
+   * account when its fact carries a valid credential, `null` without one. `undefined`: no guest
+   * write, and always for a joined device.
    */
   guest?(fact: SignedFact, topic: string, position: number, timeMs: number): GuestStanding | undefined
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
@@ -843,9 +844,11 @@ export class DomainFoldEngine {
 
           // Every replica checks the writer against the log's authority at the fact's position: a
           // sequencer (which cannot read an encrypted fact's inner author) is never what decides. A
-          // guest (`guest_writes`) writes commands only: never an upgrade, never a binding
-          const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)
-          const guest = writer ? undefined : params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs)
+          // key that has not joined writes only as a guest (the oracle's `guest`, which answers
+          // nothing for a joined device), even where `@anyone` holds `write`; a guest writes commands
+          // only: never an upgrade, never a binding
+          const guest = part.kind === 'command' ? params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs) : undefined
+          const writer = guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition))
           const account = guest !== undefined ? (guest.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({

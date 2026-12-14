@@ -19,7 +19,6 @@ import { performance } from 'node:perf_hooks'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
-  ATTESTED_ADMISSION_RULES,
   AuthoritySnapshotStore,
   delegationWorkloadFacts,
   delegationWorkloadProgram,
@@ -29,6 +28,8 @@ import {
   vString,
   verifyAuthorityCanProof,
 } from '@chronolog/datalog'
+// A ranked-invite program: an engine workload, not authority
+import { ATTESTED_ADMISSION_RULES } from '../packages/datalog/src/engine-workloads.js'
 import type {
   DatalogTuple,
   DelegationWorkloadInput,
@@ -605,7 +606,6 @@ async function benchBootCatchupAndNegentropy() {
 
   const genesis = await createLog(host, {
     creator: alice,
-    rules: 'attestedAdmission',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
   })

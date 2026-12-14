@@ -60,19 +60,22 @@ group or branch is `page`. A grant on a target applies to its descendants. A mac
 topic (`topic:vm/<name>`). A ledger contract is its topic. No other target kinds are needed. A
 program that needs finer scoping (a document, a method) checks that itself after `ctx.can`.
 
-Inheritance can be cut once per target: `target_policy(T, {inherit: false})`. The cut applies
-only to non-read capabilities (`write`, `admit`, `bind`, program capabilities, and so on). Below
-the cut, grants on ancestors of `T` give those capabilities on `T` only to principals holding
-`govern` on `page`. This covers "private machine, only people added here" (`os.login`).
+Inheritance can be cut once per target: `target_policy(T, {inherit: false})`. In a public domain
+the cut applies only to non-read capabilities (`write`, `admit`, `bind`, program capabilities, and
+so on). Below the cut, grants on ancestors of `T` give those capabilities on `T` only to principals
+holding `govern` on `page`. This covers "private machine, only people added here" (`os.login`).
 
 A read restriction without encryption would be a lie, because anyone holding the domain's data
 can read it. So "only people added here can read" needs a private domain (`DomainPrivacy.content`
-`{group}`, step 6), where the key group enforces it. The evaluator refuses a grant whose role
-gives only `read` on a cut topic or domain that is public, with `AUTHORITY_READ_NOT_PRIVATE`, and
-the UI says why: "Make this private to limit who can read it". A role that gives more than `read`
-(`writer`, or one with `os.login`) is what a cut is for, so it is accepted. Its `read` is inherited
-anyway. A restricted branch (today's `branch_policy`
-`restricted`) therefore lives in a private domain.
+`{group}`, step 6), where the key group enforces it. A cut on a key group (`keys:<g>`) or on a
+target in a private domain therefore limits `read` too: below it, only grants on `T` or below, and
+governing the page, give `read`, so only those principals are sealed the group's keys. This is how
+today's `group_policy` (a key group only writers hold, say) is written: cut `keys:<g>` and grant
+`read` there. The evaluator refuses a grant whose role gives only `read` on a cut topic or domain
+that is public, with `AUTHORITY_READ_NOT_PRIVATE`, and the UI says why: "Make this private to limit
+who can read it". A role that gives more than `read` (`writer`, or one with `os.login`) is what a
+cut is for, so it is accepted; in a public domain its `read` is inherited anyway. A restricted
+branch (today's `branch_policy` `restricted`) therefore lives in a private domain.
 
 ### 2.3 Capabilities
 
@@ -233,7 +236,7 @@ These stop naming roles in their own fields and become grants:
 | `default_join_role` | admission setting `defaultRole`: the role an approval grants when the approver names none |
 | open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone, reader\|writer, page)`. A device still makes itself known with `join` (key plus wrap key) so it can receive keys. |
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
-| `group_policy` (roles/owners/accounts/principals/prefixes) | `read` on `keys:<g>`. Account prefixes become an attested org group or a named group. |
+| `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
 | `branch_policy` read lists | `read` grants on `branch:<b>`, in a private domain (§2.2). `hidden` stays a branch display flag. |
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, writer, topic:<t>)`. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. |
 | `derivation_deciders` | `decide` |
@@ -821,9 +824,9 @@ ledger agent's call.
 
 Decided (coordinator's defaults; the owner may overrule):
 
-1. `inherit:false` stays, for non-read capabilities only. A read restriction needs a private
-   domain, and a `read` grant on a cut target in a public domain is refused
-   (`AUTHORITY_READ_NOT_PRIVATE`, §2.2).
+1. `inherit:false` stays, for non-read capabilities only in a public domain. A read restriction
+   needs a private domain or key group, where the cut limits `read` too; a `read` grant on a cut
+   target in a public domain is refused (`AUTHORITY_READ_NOT_PRIVATE`, §2.2).
 2. `seal` stays separate from `govern`. It is irreversible, and "admins govern, only owners seal"
    is a real policy.
 3. Pseudonyms are stable across key epochs by default. Rotation is an explicit opt-in (§6.4).

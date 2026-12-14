@@ -72,8 +72,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a grant without dominance', '  /\\ \\A c \\in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])\n  /\\ GovernableIn', '  /\\ GovernableIn', 'NoEscalation'],
     ['a group member added without dominance over the group', '  /\\ Dominates(p, G)\n  /\\ members\' = members \\cup {q}', '  /\\ members\' = members \\cup {q}', 'NoEscalation'],
     ['expiry ignored', '/\\ (now = 0 \\/ ~Expiring(grant[<<s, t>>]))) = TRUE', ') = TRUE', 'ExpiryRespected'],
-    ['the inheritance cut ignored', '(~cut \\/ c = "read" \\/ HoldsOn(S, "govern", "page"))', 'TRUE', 'InheritanceCut'],
-    ['the cut applied to read', '(~cut \\/ c = "read" \\/ HoldsOn(S, "govern", "page"))', '(~cut \\/ HoldsOn(S, "govern", "page"))', 'ReadInherits'],
+    ['the inheritance cut ignored', '(~cut \\/ (c = "read" /\\ ~priv) \\/ HoldsOn(S, "govern", "page"))', 'TRUE', 'InheritanceCut'],
+    ['the cut applied to public read', '(~cut \\/ (c = "read" /\\ ~priv) \\/ HoldsOn(S, "govern", "page"))', '(~cut \\/ HoldsOn(S, "govern", "page"))', 'ReadInherits'],
+    ['a private cut passing read down', '(c = "read" /\\ ~priv)', 'c = "read"', 'InheritanceCut'],
     ['a grant seal ignored', 'Grant(p, slot, v) ==\n  /\\ slot[2] \\notin sealed', 'Grant(p, slot, v) ==\n  /\\ TRUE', 'SealedImmutable'],
     ['a revocation that leaves nobody governing', '  /\\ GovernableIn(grant, members, revoked \\cup {q})\n', '', 'NeverBricked'],
     ['a revoked device keeping its grants', 'SubjectsOf(p) == IF p \\in revoked THEN {} ELSE', 'SubjectsOf(p) == IF FALSE THEN {} ELSE', 'RevokedHoldsNothing'],
@@ -127,12 +128,12 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   DelegatedRoles: [
     ['relaying an older cut', 'RelayForward(h) == h >= pageH', 'RelayForward(h) == TRUE', 'CutNeverBackwards'],
-    ['re-pointing a delegated import', 'RePointAllowed == maxRole = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
-    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN', 'IF m = "none" THEN', 'NoRoleAfterRevoke'],
-    ['an uncapped delegated role', 'ELSE Cap(StoredRole(g[KeyOf(d)]), m)', 'ELSE StoredRole(g[KeyOf(d)])', 'CappedAtMaxRole'],
-    ['advancing the cut without its grants', 'RelayedGrants(h, base) == Cut(h)', 'RelayedGrants(h, base) == base', 'RoleMatchesCut'],
-    ['grants that never lapse', 'Lapsed(g, h, t, m) == IF m = "none" THEN g ELSE LapseAt(g, h, t)', 'Lapsed(g, h, t, m) == g', 'RoleMatchesCut'],
-    ['a non-member advancing the cut', 'RelayAuthorized(d, base) == MemberIn(d, base)', 'RelayAuthorized(d, base) == TRUE', 'NoOutsiderAdvance'],
+    ['re-pointing a delegated import', 'RePointAllowed == max = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
+    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN {}', 'IF m = "none" THEN {}', 'NoRoleAfterRevoke'],
+    ['an uncapped delegated grant', ' /\\ RoleCaps(RoleOf(g[KeyOf(d)])) \\subseteq RoleCaps(m)', '', 'CappedAtMaxRole'],
+    ['advancing the cut without its grants', 'RelayedGrants(h) == Cut(h)', 'RelayedGrants(h) == pageGrants', 'RoleMatchesCut'],
+    ['grants that never expire', 'Live(v, h, t) == (t <= h + MaxStale /\\ (v # "admin1" \\/ t <= 1)) = TRUE', 'Live(v, h, t) == TRUE', 'RoleMatchesCut'],
+    ['a non-member advancing the cut', 'RelayAuthorized(d, t) == MemberIn(d, pageGrants, t)', 'RelayAuthorized(d, t) == TRUE', 'NoOutsiderAdvance'],
   ],
   DerivedCommands: [
     ['allowing banned accounts on the derivation allowlist', 'CanDecide(s) == ~s.bannedAccount /\\ (s.roleOrPrincipal \\/', 'CanDecide(s) == (s.roleOrPrincipal \\/', 'NoBannedAccountClaim'],
@@ -258,10 +259,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an administrator acting alone under a quorum', 'DirectAllowed == ~quorumOn', 'DirectAllowed == TRUE', 'NoDirectGovernanceUnderQuorum'],
     ['a departure without the lockout guard', '/\\ (quorumOn => LockoutOK(members, members \\ {d}, TRUE, threshold, FALSE))', '/\\ TRUE', 'NoLockout'],
     ['a proposal applying without the lockout guard', '/\\ LockoutOK(members, NextMembers(pl), NextOn(pl), NextThreshold(pl), pl \\in {"raise", "off"})', '/\\ TRUE', 'NoLockout'],
-    // The rule before the fix: `admit` binding a key to an approver account needed only `admit`
-    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ r \\in GatedRoles))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ r \\in GatedRoles)', 'NoUnilateralGovernance'],
-    // A quorum naming a role that day-to-day admission grants (QUORUM_APPROVER_ROLES refuses it)
-    ['an approver role below admin', 'ApproverRoles == {"admin"}', 'ApproverRoles == {"admin", "writer"}', 'NoUnilateralGovernance'],
+    // `admit` binding a key to an approver account with only `admit`
+    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ RoleCaps(r) \\cap GatedCaps # {}))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ RoleCaps(r) \\cap GatedCaps # {})', 'NoUnilateralGovernance'],
+    // Approvers that are holders of a capability day-to-day admission grants (`holders:write`)
+    ['approvers holding a day-to-day capability', 'Eligible(M, d) == (d \\in M /\\ Acct(d) \\in ApproverAccounts) = TRUE', 'Eligible(M, d) == (d \\in M /\\ (Acct(d) \\in ApproverAccounts \\/ "write" \\in Caps(d))) = TRUE', 'NoUnilateralGovernance'],
   ],
   ReplaySequencePages: [
     ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],

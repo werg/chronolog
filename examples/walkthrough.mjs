@@ -53,7 +53,6 @@ const notesProgram = {
 
 const genesis = await createLog(host, {
   creator: alice,
-  rules: 'attestedAdmission',
   trustedIssuers: [host.identity.publicKeyHex],
   domains: [
     { domain: 'public', isDefaultDomain: true, topics: ['feed'] },

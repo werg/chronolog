@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import {
-  bytesToHex, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, MemoryBytesStore,
+  admitAs, bytesToHex, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, MemoryBytesStore,
 } from '@chronolog/peer-session'
 import {
   connectLogService, createLogServiceHandler, LOG_SERVICE_MAX_BODY_BYTES, openLogServiceHost,
@@ -125,10 +125,8 @@ try {
   const genesis = await createLog(service.service, {
     creator: owner,
     domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['messages'] }],
-    initialAuthority: [
-      { relation: 'admit', principalHex: browserKey, role: 'writer' },
-      { relation: 'group_policy', group, policy: { roles: ['writer'] } },
-    ],
+    // The group's keys go to whoever reads the page: here the owner and the browser
+    initialAuthority: admitAs(browserKey, 'writer'),
     initialGroups: [groupEpoch(group, key)],
   })
   nativeStore = await NativeBytesStore.open(join(directory, 'native.sqlite'))

@@ -6,6 +6,7 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import * as processRunner from '../../materializer/src/wasi-process-derive-runner.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -388,9 +389,9 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await reader.query('process', null)).toEqual(expected)
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
 
-    // 4. Signed-in guest writer can also use attest: 'deferred' when the log opts signed-in guests in as derivation deciders!
-    await app.setGuestWrites({ who: 'signed-in', topics: null })
-    await app.setDerivationDeciders({ roles: ['writer'], guests: 'signed-in' })
+    // 4. A signed-in guest writer can also use attest: 'deferred': the page's default grant gives
+    // `@signed-in` the writer role (read, write, decide), so a signed-in guest decides derivations
+    expect(app.grants()).toContainEqual({ subject: SIGNED_IN, role: 'writer', target: 'page' })
     await app.sync()
     const guestId = createLogIdentity()
     const guestApp = await LogApplicationSession.open({
@@ -428,13 +429,13 @@ describe('application submissions with same-fact derivation claims', () => {
   }, 30_000)
 })
 
-describe('per-log derivation_deciders authority controls', () => {
-  it('defaults to writer+ roles only and excludes anonymous guests even under trustedSigners: "*"', async context => {
+describe('who decides derivations: the decide capability', () => {
+  it('a role without decide lets anonymous guests write but not decide, even under trustedSigners: "*"', async context => {
     const { app, genesis, host, descriptor, programHash } = await setup(context, true)
-    expect(app.derivationDeciders()).toEqual({ roles: ['writer'], guests: 'none' })
 
-    // Allow anonymous guests to write commands to the log, WITHOUT widening derivation_deciders.
-    await app.setGuestWrites({ who: 'anyone', topics: null })
+    // Allow anonymous guests to write commands to the log, WITHOUT decide: a role of read and write only
+    await app.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
+    await app.grant({ subject: ANYONE, role: 'poster' })
     await app.sync()
 
     const anonId = createLogIdentity()
@@ -504,15 +505,15 @@ describe('per-log derivation_deciders authority controls', () => {
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 
-  it('enforces role tightening (admin-only) and explicit opt-in for free-for-all anonymous public demos', async context => {
+  it('enforces tightening (decide for admins only) and explicit opt-in for free-for-all anonymous public demos', async context => {
     const { app, genesis, host, owner, descriptor, programHash } = await setup(context, true)
     const writer = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
 
-    // Restrict derivation decisions to admins only.
-    await app.setDerivationDeciders({ roles: ['admin'], guests: 'none' })
+    // Restrict derivation decisions to admins only: the writer role no longer gives decide
+    await app.defineRole('writer', { label: 'Can edit', caps: ['read', 'write'] })
     await app.sync()
-    expect(app.derivationDeciders()).toEqual({ roles: ['admin'], guests: 'none' })
+    expect(app.roles().find(r => r.name === 'writer')?.caps).toEqual(['read', 'write'])
 
     const writerApp = await LogApplicationSession.open({
       genesis,
@@ -540,10 +541,10 @@ describe('per-log derivation_deciders authority controls', () => {
     context.onTestFinished(() => reader.close())
     await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
     await reader.sync()
-    // Writer is excluded under roles: ['admin']!
+    // The writer no longer decides!
     expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
 
-    // Admin attests wOp, so reader advances past wOp under roles: ['admin'].
+    // The owner attests wOp, so the reader advances past it.
     await app.sync()
     await app.session.publishAttestations()
     await app.sync()
@@ -551,9 +552,9 @@ describe('per-log derivation_deciders authority controls', () => {
     expect(reader.session.interruptedFolds.size).toBe(0)
     expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from writer' })
 
-    // Now open up for a free-for-all public demo: guest_writes: 'anyone' + derivation_deciders: { roles: ['writer'], guests: 'anyone' }
-    await app.setGuestWrites({ who: 'anyone', topics: null })
-    await app.setDerivationDeciders({ roles: ['writer'], guests: 'anyone' })
+    // Now open up for a free-for-all public demo: anyone writes and decides
+    await app.defineRole('demo', { label: 'Demo', caps: ['decide', 'read', 'write'] })
+    await app.grant({ subject: ANYONE, role: 'demo' })
     await app.sync()
 
     // Now an anonymous guest's own claim decides derivations for trustedSigners: '*' readers!

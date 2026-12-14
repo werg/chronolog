@@ -14,13 +14,19 @@ it('public guest signal writes, but not watches, follow policy changes over HTTP
   })
   const owner = createLogIdentity()
   const guest = createLogIdentity()
-  const { logId } = await createLog(client, { creator: owner })
+  const { logId } = await createLog(client, { creator: owner, grants: [] })
   let seq = 0
-  for (const [who, allowed] of [['anyone', true], ['signed-in', false], ['anyone', true], [null, false]] as const) {
+  // Who writes without joining is a grant of `write` to `@anyone` or `@signed-in`; one replaces the last
+  let held: string | null = null
+  for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
     const result = await client.submitAuthorityFact(logId, createAuthorityFact({
       logId, author: owner, authorTimeMs: Date.now(),
-      assertions: [{ relation: 'guest_writes', guestWrites: who === null ? null : { who, topics: null } }],
+      assertions: [
+        ...(held !== null ? [{ relation: 'revoke_grant' as const, subject: held, role: 'writer', target: 'page' }] : []),
+        ...(who !== null ? [{ relation: 'grant' as const, subject: who, role: 'writer', target: 'page' }] : []),
+      ],
     }))
+    held = who
     expect(result.ok).toBe(true)
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const cold = openLogServiceHost(options).service

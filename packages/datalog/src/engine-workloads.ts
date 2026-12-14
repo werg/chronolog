@@ -1,11 +1,15 @@
 /**
- * All seven standard Chronolog authority rule sets written in the Biscuit-style
- * Datalog surface syntax (REDESIGN.md §4.1, §4.7, §5.1–§5.7, §6.5, §7, §9.2, §10).
+ * Engine fixtures for the Reference vs SQL/DBSP comparison: workload programs that exercise the
+ * engines on ranked invites, M-of-N approval, releases and routes, windows, `min_val` and `reject`
+ * checks. They are NOT supported authority rules: authority is `STANDARD_AUTHORITY_RULES` or a
+ * page's own rule set (docs/AUTHORITY_MODEL.md). Only the datalog tests and benches import this
+ * file; the package does not export it and nothing at runtime loads it.
  */
+import { FUEL_AND_NOTIFICATIONS_RULES } from './fuel-notifications.js'
 
 export const ATTESTED_ADMISSION_RULES = `
 // ---------------------------------------------------------------------------
-// Preset 1: attestedAdmission
+// Workload: attestedAdmission
 // Self-admission with authority statement.time freshness, roles, scopes,
 // ranked invites (maxUses), guardians/social recovery, expiry, logTargets,
 // rotation-on-removal enforcement, and Paranoid subject:'device' downgrade guard.
@@ -305,7 +309,7 @@ can(Device, "downgrade_axis", Axis) :-
 
 export const OPEN_ADMISSION_RULES = `
 // ---------------------------------------------------------------------------
-// Preset 2: openAdmission
+// Workload: openAdmission
 // Zero-OAuth open admission: any device may join with one of the log's open roles; sequenced
 // admissions name everyone else (the creator, admins). Grants need an issuer who holds the action
 // or is an owner; only the issuer or an owner can revoke a grant.
@@ -394,7 +398,7 @@ can(Subject, Action, Resource) :-
 
 export const MULTISIG_ADMISSION_RULES = `
 // ---------------------------------------------------------------------------
-// Preset 3: multisigAdmission
+// Workload: multisigAdmission
 // M-of-N threshold admission and M-of-N threshold revocation.
 // ---------------------------------------------------------------------------
 
@@ -442,182 +446,9 @@ can(Device, Action, LogId) :-
   config("log_id", LogId).
 `
 
-export const SETTLEMENT_AND_HISTORY_RULES = `
-// ---------------------------------------------------------------------------
-// Preset 4: settlementAndHistory
-// Quorum settled(S), all 8 history admission kinds (open, signed-frontier,
-// threshold-quorum, member-quorum, optimistic-challenge, merkle-anchor,
-// pinned-checkpoint, pinnedFrontier), governed & timed takeover with monotonic
-// recovery_fence, competing-takeover conflict detection, committee finality
-// protection, and same-epoch equivocation vs epoch supersession.
-// ---------------------------------------------------------------------------
-
-relation config(Key, Value) base proof_key(hash-keyed: Key);
-relation statement(StatementId, Contract, Epoch, Height) base proof_key(hash-keyed: StatementId);
-relation signs(Signer, StatementId) base;
-relation committee(Contract, Epoch, Signer) base;
-relation threshold(Contract, Epoch, Threshold) base proof_key(hash-keyed: Contract, Epoch);
-relation contract_kind(Contract, Epoch, Kind) base proof_key(hash-keyed: Contract, Epoch);
-
-// History admission inputs
-relation domain_history_kind(Domain, Kind) base proof_key(hash-keyed: Domain);
-relation candidate_item(Domain, ItemId, EvidenceRef, Height) base;
-relation frontier_signer(Domain, Signer) base;
-relation active_member(Domain, Member) base;
-relation member_quorum_threshold(Domain, Threshold) base proof_key(hash-keyed: Domain);
-relation optimistic_proposal(Domain, ProposalId, ProposedAt, WindowMs) base proof_key(hash-keyed: Domain, ProposalId);
-relation valid_challenge(ProposalId, Challenger) base proof_key(hash-keyed: ProposalId);
-relation anchor_proof(StatementId, AnchorHash) base;
-relation trusted_anchor(AnchorHash) base proof_key(hash-keyed: AnchorHash);
-relation pinned_checkpoint(Domain, Height, CheckpointHash) base proof_key(hash-keyed: Domain, Height);
-relation pinned_frontier(Domain, FrontierId) base proof_key(hash-keyed: Domain, FrontierId);
-
-// Takeover & fence inputs
-relation recovery_fence(Contract, FenceHeight) base proof_key(hash-keyed: Contract);
-relation recovery_signer(Contract, Signer) base;
-relation revoked_recovery_signer(Contract, Signer, RevokedAtHeight) base proof_key(hash-keyed: Contract, Signer);
-relation takeover_threshold(Contract, BaseEpoch, Threshold) base proof_key(hash-keyed: Contract, BaseEpoch);
-relation takeover_standby(Contract, BaseEpoch, Standby) base;
-relation timed_takeover_allowed(Contract, BaseEpoch) base proof_key(hash-keyed: Contract, BaseEpoch);
-relation takeover_proposal(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight, Mode) base;
-
-// Derived settlement, history, takeover, conflict, equivocation, supersession
-relation settled(StatementId) derived proof_key(hash-keyed: StatementId) ingress;
-relation history_admitted(Domain, ItemId) derived ingress;
-relation active_recovery_signer(Contract, Signer) derived ingress;
-relation committee_certified_above(Contract, Epoch, AnchorHeight) derived proof_key(hash-keyed: Contract, Epoch, AnchorHeight) ingress;
-relation valid_takeover_candidate(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight) derived ingress;
-relation takeover_conflict(Contract, BaseEpoch, T1, T2) derived ingress;
-relation has_takeover_conflict(Contract, BaseEpoch) derived proof_key(hash-keyed: Contract, BaseEpoch) ingress;
-relation takeover_activated(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight) derived ingress;
-relation equivocation(Contract, Epoch, Height, S1, S2) derived ingress;
-relation superseded(Contract, OldEpoch, Height, StatementId) derived ingress;
-
-// Standard quorum verifier (REDESIGN.md §4.1)
-settled(S) :-
-  statement(S, Contract, Epoch, _),
-  threshold(Contract, Epoch, Thresh),
-  count(Signer : signs(Signer, S), committee(Contract, Epoch, Signer)) >= Thresh.
-
-// 1. open
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, _, _),
-  domain_history_kind(Domain, "open").
-
-// 2. signed-frontier
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, FrontierId, _),
-  domain_history_kind(Domain, "signed-frontier"),
-  frontier_signer(Domain, Signer),
-  signs(Signer, FrontierId).
-
-// 3. threshold-quorum
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, S, _),
-  domain_history_kind(Domain, "threshold-quorum"),
-  settled(S).
-
-// 4. member-quorum
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, FrontierId, _),
-  domain_history_kind(Domain, "member-quorum"),
-  member_quorum_threshold(Domain, M),
-  count(Member : signs(Member, FrontierId), active_member(Domain, Member)) >= M.
-
-// 5. optimistic-challenge
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, ProposalId, _),
-  domain_history_kind(Domain, "optimistic-challenge"),
-  optimistic_proposal(Domain, ProposalId, ProposedAt, WindowMs),
-  config("clock_time", Now),
-  Now >= ProposedAt + WindowMs,
-  not valid_challenge(ProposalId, _).
-
-// 6. merkle-anchor
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, StatementId, _),
-  domain_history_kind(Domain, "merkle-anchor"),
-  anchor_proof(StatementId, AnchorHash),
-  trusted_anchor(AnchorHash).
-
-// 7. pinned-checkpoint
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, CheckpointHash, Height),
-  domain_history_kind(Domain, "pinned-checkpoint"),
-  pinned_checkpoint(Domain, Height, CheckpointHash).
-
-// 8. pinnedFrontier
-history_admitted(Domain, ItemId) :-
-  candidate_item(Domain, ItemId, FrontierId, _),
-  domain_history_kind(Domain, "pinnedFrontier"),
-  pinned_frontier(Domain, FrontierId).
-
-// Active recovery signers (revoked recovery principals cannot self-resurrect)
-active_recovery_signer(Contract, Signer) :-
-  recovery_signer(Contract, Signer),
-  not revoked_recovery_signer(Contract, Signer, _).
-
-// Committee finality protection: committee contracts forbid superseding a certified prefix
-committee_certified_above(Contract, Epoch, AnchorHeight) :-
-  takeover_proposal(_, Contract, Epoch, _, AnchorHeight, _),
-  contract_kind(Contract, Epoch, "committee"),
-  statement(S, Contract, Epoch, CertHeight),
-  settled(S),
-  CertHeight > AnchorHeight.
-
-// Governed takeover (M-of-N active recovery admins at/above monotonic recovery_fence)
-valid_takeover_candidate(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight) :-
-  takeover_proposal(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight, "governed"),
-  NewEpoch > BaseEpoch,
-  recovery_fence(Contract, FenceHeight),
-  AnchorHeight >= FenceHeight,
-  takeover_threshold(Contract, BaseEpoch, M),
-  not committee_certified_above(Contract, BaseEpoch, AnchorHeight),
-  count(Signer : signs(Signer, TakeoverId), active_recovery_signer(Contract, Signer)) >= M.
-
-// Timed takeover (standby alone on non-committee sequencer contracts when enabled & unrevoked)
-valid_takeover_candidate(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight) :-
-  takeover_proposal(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight, "timed"),
-  NewEpoch > BaseEpoch,
-  contract_kind(Contract, BaseEpoch, "sequencer"),
-  timed_takeover_allowed(Contract, BaseEpoch),
-  recovery_fence(Contract, FenceHeight),
-  AnchorHeight >= FenceHeight,
-  takeover_standby(Contract, BaseEpoch, Standby),
-  not revoked_recovery_signer(Contract, Standby, _),
-  signs(Standby, TakeoverId).
-
-// Competing takeovers from the same pre-takeover epoch halt advancement
-takeover_conflict(Contract, BaseEpoch, T1, T2) :-
-  valid_takeover_candidate(T1, Contract, BaseEpoch, _, _),
-  valid_takeover_candidate(T2, Contract, BaseEpoch, _, _),
-  T1 != T2.
-
-has_takeover_conflict(Contract, BaseEpoch) :-
-  takeover_conflict(Contract, BaseEpoch, _, _).
-
-takeover_activated(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight) :-
-  valid_takeover_candidate(TakeoverId, Contract, BaseEpoch, NewEpoch, AnchorHeight),
-  not has_takeover_conflict(Contract, BaseEpoch).
-
-// Same-epoch cryptographic equivocation (slashable: strictly SAME Contract, Epoch, Height)
-equivocation(Contract, Epoch, Height, S1, S2) :-
-  statement(S1, Contract, Epoch, Height),
-  settled(S1),
-  statement(S2, Contract, Epoch, Height),
-  settled(S2),
-  S1 != S2.
-
-// Epoch supersession (non-slashable: old-epoch statements above takeover AnchorHeight)
-superseded(Contract, OldEpoch, Height, S) :-
-  statement(S, Contract, OldEpoch, Height),
-  takeover_activated(_, Contract, OldEpoch, _NewEpoch, AnchorHeight),
-  Height > AnchorHeight.
-`
-
 export const PUBLISHING_AND_BUILDERS_RULES = `
 // ---------------------------------------------------------------------------
-// Preset 5: publishingAndBuilders
+// Workload: publishingAndBuilders
 // Releases, per-participant routes, servable branches (verified builds),
 // service-enforced branch read ACLs, public retention, and builder
 // claim / challenge / sanction lifecycle.
@@ -725,118 +556,9 @@ retained_root(LogId, Root) :-
   not retention_released(LogId, Root).
 `
 
-export const FUEL_AND_NOTIFICATIONS_RULES = `
-// ---------------------------------------------------------------------------
-// Preset 6: fuelAndNotifications
-// Sovereign fuel_budget (defaults, unmetered allowlist, tumbling fuel quotas,
-// prepaid gas), tumbling ingress rate windows with bucket GC, and notify
-// capability with bad_notice K-confirmation revocation.
-// ---------------------------------------------------------------------------
-
-relation config(Key, Value) base proof_key(hash-keyed: Key);
-relation principal_active(Principal) base proof_key(hash-keyed: Principal);
-relation fuel_request(Principal, Topic) base;
-relation topic_default_fuel(Topic, MaxFuel) base proof_key(hash-keyed: Topic);
-relation unmetered_allow(Principal, Topic) base;
-relation fuel_quota_cap(Topic, WindowCap) base proof_key(hash-keyed: Topic);
-relation fuel_usage(Principal, Topic, FactId, Fuel, Time) base window(Time, 60000);
-
-relation tx_gas_request(FactId, Principal, Topic, GasLimit, MaxFeePerGas) base;
-relation prepaid_balance(Principal, Balance) base proof_key(hash-keyed: Principal);
-relation domain_per_fact_cap(Topic, PerFactCap) base proof_key(hash-keyed: Topic);
-
-relation ingress_event(Principal, EventId, Time) base window(Time, 60000);
-
-relation label_holder(Group, Principal) base proof_key(hash-keyed: Group, Principal);
-relation bad_notice(Group, Sender, FactId, Reporter) base;
-relation bad_notice_confirm(Group, Sender, FactId, Confirmer) base;
-
-relation fuel_usage_bucket(Principal, Topic, Bucket, FactId, Fuel) derived ingress;
-relation fuel_quota_ok(Principal, Topic, Bucket) derived ingress;
-relation fuel_unmetered(Principal, Topic) derived ingress;
-relation fuel_budget(Principal, Topic, Budget) derived ingress;
-relation prepaid_fuel_budget(FactId, Principal, Topic, Budget) derived ingress;
-
-relation ingress_bucket_event(Principal, Bucket, EventId) derived ingress;
-relation rate_allowed(Principal, Bucket) derived ingress;
-
-relation confirmed_bad_notice(Group, Sender, FactId) derived ingress;
-relation notify_revoked(Group, Sender) derived proof_key(hash-keyed: Group, Sender) ingress;
-relation can(Principal, Action, Resource) derived ingress;
-
-// 1. Tumbling fuel quota buckets (60_000 ms tumbling window)
-fuel_usage_bucket(Principal, Topic, Bucket, FactId, Fuel) :-
-  fuel_usage(Principal, Topic, FactId, Fuel, Time),
-  Bucket = bucket(Time, 60000).
-
-fuel_quota_ok(Principal, Topic, Bucket) :-
-  fuel_request(Principal, Topic),
-  principal_active(Principal),
-  fuel_quota_cap(Topic, WindowCap),
-  config("clock_time", Now),
-  Bucket = bucket(Now, 60000),
-  sum(Fuel : fuel_usage_bucket(Principal, Topic, Bucket, F, Fuel)) <= WindowCap.
-
-// 2. Unmetered allowlist (disabled when paranoid_fuel_metered is sealed/true)
-fuel_unmetered(Principal, Topic) :-
-  unmetered_allow(Principal, Topic),
-  principal_active(Principal),
-  not config("paranoid_fuel_metered", "true").
-
-// 3. Default per-topic fuel_budget gated by tumbling fuel quota
-fuel_budget(Principal, Topic, MaxFuel) :-
-  fuel_quota_ok(Principal, Topic, _),
-  topic_default_fuel(Topic, MaxFuel).
-
-// 4. Prepaid smart-contract gas budget check
-prepaid_fuel_budget(FactId, Principal, Topic, Budget) :-
-  tx_gas_request(FactId, Principal, Topic, GasLimit, MaxFeePerGas),
-  prepaid_balance(Principal, Balance),
-  domain_per_fact_cap(Topic, PerFactCap),
-  Balance >= GasLimit * MaxFeePerGas,
-  Budget = min_val(GasLimit, PerFactCap).
-
-// 5. Tumbling ingress rate windows of config("ingress_window_ms") ms
-ingress_bucket_event(Principal, Bucket, EventId) :-
-  ingress_event(Principal, EventId, Time),
-  config("ingress_window_ms", Window),
-  Bucket = bucket(Time, Window).
-
-rate_allowed(Principal, Bucket) :-
-  principal_active(Principal),
-  config("clock_time", Now),
-  config("ingress_window_ms", Window),
-  config("ingress_rate_limit", RateLimit),
-  Bucket = bucket(Now, Window),
-  count(E : ingress_bucket_event(Principal, Bucket, E)) < RateLimit.
-
-// 6. Notification capability + bad_notice K-confirmation revocation (REDESIGN.md §9.2)
-confirmed_bad_notice(Group, Sender, FactId) :-
-  bad_notice(Group, Sender, FactId, Reporter),
-  label_holder(Group, Reporter),
-  Reporter != Sender,
-  bad_notice_confirm(Group, Sender, FactId, Confirmer),
-  label_holder(Group, Confirmer),
-  Confirmer != Sender,
-  Confirmer != Reporter.
-
-notify_revoked(Group, Sender) :-
-  label_holder(Group, Sender),
-  config("bad_notice_threshold", K),
-  count(FactId : confirmed_bad_notice(Group, Sender, FactId)) >= K.
-
-can(Sender, "notify", Group) :-
-  label_holder(Group, Sender),
-  config("clock_time", Now),
-  config("ingress_window_ms", Window),
-  Bucket = bucket(Now, Window),
-  rate_allowed(Sender, Bucket),
-  not notify_revoked(Group, Sender).
-`
-
 export const PARANOID_AXES_RULES = `
 // ---------------------------------------------------------------------------
-// Preset 7: paranoidAxes
+// Workload: paranoidAxes
 // Three independent trust axes (admission, data_path, metadata), the Paranoid
 // preset, axis interaction guards, and the subject:'device' downgrade guard.
 // ---------------------------------------------------------------------------
@@ -938,14 +660,15 @@ can_downgrade_axis(Actor, Axis) :-
 reject "no_invalid_axis_combinations" if invalid_axis_combination(_, _);
 `
 
-export const STANDARD_PRESETS = Object.freeze({
+export const ENGINE_WORKLOADS = Object.freeze({
   attestedAdmission: ATTESTED_ADMISSION_RULES,
   openAdmission: OPEN_ADMISSION_RULES,
   multisigAdmission: MULTISIG_ADMISSION_RULES,
-  settlementAndHistory: SETTLEMENT_AND_HISTORY_RULES,
   publishingAndBuilders: PUBLISHING_AND_BUILDERS_RULES,
   fuelAndNotifications: FUEL_AND_NOTIFICATIONS_RULES,
   paranoidAxes: PARANOID_AXES_RULES,
 } as const)
 
-export type StandardPresetName = keyof typeof STANDARD_PRESETS
+export type EngineWorkloadName = keyof typeof ENGINE_WORKLOADS
+
+export { FUEL_AND_NOTIFICATIONS_RULES }

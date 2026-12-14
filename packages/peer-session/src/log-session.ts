@@ -12,7 +12,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, opensWrites, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -215,9 +215,6 @@ export {
   DEFAULT_FACT_FUEL,
   MAX_FACT_FUEL,
   GENESIS_POSITION,
-  STANDARD_RULES,
-  type StandardRuleSet,
-  presetOf,
   anchorBinding,
   domainRecordOf,
   domainLabel,
@@ -342,12 +339,12 @@ export class LogSession {
     ingestClaims(this.#derivationAccess, fact, timeMs)
   }
 
-  /** Whether an indexed claim is authorized by the log's per-log `derivation_deciders` policy. */
+  /** Whether an indexed claim's signer held `decide` on the page (`canDecideDerivation`). */
   #claimAllowed(claim: { readonly signerHex: string; readonly factId: string }): boolean {
     return claimAllowed(this.#derivationAccess, claim)
   }
 
-  /** Whether this session's signer is permitted by the log's `derivation_deciders` policy to publish execution claims. */
+  /** Whether this session's signer holds `decide` on the page, so it may publish execution claims. */
   #canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean {
     return canIAttest(this.#derivationAccess, fact, timeMs)
   }
@@ -637,7 +634,7 @@ export class LogSession {
        * earliest refused fact, so it holds where the facts are folded (authored order), then the
        * facts are submitted again. Behind a closed window the admission is refused as late.
        */
-      readonly admitAuthors?: AuthorityRole
+      readonly admitAuthors?: string
     },
   ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
     return this.#whileOpen(() => importFamilyFacts(this.#foreignAccess, domain, facts, options))
@@ -1100,7 +1097,7 @@ export class LogSession {
   installCheckpoints(
     candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
     options?: {
-      readonly trustedRoles?: readonly AuthorityRole[]
+      readonly trustedCap?: string
       /**
        * Domains to start again from the checkpoint though they hold history: ones the service's
        * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
@@ -1530,7 +1527,7 @@ export class LogSession {
     const rules = authorityGenesisOf(genesis)
     const t = fact.authorTime ?? 0
     const before = view.atTime(t - 1).registers
-    const applied = applyAuthorityFact(rules, before, evaluateAuthority(rules, before, t), fact, t)
+    const applied = applyAuthorityFact(rules, before, view.atTime(t - 1).evaluation, fact, t)
     if (!applied.ok) return { ok: false, code: applied.code, reason: applied.reason }
     const factId = computeFactId(fact)
     const entry: StoredLogEntry = { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime: t, publicFact: fact }
@@ -1792,7 +1789,7 @@ export class LogSession {
         readonly attestation?: JoinAttestation
       }
     /** Join an open log with one of its open roles. */
-    | { readonly openRole: AuthorityRole }
+    | { readonly open: true }
   ) & {
     readonly lockboxes?: readonly GroupLockbox[]
     /** The name the device's person confirmed (`validDisplayName`): it rides with the join (`display_name`). */
@@ -1932,10 +1929,10 @@ export class LogSession {
 
   #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
-  /** Credential/name assertions attached when this device writes as a guest (`guest_writes`). */
+  /** Credential/name assertions attached when this device writes as a guest (`opensWrites`). */
   #guestCredentialParts(spec: DomainRecord): readonly FactPart[] {
     const asGuest = domainLabel(spec) === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
-      this.#authorityView.latest().registers.guestWrites !== null
+      opensWrites(this.#authorityView.latest().registers)
     return asGuest && this.#guestCredential !== null ? [
       credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation),
       // The name it writes under, unless it stays anonymous
@@ -1944,7 +1941,7 @@ export class LogSession {
   }
 
   /**
-   * Write as a guest under this sign-in (`guest_writes` of `signed-in`): facts this device writes
+   * Write as a guest under this sign-in (a `write` grant to `@signed-in`): facts this device writes
    * while it holds no write carry the credential (`credentialPart`), and the name the guest writes
    * under when it keeps one (`guestNamePart`). `null` writes as anyone.
    */

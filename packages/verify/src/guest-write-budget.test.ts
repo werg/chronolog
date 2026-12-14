@@ -1,6 +1,6 @@
 /**
  * Layer 3: a guest's content upload (`putContent`) and a guest's fact draw from one budget. A log's
- * `guest_writes.limits` cap, per fixed window of `windowMs`, how many guest requests each key, each
+ * `guest_limits` cap, per fixed window of `windowMs`, how many guest requests each key, each
  * signed-in account (over all its keys) and all guests of the log together may make. A guest's
  * `putContent` batch that stores nodes or retains roots counts as one such request; past a limit
  * the service refuses it with `CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED` before it stores or
@@ -56,7 +56,7 @@ const scenario = fc.record({
   startOffset: fc.nat({ max: 59_999 }),
 }).chain(s => fc.record({ s: fc.constant(s), steps: fc.array(step(s.windowMs), { minLength: 1, maxLength: 18 }) }))
 
-/** Window-history model of `guest_writes.limits`: what was admitted, and when. */
+/** Window-history model of `guest_limits`: what was admitted, and when. */
 class GuestBudgetModel {
   readonly #admitted: { readonly window: number; readonly key: number; readonly account: string | null }[] = []
   constructor(readonly limits: Required<Pick<GuestLimits, 'windowMs' | 'perKey' | 'perAccount' | 'perLog'>>) {}
@@ -96,11 +96,15 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const clock = { ms: BASE_MS + s.startOffset }
   const { api, service } = serviceOver(transport, () => clock.ms)
   const owner = createLogIdentity()
-  const genesis = await createLog(api, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
+  // Invitation-only but for the guest grant below: only `book` takes guest writes
+  const genesis = await createLog(api, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perLog: s.perLog }
   const opened = await api.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: clock.ms,
-    assertions: [{ relation: 'guest_writes', guestWrites: { who: s.who, topics: ['book'], limits } }] }))
+    assertions: [
+      { relation: 'grant', subject: s.who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' },
+      { relation: 'guest_limits', limits },
+    ] }))
   expect(opened.ok, JSON.stringify(opened)).toBe(true)
 
   const keys: LogPrincipalIdentity[] = GUEST_ACCOUNTS.map(() => createLogIdentity())

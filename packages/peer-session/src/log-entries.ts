@@ -21,6 +21,8 @@ export function compareAuthored(a: { readonly t: number; readonly id: string }, 
 export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number, signaturesChecked = false) {
   const rules = authorityGenesisOf(genesis)
   let registers = AuthorityRegisters.initial(rules)
+  // Each fact's result carries the evaluation the next fact is judged by: one evaluation per fact
+  let evaluation = evaluateAuthority(rules, registers)
   let latestTimeMs = 0
   const snapshots = new Map<number, AuthorityRegisters>()
   const seen = new Set<string>()
@@ -30,11 +32,11 @@ export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly 
     if (seen.has(id)) continue
     seen.add(id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityFact(rules, registers, evaluateAuthority(rules, registers, t), fact, t, signaturesChecked)
-    if (result.ok) registers = result.registers
+    const result = applyAuthorityFact(rules, registers, evaluation, fact, t, signaturesChecked)
+    if (result.ok) ({ registers, evaluation } = result)
     snapshots.set(t, registers)
   }
-  return { registers, evaluation: evaluateAuthority(rules, registers, atTimeMs ?? latestTimeMs), latestTimeMs, snapshots }
+  return { registers, evaluation, latestTimeMs, snapshots }
 }
 
 export function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): string | null {

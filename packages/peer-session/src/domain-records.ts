@@ -1,16 +1,14 @@
 /**
- * Domain records and the standard authority rule sets (docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
+ * Domain records (docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
  *
  * The genesis states each domain's initial record (its lane, finality and privacy) and the rule set
  * the log starts under; the authority domain rotates them later (`domain_lane`, `domain_finality`,
  * `domain_privacy`, `authority_rules`). This module holds the shapes' checks, shared by `createLog`,
  * the genesis check and the authority fold, so that all three refuse the same records.
  */
-import { utf8 } from '@chronolog/canonical'
-import { ATTESTED_ADMISSION_RULES, OPEN_ADMISSION_RULES } from '@chronolog/datalog'
+import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
 import { DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
-import { programRef } from './program-bodies.js'
 import type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
@@ -31,28 +29,6 @@ export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
   hostView: 'store-and-relay',
   disclosure: Object.freeze({ exports: 'none' }),
 })
-
-export type StandardRuleSet = 'attestedAdmission' | 'openAdmission'
-
-/** The standard authority rule sets, by content address of their Datalog source. */
-export const STANDARD_RULES: Readonly<Record<StandardRuleSet, string>> = Object.freeze({
-  attestedAdmission: programRef(utf8(ATTESTED_ADMISSION_RULES)),
-  openAdmission: programRef(utf8(OPEN_ADMISSION_RULES)),
-})
-
-const PRESET_BY_REF: ReadonlyMap<string, StandardRuleSet> = new Map(
-  (Object.entries(STANDARD_RULES) as [StandardRuleSet, string][]).map(([preset, ref]) => [ref, preset]),
-)
-
-/**
- * The preset a standard rule set's ref names, for the preset-based authority engine. Throws
- * `AUTHORITY_RULES_UNKNOWN` on any other ref. Temporary: rule sets as data replace it.
- */
-export function presetOf(rulesRef: string): StandardRuleSet {
-  const preset = PRESET_BY_REF.get(rulesRef)
-  if (preset === undefined) throw new Error(`AUTHORITY_RULES_UNKNOWN: ${rulesRef}`)
-  return preset
-}
 
 /** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default). */
 export function anchorBinding(policy: SettlementPolicy = DEFAULT_SETTLEMENT): VerifierBinding {
@@ -138,7 +114,7 @@ export function domainRecordProblem(record: unknown): string | null {
 
 /**
  * Why a genesis's records cannot start a log, or null: each domain record valid, names distinct and
- * not the authority domain's, topics in one domain each, the rule set a standard one, and the
+ * not the authority domain's, topics in one domain each, the rule set the standard one, and the
  * authority domain's finality a valid binding.
  */
 export function genesisRecordsProblem(genesis: {
@@ -146,7 +122,7 @@ export function genesisRecordsProblem(genesis: {
   readonly authorityFinality: unknown
   readonly domains: unknown
 }, authorityDomain: string): string | null {
-  if (typeof genesis.authorityRules !== 'string' || !PRESET_BY_REF.has(genesis.authorityRules)) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under a standard rule set'
+  if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
   const finality = verifierBindingProblem(genesis.authorityFinality)
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'

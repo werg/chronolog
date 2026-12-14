@@ -112,15 +112,6 @@
       "@chronolog/authority/definition": [
         "packages/authority/src/definition.ts"
       ],
-      "@chronolog/authority/admission": [
-        "packages/authority/src/admission.ts"
-      ],
-      "@chronolog/authority/interpretation": [
-        "packages/authority/src/interpretation.ts"
-      ],
-      "@chronolog/authority/settlement": [
-        "packages/authority/src/settlement.ts"
-      ],
       "@chronolog/peer-session": [
         "packages/peer-session/src/index.ts"
       ],

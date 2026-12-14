@@ -31,7 +31,8 @@ export interface CreateLogSessionTestOptions {
   readonly bindings: readonly LogSessionTestBinding[]
   /** Include an encrypted `'private'` domain with ML-KEM-768 lockboxes (auto-enabled if any binding targets `'private'`). */
   readonly privateDomain?: boolean
-  readonly rules?: CreateDomainLogOptions['rules']
+  /** The genesis grants (absent: the standard ones, `@signed-in` writes the page). */
+  readonly grants?: CreateDomainLogOptions['grants']
   readonly createdAtMs?: number
 }
 
@@ -103,7 +104,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
   const genesis = await createLog(host, {
     creator: identities[0]!,
     createdAtMs,
-    rules: options.rules ?? 'attestedAdmission',
+    ...(options.grants !== undefined ? { grants: options.grants } : {}),
     trustedIssuers: [host.identity.publicKeyHex],
     domains,
     ...(hasPrivate && privateGroupId !== null && epoch1Key !== null ? { initialGroups: [groupEpoch(privateGroupId, epoch1Key)] } : {}),

@@ -1,8 +1,8 @@
 /**
  * Layer 3: the page log's capability grammar and request identity.
  *
- * 1. Capability parity. Every member's role (owner > admin > key-courier > writer > reader, and a
- *    stranger) answers every capability name the same way along each reference path: the
+ * 1. Capability parity. Every member's role (the standard roles: owner, admin, courier, writer,
+ *    reader, and a stranger) answers every capability name the same way along each reference path: the
  *    reference table below (roles to the grammar's words), the session's grants
  *    (`LogAuthorityView.grants`, what `LogApplicationSession.can` reads), a program's `ctx.can`
  *    and SQL `chronolog_can()`. Names outside the grammar (authority actions, `guardian`,
@@ -19,15 +19,17 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
-import type { AuthorityRole, LogPrincipalIdentity } from '@chronolog/peer-session'
+import type { LogPrincipalIdentity } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
 const WORDS = ['administrator', 'publisher', 'writer', 'reader', 'member', 'agent'] as const
 /** The reference meaning of the grammar on the page log, by role. */
-const HOLDS: Readonly<Record<AuthorityRole | 'stranger', readonly string[]>> = {
+type Role = 'owner' | 'admin' | 'courier' | 'writer' | 'reader'
+/** A courier carries keys and reads: it no longer writes (docs/AUTHORITY_MODEL.md §2.4). */
+const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   owner: ['administrator', 'publisher', 'writer', 'reader', 'member'],
   admin: ['administrator', 'publisher', 'writer', 'reader', 'member'],
-  'key-courier': ['writer', 'reader', 'member'],
+  courier: ['reader', 'member'],
   writer: ['writer', 'reader', 'member'],
   reader: ['reader', 'member'],
   stranger: [],
@@ -52,11 +54,11 @@ export default {
   },
 };`
 
-async function pageLog(roles: readonly AuthorityRole[]) {
+async function pageLog(roles: readonly Role[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source', 'probe'] }] })
-  const members: [AuthorityRole, LogPrincipalIdentity][] = [['owner', owner]]
+  const members: [Role, LogPrincipalIdentity][] = [['owner', owner]]
   for (const role of roles) {
     const who = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: who.publicKeyHex, role })
@@ -91,8 +93,8 @@ const CHAIN = (() => {
 
 describe('page-log request identity and capabilities (Layer 3)', () => {
   it('every role answers every capability name alike on the reference table, the grants, ctx.can and chronolog_can', async () => {
-    const { session, members } = await pageLog(['admin', 'key-courier', 'writer', 'reader'])
-    const people: [AuthorityRole | 'stranger', string][] = [...members.map(([role, who]) => [role, who.publicKeyHex] as [AuthorityRole, string]), ['stranger', createLogIdentity().publicKeyHex]]
+    const { session, members } = await pageLog(['admin', 'courier', 'writer', 'reader'])
+    const people: [Role | 'stranger', string][] = [...members.map(([role, who]) => [role, who.publicKeyHex] as [Role, string]), ['stranger', createLogIdentity().publicKeyHex]]
     const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
     await fc.assert(fc.asyncProperty(
       fc.constantFrom(...people),

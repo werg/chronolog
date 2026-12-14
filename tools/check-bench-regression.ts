@@ -35,7 +35,13 @@ import {
 } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel'
 import {
-  STANDARD_RULES,
+  ANYONE,
+  PAGE,
+  SIGNED_IN,
+  STANDARD_AUTHORITY_RULES_REF,
+  STANDARD_ROLES_REF,
+  admitAs,
+  evaluationOf,
   LogApplicationSession,
   LogService,
   type LogSession,
@@ -47,7 +53,6 @@ import {
   AuthorityRegisters,
   createAuthorityFact,
   createLog,
-  evaluateAuthority,
   publishExportedView,
   evaluateNotificationRules,
   readDelegationImport,
@@ -252,7 +257,7 @@ async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>
 
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
- * admission facts end to end (`evaluateAuthority` + `applyAuthorityFact`, signature check included)
+ * admission facts end to end (`evaluationOf` + `applyAuthorityFact`, signature check included)
  * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
@@ -263,10 +268,10 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     logId,
     creatorPublicKeyHex: owner.publicKeyHex,
     creatorAccountId: 'acct:owner',
-    authorityRules: STANDARD_RULES.attestedAdmission,
+    authorityRules: STANDARD_AUTHORITY_RULES_REF,
+    roles: STANDARD_ROLES_REF,
+    grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }],
     trustedIssuers: [],
-    defaultSelfAdmitRole: 'writer',
-    openRoles: ['writer', 'reader'],
     maxAttestationSkewMs: 300_000,
   }
   const device = (i: number): string => {
@@ -281,7 +286,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     t += 1
     const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: t, assertions })
     const start = performance.now()
-    const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
     const ms = performance.now() - start
     assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
     if (!res.ok) throw new Error('unreachable')
@@ -291,12 +296,12 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   }
   const bulk = members - samples
   for (let i = 0; i < bulk; i += 50) {
-    submit(Array.from({ length: Math.min(50, bulk - i) }, (_, k) => ({ relation: 'admit' as const, principalHex: device(i + k), role: 'writer' as const })))
+    submit(Array.from({ length: Math.min(50, bulk - i) }, (_, k) => admitAs(device(i + k), 'writer')).flat())
   }
   const times: number[] = []
   const fuels: number[] = []
   for (let i = bulk; i < members; i++) {
-    const r = submit([{ relation: 'admit', principalHex: device(i), role: 'writer' }])
+    const r = submit(admitAs(device(i), 'writer'))
     times.push(r.ms)
     fuels.push(r.fuel)
   }
@@ -305,7 +310,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   const r0 = performance.now()
   const replayed = replayAuthority(genesis, history)
   const replayMs = performance.now() - r0
-  assert(replayed.rejected === 0 && replayed.registers.roles.size === members + 1, 'authority replay must reproduce every admission')
+  assert(replayed.rejected === 0 && replayed.registers.devices.size === members + 1, 'authority replay must reproduce every admission')
   return { medianMs: times[times.length >> 1]!, fuel: fuels[fuels.length >> 1]!, replayMs }
 }
 
@@ -355,7 +360,7 @@ async function measureDelegationImport(size: number): Promise<{
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
     logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-    authorityRules: STANDARD_RULES.attestedAdmission, trustedIssuers: [], defaultSelfAdmitRole: 'writer', openRoles: [], maxAttestationSkewMs: 300_000,
+    authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
@@ -384,7 +389,7 @@ async function measureDelegationImport(size: number): Promise<{
       })
       bytes += encodeKernelCbor(fact).length
       const start = performance.now()
-      const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
       ms += performance.now() - start
       assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
       if (res.ok) regs = res.registers
@@ -444,7 +449,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   }
   for (let i = 0; i < members; i += 50) {
     const batch = Array.from({ length: Math.min(50, members - i) }, (_, k) => device(i + k))
-    const res = await admin.session.submitAuthority(batch.flatMap(p => [{ relation: 'admit' as const, principalHex: p, role: 'reader' as const }, { relation: 'member_wrap_key' as const, principalHex: p, wrapKeyHex }]))
+    const res = await admin.session.submitAuthority(batch.flatMap(p => [...admitAs(p, 'reader'), { relation: 'member_wrap_key' as const, principalHex: p, wrapKeyHex }]))
     assert(res.ok, `bench admission at ${members} rejected`)
   }
   take()

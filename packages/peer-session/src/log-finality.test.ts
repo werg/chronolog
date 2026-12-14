@@ -8,6 +8,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
+import { admitAs } from './datalog-authority.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -74,8 +75,8 @@ describe('finality with no service', () => {
     const { genesis, facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: [
-        { relation: 'admit', principalHex: admin.publicKeyHex, role: 'admin' },
-        { relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' },
+        ...admitAs(admin.publicKeyHex, 'admin'),
+        ...admitAs(writer.publicKeyHex, 'writer'),
       ],
     })
     expect(genesis).not.toHaveProperty('notaryPublicKeyHex')
@@ -117,7 +118,7 @@ describe('finality with no service', () => {
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
-      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
@@ -156,7 +157,7 @@ describe('finality with no service', () => {
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
-      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
@@ -186,7 +187,7 @@ describe('finality with no service', () => {
     const a = open(genesis, owner, clock)
     await a.ingestPeerFacts('authority', facts)
     clock.t += 10
-    const admitted = await a.submitAuthority([{ relation: 'admit', principalHex: newcomer.publicKeyHex, role: 'writer' }])
+    const admitted = await a.submitAuthority(admitAs(newcomer.publicKeyHex, 'writer'))
     expect(admitted.ok).toBe(true)
     const n = open(genesis, newcomer, clock)
     await gossip(a, n)
@@ -212,7 +213,7 @@ describe('finality with no service', () => {
     const secret: DomainOptions = { domain: 'secret', privacy: { content: { group } }, isDefaultDomain: false, topics: ['secret'] }
     const { genesis, facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN, secret],
-      initialAuthority: [{ relation: 'admit', principalHex: member.publicKeyHex, role: 'writer' }, { relation: 'group_policy', group, policy: { roles: ['writer'] } }],
+      initialAuthority: admitAs(member.publicKeyHex, 'writer'),
       initialGroups: [groupEpoch(group, key1)],
     })
     const a = open(genesis, owner, clock)
@@ -248,7 +249,7 @@ describe('finality with no service', () => {
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
-      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)

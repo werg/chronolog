@@ -5,7 +5,8 @@ import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
-import { createAuthorityFact } from './datalog-authority.js'
+import { admitAs, createAuthorityFact } from './datalog-authority.js'
+import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
   LogSession,
@@ -73,7 +74,7 @@ describe('hosted log service', () => {
     expect(checks() - before).toBe(1)
     expect(await authorityFacts()).toBe(held + 1)
     // A forged admission is still checked, and refused
-    const genuine = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'writer' }] })
+    const genuine = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(), assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
     const signature = genuine.signature.slice(); signature[100]! ^= 1
     const sent = checks()
     expect(await host.submitAuthorityFact(logId, { ...genuine, signature })).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
@@ -613,7 +614,8 @@ describe('hosted log service', () => {
     const guest = createLogIdentity()
     const { logId } = await createLog(host, {
       creator: owner,
-      initialAuthority: [{ relation: 'guest_writes', guestWrites: { who: 'anyone', topics: ['app'] } }],
+      // Anyone writes to `app` (a write grant on the topic); the page itself grants signed-in writers
+      initialAuthority: [{ relation: 'grant', subject: ANYONE, role: 'writer', target: 'topic:app' }],
     })
     let seq = 0
     const send = (signer: LogPrincipalIdentity, text: string) => {
@@ -638,7 +640,7 @@ describe('hosted log service', () => {
     const owner = createLogIdentity()
     const member = createLogIdentity()
     const outsider = createLogIdentity()
-    const { logId } = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'admit', principalHex: member.publicKeyHex, role: 'reader' }] })
+    const { logId } = await createLog(host, { creator: owner, initialAuthority: admitAs(member.publicKeyHex, 'reader') })
     let seq = 0
     const frame = (signer: LogPrincipalIdentity, to: string | null, signedLogId = logId) => {
       const issuedAtMs = Date.now()
@@ -679,9 +681,11 @@ describe('hosted log service', () => {
     })
     const owner = createLogIdentity({ accountId: 'owner' })
     const signer = suspended ? owner : createLogIdentity()
+    // Guests write to the public topic (a grant on it, not on the page: it gives no read of the page)
+    const topic = privateDefault ? 'topic:feed' : 'topic:app'
     const { logId } = await createLog(host, {
       creator: owner,
-      initialAuthority: [{ relation: 'guest_writes', guestWrites: who === null ? null : { who, topics: null } }],
+      grants: who === null ? [] : [{ subject: who === 'anyone' ? ANYONE : SIGNED_IN, role: 'writer', target: topic }],
       ...(privateDefault ? { domains: [
         { domain: 'feed', isDefaultDomain: false, topics: ['feed'] },
         { domain: 'team', privacy: { content: { group: 'ee'.repeat(32) } }, isDefaultDomain: true, topics: ['notes'] },

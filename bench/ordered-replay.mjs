@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { cpus } from 'node:os'
 import process from 'node:process'
-import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { admitAs, createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 const length = Number(process.argv[2] ?? 32), repeats = Number(process.argv[3] ?? 5)
@@ -19,7 +19,7 @@ for (let run = 0; run < repeats; run++) {
   const genesis = await createLog(host, {
     creator: owner, finality: 'none',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
-    initialAuthority: [tailAuthor, lateAuthor].map(a => ({ relation: 'admit', principalHex: a.publicKeyHex, role: 'writer' })),
+    initialAuthority: [tailAuthor, lateAuthor].flatMap(a => admitAs(a.publicKeyHex, 'writer')),
   })
   const open = identity => LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const base = await open(owner)

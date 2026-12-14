@@ -5,7 +5,7 @@
     "find": "      if (arg.kind === 'literal' || (arg.kind === 'var' && atomVars.has(arg.name))) continue",
     "replace": "      if (arg.kind !== 'wildcard') continue",
     "suite": "packages/datalog/src/datalog.test.ts",
-    "test": "refuses recursion that derives values outside the active domain, and keeps bounded recursion and every standard preset"
+    "test": "refuses recursion that derives values outside the active domain, and keeps bounded recursion, the standard rule sets and every engine workload"
   },
   {
     "id": "authority-grant-without-dominance",
@@ -86,5 +86,125 @@
     "replace": "  return state.holdersOf('govern', PAGE).some(([s]) => alive(s, 0))",
     "suite": "packages/authority/src/evaluator.test.ts",
     "test": "a page stays governable while a live principal holds govern"
+  },
+  {
+    "id": "authority-private-cut-passes-read",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "(cap === 'read' ? aboveReadCut : aboveCut)",
+    "replace": "(cap === 'read' ? false : aboveCut)",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "a cut on a key group or in a private domain limits read too: only grants below it, or governing the page"
+  },
+  {
+    "id": "authority-public-cut-limits-read",
+    "source": "packages/authority/src/evaluator.ts",
+    "find": "  if (targetKind(target) === 'keys') return true\n  const domain = domainOf(state, target)\n  return domain !== undefined && state.isPrivateDomain(domain)",
+    "replace": "  return true",
+    "suite": "packages/authority/src/evaluator.test.ts",
+    "test": "a cut on a key group or in a private domain limits read too: only grants below it, or governing the page"
+  },
+  {
+    "id": "authority-hook-authorize-ignored",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      if (!hookAuthorizes(authorityHook('authorize', hooks.authorize), genesis.logId, regs, fact, nowMs)) {",
+    "replace": "      if (false && !hookAuthorizes(authorityHook('authorize', hooks.authorize), genesis.logId, regs, fact, nowMs)) {",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a narrowing hook refuses what it names, allows the rest, and a page without hooks never calls one"
+  },
+  {
+    "id": "authority-hook-post-ignored",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      if (!hookAcceptsPost(authorityHook('post', hooks.post), genesis.logId, regs, next, fact, nowMs)) {",
+    "replace": "      if (false && !hookAcceptsPost(authorityHook('post', hooks.post), genesis.logId, regs, next, fact, nowMs)) {",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "the post hook judges the registers a fact leaves; a hook that does not compile is refused when bound"
+  },
+  {
+    "id": "authority-hook-any-nonzero-allows",
+    "source": "packages/peer-session/src/authority-hooks.ts",
+    "find": "  return outcome.ok && outcome.result === 1",
+    "replace": "  return outcome.ok ? outcome.result !== 0 : true",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a hook never widens: a fact the rules refuse stays refused without consulting it, and only an answer of 1 allows"
+  },
+  {
+    "id": "authority-hook-before-rules",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  const hooks = segmentAt(regs.authorityRules, nowMs)?.hooks",
+    "replace": "  const hooks = segmentAt(regs.authorityRules, nowMs + 1)?.hooks",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a rotation applies to facts after its own position: binding, then unbinding, a hook"
+  },
+  {
+    "id": "authority-hook-uncompiled-bound",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (hooks?.post !== undefined) authorityHook('post', hooks.post)",
+    "replace": "            void 0",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "the post hook judges the registers a fact leaves; a hook that does not compile is refused when bound"
+  },
+  {
+    "id": "authority-unjoined-anyone-writer-is-member",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "          const writer = guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition))",
+    "replace": "          const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)",
+    "suite": "packages/peer-session/src/log-tx-account.test.ts",
+    "test": "every device of one account writes as it; a device without one, and anyone's write, as none; a signed-in guest as its own"
+  },
+  {
+    "id": "authority-ingress-unjoined-skips-guest",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {",
+    "replace": "      if (!this.#allowsIn(log, registers, senderHex, 'write', logId)) {",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "a role without decide lets anonymous guests write but not decide, even under trustedSigners: \"*\""
+  },
+  {
+    "id": "authority-ban-unjoined-key-ignored",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    for (const b of regs.banned) if (!b.startsWith('account:')) otherKeys.set(deviceSubjectOf(b), b)",
+    "replace": "",
+    "suite": "packages/verify/src/derivation-deciders.test.ts",
+    "test": "blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans"
+  },
+  {
+    "id": "authority-delegated-device-not-member",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  for (const hex of delegatedDevices(regs)) if (!regs.revoked.has(hex)) out.add(hex)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "gives the devices a Home lists roles on a page log, and takes them back when it drops them"
+  },
+  {
+    "id": "authority-held-join-named-member",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    if (isJoined(next, author) && canOn(after, me, 'read', PAGE, at)) {",
+    "replace": "    if (canOn(after, me, 'read', PAGE, at)) {",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "keeps a held join's name with its request on a page open to anyone"
+  },
+  {
+    "id": "authority-gated-grant-bypasses-quorum",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      for (const cap of state.roleCaps(grant.role) ?? []) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "gates granting a gated capability: an owner grant under a quorum is a proposal's"
+  },
+  {
+    "id": "authority-proposal-needs-proposer",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    const actor = isJoined(regs, p.proposer) ? p.proposer : author",
+    "replace": "    const actor = p.proposer",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "applies a proposal whose proposer left, once the approvers still in the page reach the threshold"
+  },
+  {
+    "id": "authority-delegated-key-votes",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "!regs.devices.has(deviceSubjectOf(principalHex)) || ",
+    "replace": "",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "casts no vote for a device key a source lists: it holds the grant, not a vote"
   }
 ]

@@ -254,7 +254,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // The fact's command parts and this one's place among them
           updates: ctx.updates.map(u => ({ topic: u.topic, input: (u.input ?? null) as JsonValue })),
           updateIndex: ctx.updateIndex,
-          // A guest (`guest_writes`) holds no role: programs tell it apart from members
+          // A guest (writing under a grant to `@signed-in` or `@anyone`) holds no role: programs tell it apart from members
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),

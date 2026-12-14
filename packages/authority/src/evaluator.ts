@@ -106,16 +106,37 @@ export function subjectsOf(state: AuthorityState, principal: string, at: number)
   return [...out]
 }
 
-/** A target and its ancestors, each marked when it lies above an inheritance cut. */
-function ancestry(state: AuthorityFacts, target: string): readonly (readonly [string, boolean])[] {
-  const out: [string, boolean][] = []
+/**
+ * Whether a cut at `target` limits `read` too: the target is a key group, or lies in a private
+ * domain, where the key group enforces who reads (§2.2). A cut in a public domain limits only the
+ * other capabilities: anyone holding the data reads it.
+ */
+function cutsRead(state: AuthorityFacts, target: string): boolean {
+  if (targetKind(target) === 'keys') return true
+  const domain = domainOf(state, target)
+  return domain !== undefined && state.isPrivateDomain(domain)
+}
+
+/**
+ * A target and its ancestors, each marked when it lies above an inheritance cut (`aboveCut`) and
+ * when that cut limits `read` too (`aboveReadCut`, `cutsRead`).
+ */
+function ancestry(state: AuthorityFacts, target: string): readonly (readonly [string, boolean, boolean])[] {
+  const out: [string, boolean, boolean][] = []
   let above = false
+  let aboveRead = false
   for (let t: string | null = target; t !== null; t = targetParent(t, topic => state.domainOfTopic(topic))) {
-    out.push([t, above])
-    if (state.isCut(t)) above = true
+    out.push([t, above, aboveRead])
+    if (state.isCut(t)) {
+      above = true
+      if (!aboveRead && cutsRead(state, t)) aboveRead = true
+    }
   }
   return out
 }
+
+/** Whether a capability from above a cut is limited there: non-read ones always, `read` below a read-limiting cut. */
+const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => (cap === 'read' ? aboveReadCut : aboveCut)
 
 function holdsOn(state: AuthorityState, subjects: readonly string[], cap: string, target: string, at: number): string | null {
   for (const s of subjects) {
@@ -128,7 +149,8 @@ function holdsOn(state: AuthorityState, subjects: readonly string[], cap: string
 /**
  * Whether `principal` holds `cap` on `target` at authority time `at`: some subject it acts as holds
  * it on the target or an ancestor. Below an inheritance cut, grants above it give non-read
- * capabilities only to principals holding `govern` on the page.
+ * capabilities only to principals holding `govern` on the page; below a cut on a key group or in a
+ * private domain, `read` too.
  */
 export function can(state: AuthorityState, principal: string, cap: string, target: string, at: number): boolean {
   return explainPath(state, principal, cap, target, at) !== null
@@ -139,8 +161,8 @@ function explainPath(state: AuthorityState, principal: string, cap: string, targ
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return null
   let governs: boolean | undefined
-  for (const [t, aboveCut] of ancestry(state, target)) {
-    if (aboveCut && cap !== 'read') {
+  for (const [t, aboveCut, aboveReadCut] of ancestry(state, target)) {
+    if (limited(cap, aboveCut, aboveReadCut)) {
       governs ??= holdsOn(state, subjects, 'govern', PAGE, at) !== null
       if (!governs) continue
     }
@@ -157,13 +179,13 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
   if (subjects.length === 0) return []
   const caps = new Set<string>()
   let governs: boolean | undefined
-  for (const [t, aboveCut] of ancestry(state, target)) {
+  for (const [t, aboveCut, aboveReadCut] of ancestry(state, target)) {
     if (aboveCut) governs ??= holdsOn(state, subjects, 'govern', PAGE, at) !== null
     for (const s of subjects) {
       authorityCounters.lookups += 1
       for (const [cap, until] of state.subjectCapsOn(s, t)) {
         if (at > until) continue
-        if (aboveCut && cap !== 'read' && governs !== true) continue
+        if (limited(cap, aboveCut, aboveReadCut) && governs !== true) continue
         caps.add(cap)
       }
     }
@@ -294,7 +316,7 @@ export function checkGrant(
     return { ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED', reason: `anchor goes only to keys, accounts and named groups, not ${grant.subject}` }
   }
   // Only a grant that gives nothing but `read` is a read limit; a role with more (write, os.login)
-  // is what a cut is for, and its read is inherited anyway
+  // is what a cut is for (in a public domain its read is inherited anyway)
   if (caps.length > 0 && caps.every(c => c === 'read') && ancestry(state, grant.target).some(([t]) => t !== PAGE && state.isCut(t))) {
     const domain = domainOf(state, grant.target)
     if (domain !== undefined && !state.isPrivateDomain(domain)) {

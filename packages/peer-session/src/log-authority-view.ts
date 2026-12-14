@@ -3,23 +3,26 @@ import { evaluateLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
 /** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
-import { vString, type ReferenceResult } from '@chronolog/datalog'
+import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
-import { LOG_AUTHORITY_ACTIONS, logCapabilitiesOf } from '@chronolog/protocol'
+import { bytesToHex } from '@chronolog/canonical'
+import { logCapabilitiesOf } from '@chronolog/protocol'
+import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import {
   AuthorityRegisters,
   authorityPrincipals,
-  effectiveRole,
+  authorityStateOf,
   canDecideDerivation,
-  derivationDecidersOf,
+  deviceSubjectOf,
   domainFinalityAt,
   domainLaneAt,
   domainPrivacyAt,
-  evaluateAuthority,
+  evaluationOf,
   guestStanding,
+  isJoined,
   partToAssertion,
+  signsAs,
   type BindRegister,
-  type DerivationDecidersRegister,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { RULE_SOURCE_MAX_BYTES } from './domain-records.js'
@@ -30,17 +33,24 @@ export interface AuthorityAt {
   readonly timeMs: number
   readonly registers: AuthorityRegisters
   readonly evaluation: ReferenceResult
+  /** What the evaluator reads at this time (`@chronolog/authority` `can`, `capsOf`, `holders`). */
+  readonly state: AuthorityState
 }
-
-const AGENT_ACCOUNT = /^agent:./u
 
 /**
- * Whether `evaluation` derives `can(principalHex, action, resource)`: a membership test, where
- * `queryCan` would also search out a provenance proof nobody reads.
+ * The target a resource names: the page for the log's own id, a target as written (`domain:`,
+ * `keys:`, `branch:`, `topic:`, `page`), else the topic of that name.
  */
-export function authorityAllows(evaluation: ReferenceResult, principalHex: string, action: string, resource: string): boolean {
-  return evaluation.contains('can', [vString(principalHex), vString(action), vString(resource)])
+export function resourceTarget(logId: string, resource: string): string {
+  if (resource === logId || resource === PAGE) return PAGE
+  return /^(?:domain|keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : `topic:${resource}`
 }
+
+/**
+ * The words programs still ask in until reducers ask the evaluator itself (docs/AUTHORITY_MODEL.md
+ * §5): each capability on the page as the action name `logCapabilitiesOf` maps to program words.
+ */
+const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write: 'write', admit: 'admit', courier: 'deliver_keys', bind: 'bind', govern: 'admin' }
 
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
@@ -141,21 +151,17 @@ export class LogAuthorityView {
    * `roles` in the state before that time. Segments start where the set changes.
    */
   signerSegments(roles: readonly SettlementSignerRole[], keys: readonly string[]): SignerSegment[] {
-    const rules = authorityGenesisOf(this.#genesis)
-    const setOf = (regs: AuthorityRegisters): string[] => {
+    const genesis = authorityGenesisOf(this.#genesis)
+    // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
+    const setOf = (regs: AuthorityRegisters, at: number): string[] => {
       const out = new Set(keys)
-      if (roles.length > 0) {
-        for (const p of authorityPrincipals(regs)) {
-          const role = effectiveRole(regs, rules, p)
-          if (role !== null && (roles as readonly string[]).includes(role)) out.add(p)
-        }
-      }
+      if (roles.length > 0) for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
       return [...out].sort()
     }
-    const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: setOf(this.#initial) }]
+    const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: setOf(this.#initial, 0) }]
     if (roles.length === 0) return segments
     for (const [ms, regs] of this.#timeline?.snapshots ?? []) {
-      const signers = setOf(regs)
+      const signers = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
       // The state after the facts at `ms` holds for author times after it
@@ -176,23 +182,28 @@ export class LogAuthorityView {
       if (ms > timeMs) break
       registers = snapshot
     }
-    const at = { timeMs, registers, evaluation: evaluateAuthority(authorityGenesisOf(this.#genesis), registers, timeMs) }
+    const genesis = authorityGenesisOf(this.#genesis)
+    const evaluation = evaluationOf(genesis, registers)
+    const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
     if (this.#times.size > 64) this.#times.clear()
     this.#times.set(timeMs, at)
     return at
   }
 
-  /** Whether `principalHex` may `action` on `resource` (a topic, or the log itself) at `cutTimeMs`. */
-  can(principalHex: string, action: string, resource: string, cutTimeMs: number): boolean {
-    const { evaluation } = this.atTime(cutTimeMs)
-    return authorityAllows(evaluation, principalHex, action, resource) || authorityAllows(evaluation, principalHex, action, this.#genesis.logId)
+  /**
+   * Whether `principalHex` holds capability `cap` on `resource` (a topic, a target, or the log
+   * itself: `resourceTarget`) at `cutTimeMs`, judged at that authority time.
+   */
+  can(principalHex: string, cap: string, resource: string, cutTimeMs: number): boolean {
+    const at = this.atTime(cutTimeMs)
+    return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
   readonly #grants = new WeakMap<ReferenceResult, Readonly<Record<string, readonly string[]>>>()
 
   /**
-   * Each member's capabilities at `cutTimeMs` (`LOG_CAPABILITIES`): the Datalog actions it holds, the
-   * program words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
+   * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
+   * as actions, the words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
@@ -201,10 +212,12 @@ export class LogAuthorityView {
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
-      const caps = logCapabilitiesOf(LOG_AUTHORITY_ACTIONS.filter(action => authorityAllows(at.evaluation, p, action, this.#genesis.logId)))
+      const subject = deviceSubjectOf(p)
+      const actions = capsOf(at.state, subject, PAGE, at.timeMs).flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : []))
+      const caps = logCapabilitiesOf(actions)
       // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
       // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)
-      if (caps.length > 0 && AGENT_ACCOUNT.test(at.registers.accounts.get(p) ?? '')) caps.push('agent')
+      if (caps.length > 0 && /^agent:./u.test(at.state.accountOf(subject) ?? '')) caps.push('agent')
       if (caps.length > 0) table[p] = caps
     }
     out = Object.freeze(table)
@@ -215,16 +228,12 @@ export class LogAuthorityView {
   /** A guest's standing for writing `topic` at `cutTimeMs` (`guestStanding`), from the fact itself. */
   guest(fact: SignedFact, topic: string, cutTimeMs: number, timeMs: number): { readonly account: string | null } | undefined {
     const at = this.atTime(cutTimeMs)
-    if (at.registers.guestWrites === null) return undefined
+    // A joined device writes as itself: the common case answers from one lookup
+    if (isJoined(at.registers, bytesToHex(fact.author))) return undefined
     return guestStanding(authorityGenesisOf(this.#genesis), at.registers, fact, topic, timeMs)
   }
 
-  /** Effective per-log derivation decider policy at `cutTimeMs` (`writer`+ roles only, no guests by default). */
-  derivationDeciders(cutTimeMs = Number.MAX_SAFE_INTEGER): DerivationDecidersRegister {
-    return derivationDecidersOf(this.atTime(cutTimeMs).registers)
-  }
-
-  /** Whether `signerHex` may decide derivations at `cutTimeMs` under the log's `derivation_deciders` register. */
+  /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its fact carries). */
   canDecideDerivation(
     signerHex: string,
     cutTimeMs: number,

@@ -2,16 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
 import {
-  ATTESTED_ADMISSION_RULES,
   AuthoritySnapshotStore,
   FUEL_AND_NOTIFICATIONS_RULES,
   FuelExhaustedError,
-  MULTISIG_ADMISSION_RULES,
-  OPEN_ADMISSION_RULES,
-  PARANOID_AXES_RULES,
-  PUBLISHING_AND_BUILDERS_RULES,
-  SETTLEMENT_AND_HISTORY_RULES,
-  STANDARD_PRESETS,
   analyzeProgram,
   commitAuthorityToProlly,
   compileProgramToSql,
@@ -29,12 +22,20 @@ import {
   valuesEqual,
   verifyAuthorityCanProof,
 } from './index.js'
+import {
+  ATTESTED_ADMISSION_RULES,
+  ENGINE_WORKLOADS,
+  MULTISIG_ADMISSION_RULES,
+  OPEN_ADMISSION_RULES,
+  PARANOID_AXES_RULES,
+  PUBLISHING_AND_BUILDERS_RULES,
+  type EngineWorkloadName,
+} from './engine-workloads.js'
 import type {
   DatalogTuple,
   DelegationWorkloadInput,
   EvaluatorHooks,
   SqliteDriver,
-  StandardPresetName,
   WorkloadGrant,
   WorkloadImplies,
   WorkloadRevoke,
@@ -628,7 +629,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)',
     }
   })
 
-  it('maintains Reference === SQL/DBSP bit-identical authorityRoots across all 7 standard presets and custom SqliteDriver', async () => {
+  it('maintains Reference === SQL/DBSP bit-identical authorityRoots across every engine workload and a custom SqliteDriver', async () => {
     const cas = createTestCas()
 
     // Custom wrapped SqliteDriver verifying driver-injection portability (DO SQLite / SQLite-CAS interface)
@@ -656,7 +657,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)',
     expect(compiled.ddl.length).toBeGreaterThan(20)
     expect(compiled.rules.some(r => r.sql.includes('NOT EXISTS'))).toBe(true)
 
-    // Preset 1: attestedAdmission (using injected customDriver)
+    // Workload attestedAdmission (using injected customDriver)
     const p1Opts = {
       facts: {
         config: [
@@ -703,8 +704,8 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)',
       inner.close?.()
     }
 
-    // Presets 2–7 parity check
-    const presetCases: readonly {
+    // The other workloads: parity
+    const workloadCases: readonly {
       readonly name: string
       readonly source: string
       readonly facts: Record<string, readonly DatalogTuple[]>
@@ -734,23 +735,6 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)',
           admit_approval: [
             [vString('dev-m'), vString('writer'), vString('a1')],
             [vString('dev-m'), vString('writer'), vString('a2')],
-          ],
-        },
-      },
-      {
-        name: 'settlementAndHistory',
-        source: SETTLEMENT_AND_HISTORY_RULES,
-        facts: {
-          config: [[vString('log_id'), vString('s-1')]],
-          statement: [[vString('st1'), vString('c1'), vInt(1n), vInt(1n)]],
-          committee: [
-            [vString('c1'), vInt(1n), vString('v1')],
-            [vString('c1'), vInt(1n), vString('v2')],
-          ],
-          quorum_threshold: [[vString('c1'), vInt(1n), vInt(2n)]],
-          signs: [
-            [vString('v1'), vString('st1')],
-            [vString('v2'), vString('st1')],
           ],
         },
       },
@@ -801,7 +785,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)',
       },
     ]
 
-    for (const tc of presetCases) {
+    for (const tc of workloadCases) {
       const opts = {
         facts: tc.facts,
         ...(tc.currentTime !== undefined ? { currentTime: tc.currentTime } : {}),
@@ -933,16 +917,16 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)',
   })
 })
 
-describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DRed)', () => {
-  async function assertPresetParity(
-    presetName: StandardPresetName,
+describe('Engine workloads: Differential Parity (Reference === SQL/DBSP+DRed)', () => {
+  async function assertWorkloadParity(
+    workloadName: EngineWorkloadName,
     facts: Readonly<Record<string, readonly DatalogTuple[]>>,
     options: {
       readonly hooks?: EvaluatorHooks
       readonly currentTime?: bigint
     } = {},
   ) {
-    const source = STANDARD_PRESETS[presetName]
+    const source = ENGINE_WORKLOADS[workloadName]
     const analyzed = analyzeProgram(parseProgram(source), { enforceIngressProfile: true })
     expect(analyzed.ingressValid).toBe(true)
 
@@ -958,22 +942,22 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
     try {
       // Every declared base & derived relation must match bit-for-bit
       for (const relName of analyzed.relations.keys()) {
-        expect(sqlRes.query(relName), `${presetName} SQL mismatch on '${relName}'`).toEqual(refRes.query(relName))
+        expect(sqlRes.query(relName), `${workloadName} SQL mismatch on '${relName}'`).toEqual(refRes.query(relName))
       }
 
       // Biscuit checks / rejects must match identically
-      expect(sqlRes.checks, `${presetName} SQL checks mismatch`).toEqual(refRes.checks)
+      expect(sqlRes.checks, `${workloadName} SQL checks mismatch`).toEqual(refRes.checks)
 
       // Bit-identical Prolly authorityRoot & relationRoots (both proof-relevant and all scopes!)
       const cas = createTestCas()
       const cRefProof = await commitAuthorityToProlly(cas, analyzed, refRes)
       const cSqlProof = await commitAuthorityToProlly(cas, analyzed, sqlRes)
-      expect(cSqlProof.authorityRoot, `${presetName} SQL proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
+      expect(cSqlProof.authorityRoot, `${workloadName} SQL proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
       expect(cSqlProof.relationRoots).toEqual(cRefProof.relationRoots)
 
       const cRefAll = await commitAuthorityToProlly(cas, analyzed, refRes, { scope: 'all' })
       const cSqlAll = await commitAuthorityToProlly(cas, analyzed, sqlRes, { scope: 'all' })
-      expect(cSqlAll.authorityRoot, `${presetName} SQL full authorityRoot`).toBe(cRefAll.authorityRoot)
+      expect(cSqlAll.authorityRoot, `${workloadName} SQL full authorityRoot`).toBe(cRefAll.authorityRoot)
       expect(cSqlAll.relationRoots).toEqual(cRefAll.relationRoots)
 
       return { refRes, authorityRoot: cRefAll.authorityRoot }
@@ -982,7 +966,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
     }
   }
 
-  it('Preset 1 (attestedAdmission): self-admission, invite rank maxUses, guardians, rotation-on-removal, and Paranoid subject:device downgrade guard', async () => {
+  it('Workload attestedAdmission: self-admission, invite rank maxUses, guardians, rotation-on-removal, and Paranoid subject:device downgrade guard', async () => {
     const logId = vString('log:demo-3way')
     const validAttestPayload = fromJs({ subject: 'device', account: 'acct:alice', nonce: 'n-3way' })
     const deviceAttestRec = fromJs({ subject: 'device', account: 'acct:alice' })
@@ -1088,7 +1072,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
         valuesEqual(args[2]!, vInt(2n)),
     }
 
-    const { refRes } = await assertPresetParity('attestedAdmission', facts, {
+    const { refRes } = await assertWorkloadParity('attestedAdmission', facts, {
       hooks,
     })
 
@@ -1103,7 +1087,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
     expect(refRes.contains('group_epoch_valid', [vString('grp:mls'), vInt(1n)])).toBe(true)
   })
 
-  it('Preset 2 (openAdmission): zero-OAuth open join, transitive role hierarchy, grants, revocations, and seals', async () => {
+  it('Workload openAdmission: zero-OAuth open join, transitive role hierarchy, grants, revocations, and seals', async () => {
     const logId = vString('log:public-3way')
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [[vString('log_id'), logId]],
@@ -1128,14 +1112,14 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       seal: [[vString('bind'), logId]],
     }
 
-    const { refRes } = await assertPresetParity('openAdmission', facts)
+    const { refRes } = await assertWorkloadParity('openAdmission', facts)
     expect(refRes.contains('can', [vString('anon-1'), vString('read'), logId])).toBe(true)
     expect(refRes.contains('can', [vString('owner-1'), vString('bind'), logId])).toBe(false)
     expect(refRes.contains('can', [vString('guest'), vString('write'), logId])).toBe(true)
     expect(refRes.contains('can', [vString('guest2'), vString('read'), logId])).toBe(false)
   })
 
-  it('Preset 3 (multisigAdmission): M-of-N threshold admission and M-of-N threshold revocation', async () => {
+  it('Workload multisigAdmission: M-of-N threshold admission and M-of-N threshold revocation', async () => {
     const logId = vString('log:treasury-3way')
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
@@ -1165,133 +1149,13 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       ],
     }
 
-    const { refRes } = await assertPresetParity('multisigAdmission', facts)
+    const { refRes } = await assertWorkloadParity('multisigAdmission', facts)
     expect(refRes.contains('can', [vString('dev-ok'), vString('write'), logId])).toBe(true)
     expect(refRes.contains('can', [vString('dev-short'), vString('write'), logId])).toBe(false)
     expect(refRes.contains('can', [vString('dev-revoked'), vString('write'), logId])).toBe(false)
   })
 
-  it('Preset 4 (settlementAndHistory): all 8 history kinds, recovery_fence, competing takeover conflict, committee finality, equivocation & supersession', async () => {
-    const facts: Record<string, readonly DatalogTuple[]> = {
-      config: [[vString('clock_time'), vInt(10_000n)]],
-      committee: [
-        [vString('c-seq'), vInt(1n), vString('seq-1')],
-        [vString('c-bft'), vInt(1n), vString('v1')],
-        [vString('c-bft'), vInt(1n), vString('v2')],
-        [vString('c-bft'), vInt(1n), vString('v3')],
-      ],
-      threshold: [
-        [vString('c-seq'), vInt(1n), vInt(1n)],
-        [vString('c-bft'), vInt(1n), vInt(2n)],
-      ],
-      contract_kind: [
-        [vString('c-seq'), vInt(1n), vString('sequencer')],
-        [vString('c-bft'), vInt(1n), vString('committee')],
-        [vString('c-conflict'), vInt(1n), vString('sequencer')],
-      ],
-      statement: [
-        [vString('st-seq-10'), vString('c-seq'), vInt(1n), vInt(10n)],
-        [vString('st-seq-11-old'), vString('c-seq'), vInt(1n), vInt(11n)],
-        [vString('st-bft-5'), vString('c-bft'), vInt(1n), vInt(5n)],
-        [vString('st-bft-6a'), vString('c-bft'), vInt(1n), vInt(6n)],
-        [vString('st-bft-6b'), vString('c-bft'), vInt(1n), vInt(6n)],
-      ],
-      signs: [
-        [vString('seq-1'), vString('st-seq-10')],
-        [vString('seq-1'), vString('st-seq-11-old')],
-        [vString('v1'), vString('st-bft-5')],
-        [vString('v2'), vString('st-bft-5')],
-        [vString('v1'), vString('st-bft-6a')],
-        [vString('v2'), vString('st-bft-6a')],
-        [vString('v1'), vString('st-bft-6b')],
-        [vString('v3'), vString('st-bft-6b')],
-        [vString('fsig-1'), vString('fr-1')],
-        [vString('m1'), vString('mfr-1')],
-        [vString('m2'), vString('mfr-1')],
-        [vString('standby-ok'), vString('tk-seq-timed')],
-        [vString('standby-revoked'), vString('tk-revoked-standby')],
-        [vString('gov-1'), vString('tk-bft-below-cert')],
-        [vString('gov-2'), vString('tk-bft-below-cert')],
-        [vString('gov-1'), vString('tk-conf-1')],
-        [vString('gov-2'), vString('tk-conf-1')],
-        [vString('gov-1'), vString('tk-conf-2')],
-        [vString('gov-2'), vString('tk-conf-2')],
-      ],
-      domain_history_kind: [
-        [vString('d-open'), vString('open')],
-        [vString('d-sf'), vString('signed-frontier')],
-        [vString('d-tq'), vString('threshold-quorum')],
-        [vString('d-mq'), vString('member-quorum')],
-        [vString('d-opt'), vString('optimistic-challenge')],
-        [vString('d-ma'), vString('merkle-anchor')],
-        [vString('d-pc'), vString('pinned-checkpoint')],
-        [vString('d-pf'), vString('pinnedFrontier')],
-      ],
-      candidate_item: [
-        [vString('d-open'), vString('it-open'), vString('none'), vInt(1n)],
-        [vString('d-sf'), vString('it-sf'), vString('fr-1'), vInt(1n)],
-        [vString('d-tq'), vString('it-tq'), vString('st-bft-5'), vInt(5n)],
-        [vString('d-mq'), vString('it-mq'), vString('mfr-1'), vInt(1n)],
-        [vString('d-opt'), vString('it-opt-ok'), vString('prop-ok'), vInt(1n)],
-        [vString('d-opt'), vString('it-opt-challenged'), vString('prop-bad'), vInt(1n)],
-        [vString('d-ma'), vString('it-ma'), vString('st-anchor'), vInt(1n)],
-        [vString('d-pc'), vString('it-pc'), vString('cp-hash-7'), vInt(7n)],
-        [vString('d-pf'), vString('it-pf'), vString('pfr-9'), vInt(9n)],
-      ],
-      frontier_signer: [[vString('d-sf'), vString('fsig-1')]],
-      active_member: [
-        [vString('d-mq'), vString('m1')],
-        [vString('d-mq'), vString('m2')],
-      ],
-      member_quorum_threshold: [[vString('d-mq'), vInt(2n)]],
-      optimistic_proposal: [
-        [vString('d-opt'), vString('prop-ok'), vInt(1000n), vInt(5000n)],
-        [vString('d-opt'), vString('prop-bad'), vInt(1000n), vInt(5000n)],
-      ],
-      valid_challenge: [[vString('prop-bad'), vString('challenger-1')]],
-      anchor_proof: [[vString('st-anchor'), vString('anchor-root-1')]],
-      trusted_anchor: [[vString('anchor-root-1')]],
-      pinned_checkpoint: [[vString('d-pc'), vInt(7n), vString('cp-hash-7')]],
-      pinned_frontier: [[vString('d-pf'), vString('pfr-9')]],
-      recovery_fence: [
-        [vString('c-seq'), vInt(10n)],
-        [vString('c-bft'), vInt(1n)],
-        [vString('c-conflict'), vInt(1n)],
-      ],
-      recovery_signer: [
-        [vString('c-bft'), vString('gov-1')],
-        [vString('c-bft'), vString('gov-2')],
-        [vString('c-conflict'), vString('gov-1')],
-        [vString('c-conflict'), vString('gov-2')],
-      ],
-      revoked_recovery_signer: [[vString('c-seq'), vString('standby-revoked'), vInt(9n)]],
-      takeover_threshold: [
-        [vString('c-bft'), vInt(1n), vInt(2n)],
-        [vString('c-conflict'), vInt(1n), vInt(2n)],
-      ],
-      timed_takeover_allowed: [[vString('c-seq'), vInt(1n)]],
-      takeover_standby: [
-        [vString('c-seq'), vInt(1n), vString('standby-ok')],
-        [vString('c-seq'), vInt(1n), vString('standby-revoked')],
-      ],
-      takeover_proposal: [
-        [vString('tk-seq-timed'), vString('c-seq'), vInt(1n), vInt(2n), vInt(10n), vString('timed')],
-        [vString('tk-revoked-standby'), vString('c-seq'), vInt(1n), vInt(2n), vInt(8n), vString('timed')],
-        [vString('tk-bft-below-cert'), vString('c-bft'), vInt(1n), vInt(2n), vInt(4n), vString('governed')],
-        [vString('tk-conf-1'), vString('c-conflict'), vInt(1n), vInt(2n), vInt(5n), vString('governed')],
-        [vString('tk-conf-2'), vString('c-conflict'), vInt(1n), vInt(3n), vInt(5n), vString('governed')],
-      ],
-    }
-
-    const { refRes } = await assertPresetParity('settlementAndHistory', facts)
-    expect(refRes.contains('takeover_activated', [vString('tk-seq-timed'), vString('c-seq'), vInt(1n), vInt(2n), vInt(10n)])).toBe(true)
-    expect(refRes.contains('committee_certified_above', [vString('c-bft'), vInt(1n), vInt(4n)])).toBe(true)
-    expect(refRes.contains('has_takeover_conflict', [vString('c-conflict'), vInt(1n)])).toBe(true)
-    expect(refRes.contains('equivocation', [vString('c-bft'), vInt(1n), vInt(6n), vString('st-bft-6a'), vString('st-bft-6b')])).toBe(true)
-    expect(refRes.contains('superseded', [vString('c-seq'), vInt(1n), vInt(11n), vString('st-seq-11-old')])).toBe(true)
-  })
-
-  it('Preset 5 (publishingAndBuilders): max-height releases, min-priority routes, servable + sanctioned builders, branch ACLs, and retention', async () => {
+  it('Workload publishingAndBuilders: max-height releases, min-priority routes, servable + sanctioned builders, branch ACLs, and retention', async () => {
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
         [vString('log_id'), vString('log:site-3way')],
@@ -1345,7 +1209,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
         (valuesEqual(drv, vString('drv-bad')) && valuesEqual(out, vString('tree-bad'))),
     }
 
-    const { refRes } = await assertPresetParity('publishingAndBuilders', facts, {
+    const { refRes } = await assertWorkloadParity('publishingAndBuilders', facts, {
       hooks,
     })
     expect(refRes.contains('servable', [vString('main'), vString('tree-v2')])).toBe(true)
@@ -1356,7 +1220,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
     expect(refRes.contains('can_read_branch', [vString('acct:boss'), vString('members-only')])).toBe(true)
   })
 
-  it('Preset 6 (fuelAndNotifications): tumbling fuel & ingress rate windows + GC, prepaid gas min_val, and bad_notice K-confirmation', async () => {
+  it('Workload fuelAndNotifications: tumbling fuel & ingress rate windows + GC, prepaid gas min_val, and bad_notice K-confirmation', async () => {
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
         [vString('clock_time'), vInt(125_000n)],
@@ -1413,7 +1277,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       ],
     }
 
-    const { refRes } = await assertPresetParity('fuelAndNotifications', facts, {
+    const { refRes } = await assertWorkloadParity('fuelAndNotifications', facts, {
       currentTime: 125_000n,
     })
     expect(refRes.gcStats.expiredTuples).toBe(4)
@@ -1425,7 +1289,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
     expect(refRes.contains('can', [vString('spammer'), vString('notify'), vString('grp:chat')])).toBe(false)
   })
 
-  it('Preset 6 (fuelAndNotifications): the ingress window is config("ingress_window_ms"), not a fixed minute', async () => {
+  it('Workload fuelAndNotifications: the ingress window is config("ingress_window_ms"), not a fixed minute', async () => {
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
         [vString('clock_time'), vInt(125_000n)],
@@ -1448,7 +1312,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
         [vString('grp:chat'), vString('bob')],
       ],
     }
-    const { refRes } = await assertPresetParity('fuelAndNotifications', facts)
+    const { refRes } = await assertWorkloadParity('fuelAndNotifications', facts)
     expect(refRes.contains('ingress_bucket_event', [vString('alice'), vInt(3n), vString('a0')])).toBe(true)
     expect(refRes.contains('rate_allowed', [vString('alice'), vInt(4n)])).toBe(false)
     expect(refRes.contains('rate_allowed', [vString('bob'), vInt(4n)])).toBe(true)
@@ -1456,7 +1320,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
     expect(refRes.contains('can', [vString('bob'), vString('notify'), vString('grp:chat')])).toBe(true)
   })
 
-  it('Preset 7 (paranoidAxes): valid Paranoid config, downgrade guard, and invalid blind-clock reject check', async () => {
+  it('Workload paranoidAxes: valid Paranoid config, downgrade guard, and invalid blind-clock reject check', async () => {
     const devRec = fromJs({ subject: 'device' })
     const agentRec = fromJs({ subject: 'agent' })
 
@@ -1481,7 +1345,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
         [vString('admin-agent'), vString('data_path')],
       ],
     }
-    const { refRes: validRes } = await assertPresetParity('paranoidAxes', validFacts)
+    const { refRes: validRes } = await assertWorkloadParity('paranoidAxes', validFacts)
     expect(validRes.allChecksPassed).toBe(true)
     expect(validRes.contains('paranoid_active', [vString('true')])).toBe(true)
     expect(validRes.contains('can_downgrade_axis', [vString('owner-dev'), vString('data_path')])).toBe(true)
@@ -1496,7 +1360,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       ],
       clock_config: [[vString('notes'), vString('blind'), vString('authored')]],
     }
-    const { refRes: invalidRes } = await assertPresetParity('paranoidAxes', invalidFacts)
+    const { refRes: invalidRes } = await assertWorkloadParity('paranoidAxes', invalidFacts)
     expect(invalidRes.allChecksPassed).toBe(false)
     expect(invalidRes.checks).toEqual([
       { index: 0, mode: 'reject', label: 'no_invalid_axis_combinations', passed: false },
@@ -1515,13 +1379,13 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       ],
       admitted: [[vString('owner\r\n1'), vString('owner')]],
     }
-    const { authorityRoot: openRoot1 } = await assertPresetParity('openAdmission', openFacts)
+    const { authorityRoot: openRoot1 } = await assertWorkloadParity('openAdmission', openFacts)
     const rng = makeRng(4242)
     const shuffledOpenFacts: Record<string, readonly DatalogTuple[]> = {
       ...openFacts,
       open_join: shuffle(openFacts.open_join!, rng),
     }
-    const { authorityRoot: openRoot2 } = await assertPresetParity('openAdmission', shuffledOpenFacts)
+    const { authorityRoot: openRoot2 } = await assertWorkloadParity('openAdmission', shuffledOpenFacts)
     expect(openRoot2).toBe(openRoot1)
 
     // 2. Negative floor buckets (bucket(-1, 60000) == -1), duplicate Fuel values summed properly, unmetered enabled
@@ -1547,7 +1411,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       ingress_event: [[vString('alice'), vString('ev1'), vInt(-5_000n)]],
       label_holder: [[vString('grp:neg'), vString('alice')]],
     }
-    const { refRes: fuelEdge } = await assertPresetParity('fuelAndNotifications', fuelEdgeFacts)
+    const { refRes: fuelEdge } = await assertWorkloadParity('fuelAndNotifications', fuelEdgeFacts)
     expect(fuelEdge.contains('fuel_unmetered', [vString('alice'), vString('notes')])).toBe(true)
     expect(fuelEdge.contains('fuel_quota_ok', [vString('alice'), vString('notes'), vInt(-1n)])).toBe(false)
     expect(fuelEdge.contains('fuel_usage_bucket', [vString('alice'), vString('notes'), vInt(-2n), vString('f0'), vInt(999n)])).toBe(true)
@@ -1574,7 +1438,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
       lockbox: [[vString('grp:locked'), vInt(2n), vString('dev-gone')]],
       group_write_attempt: [[vString('grp:locked'), vInt(1n)]],
     }
-    const { refRes: attEdge } = await assertPresetParity('attestedAdmission', attestedEdgeFacts, {
+    const { refRes: attEdge } = await assertWorkloadParity('attestedAdmission', attestedEdgeFacts, {
       hooks: { attests: () => true },
     })
     expect(attEdge.contains('self_admitted', [vString('dev-join'), vString('acct:a')])).toBe(false)
@@ -1602,7 +1466,7 @@ describe('All 7 Standard Presets: Differential Parity (Reference === SQL/DBSP+DR
         [vString('dev-rev'), vString('admission')],
       ],
     }
-    const { refRes: axisEdge } = await assertPresetParity('paranoidAxes', axisEdgeFacts)
+    const { refRes: axisEdge } = await assertWorkloadParity('paranoidAxes', axisEdgeFacts)
     expect(axisEdge.allChecksPassed).toBe(true)
     expect(axisEdge.contains('passkey_keyring_allowed', [vString('true')])).toBe(true)
     expect(axisEdge.contains('path_allowed', [vString('p-service')])).toBe(true)
