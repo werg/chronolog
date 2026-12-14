@@ -104,7 +104,7 @@ const put = async (env: Env, v: JsonValue) => `cas:sha256-${await env.cas.put(ut
 
 /** A claim: the output and the read set of the run it reports, stored. */
 async function claim(env: Env, output: JsonValue, reads: JsonValue, signerHex: string): Promise<DerivationClaim> {
-  return { signerHex, outputRoot: await put(env, output), readsRoot: await put(env, reads), factId: 'f'.repeat(64) }
+  return { runtime: MACHINE_PROFILE, signerHex, outputRoot: await put(env, output), readsRoot: await put(env, reads), factId: 'f'.repeat(64) }
 }
 
 const ALICE = '1'.repeat(64)
@@ -227,6 +227,23 @@ describe('chronolog:derive', () => {
     const attested = table(env, sandbox, policy, [right])
     expect(value(await sandbox.invoke(call(env, attested.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     expect(attested.t.executes).toBe(false)
+    sandbox.dispose()
+  })
+
+  it('an untagged claim names no profile and counts for nothing: a claims-only replica still waits', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const policy: DerivePolicy = { mode: 'claims-only', trustedSigners: new Set([ALICE]), threshold: 1 }
+    const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const untagged = table(env, sandbox, policy, [{ ...right, runtime: null }])
+    const err = await sandbox.invoke(call(env, untagged.t, { req })).then(() => null, (e: unknown) => e)
+    expect(err).toBeInstanceOf(FoldInterruptedError)
+    expect((err as FoldInterruptedError).detail).toMatch(/^DERIVATION_AWAITING_ATTESTATION:/u)
+    expect(untagged.counts.runs).toBe(0)
+    // The same claim tagged with the machine profile is taken
+    const tagged = table(env, sandbox, policy, [right])
+    expect(value(await sandbox.invoke(call(env, tagged.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     sandbox.dispose()
   })
 

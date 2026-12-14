@@ -118,5 +118,13 @@
     "replace": "if (fact.target.kind === 'log' || fact.target.kind === 'family') {",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
     "test": "keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact"
+  },
+  {
+    "id": "guests-decider-untagged-claim-as-machine",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (c.runtime !== profile || (policy",
+    "replace": "      if ((c.runtime ?? MACHINE_PROFILE) !== profile || (policy",
+    "suite": "packages/materializer/src/derive.test.ts",
+    "test": "an untagged claim names no profile and counts for nothing: a claims-only replica still waits"
   }
 ]

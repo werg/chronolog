@@ -76,8 +76,8 @@ This profile conservatively records the complete supplied `context` as its
 read set. A claim is reusable only when that context is canonically equal; use
 `null` when the entire input cut already appears in `inputs`. The actual
 execution runtime, `wasi-proc-v2`, is recorded on the execution claim. A claim
-tagged for another runtime is ineligible. Existing untagged machine claims
-remain compatible with the original machine profile only.
+tagged for another runtime is ineligible, and so is a claim that names no
+runtime (as Chronolog wrote before b8781dde).
 
 The recorded context wrapper has its own bounded allowance, so every context
 accepted by the request boundary can also be stored and claimed. Oversized or
