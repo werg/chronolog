@@ -98,6 +98,7 @@ import { canonicalJson } from '@chronolog/protocol';
 import { computeFactId, signFact } from '@chronolog/kernel';
 import { buildLogGenesis, computeGenesisLogId, createLogIdentity, LogSession } from './packages/peer-session/src/log-session.ts';
 import { bindingProgramHash } from './packages/peer-session/src/datalog-authority.ts';
+import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './packages/peer-session/src/program-registry.ts';
 import { createModuleProgram } from './packages/peer-session/src/log-programs.ts';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { compileInstrumentedWasiModule } from '@chronolog/materializer';
@@ -409,16 +410,28 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     const genesis = { ...body, logId };
     const reducer = "export default { reduce(s, tx, ctx) { return { ok: true, state: { count: (s?.count ?? 0) + 1, effect: ctx.effectId('receipt') } } } }";
     const module = casRef(await cas.put(utf8(reducer), [], 'public'));
-    const binding = { domain: 'public', topic: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null };
+    // A binding names the interpreter it runs under (4c): without it the program is unrunnable here
+    // and every command is refused (vm:module_rejected), so no outcome would be accepted
+    const binding = { domain: 'public', topic: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
+      interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF };
     const program = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas, sandbox });
     const replica = () => new LogSession({ genesis, logId, identity, domains: genesis.domains, now: () => 10,
       programs: [program], initialBindings: [{ domain: 'public', topic: 'app', programHash: program.hash, initialState: null }] });
-    const facts = [1, 2, 3].map(authorTime => signFact({
-      v: 1, author: identity.publicKey, authorTime, label: 'public', target: { kind: 'log', logId },
-      commandId: 'request-' + authorTime,
-      ...(authorTime === 2 ? { assumes: [{ topic: 'app', lastOpId: null }] } : {}),
-      parts: [{ kind: 'command', topic: 'app', command: 'inc', input: authorTime }],
-    }, identity.signingSeed));
+    // ML-DSA signing is hedged (fresh randomness per signature), and a fact's id covers its signature:
+    // pin the hedge while these three are signed, so every host signs, and so folds, the same bytes
+    const random = globalThis.crypto.getRandomValues;
+    globalThis.crypto.getRandomValues = bytes => bytes.fill(9);
+    let facts;
+    try {
+      facts = [1, 2, 3].map(authorTime => signFact({
+        v: 1, author: identity.publicKey, authorTime, label: 'public', target: { kind: 'log', logId },
+        commandId: 'request-' + authorTime,
+        ...(authorTime === 2 ? { assumes: [{ topic: 'app', lastOpId: null }] } : {}),
+        parts: [{ kind: 'command', topic: 'app', command: 'inc', input: authorTime }],
+      }, identity.signingSeed));
+    } finally {
+      globalThis.crypto.getRandomValues = random;
+    }
     const session = replica();
     await session.ingestPeerFacts('public', [facts[1]]);
     await session.ingestPeerFacts('public', [facts[0], facts[2]]);
