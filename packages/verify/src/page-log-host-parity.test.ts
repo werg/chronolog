@@ -6,7 +6,10 @@
  *    second) folds to the same outcome, state and fuel for a plain write, a derive-enabled binding
  *    (`chronolog:derive` resolved through the session, its run on another worker), an ephemeral
  *    local-view read (`ctx.importLocalView` answered through the host-read channel), and the
- *    nearest refusals: a durable `importLocalView`, and a derivation the session cannot run.
+ *    nearest refusals: a durable `importLocalView`, and a derivation the session cannot run. WASI
+ *    derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs where the host runs calls
+ *    (`ReducerSandbox.runJob`), and fold alike too, with their refusals (invalid input, fuel
+ *    exhausted) and an interrupted run (an input the device does not hold).
  * 2. End to end: the same through `LogSession` folds (the kernel's own refusal of a durable local
  *    view read crosses the worker boundary as the same refusal).
  * 3. Branch read ACL: the TypeScript `evaluateBranchRead` / `resolveBranchForPrincipal` and the
@@ -30,7 +33,11 @@ import {
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
 import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, ProgramRejectedError, SovereignFuelMeter } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
+import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
+import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '../../materializer/src/wasi-process-derivation.js'
+import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { wasiSpinWasm } from './wasi-spin-fixture.js'
 import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
@@ -82,15 +89,26 @@ export default {
   },
   query(state) { return state; },
 };`
-/** The descriptor's host: adds its input to what `kv` holds, after `spin` rounds of work. */
-const HOST = `export default {
+/** The descriptor's host: adds its input to what `kv` holds, after `spin` rounds of work (it imports the machine, opens none). */
+const HOST = `import { open } from 'chronolog:machine';
+export default {
   derive({ inputs, context }) {
+    if (typeof open !== 'function') throw new Error('no machine');
     const b = context && typeof context.b === 'number' ? context.b : 0;
     let x = 0;
     for (let i = 0; i < inputs.spin; i++) x = (x * 31 + i) % 1000003;
     return { output: { sum: inputs.a + b, x }, reads: { b } };
   },
   query(context, q) { const b = context && typeof context.b === 'number' ? context.b : 0; return q.query === 'valid' && q.reads.b === b; },
+};`
+/** Runs the WASI descriptor `which` of its config on the inputs it is given. */
+const WASI_DERIVER = `import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[tx.payload.which], inputs: tx.payload.inputs, context: null });
+    return { ok: true, state: { out } };
+  },
+  query(state) { return state; },
 };`
 /** Holds its worker until the gate opens: a host read the session answers late. */
 const GATE = `export default { reduce(state, tx, ctx) { ctx.importLocalView('gate', 'gate', 'open'); return { ok: true, state: 1 }; } };`
@@ -104,12 +122,24 @@ async function programSetup() {
     format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
     host: { module: await pkg('test/host', HOST, ['chronolog:machine']), imports: {} }, maxRamBytes: 1 << 20, maxFuel: 50_000_000,
   })
+  const wasiV3 = await putWasiProcV3Descriptor(cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+    program: `cas:sha256-${await cas.put(wasiSpinWasm('hello from wasi', 1_000), [], 'public')}`,
+    maxMemoryBytes: 2 * 1024 * 1024, maxFuel: 10_000_000,
+  })
+  const wasiProcess = await putWasiProcessDescriptor(cas, {
+    format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE,
+    program: `cas:sha256-${(await putBlobDag(cas, buildInvocationWasiProcWasm(0), 'public')).hash}`,
+    maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+  })
+  const stdin = `cas:sha256-${(await putBlobDag(cas, utf8('process input'), 'public')).hash}`
   const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
     const b = { topic, domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, ...(config === undefined ? {} : { config }) }
     return { ...b, programHash: bindingProgramHash(b) }
   }
   return {
-    cas, descriptor,
+    cas, descriptor, wasiV3, wasiProcess, stdin,
+    wasi: bind('wasi', await pkg('test/wasi', WASI_DERIVER, ['chronolog:derive']), { derive: { descriptors: [wasiV3, wasiProcess] } }),
     counter: bind('counter', await pkg('test/counter', COUNTER, [])),
     viewer: bind('viewer', await pkg('test/viewer', VIEWER, [])),
     deriver: bind('calc', await pkg('test/calc', DERIVER, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }),
@@ -122,7 +152,7 @@ type FoldContext = Parameters<ModuleProgram['reduce']>[3]
 
 interface FoldCase {
   readonly binding: (s: Setup) => BindRegister
-  readonly payload: JsonValue
+  readonly payload: JsonValue | ((s: Setup) => JsonValue)
   readonly state?: unknown
   readonly topics?: Record<string, unknown>
   readonly localView?: (domain: string, view: string, key: string) => unknown
@@ -131,6 +161,7 @@ interface FoldCase {
 
 /** Fold one fact's command through a program on `sandbox`, as `log-programs.ts` does: outcome, meter and usage. */
 async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
+  const payload = typeof c.payload === 'function' ? c.payload(s) : c.payload
   const derive = c.derive?.(s, sandbox)
   const programs = new ModulePrograms({ logId: LOG_ID, cas: s.cas, sandbox, ...(derive === undefined ? {} : { deriveHost: () => derive }) })
   const program = programs.forBinding(c.binding(s))
@@ -143,15 +174,20 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
     foldHeads: () => undefined,
     importLocalView: c.localView ?? (() => undefined),
     intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: 'stable-op',
-    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topic, command: 'do', input: c.payload }], updateIndex: 0, content: [],
+    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topic, command: 'do', input: payload }], updateIndex: 0, content: [],
   } as unknown as FoldContext
   let outcome: unknown
   try {
-    outcome = { state: (await program.reduce(c.state ?? null, 'do', c.payload, ctx)).state }
+    outcome = { state: (await program.reduce(c.state ?? null, 'do', payload, ctx)).state }
   } catch (err) {
     outcome = { error: err instanceof ProgramRejectedError ? 'rejected' : err instanceof FoldInterruptedError ? 'interrupted' : 'thrown', name: (err as Error).name, message: (err as Error).message }
   }
   return { outcome, totalFuel: meter.totalFuel, usage: meter.snapshotUsage(), exhausted: meter.exhausted }
+}
+
+/** The binding's derivations, run by a table on the sandbox under test (a WASI run goes where it runs calls). */
+function wasiTable(s: Setup, sandbox: ReducerSandbox): DeriveHost {
+  return new DerivationTable({ cas: s.cas, sandbox, allowed: new Set([s.wasiV3, s.wasiProcess]), policy: { mode: 'execute' }, logId: LOG_ID })
 }
 
 const VFS: Record<string, JsonValue> = { '/etc/motd': [['/etc/motd', 'ino-7', 'sha256-abc']] }
@@ -180,6 +216,21 @@ const CASES: Readonly<Record<string, FoldCase>> = {
       answer: () => undefined,
       resolve: async () => { throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DERIVATION_RUN_FAILED:test' }) },
     }),
+  },
+  'wasi-proc-v3 derivation': {
+    binding: s => s.wasi, payload: { which: 0, inputs: { args: ['main'], timeMs: 1, intentId: '1'.repeat(64) } }, derive: wasiTable,
+  },
+  'wasi-process derivation': {
+    binding: s => s.wasi, derive: wasiTable,
+    payload: s => ({ which: 1, inputs: { inputs: { stdin: s.stdin }, params: { args: ['echo'], env: { LANG: 'C' }, intentId: 'invocation-1', authorTimestampMs: 42, pageRoots: [] } } }),
+  },
+  'refused: wasi-proc-v3 invalid input': { binding: s => s.wasi, payload: { which: 0, inputs: 5 }, derive: wasiTable },
+  'refused: wasi-proc-v3 out of fuel': {
+    binding: s => s.wasi, payload: { which: 0, inputs: { args: ['main'], timeMs: 1, intentId: '2'.repeat(64), maxFuel: 500 } }, derive: wasiTable,
+  },
+  'interrupted: wasi-process input missing': {
+    binding: s => s.wasi, derive: wasiTable,
+    payload: { which: 1, inputs: { inputs: { stdin: `cas:sha256-${'e'.repeat(64)}` }, params: { args: ['echo'], env: {}, intentId: 'invocation-2', authorTimestampMs: 42, pageRoots: [] } } },
   },
 }
 
@@ -224,6 +275,10 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(results['ephemeral local-view miss']).toMatchObject({ outcome: { state: { seen: [{ path: '/nope', entry: null, caught: null }] } } })
     expect(results['refused: durable importLocalView']).toMatchObject({ outcome: { error: 'rejected', message: expect.stringContaining('LOCAL_VIEW_IN_DURABLE_REDUCE') } })
     expect(results['refused: a derivation this device cannot run']).toMatchObject({ outcome: { error: 'interrupted', name: 'FoldInterruptedError' } })
+    expect(results['wasi-proc-v3 derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'hello from wasi' } } } })
+    expect(results['wasi-process derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0 } } } })
+    expect(results['refused: wasi-proc-v3 invalid input']).toMatchObject({ outcome: { state: { out: { rejected: 'wasi:invalid_input' } } } })
+    console.log('[host-parity] wasi refusals', JSON.stringify({ fuel: results['refused: wasi-proc-v3 out of fuel'], missing: results['interrupted: wasi-process input missing'] }))
     for (const name of ['plain write', 'derive-enabled binding', 'ephemeral local-view read']) {
       expect((results[name] as { totalFuel: number }).totalFuel, name).toBeGreaterThan(0)
     }
@@ -243,6 +298,47 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     }
     expect(host.poolStats()).toMatchObject({ spawned: 0, workerCalls: 0 })
     expect(host.poolStats().inProcessCalls).toBeGreaterThanOrEqual(Object.keys(CASES).length)
+  }, 120_000)
+
+  it('a WASI job on a worker stores what it wrote in the session CAS before it answers, as in process', async () => {
+    const host = await readyWorkerHost()
+    const onWorker = host.sandbox({})
+    sandboxes.push(onWorker)
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    const c = CASES['wasi-process derivation']!
+    // Each run on a CAS of its own: the session's must hold the run's result and streams afterwards
+    const [w, p] = [await programSetup(), await programSetup()]
+    const worker = await foldOn(w, onWorker, c)
+    const local = await foldOn(p, inProcess, c)
+    expect(worker).toEqual(local)
+    const out = (worker.outcome as { state: { out: { resultRef: string; derivationRef: string; stdoutRef: string } } }).state.out
+    for (const ref of [out.resultRef, out.derivationRef, out.stdoutRef]) {
+      expect(await w.cas.get(ref.slice('cas:sha256-'.length), 'public'), ref).not.toBeNull()
+    }
+    expect(host.poolStats().inProcessCalls).toBe(0)
+  }, 120_000)
+
+  it('a machine derivation on a worker loads chronolog:machine through the session runtime: its state and use show there', async () => {
+    const { BuiltinRuntime } = await import('@chronolog/materializer/builtin-runtime')
+    const { machineProvider } = await import('../../peer-session/src/machine-provider.js')
+    // A CAS each, so each table runs the derivation itself
+    const setups = [await programSetup(), await programSetup()]
+    const c = CASES['derive-enabled binding']!
+    const runtime = new BuiltinRuntime({ prefetch: false, providers: [machineProvider()] })
+    const phases: string[] = []
+    runtime.subscribe(states => { for (const st of states) if (st.builtin === 'chronolog:machine') phases.push(st.phase) })
+    const host = await readyWorkerHost()
+    const onWorker = host.sandbox({ builtins: runtime })
+    sandboxes.push(onWorker)
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    expect(await foldOn(setups[0]!, onWorker, c)).toEqual(await foldOn(setups[1]!, inProcess, c))
+    // The worker's import of the machine loaded it through the session's runtime: ready, used on the log, its phases seen
+    expect(runtime.ready('chronolog:machine')).toBeDefined()
+    expect(runtime.usedBy(LOG_ID)).toContain('chronolog:machine')
+    expect(phases).toEqual(expect.arrayContaining(['fetching', 'ready']))
+    expect(host.poolStats().inProcessCalls).toBe(0)
   }, 120_000)
 })
 

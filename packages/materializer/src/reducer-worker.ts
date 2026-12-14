@@ -2,18 +2,20 @@
  * The reducer worker's side of the `WorkerReducerHost` protocol (reducer-host.ts,
  * docs/KERNEL_WORKER.md). It holds caches only: one `QuickJsSandbox` per session kernel, a CAS per
  * session CAS that reads through to the session, and the topic states each sandbox was last sent.
- * Invocations run one at a time in arrival order; CAS and host-read replies are handled as they
- * arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
+ * Invocations and derivation jobs (`derivation-job.ts`) run one at a time in arrival order; CAS and
+ * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
-import { BuiltinRuntime } from './builtin-runtime.js'
+import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
+import type { DerivationJobEnv } from './derivation-job.js'
+import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
-  fromWireError, toWireError,
-  type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
+  fromWireError, parseCasStoreKey, toWireError,
+  type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
 } from './reducer-host.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
@@ -71,8 +73,11 @@ export class HostReads {
   }
 }
 
-/** The sandbox-side proxy of each host-read kind: the invocation field it stands in for. */
-export const HOST_READ_PROXIES: { readonly [K in HostReadKind]: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
+/**
+ * The sandbox-side proxy of each invocation host-read kind: the invocation field it stands in for.
+ * (`topicQuery` is a job's, `JOB_READ_PROXIES`; `builtin` is asked by the worker's own runtime.)
+ */
+export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
   derive: (reads: HostReads): Partial<ReducerInvocationInput> => {
     const derive: DeriveHost = {
       // Known once the session resolved it; until then the sandbox ends the attempt and resolves
@@ -92,22 +97,45 @@ export const HOST_READ_PROXIES: { readonly [K in HostReadKind]: (reads: HostRead
   }),
 })
 
+/** The job-side proxy of each job host-read kind: the `DerivationJobEnv` field it stands in for. */
+export const JOB_READ_PROXIES: { readonly [K in 'topicQuery']: (reads: HostReads) => Partial<DerivationJobEnv> } = Object.freeze({
+  topicQuery: (reads: HostReads): Partial<DerivationJobEnv> => ({
+    queryTopic: async (topic: string, query: JsonValue) => {
+      const reply = await reads.load({ kind: 'topicQuery', payload: { topic, query } })
+      if ('error' in reply) throw fromWireError(reply.error)
+      return reply.value as { readonly value?: JsonValue; readonly error?: string }
+    },
+  }),
+})
+
 /** Keeps at most this many session CAS caches (a session uses one or two; scratch replays add more). */
 const MAX_CAS = 4
 
-/** Reads go to the session; writes are kept by the session (this store never persists anything). */
+/**
+ * Reads go to the session; this store persists nothing. A reducer call's writes are staged
+ * (`WorkerCas.recorder`); a job's durable writes are recorded here (`durable`) for the session to
+ * store before the job answers.
+ */
 class SessionBackedStore implements BytesStore {
   readonly #fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>
+  durable: WireDurablePut[] | null = null
   constructor(fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>) { this.#fetch = fetch }
   async get(key: string): Promise<Uint8Array | null> { return (await this.#fetch([key]))[0] ?? null }
   getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> { return this.#fetch(keys) }
-  async put(): Promise<void> { /* the session already holds it */ }
-  async putMany(_entries: readonly BytesStoreEntry[]): Promise<void> { /* the session already holds it */ }
+  async put(key: string, bytes: Uint8Array): Promise<void> { this.#record(key, bytes) }
+  async putMany(entries: readonly BytesStoreEntry[]): Promise<void> { for (const entry of entries) this.#record(entry.key, entry.value) }
+  #record(key: string, bytes: Uint8Array): void {
+    const node = this.durable === null ? null : parseCasStoreKey(key)
+    if (node !== null) this.durable!.push({ hash: node.hash, bytes: bytes.slice(), partition: node.partition })
+  }
 }
 
 /** The worker's CAS for one session CAS: records every `putSync` of the running call. */
 class WorkerCas extends ContentAddressedStore {
   recorder: Map<string, WirePut> | null = null
+  constructor(readonly backing: SessionBackedStore, maxCacheBytes: number) {
+    super({ store: backing, maxCacheBytes })
+  }
 
   override putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string {
     const hash = super.putSync(bytes, links, partition)
@@ -160,7 +188,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       gets.set(rid, resolve)
       post({ t: 'get', rid, id: current, keys })
     }))
-    cas = new WorkerCas({ store, maxCacheBytes: options.cacheBytes ?? 48 * 1024 * 1024 })
+    cas = new WorkerCas(store, options.cacheBytes ?? 48 * 1024 * 1024)
     cas.markPartial()
     stores.set(cid, cas)
     while (stores.size > MAX_CAS) stores.delete(stores.keys().next().value!)
@@ -175,22 +203,35 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     return loading
   }
 
-  /** Heavy builtins this worker loads on demand, as the session's sandbox would (`chronolog:sqlite`). */
-  let builtins: BuiltinRuntime | undefined
-  const workerBuiltins = (): BuiltinRuntime => builtins ??= new BuiltinRuntime({
-    prefetch: false,
-    providers: options.loadSqliteDriver === undefined ? [] : [{
-      builtin: 'chronolog:sqlite',
-      id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!,
-      label: 'SQLite',
-      load: () => driver(),
-    }],
-  })
+  /**
+   * Heavy builtins a sandbox loads on demand, as the session's would: `chronolog:sqlite` here, and
+   * `chronolog:machine` through the session's runtime (a `builtin` host read of the running call),
+   * so the machine's state and load progress show there. Uses are reported to the session (`use`).
+   */
+  const sandboxBuiltins = (sid: number, wire: WireSandboxOptions): BuiltinRuntime => {
+    const providers: BuiltinProvider[] = []
+    if (options.loadSqliteDriver !== undefined) {
+      providers.push({ builtin: 'chronolog:sqlite', id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!, label: 'SQLite', load: () => driver() })
+    }
+    if (wire.machine === true) {
+      providers.push({
+        builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine',
+        load: async () => {
+          const reply = await ask(current)({ kind: 'builtin', payload: { builtin: 'chronolog:machine' } })
+          if ('error' in reply) throw fromWireError(reply.error)
+          return reply.value as MachineBuiltinDriver
+        },
+      })
+    }
+    const runtime = new BuiltinRuntime({ prefetch: false, providers })
+    runtime.onUse((builtin, logId) => { post({ t: 'use', sid, builtin, logId }) })
+    return runtime
+  }
 
-  const sandboxOptions = async (wire: WireSandboxOptions): Promise<QuickJsSandboxOptions> => ({
+  const sandboxOptions = async (sid: number, wire: WireSandboxOptions): Promise<QuickJsSandboxOptions> => ({
     ...(quickjs === undefined ? {} : { wasmModule: quickjs }),
     ...(wire.sqlite ? { sqliteDriver: await driver() } : {}),
-    ...(wire.builtins === true ? { builtins: workerBuiltins() } : {}),
+    ...(wire.builtins === true ? { builtins: sandboxBuiltins(sid, wire) } : {}),
     ...(wire.auditMode === undefined ? {} : { auditMode: wire.auditMode }),
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
@@ -222,7 +263,10 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     let hosted: Partial<ReducerInvocationInput> = {}
     if (wire.hostReads.length > 0) {
       const hostReads = new HostReads(ask(id))
-      for (const kind of wire.hostReads) hosted = { ...hosted, ...HOST_READ_PROXIES[kind](hostReads) }
+      for (const kind of wire.hostReads) {
+        const proxy = (HOST_READ_PROXIES as Partial<Record<HostReadKind, (reads: HostReads) => Partial<ReducerInvocationInput>>>)[kind]
+        if (proxy !== undefined) hosted = { ...hosted, ...proxy(hostReads) }
+      }
     }
     return {
       ...wire.rest,
@@ -246,12 +290,14 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], perf: {} })
   }
 
-  /** Run one call with `cas` recording its writes; reply with value or error, writes, reads, perf. */
-  const run = async (id: number, cas: WorkerCas, call: (reads: Set<string>) => Promise<unknown>): Promise<void> => {
+  /** Run one call with `cas` recording its writes (a job's durable ones too); reply with value or error, writes, reads, perf. */
+  const run = async (id: number, cas: WorkerCas, call: (reads: Set<string>) => Promise<unknown>, job = false): Promise<void> => {
     current = id
     const recorded = new Map<string, WirePut>()
     const reads = new Set<string>()
+    const durable: WireDurablePut[] = []
     cas.recorder = recorded
+    if (job) cas.backing.durable = durable
     const batch = cas.beginBatch()
     let value: unknown, error: ReturnType<typeof toWireError> | undefined
     try {
@@ -260,13 +306,15 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       error = toWireError(cause)
     } finally {
       cas.recorder = null
+      cas.backing.durable = null
       // Keep what the call wrote cached for the next one (the store itself persists nothing).
       await cas.flushBatch(batch).catch(() => cas.rollbackBatch(batch))
     }
     const perf = perfCounters()
     resetPerfCounters()
     const puts = [...recorded.values()]
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, reads: [...reads], perf }, puts.map(put => put.bytes.buffer as ArrayBuffer))
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], perf },
+      [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 
   const handle = async (message: Exclude<ToWorker, { t: 'cas' }>): Promise<void> => {
@@ -280,7 +328,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         let sandbox: QuickJsSandbox | Error
         try {
           // In process the session's own options open it, synchronously (so it is there for the next message)
-          sandbox = new QuickJsSandbox(message.loopback ?? await sandboxOptions(message.options))
+          sandbox = new QuickJsSandbox(message.loopback ?? await sandboxOptions(message.sid, message.options))
         } catch (error) {
           // Its invocations report the failure (a SQLite driver that did not load).
           sandbox = error instanceof Error ? error : new Error(String(error))
@@ -303,6 +351,30 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas)); return }
         const cas = casFor(message.cid)
         await run(message.id, cas, call(cas))
+        return
+      }
+      case 'job': {
+        // The job's session callbacks, as proxies asking the session (their answers last the job)
+        let hosted: Partial<DerivationJobEnv> = {}
+        if (message.hostReads.length > 0) {
+          const hostReads = new HostReads(ask(message.id))
+          for (const kind of message.hostReads) {
+            const proxy = (JOB_READ_PROXIES as Partial<Record<HostReadKind, (reads: HostReads) => Partial<DerivationJobEnv>>>)[kind]
+            if (proxy !== undefined) hosted = { ...hosted, ...proxy(hostReads) }
+          }
+        }
+        const call = (cas: ContentAddressedStore, jets?: DerivationJobEnv['jetRegistry']) => async () => {
+          const { runDerivationJob } = await import('./derivation-job.js')
+          return runDerivationJob(message.job, { ...hosted, cas, ...(jets === undefined ? {} : { jetRegistry: jets }) })
+        }
+        if (message.loopback !== undefined) {
+          // In process the session's jets apply, as in a bare sandbox (a worker thread has none)
+          const entry = sandboxes.get(message.sid)?.sandbox
+          await runLoopback(message.id, call(message.loopback.cas, entry instanceof QuickJsSandbox ? entry.jetRegistry : undefined))
+          return
+        }
+        const cas = casFor(message.cid)
+        await run(message.id, cas, call(cas), true)
         return
       }
     }

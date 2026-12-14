@@ -75,6 +75,8 @@ Session to worker:
   delta against what this sandbox was last sent, compared by reference (kernel topic values are
   immutable, so an unchanged topic is the same object); `state` that is one of the topics is sent
   as a reference to it. Live execution-state partitions are sent as a portable view (below).
+- `job { id, sid, cid, job, hostReads }`: a derivation job (below): plain data, the session
+  callbacks it may ask named in `hostReads`.
 - `verify { id, cid, args }`: `verifyReplayStep`.
 - `cas { rid, values }`: the reply to a worker CAS read.
 - `read { rid, reply }`: the reply to a host read, `{ value }` or `{ error }` (a `WireError`).
@@ -83,9 +85,15 @@ Worker to session:
 
 - `get { rid, cid, keys }`: CAS keys the worker's cache misses (a fault, or its read-ahead).
 - `read { rid, id, read: { kind, payload } }`: a host read of call `id` (below).
-- `done { id, value | error, puts, reads, perf }`: the result, every node the call `putSync`'d
-  (in order), the hashes `onCasRead` observed, and the worker's perf-counter deltas (merged into
-  the session's `perfCounters()`, so boot budgets keep seeing `vm.*` and `reducer.*`).
+- `use { sid, builtin, logId }`: sandbox `sid` used a builtin (`chronolog:machine`,
+  `chronolog:sqlite`) on `logId` for the first time on this worker; the host calls the session
+  runtime's `noteUse(builtin, logId)` (the runtime of the sandbox's `QuickJsSandboxOptions.builtins`),
+  which its prefetch hints read. Fire-and-forget, no reply.
+- `done { id, value | error, puts, durable?, reads, perf }`: the result, every node the call
+  `putSync`'d (in order), for a job the nodes it stored durably (`{ hash, bytes, partition }`,
+  stored with `putManyVerified` before the job answers), the hashes `onCasRead` observed, and the
+  worker's perf-counter deltas (merged into the session's `perfCounters()`, so boot budgets keep
+  seeing `vm.*` and `reducer.*`).
 
 A worker announces itself with `ready` once it listens (a browser Worker drops messages delivered
 before that), and nothing waits for it: until a worker is ready calls run in process, so a worker
@@ -113,6 +121,8 @@ in `reducer-worker.ts`):
 | --- | --- | --- |
 | `derive` | `{ request }` | `input.derive.resolve(request, view)`, then `input.derive.answer(request, view, input.tx?.factId)`, with `view` = `{ topics, topicBindings, imports }` |
 | `localView` | `{ domain, view, key }` | `input.localViewReader(domain, view, key)` |
+| `topicQuery` | `{ topic, query }` | a job's `queryTopic(topic, query)` (`chronolog_proc.log_query` of a descriptor with `queriesLog`) |
+| `builtin` | `{ builtin: 'chronolog:machine' }` | `builtins.load(builtin, { logId })` on the session sandbox's runtime, answered `{ builtinId }` |
 
 - `derive`: the proxy's `answer` reads the call's answers; a miss ends the attempt with the
   sandbox's existing `DerivationPendingError`, whose retry calls the proxy's async `resolve`, which
@@ -124,9 +134,38 @@ in `reducer-worker.ts`):
   as its `WireError` and thrown by the proxy where the callback would have thrown, with the same
   name, message and code. If that error ends the call, the host rethrows the session's own error
   object (a `FoldInterruptedError` stays one).
+- `builtin`: a worker sandbox whose session sandbox has a `chronolog:machine` provider
+  (`WireSandboxOptions.machine`) gets a provider of its own that asks the session, so the first
+  import of the machine loads it through the session's runtime: its state and load progress
+  (`fetching`, `ready`) show where the application looks. It is asked under the running call's id.
+- Each handler says from its `HostReadContext` (`{ input?, job?, builtins? }`) whether a call
+  offers it (`offered`) and answers it (`serve`).
 - Only the final attempt's meter and result are reported, so outcome, state and fuel equal the
   in-process sandbox's. To add a kind (lazy `ctx.can` / holders reads), add its payload to
-  `HostReadPayloads`, its handler to `HOST_READS` and its proxy to `HOST_READ_PROXIES`.
+  `HostReadPayloads`, its handler to `HOST_READS` and its proxy to `HOST_READ_PROXIES` (an
+  invocation field) or `JOB_READ_PROXIES` (a job's).
+
+## Derivation jobs: WASI derivations on a worker
+
+`DerivationTable` runs `wasi-proc-v3` and `wasi-process` descriptors itself, not through a reducer
+call. They run as **jobs** (`derivation-job.ts`): `ReducerSandbox.runJob(job, env)` takes a worker
+from the pool as a call does, posts the job (descriptor, inputs, context, partition, `drvHash`,
+`auditMode`, the receipt verifier's bytes), and the worker runs `runDerivationJob` on its CAS. A
+sandbox without `runJob` (a bare `QuickJsSandbox`) runs the same function in process, so output,
+reads, fuel and the content written are the same whichever ran it
+(`page-log-host-parity.test.ts`). A long WASI run (a Linux boot) holds one worker; the reduce
+that asked waits on another; writes, ingest and queries take a third
+(`page-log-reducer-pool.test.ts`).
+
+- Log queries (`queriesLog`) cross as `topicQuery` host reads.
+- Durable writes (the run's derivation and result nodes, streams as blobs) are recorded by the
+  worker's store and stored in the session CAS before the job answers; staged writes cross as a
+  call's `puts`.
+- Errors cross as a call's do (`MissingDependencyError` stays one, so the fold waits for the
+  content).
+- Jets: a `JetRegistry` holds functions and native modules, so it does not cross; a worker runs the
+  canonical engine (same results, by the jet contract). The in-process endpoint keeps the session's
+  jets. A page log has none unless the application registers one (`setDefaultJetRegistry`).
 
 ## CAS, missing data and writes
 
@@ -204,8 +243,8 @@ log through the in-process and the worker host and compares state roots and dige
 - Memory: one QuickJS and SQLite instance per worker plus their CAS caches (byte-bounded); a second
   worker only while a call runs long, stopped when idle.
 - Jets (`JetRegistry`) do not cross to a worker: a worker runs the canonical WebAssembly (same
-  results, by the jet contract). `chronolog:wasi-proc-v3` and `wasi-process` derivations run in
-  process on the session thread (`executeWasiProcV3`), not through the reducer host.
+  results, by the jet contract), so a program with a native jet (Chronolog OS's wasmtime WASI jet,
+  its Cranelift RISC-V jet) runs at the canonical engine's speed there.
 - A topic value mutated in place after being sent would leave a stale mirror; kernel topic values
   are immutable and the determinism test guards it.
 - A spare worker loads its module graph before it serves (seconds in Node from source, less in a

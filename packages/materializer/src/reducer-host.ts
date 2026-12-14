@@ -15,6 +15,7 @@ import { perfCount } from '@chronolog/canonical'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
+import type { DerivationJob, DerivationJobEnv, DerivationJobResult } from './derivation-job.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
@@ -30,6 +31,12 @@ export interface ReducerSandbox {
    * cannot be interrupted, so a sandbox without workers need not implement it.
    */
   abort?(): void
+  /**
+   * Run a derivation that is not a reducer call (`derivation-job.ts`: a WASI program) where this
+   * sandbox runs its calls, so a long run never stalls the session thread. Absent: the caller runs
+   * it in process (`runDerivationJob`).
+   */
+  runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
   dispose(): void
 }
 
@@ -98,6 +105,8 @@ export interface WireSandboxOptions {
   readonly sqlite: boolean
   /** The session loads heavy builtins on demand (`QuickJsSandboxOptions.builtins`): so does the worker. */
   readonly builtins?: boolean
+  /** The session's runtime has a `chronolog:machine` provider: the worker loads the machine through it (a `builtin` host read). */
+  readonly machine?: boolean
   readonly auditMode?: boolean
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
@@ -140,22 +149,30 @@ export type ToWorker =
   | { readonly t: 'close'; readonly sid: number }
   | { readonly t: 'sqlite'; readonly module: WebAssembly.Module | null }
   | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
+  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly loopback?: { readonly cas: ContentAddressedStore } }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
   | { readonly t: 'read'; readonly rid: number; readonly reply: HostReadReply }
 
 export interface WirePut { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly partition: CasPartition }
+/** A durable CAS write of a job (a stored node body, possibly compressed: `putManyVerified` checks it). */
+export interface WireDurablePut { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }
 
 export type FromWorker =
   | { readonly t: 'ready' }
   | { readonly t: 'get'; readonly rid: number; readonly id: number; readonly keys: readonly string[] }
   /** A host read of call `id` (`HOST_READS`), answered with `{ t: 'read', rid, reply }`. */
   | { readonly t: 'read'; readonly rid: number; readonly id: number; readonly read: HostRead }
+  /** A builtin a sandbox's calls used (`BuiltinRuntime.noteUse`), for the session's runtime (prefetch hints). */
+  | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:machine' | 'chronolog:sqlite'; readonly logId: string | null }
   | {
     readonly t: 'done'
     readonly id: number
     readonly value?: unknown
     readonly error?: WireError
     readonly puts: readonly WirePut[]
+    /** A job's durable writes, stored before its answer is returned. */
+    readonly durable?: readonly WireDurablePut[]
     readonly reads: readonly string[]
     readonly perf: Readonly<Record<string, number>>
   }
@@ -164,15 +181,18 @@ export type FromWorker =
 
 /**
  * Requests a reducer worker makes of the session during a call, by kind, each with its payload.
- * An invocation field that is a session callback cannot cross a thread: the worker's sandbox gets
- * a proxy for it (`reducer-worker.ts`) that asks the session, which answers from the invocation
- * itself (`HOST_READS`):
+ * A session callback cannot cross a thread: the worker gets a proxy for it (`reducer-worker.ts`)
+ * that asks the session, which answers from the call (`HOST_READS`, `HostReadContext`):
  * - `derive`: `chronolog:derive`. The session runs `input.derive.resolve(request, view)`, then
  *   answers `input.derive.answer(request, view, input.tx?.factId)`, with `view` the invocation's
  *   `{ topics, topicBindings, imports }`. The sandbox's pending-derivation retry runs it again.
  * - `localView`: `ctx.importLocalView`, answered by `input.localViewReader(domain, view, key)`. The
  *   read is synchronous: a miss ends the attempt (`HostReadPendingError`), the answer is fetched,
  *   and the call runs again.
+ * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
+ *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
+ * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
+ *   (`builtins.load`), so its state and load progress show where the application looks.
  * The worker keeps each answer for the rest of the call. Only the final attempt's meter and result
  * are reported, so outcome, state and fuel are those of the in-process sandbox. To add a kind, add
  * its payload here, its handler to `HOST_READS` and its proxy to `HOST_READ_PROXIES` (worker side).
@@ -180,6 +200,8 @@ export type FromWorker =
 export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
   readonly localView: { readonly domain: string; readonly view: string; readonly key: string }
+  readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
+  readonly builtin: { readonly builtin: 'chronolog:machine' }
 }
 export type HostReadKind = keyof HostReadPayloads
 export type HostRead = { readonly [K in HostReadKind]: { readonly kind: K; readonly payload: HostReadPayloads[K] } }[HostReadKind]
@@ -190,11 +212,21 @@ export type HostRead = { readonly [K in HostReadKind]: { readonly kind: K; reado
  */
 export type HostReadReply = { readonly value: unknown } | { readonly error: WireError }
 
+/** The call a host read belongs to, on the session thread. */
+export interface HostReadContext {
+  /** A reducer call's invocation. */
+  readonly input?: ReducerInvocationInput
+  /** A derivation job's session callbacks. */
+  readonly job?: DerivationJobEnv
+  /** The session sandbox's builtin runtime (`QuickJsSandboxOptions.builtins`). */
+  readonly builtins?: QuickJsSandboxOptions['builtins']
+}
+
 export interface HostReadHandler<K extends HostReadKind> {
-  /** The invocation field the worker gets a proxy for (never posted). */
-  readonly field: 'derive' | 'localViewReader'
-  /** Answer one request from the invocation it belongs to, on the session thread. */
-  serve(input: ReducerInvocationInput, payload: HostReadPayloads[K]): Promise<unknown>
+  /** Whether the call offers this kind (the worker then gets a proxy; the callback is never posted). */
+  offered(context: HostReadContext): boolean
+  /** Answer one request from the call it belongs to, on the session thread. */
+  serve(context: HostReadContext, payload: HostReadPayloads[K]): Promise<unknown>
 }
 
 const hostDeriveViews = new WeakMap<ReducerInvocationInput, DeriveView>()
@@ -211,27 +243,42 @@ function hostDeriveView(input: ReducerInvocationInput): DeriveView {
 
 export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = Object.freeze({
   derive: {
-    field: 'derive',
-    async serve(input: ReducerInvocationInput, { request }: HostReadPayloads['derive']): Promise<unknown> {
-      const host = input.derive
-      if (host === undefined) throw new Error('BUILTIN_NOT_ENABLED:chronolog:derive')
+    offered: (context: HostReadContext): boolean => context.input?.derive !== undefined,
+    async serve({ input }: HostReadContext, { request }: HostReadPayloads['derive']): Promise<unknown> {
+      const host = input?.derive
+      if (input === undefined || host === undefined) throw new Error('BUILTIN_NOT_ENABLED:chronolog:derive')
       const view = hostDeriveView(input)
       await host.resolve(request, view)
       return host.answer(request, view, input.tx?.factId)
     },
   },
   localView: {
-    field: 'localViewReader',
-    async serve(input: ReducerInvocationInput, { domain, view, key }: HostReadPayloads['localView']): Promise<unknown> {
-      return input.localViewReader?.(domain, view, key)
+    offered: (context: HostReadContext): boolean => context.input?.localViewReader !== undefined,
+    async serve({ input }: HostReadContext, { domain, view, key }: HostReadPayloads['localView']): Promise<unknown> {
+      return input?.localViewReader?.(domain, view, key)
+    },
+  },
+  topicQuery: {
+    offered: (context: HostReadContext): boolean => context.job?.queryTopic !== undefined,
+    async serve({ job }: HostReadContext, { topic, query }: HostReadPayloads['topicQuery']): Promise<unknown> {
+      if (job?.queryTopic === undefined) throw new Error('WASI_LOG_QUERY_UNAVAILABLE')
+      return job.queryTopic(topic, query)
+    },
+  },
+  builtin: {
+    offered: (context: HostReadContext): boolean => context.builtins?.provider('chronolog:machine') !== undefined,
+    async serve({ input, builtins }: HostReadContext, { builtin }: HostReadPayloads['builtin']): Promise<unknown> {
+      if (builtins === undefined) throw new Error(`BUILTIN_PROVIDER_MISSING:${builtin}`)
+      const driver = await builtins.load(builtin, { logId: input?.logId ?? null })
+      return { builtinId: driver.builtinId }
     },
   },
 })
 
-/** The host-read kinds an invocation offers: its session callbacks that are set. */
-export function hostReadKinds(input: ReducerInvocationInput): readonly HostReadKind[] {
+/** The host-read kinds a call offers: its session callbacks that are set. */
+export function hostReadKinds(context: HostReadContext): readonly HostReadKind[] {
   const kinds: HostReadKind[] = []
-  for (const kind of Object.keys(HOST_READS) as HostReadKind[]) if (input[HOST_READS[kind].field] !== undefined) kinds.push(kind)
+  for (const kind of Object.keys(HOST_READS) as HostReadKind[]) if (HOST_READS[kind].offered(context)) kinds.push(kind)
   return kinds
 }
 
@@ -286,7 +333,10 @@ class WorkersUnavailableError extends Error {
 type Done = Extract<FromWorker, { t: 'done' }>
 
 interface Pending {
-  readonly input: ReducerInvocationInput
+  /** The call's session callbacks (`HOST_READS`). */
+  readonly context: HostReadContext
+  /** The session CAS the call reads (`get`). */
+  readonly cas: ContentAddressedStore
   readonly sid: number
   /** What a session callback threw while serving one of the call's host reads (rethrown if the call ends with it). */
   hostFailure?: { readonly wire: WireError; readonly error: unknown }
@@ -334,7 +384,7 @@ async function serveHostRead(pending: Pending | undefined, read: HostRead): Prom
   if (pending === undefined) return { error: { kind: 'error', name: 'Error', message: 'REDUCER_CALL_GONE' } }
   try {
     const handler = HOST_READS[read.kind] as HostReadHandler<HostReadKind>
-    return { value: await handler.serve(pending.input, read.payload as never) }
+    return { value: await handler.serve(pending.context, read.payload as never) }
   } catch (error) {
     const wire = toWireError(error)
     pending.hostFailure = { wire, error }
@@ -453,11 +503,11 @@ class PoolWorker {
     }
   }
 
-  call(id: number, input: ReducerInvocationInput, message: ToWorker, sid: number): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
+  call(id: number, context: HostReadContext, cas: ContentAddressedStore, message: ToWorker, sid: number): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
     return new Promise((resolve, reject) => {
       if (this.#dead) { reject(new Error('REDUCER_WORKER_FAILED: stopped')); return }
       if (this.#pending.size === 0) this.endpoint.setBusy?.(true)
-      this.#pending.set(id, { input, sid, resolve, reject })
+      this.#pending.set(id, { context, cas, sid, resolve, reject })
       try { this.#send(message, id) } catch (error) {
         this.#pending.delete(id)
         if (this.#pending.size === 0) this.endpoint.setBusy?.(false)
@@ -481,7 +531,7 @@ class PoolWorker {
         const values: (Uint8Array | null)[] = []
         for (const key of message.keys) {
           const parsed = parseCasStoreKey(key)
-          values.push(parsed === null || pending === undefined ? null : await pending.input.cas.getRaw(parsed.hash, parsed.partition).catch(() => null))
+          values.push(parsed === null || pending === undefined ? null : await pending.cas.getRaw(parsed.hash, parsed.partition).catch(() => null))
         }
         return values
       })().then(values => { if (!this.#dead) this.endpoint.postMessage({ t: 'cas', rid: message.rid, values } satisfies ToWorker) })
@@ -492,6 +542,7 @@ class PoolWorker {
         .then(reply => { if (!this.#dead) this.endpoint.postMessage({ t: 'read', rid: message.rid, reply } satisfies ToWorker) })
       return
     }
+    if (message.t === 'use') { this.#host.noteUse(message.sid, message.builtin, message.logId); return }
     const pending = this.#pending.get(message.id)
     if (pending === undefined) return
     this.#pending.delete(message.id)
@@ -542,6 +593,7 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
   return {
     sqlite: options.sqliteDriver !== undefined,
     ...(options.builtins === undefined ? {} : { builtins: true }),
+    ...(options.builtins?.provider('chronolog:machine') === undefined ? {} : { machine: true }),
     ...(options.auditMode === undefined ? {} : { auditMode: options.auditMode }),
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
@@ -610,18 +662,47 @@ class WorkerSandbox implements ReducerSandbox {
     this.#host.countCall(worker)
     // Encoding updates this sandbox's topic mirror on that worker, so it is posted in the same
     // synchronous step and mirror updates arrive in order. Execution views are structured-cloneable data.
-    const wire = encodeInvocation(input, worker.open(this.#sid, this.#options))
+    const wire = encodeInvocation(input, worker.open(this.#sid, this.#options), this.#options.builtins)
     const message: ToWorker = worker.loopback
       ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas } }
       : { t: 'invoke', id, sid: this.#sid, cid, input: wire }
-    const { reply, hostFailure } = await worker.call(id, input, message, this.#sid)
+    const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid)
     settle(input.cas, reply, input.onCasRead)
-    if (reply.error !== undefined) {
-      // A session callback's own error (a derivation that could not run) ends the call as it would in process
-      if (hostFailure !== undefined && hostFailure.error instanceof Error && sameWireError(hostFailure.wire, reply.error)) throw hostFailure.error
-      throw fromWireError(reply.error)
+    return answer(reply, hostFailure) as ReducerInvocationResult
+  }
+
+  async runJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
+    for (;;) {
+      if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+      if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
+      const worker = await this.#host.acquire()
+      try {
+        if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
+        if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
+        return await this.#runJobOn(worker, job, env)
+      } catch (error) {
+        if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
+      } finally {
+        this.#host.release(worker)
+      }
     }
-    return reply.value as ReducerInvocationResult
+  }
+
+  async #runJobOn(worker: PoolWorker, job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
+    const id = this.#host.nextId()
+    const cid = this.#host.casId(env.cas)
+    this.#host.countCall(worker)
+    worker.open(this.#sid, this.#options)
+    const context: HostReadContext = { job: env, builtins: this.#options.builtins }
+    const hostReads = hostReadKinds(context)
+    const message: ToWorker = worker.loopback
+      ? { t: 'job', id, sid: this.#sid, cid, job, hostReads, loopback: { cas: env.cas } }
+      : { t: 'job', id, sid: this.#sid, cid, job, hostReads }
+    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)
+    // What the run stored durably is stored before its answer, as in process
+    if (reply.durable !== undefined && reply.durable.length > 0) await env.cas.putManyVerified(reply.durable)
+    settle(env.cas, reply)
+    return answer(reply, hostFailure) as DerivationJobResult
   }
 
   abort(): void {
@@ -636,7 +717,14 @@ class WorkerSandbox implements ReducerSandbox {
   }
 }
 
-function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror): WireInvocation {
+/** A call's value, or its error: the session callback's own error when that ended it (a derivation that could not run), as in process. */
+function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
+  if (reply.error === undefined) return reply.value
+  if (hostFailure !== undefined && hostFailure.error instanceof Error && sameWireError(hostFailure.wire, reply.error)) throw hostFailure.error
+  throw fromWireError(reply.error)
+}
+
+function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
   const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader, topics, state, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
   const wireRest: WireInvocation['rest'] = historyRows === undefined
@@ -656,7 +744,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror):
   }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
     rest: wireRest,
-    hostReads: hostReadKinds(input),
+    hostReads: hostReadKinds({ input, builtins: runtime }),
     state: stateRef,
     topics: delta.wire,
     observeReads: input.onCasRead !== undefined,
@@ -699,6 +787,8 @@ export class WorkerReducerHost implements ReducerHost {
   readonly #waiters: { readonly resolve: (worker: PoolWorker) => void; readonly reject: (error: Error) => void }[] = []
   readonly #casIds = new WeakMap<ContentAddressedStore, number>()
   readonly #sandboxes = new Set<number>()
+  /** Each sandbox's builtin runtime (`QuickJsSandboxOptions.builtins`), by sandbox id. */
+  readonly #runtimes = new Map<number, NonNullable<QuickJsSandboxOptions['builtins']>>()
   #spare: ReturnType<typeof setTimeout> | undefined
   #nextCas = 0
   #nextSid = 0
@@ -882,8 +972,14 @@ export class WorkerReducerHost implements ReducerHost {
   sandbox(options: QuickJsSandboxOptions): ReducerSandbox {
     const sid = ++this.#nextSid
     this.#sandboxes.add(sid)
+    if (options.builtins !== undefined) this.#runtimes.set(sid, options.builtins)
     if (this.#started && this.#workers.length === 0) this.#spawnWorker()
     return new WorkerSandbox(this, sid, options)
+  }
+
+  /** A worker's sandbox used a builtin: the session's runtime records it (its prefetch hints read it). */
+  noteUse(sid: number, builtin: 'chronolog:machine' | 'chronolog:sqlite', logId: string | null): void {
+    this.#runtimes.get(sid)?.noteUse(builtin, logId)
   }
 
   abortSandboxCalls(sid: number, reason: Error): void {
@@ -893,6 +989,7 @@ export class WorkerReducerHost implements ReducerHost {
 
   closeSandbox(sid: number): void {
     this.#sandboxes.delete(sid)
+    this.#runtimes.delete(sid)
     for (const worker of this.#workers) worker.close(sid)
     this.#loopback?.close(sid)
   }

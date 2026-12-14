@@ -20,6 +20,7 @@ export * from './wasi-process-proof-artifact.js'
 export { WasiProcessRejectedError, WasiProcessInputMissingError } from './wasi-process-errors.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
+export * from './derivation-job.js'
 export * from './continuation-descriptor.js'
 export {
   CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, CONTINUATION_OUTPUT_FORMAT, CONTINUATION_STEP_FORMAT,

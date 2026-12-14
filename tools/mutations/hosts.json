@@ -62,5 +62,29 @@
     "replace": "options.sandbox ?? defaultReducerHost().sandbox({",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it"
+  },
+  {
+    "id": "hosts-wasi-job-on-session-thread",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (sb.runJob !== undefined) return sb.runJob(job, env)\n",
+    "replace": "",
+    "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
+    "test": "a long wasi-proc-v3 derivation runs as a job on the pool: a peer fact, a query and writes complete meanwhile; in process they wait for it"
+  },
+  {
+    "id": "hosts-job-durable-writes-dropped",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "if (reply.durable !== undefined && reply.durable.length > 0) await env.cas.putManyVerified(reply.durable)",
+    "replace": "if (reply.durable === undefined) await env.cas.putManyVerified([])",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a WASI job on a worker stores what it wrote in the session CAS before it answers, as in process"
+  },
+  {
+    "id": "hosts-machine-loaded-on-worker",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    ...(options.builtins?.provider('chronolog:machine') === undefined ? {} : { machine: true }),\n",
+    "replace": "",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a machine derivation on a worker loads chronolog:machine through the session runtime: its state and use show there"
   }
 ]

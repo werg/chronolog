@@ -648,6 +648,8 @@ high; wall times are indicative, the test pins counters only):
 | Write to visible in another domain while a 6.6 s derivation runs | blocked until it ends | 8–19 ms |
 | Peer fact ingested and query answered while that derivation runs | after it ends | 0.52 s (waits for the spare's module load), query 5 ms |
 | Memory | – | ≈ 43 MiB RSS for the first worker |
+| Write to visible in another domain while a `wasi-proc-v3` derivation job runs (2·10⁹ loops, ≈ 4 s on a worker) | blocked until it ends | 12–23 ms (idle 10–18 ms) |
+| Peer fact ingested / query answered during that job | after it ends | 0.18 s / 6 ms |
 
 - The added cost of a worker call is one message each way plus cloning the invocation (the
   readable topics are resent each call: `ctx.readableTopics()` clones state) and the result; it
@@ -656,6 +658,10 @@ high; wall times are indicative, the test pins counters only):
   it listens), more only while every worker is busy (one per waiting call, one spare after 100 ms
   of all-busy), and a worker beyond the first stops after 30 s idle. Sequential warm calls never
   start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
+- WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
+  (`ReducerSandbox.runJob`); a worker runs the canonical engine (no `JetRegistry` crosses), so a
+  program with a native jet runs at canonical speed there. Not measured here: no jet ships in this
+  repository; Chronolog OS's wasmtime WASI jet is the case to measure.
 - A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
   the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
   load (≈ 0.5 s from source in Node).

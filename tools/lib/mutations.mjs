@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { checkpoint: 3, ecosystem: 13, finality: 11, guests: 14, hosts: 8, lean: 5, peers: 7, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, wasm: 8 }
+const minimum = { checkpoint: 3, ecosystem: 13, finality: 11, guests: 14, hosts: 11, lean: 5, peers: 7, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, wasm: 8 }
 
 export function applyMutation(code, { id, find, replace }) {
   const start = code.indexOf(find)
