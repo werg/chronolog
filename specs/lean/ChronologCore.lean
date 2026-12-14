@@ -161,7 +161,7 @@ structure RatchetState where
   registry : Nat -> Option Nat
 
 inductive RatchetFact where
-  | seal (target : SealTarget)
+  | sealTarget (target : SealTarget)
   | bind (topic program init : Nat)
   | rebind (topic fromProgram fromRev toProgram : Nat) (init : Option Nat)
   | entry (name ref : Nat)
@@ -191,7 +191,7 @@ def rebindNext : Option Binding -> Nat -> Nat -> Nat -> Option Nat -> Option Bin
 
 /-- One authority fact folded: the seal check comes first for bind, rebind and registry entries. -/
 def ratchetStep (s : RatchetState) : RatchetFact -> RatchetState
-  | .seal target => { s with sealed := addSeal s.sealed target }
+  | .sealTarget target => { s with sealed := addSeal s.sealed target }
   | .bind t program init =>
     if s.sealed (.bind t) then s else updateBinding s t (bindNext (s.binding t) program init)
   | .rebind t fromProgram fromRev toProgram init =>
@@ -205,7 +205,7 @@ def ratchetRun (s : RatchetState) (facts : List RatchetFact) : RatchetState :=
 theorem ratchetStep_keeps_seal (s : RatchetState) (f : RatchetFact) (t : SealTarget)
     (h : s.sealed t = true) : (ratchetStep s f).sealed t = true := by
   cases f with
-  | seal target =>
+  | sealTarget target =>
     by_cases ht : t = target
     · simp [ratchetStep, addSeal, ht]
     · simp [ratchetStep, addSeal, ht, h]
@@ -234,7 +234,7 @@ theorem ratchetRun_keeps_seal (facts : List RatchetFact) : ∀ (s : RatchetState
 theorem ratchetStep_sealed_binding (s : RatchetState) (f : RatchetFact) (t : Nat)
     (h : s.sealed (.bind t) = true) : (ratchetStep s f).binding t = s.binding t := by
   cases f with
-  | seal _ => rfl
+  | sealTarget _ => rfl
   | bind topic _ _ =>
     by_cases hs : s.sealed (.bind topic) = true
     · simp [ratchetStep, hs]
@@ -264,7 +264,7 @@ theorem ratchetRun_sealed_binding (facts : List RatchetFact) : ∀ (s : RatchetS
 theorem ratchetStep_sealed_entry (s : RatchetState) (f : RatchetFact) (n : Nat)
     (h : s.sealed (.registry n) = true) : (ratchetStep s f).registry n = s.registry n := by
   cases f with
-  | seal _ => rfl
+  | sealTarget _ => rfl
   | bind _ _ _ =>
     simp only [ratchetStep]
     split
