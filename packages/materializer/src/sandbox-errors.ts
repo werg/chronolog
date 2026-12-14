@@ -27,11 +27,13 @@ export class MissingDependencyError extends Error {
 /**
  * Host-level signal that a run reached a module past `WASM_SYNC_COMPILE_LIMIT` before it was
  * compiled: the runner awaits `compile()` and runs again from the start (as after a missing CAS
- * node, with a fresh meter), so a large module never compiles synchronously mid-run.
+ * node, with a fresh meter), so a large module never compiles synchronously mid-run. A runner that
+ * has used up its restarts calls `compileSync()` instead (a synchronous compile, counted as
+ * `wasm.compile.sync-large`) and runs again: the outcome is the same either way.
  */
 export class PendingWasmCompileError extends Error {
   readonly code = 'PENDING_WASM_COMPILE' as const
-  constructor(readonly compile: () => Promise<void>) {
+  constructor(readonly compile: () => Promise<void>, readonly compileSync: () => void) {
     super('PENDING_WASM_COMPILE')
     this.name = 'PendingWasmCompileError'
   }

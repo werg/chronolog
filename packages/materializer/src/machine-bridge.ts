@@ -259,7 +259,7 @@ export function machineEmulatorModule(
   if (node === null) return missing(hash)
   if (compileAsyncFirst(node.bytes)) {
     const bytes = node.bytes.slice()
-    throw new PendingWasmCompileError(async () => { await EMULATORS.compile(hash, () => bytes) })
+    throw new PendingWasmCompileError(async () => { await EMULATORS.compile(hash, () => bytes) }, () => { EMULATORS.compileSync(hash, () => bytes) })
   }
   return EMULATORS.compileSync(hash, () => node.bytes)
 }

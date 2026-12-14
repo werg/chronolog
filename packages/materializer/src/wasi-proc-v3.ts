@@ -301,7 +301,7 @@ const compiledV3Cache = new Map<string, CompiledV3Module>()
  */
 function v3Module(mod: CompiledV3Module): WebAssembly.Module {
   if (mod.module !== undefined) return mod.module
-  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod))
+  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })
   return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
 }
 

@@ -349,7 +349,8 @@ cache is keyed by ref. A reducer call that reaches a large module it has not com
 emulator at `open`, a `chronolog:wasm` module or a pure-WASM reducer) throws
 `PendingWasmCompileError`. The program cannot catch it (it latches like a missing node). The
 sandbox compiles the module asynchronously and runs the call again from the start (`vm.compile-restart`,
-at most 16 per call); only the final attempt's meter and result count. A `chronolog:wasm` module
+`MAX_COMPILES_PER_INVOCATION`, 16 per call; past it the module compiles synchronously, counted as
+`wasm.compile.sync-large`, and the call runs again); only the final attempt's meter and result count. A `chronolog:wasm` module
 whose asynchronous compile fails compiles synchronously on the next attempt, so its refusal reads the
 same as on the sync-only path.
 

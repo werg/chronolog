@@ -496,6 +496,14 @@ export class WasmSandbox {
         } catch {
           this.#compileSync.add(key)
         }
+      }, () => {
+        // Past the caller's restarts: compiled here, cached as after `compile()`; a module that does
+        // not compile is refused in the call, as on the sync-only path
+        try {
+          this.#remember(key, { module: compileWasmSync(instrumented.bytes, 'wasm-sandbox'), byteLength, maxMemoryBytes: instrumented.maxMemoryBytes })
+        } catch {
+          this.#compileSync.add(key)
+        }
       })
       throw pending
     }

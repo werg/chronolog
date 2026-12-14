@@ -380,7 +380,7 @@ function proofModule(bytes: Uint8Array, wasmHash: string): WebAssembly.Module {
   const ready = PROOF_MODULES.get(wasmHash)
   if (ready !== undefined) return ready
   const own = bytes.slice()
-  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) })
+  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) }, () => { PROOF_MODULES.compileSync(wasmHash, () => own) })
   return PROOF_MODULES.compileSync(wasmHash, () => own)
 }
 

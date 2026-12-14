@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { encodeKernelCbor } from '@chronolog/kernel'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { clearPinnedWasmCache, pinnedWasmCounters, resetPinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import {
   admitAs,
@@ -18,7 +20,7 @@ import {
   type AuthorityHookBody,
 } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { buildLogGenesis, createLogIdentity } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { programRef } from './program-bodies.js'
 
 /**
@@ -229,5 +231,57 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
     ])
     // The real hook refused the denied fact; an allow-all module cached under its ref would not
     expect(replayed.rejected).toBe(1)
+  })
+
+  it('a page whose authority binds a large hook: the service (submit) and a session (ingest) compile it before their folds; outcomes match the sync-only path', async () => {
+    const big = large(DENY)
+    const service = createLogIdentity()
+    const base = Date.now() - 60_000
+    const run = async () => {
+      clearPinnedWasmCache()
+      clearAuthorityHooks()
+      resetWasmCompileCounters()
+      // The same times in both runs, so their folds compare byte for byte
+      let t = base
+      const now = () => (t += 1)
+      const host = new LogService({ identity: service, store: new MemoryBytesStore(), autoAnchor: false, now })
+      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+      const open = async (who: typeof owner) => {
+        const session = new LogSession({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() }, now })
+        await session.bootFromHost({ checkpoints: false })
+        return session
+      }
+      const admin = await open(owner)
+      // The service folds each submission (compiling the hook it binds, then running it)
+      const codes: string[] = []
+      for (const assertions of [
+        [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }] as AuthorityAssertion[],
+        denied(),
+        allowed(),
+      ]) {
+        const res = await admin.submitAuthority(assertions)
+        codes.push(res.ok ? 'ok' : res.code)
+      }
+      const serviceLarge = wasmCompileCounters.syncLarge
+      // A device that never compiled the hook folds the page's authority from the start
+      clearPinnedWasmCache()
+      clearAuthorityHooks()
+      const reader = await open(writer)
+      const record = encodeKernelCbor(reader.authority!.latest().registers.toRecord() as never)
+      admin.close()
+      reader.close()
+      return { codes, record, serviceLarge, sessionLarge: wasmCompileCounters.syncLarge - serviceLarge }
+    }
+    const prepared = await run()
+    expect(prepared.codes).toEqual(['ok', 'AUTHORITY_HOOK_REFUSED', 'ok'])
+    expect(prepared.serviceLarge).toBe(0)
+    expect(prepared.sessionLarge).toBe(0)
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.serviceLarge).toBeGreaterThan(0)
+    expect(syncOnly.sessionLarge).toBeGreaterThan(0)
+    expect(syncOnly.codes).toEqual(prepared.codes)
+    expect(syncOnly.record).toEqual(prepared.record)
   })
 })

@@ -197,8 +197,12 @@ export { WASM_BUILTIN_ID }
 const MAX_REPEAT_FAULTS = 256
 /** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
 const MAX_DERIVATIONS_PER_INVOCATION = 64
-/** Large modules an invocation may stop to compile asynchronously (each is cached once compiled). */
-const MAX_COMPILES_PER_INVOCATION = 16
+/**
+ * Large modules an invocation may stop to compile asynchronously (each is cached once compiled).
+ * Past it, a large module compiles synchronously (counted, `wasm.compile.sync-large`) before the
+ * call runs again: the outcome is the same, only this thread blocks.
+ */
+export const MAX_COMPILES_PER_INVOCATION = 16
 /** Host reads one invocation may wait on (`HostReadPendingError`: each fetched once, then answered from the worker). */
 const MAX_HOST_READS_PER_INVOCATION = 1024
 
@@ -1295,11 +1299,13 @@ export class QuickJsSandbox {
             throw err
           }
           if (err instanceof MachineReplayDivergedError && ++diverged <= 1) continue
-          if (err instanceof PendingWasmCompileError && ++compiles <= MAX_COMPILES_PER_INVOCATION) {
+          if (err instanceof PendingWasmCompileError) {
             // A large module (an emulator) this thread never compiled: compile it asynchronously and
-            // run the call again from the start, as after a missing node (only the final attempt counts)
+            // run the call again from the start, as after a missing node (only the final attempt
+            // counts). Past the cap it compiles synchronously (counted) and the call runs again.
             perfCount('vm.compile-restart')
-            await err.compile()
+            if (++compiles <= MAX_COMPILES_PER_INVOCATION) await err.compile()
+            else err.compileSync()
             continue
           }
           if (err instanceof DerivationPendingError && input.derive !== undefined) {

@@ -374,5 +374,29 @@
     "replace": " || error instanceof MachineReplayDivergedError) interruption ??= error",
     "suite": "packages/materializer/src/packages-and-wasm.test.ts",
     "test": "a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path"
+  },
+  {
+    "id": "wasm-hook-session-ingest-not-prepared",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await prepareAuthorityHooks({ facts: authorityFacts })\n      added = view.ingest(authorityFacts)",
+    "replace": "      added = view.ingest(authorityFacts)",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a page whose authority binds a large hook: the service (submit) and a session (ingest) compile it before their folds; outcomes match the sync-only path"
+  },
+  {
+    "id": "wasm-hook-service-submit-not-prepared",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    await prepareAuthorityHooks({ facts: [fact], registers: prior })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
+    "test": "a page whose authority binds a large hook: the service (submit) and a session (ingest) compile it before their folds; outcomes match the sync-only path"
+  },
+  {
+    "id": "wasm-sandbox-past-cap-not-compiled",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "            else err.compileSync()\n",
+    "replace": "            else throw err\n",
+    "suite": "packages/materializer/src/packages-and-wasm.test.ts",
+    "test": "a call reaching more large modules than its restarts compiles the rest synchronously, counted; the result matches the sync-only path"
   }
 ]
