@@ -86,5 +86,13 @@
     "replace": "[{ relation: 'admit', principalHex, role }], {})",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
+  },
+  {
+    "id": "finality-shared-branch-submit-waits-final",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        const done = await op.materialized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "replace": "        const done = await op.finalized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "answers a shared-branch submit from the branch fold, on a log whose writes never become final"
   }
 ]

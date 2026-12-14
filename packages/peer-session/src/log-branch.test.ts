@@ -50,10 +50,10 @@ export default {
 };
 `
 
-async function setupCounter(context: TestContext) {
+async function setupCounter(context: TestContext, options: { readonly settlement?: 'none' } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  const genesis = await createLog(host, { settlement: options.settlement ?? quickFinality(host),
     creator: owner,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
   })
@@ -219,10 +219,13 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => bobBranch.close())
 
     expect(await bobBranch.query('counter', null)).toBe(7)
+    // A submit answers from the branch fold; `rebase` syncs a shared branch both ways
     expect((await shared.write('counter', 'add', { delta: 3, tag: 'alice-shared' })).accepted).toBe(true)
+    await shared.rebase()
     await bobBranch.rebase()
     expect(await bobBranch.query('counter', null)).toBe(10)
     expect((await bobBranch.write('counter', 'add', { delta: 4, tag: 'bob-shared' })).accepted).toBe(true)
+    await bobBranch.rebase()
     await shared.rebase()
     expect(await shared.query('counter', null)).toBe(14)
 
@@ -235,6 +238,33 @@ describe('LogApplicationSession.branch', () => {
     await alice.sync()
     expect((await promoted[0]!.finalized()).outcome).toBe('accepted')
     expect(await alice.query('counter', null)).toBe(10)
+  }, 30_000)
+
+  it('answers a shared-branch submit from the branch fold, on a log whose writes never become final', async context => {
+    // Finality is opt-in: a shared branch inherits the parent's settlement, and with no signers
+    // (or a notary's minutes-long window) a submit that waited for it would never return
+    const { app } = await setupCounter(context, { settlement: 'none' })
+    const shared = await app.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => shared.close())
+    // Resolves from the fold, well inside the deadline; a submit that waits for finality is still pending
+    const answered = await Promise.race([
+      shared.write('counter', 'add', { delta: 3, tag: 'shared' }),
+      new Promise<'pending'>(resolve => setTimeout(() => resolve('pending'), 8_000)),
+    ])
+    expect(answered).not.toBe('pending')
+    const step = answered as Exclude<typeof answered, 'pending'>
+    expect(step.accepted).toBe(true)
+    expect(step.outcomes).toEqual([{ topic: 'counter', command: 'add', outcome: 'accepted', reason: null, fuel: 0 }])
+    expect(step.states.counter).toEqual({ count: 3, log: ['shared'] })
+    expect(shared.pending.map(e => e.factId)).toEqual([step.factId])
+
+    // A refusal names its reason and stays off the pending list
+    const conflict = await shared.write('counter', 'set', { value: 1, expect: 99, tag: 'stale' })
+    expect(conflict.accepted).toBe(false)
+    expect(conflict.outcomes).toEqual([{ topic: 'counter', command: 'set', outcome: 'rejected', reason: 'counter:conflict', fuel: 0 }])
+    expect(shared.pending).toHaveLength(1)
+    expect(await shared.query('counter', null)).toBe(3)
+    expect(await app.query('counter', null)).toBe(0)
   }, 30_000)
 
   it('forwards local branches over MessageChannel via serveLogApplication / connectLogApplication', async context => {

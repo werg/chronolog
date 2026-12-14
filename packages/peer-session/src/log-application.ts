@@ -3782,22 +3782,24 @@ export class LogApplicationSession {
       get pending() { return [...pending] },
       submit: async (submission): Promise<LogBranchSubmitResult> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        // The branch's fold answers, as for any write (submit pushes it on its own); finality on
+        // the child log stays the caller's opt-in
         const op = await child.submit(submission)
-        await child.sync()
-        const fin = await op.finalized()
+        const done = await op.materialized()
         const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))
-        const settled = child.session.finalCommand(domain, op.id)
+        const final = child.session.factStatus(domain, op.id) === 'final'
+        const engine = child.session.getEngine(domain)
         const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
-          const sp = settled?.parts[i]
+          const o = final ? child.session.settledOutcome(domain, op.id, i) : engine.getOutcome(op.id, i)
           return {
             topic: p.topic,
             command: p.command,
-            outcome: sp?.outcome === 'accepted' || (sp === undefined && fin.outcome === 'accepted') ? 'accepted' : 'rejected',
-            reason: sp?.reason ?? fin.rejectionCode,
+            outcome: o?.status === 'accepted' || (o === undefined && done.outcome === 'accepted') ? 'accepted' : 'rejected',
+            reason: o?.reason ?? done.rejectionCode,
             fuel: 0,
           }
         })
-        const accepted = fin.outcome === 'accepted'
+        const accepted = done.outcome === 'accepted'
         if (accepted) {
           pending.push({
             factId: op.id,
