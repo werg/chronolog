@@ -8,6 +8,8 @@ import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } 
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { compareLazyEager } from './lazy-replica-harness.js'
 import { createLiveView } from './live-view.js'
+import { PREVIEW_MAX_BYTES, previewsOf } from './log-previews.js'
+import type { SignedFact } from '@chronolog/kernel'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -314,5 +316,61 @@ describe('lazy against eager replicas', () => {
     // Resuming rederives once, straight to the newest state (later calls are settlement moving on)
     expect(derived.mock.calls[0]![0]).toMatchObject({ value: 7 })
     stopChat(); stopAll()
+  }, 60_000)
+
+  it('a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['windows'] },
+    ] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
+    await app.sync()
+    const thumbnail = new Uint8Array(1000).map((_, i) => i & 0xff)
+    await (await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'notes' } }], preview: { bytes: thumbnail, mediaType: 'image/webp' } })).materialized()
+    await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'plain' } }] })
+    await expect(app.submit({ updates: [{ topic: 'windows', command: 'open', input: {} }], preview: { bytes: new Uint8Array(PREVIEW_MAX_BYTES + 1), mediaType: 'image/webp' } }))
+      .rejects.toThrow('PREVIEW_TOO_LARGE')
+    await expect(app.session.authorCommand({ domain: 'os', topic: 'windows', command: 'open', input: {}, previews: [{ topic: 'other', ref: `cas:sha256-${'a'.repeat(64)}`, bytes: 1, mediaType: 'image/png' }] }))
+      .rejects.toThrow('PREVIEW_TOPIC_NOT_WRITTEN')
+    // A preview that names something other than a leaf of its declared size reads as nothing
+    const wrong = await app.cas.put(utf8('twelve bytes'), [], 'public')
+    await app.session.publishContent([wrong])
+    await app.session.authorCommand({ domain: 'os', topic: 'windows', command: 'open', input: { title: 'forged' }, previews: [{ topic: 'windows', ref: `cas:sha256-${wrong}`, bytes: 99, mediaType: 'image/png' }] })
+    await app.sync()
+
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    // Folding and listing fetch none of it
+    const before = reader.costs()
+    const listed = reader.previews.list('windows')
+    expect(listed.map(p => p.bytes)).toEqual([1000, 99])
+    const latest = reader.previews.list('windows', { author: owner.publicKeyHex })[0]!
+    expect(latest).toMatchObject({ topic: 'windows', mediaType: 'image/webp', bytes: 1000, authorHex: owner.publicKeyHex, domain: 'os' })
+    expect(await reader.cas.get(latest.ref.slice('cas:sha256-'.length), 'public')).toBeNull()
+    expect(reader.costs().since(before).nodes).toBe(0)
+    // Shown: one node, fetched alone
+    expect(await reader.previews.read(latest)).toEqual(thumbnail)
+    expect(reader.costs().since(before).nodes).toBe(1)
+    expect(await reader.previews.read(reader.previews.latest('windows')!)).toBeNull()
+    // Never state: the topic holds the commands alone, as on a replica that never read a preview
+    expect(await reader.query('windows', null)).toEqual([{ title: 'notes' }, { title: 'plain' }, { title: 'forged' }])
+    expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
+    // A reader takes at most one well-formed preview per topic the fact writes, and ignores the rest
+    const ref = `cas:sha256-${'b'.repeat(64)}`
+    const part = (tuple: unknown[]) => ({ kind: 'assertion', relation: 'preview', tuple })
+    expect(previewsOf({ parts: [
+      { kind: 'command', topic: 'windows', command: 'open', input: {} },
+      part(['v1', 'elsewhere', ref, 10, 'image/png']),
+      part(['v2', 'windows', ref, 10, 'image/png']),
+      part(['v1', 'windows', ref, PREVIEW_MAX_BYTES + 1, 'image/png']),
+      part(['v1', 'windows', ref, 10, 'image/png']),
+      part(['v1', 'windows', ref, 11, 'image/png']),
+    ] } as unknown as SignedFact)).toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
   }, 60_000)
 })

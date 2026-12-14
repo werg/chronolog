@@ -25,6 +25,7 @@ import type {
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { LogDemand } from './log-demand.js'
+import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -564,6 +565,38 @@ export class LogSession {
         await this.fetchContent(fresh)
       }
     }
+  }
+
+  /**
+   * The previews the held facts of a domain (or all) carry, oldest first: on `topic`, by `authorHex`.
+   * Facts the log refused or withdrew show none. Nothing is fetched (`readPreview` reads one).
+   */
+  previews(filter: { readonly domain?: string; readonly topic?: string; readonly authorHex?: string } = {}): readonly LogPreview[] {
+    const out: LogPreview[] = []
+    for (const [domain, facts] of this.#knownFacts) {
+      if (domain === AUTHORITY_DOMAIN || (filter.domain !== undefined && domain !== filter.domain)) continue
+      if (this.#domainSpecs.get(domain)?.label !== 'public') continue
+      for (const [factId, fact] of facts) {
+        if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === PREVIEW_RELATION)) continue
+        const authorHex = bytesToHex(fact.author)
+        if (filter.authorHex !== undefined && authorHex !== filter.authorHex) continue
+        if (this.factStatus(domain, factId) === 'refused' || this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true) continue
+        for (const p of previewsOf(fact)) {
+          if (filter.topic === undefined || p.topic === filter.topic) out.push({ ...p, domain, factId, authorHex, authorTimeMs: fact.authorTime })
+        }
+      }
+    }
+    return out.sort((a, b) => (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
+  }
+
+  /**
+   * A preview's bytes, its one node fetched alone if this device lacks it: call it when the preview
+   * shows (a visible summary), never ahead. Null when it is not a leaf of its declared size.
+   */
+  readPreview(preview: PreviewAttachment): Promise<Uint8Array | null> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) return Promise.resolve(null)
+    return readPreview(cas, preview, hash => this.fetchContent([hash], undefined, { links: false }))
   }
 
   /** The derivation answers this replica holds, by derivation: the output it uses and how it knows it. */
@@ -2327,6 +2360,8 @@ export class LogSession {
      * write declares the private content references its parts carry by itself (`#declarations`).
      */
     readonly content?: readonly string[]
+    /** Previews of what the author saw, on topics the write commands (public domains; `log-previews.ts`). */
+    readonly previews?: readonly PreviewAttachment[]
     /**
      * Attest the write's derivations (`chronolog:derive`):
      * - `true`: fold it once before signing, run every derivation it asks for, and carry a signed
@@ -3116,7 +3151,8 @@ export class LogSession {
         ...rest,
         authorTime,
         commandId: fact.commandId ?? id,
-        parts: [...fact.parts.filter(part => !isEvidenceAssertionPart(part)), ...evidence],
+        // Its previews stay with the write; claims are made again for the new fact
+        parts: [...fact.parts.filter(part => !isEvidenceAssertionPart(part)), ...fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'preview'), ...evidence],
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
       }
       await commitAuthored(this.#authoringAccess, domain, unsigned, { nowMs: authorTime, attest: false })

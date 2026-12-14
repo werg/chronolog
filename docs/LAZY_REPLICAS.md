@@ -203,6 +203,27 @@ state. This fits the model as an observation, with no new machinery:
 It is evidence of what the actor saw, not of what the state is: a stale or false preview misleads
 only until the window opens, and the actor signed it.
 
+The API:
+
+```ts
+// The author: a thumbnail of at most 16 KiB on a topic the write updates (the first by default)
+await app.submit({ updates: [{ topic: 'windows', command: 'move', input }], preview: { bytes, mediaType: 'image/webp' } })
+
+// A reader: listing costs nothing; read only while the summary is visible
+const shown = app.previews.latest('windows', { author: peerHex })   // LogPreview | null
+const bytes = shown && await app.previews.read(shown)               // one node, or null
+```
+
+- The part is an evidence assertion (`relation: 'preview'`, tuple `['v1', topic, ref, bytes,
+  mediaType]`), so it is no part of what the write asks: a retry with another thumbnail is the
+  same request. Signed-in guests may carry one.
+- Public domains only: a private domain's thumbnail would show what its readers alone may see
+  (`PREVIEW_PRIVATE_DOMAIN`).
+- A reader ignores a malformed preview, one on a topic the fact does not write, and all but the
+  first per topic; `read` returns null unless the node is a leaf of exactly the declared size.
+- `LogSession.previews({ domain, topic, authorHex })` and `readPreview` are the session-level
+  calls. Facts the log refused or withdrew show none.
+
 ## Verification
 
 - **Bounded model.** `specs/tla/LazyReplicas.tla` folds one step on an eager and a lazy replica:
@@ -305,8 +326,8 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 1. Done: counters, attestation state, explicit verify and the lazy-against-eager harness.
 2. Done: leases (`session.demand`), an `act` lease resolving pending steps and keeping its
    domain's fold moving, machine prefetch for acted-on topics, on DX14j's per-topic `verify` and
-   `deferUnclaimedMs`. `LazyReplicas.tla` now releases leases too. Next: previews (below), as an
-   `observe` lease on a point's bounded preview.
+   `deferUnclaimedMs`. `LazyReplicas.tla` now releases leases too. Done after it: previews
+   (`app.previews`, below).
 3. Done: disproved claims are stored, so an overturn survives a reopen.
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.

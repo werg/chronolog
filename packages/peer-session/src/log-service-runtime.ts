@@ -1359,7 +1359,7 @@ export class LogService {
         if (isExecutionClaim) {
           claimIntentIds.push(typeof part.tuple[5] === 'string' && /^[0-9a-f]{64}$/u.test(part.tuple[5]) ? part.tuple[5] : null)
         }
-        if (part.relation !== 'credential' && part.relation !== 'guest_name' && !isExecutionClaim) return undefined
+        if (part.relation !== 'credential' && part.relation !== 'guest_name' && part.relation !== 'preview' && !isExecutionClaim) return undefined
         continue
       }
       if (part.kind !== 'command') return undefined

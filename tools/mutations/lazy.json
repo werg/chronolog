@@ -222,5 +222,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+  },
+  {
+    "id": "lazy-preview-size-unchecked",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "node.links.length !== 0 || node.bytes.byteLength !== preview.bytes ||",
+    "replace": "node.links.length !== 0 ||",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-preview-unwritten-topic",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "if (previewProblem(p) !== null || !written.has(p.topic) || out.has(p.topic)) continue",
+    "replace": "if (previewProblem(p) !== null || out.has(p.topic)) continue",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-preview-oversized",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "p.bytes < 1 || p.bytes > PREVIEW_MAX_BYTES) return 'bytes'",
+    "replace": "p.bytes < 1) return 'bytes'",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
   }
 ]
