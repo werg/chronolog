@@ -665,7 +665,8 @@ export interface OpenLogApplicationOptions {
    * facts settled past the last one (default 256; 0 never). `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
    * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
-   * fold more than that after its last checkpoint, however long the interval.
+   * fold more than that after its last checkpoint, however long the interval. What the interval
+   * held back is published when it ends, with or without another write.
    */
   readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number }
   /**
@@ -3010,6 +3011,7 @@ export class LogApplicationSession {
       this.#syncing = null
       if (this.#closed) return
       this.#scheduleAnchorDue()
+      this.#scheduleCheckpointDue()
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
@@ -3072,6 +3074,41 @@ export class LogApplicationSession {
       this.#kick(0)
     }, Math.min(2_147_483_647, delay))
     ;(this.#anchorTimer as { unref?: () => void }).unref?.()
+  }
+
+  #checkpointTimer: ReturnType<typeof setTimeout> | null = null
+  #checkpointTimerAt = Number.POSITIVE_INFINITY
+
+  /**
+   * A checkpoint this owner or admin device owes but `minIntervalMs` held back falls due with time
+   * alone, and a device that syncs on the service's notices hears of no such thing: after a burst
+   * of writes it would publish nothing until the next one, and every new device would fold the
+   * burst. One timer syncs when the interval of the earliest such domain ends.
+   */
+  #scheduleCheckpointDue(): void {
+    let delay = Number.POSITIVE_INFINITY
+    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.#checkpointMinIntervalMs > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
+      const nowMs = (this.#openOptions.now ?? Date.now)()
+      for (const spec of this.session.domains) {
+        const tip = this.session.finality(spec.domain)
+        const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0
+        const lastTime = this.#checkpointTime.get(spec.domain)
+        if (tip.finalThroughMs === null || tip.finalCount - last < this.#checkpointEvery || lastTime === undefined) continue
+        const wait = lastTime + this.#checkpointMinIntervalMs - nowMs
+        if (wait > 0) delay = Math.min(delay, wait + 50)
+      }
+    }
+    if (!Number.isFinite(delay)) return
+    const at = Date.now() + delay
+    if (this.#checkpointTimer !== null && this.#checkpointTimerAt <= at) return
+    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
+    this.#checkpointTimerAt = at
+    this.#checkpointTimer = setTimeout(() => {
+      this.#checkpointTimer = null
+      this.#checkpointTimerAt = Number.POSITIVE_INFINITY
+      this.#kick(0)
+    }, Math.min(2_147_483_647, delay))
+    ;(this.#checkpointTimer as { unref?: () => void }).unref?.()
   }
 
   /** The shortest window of the log's settlement policies (null: nothing here is ever final). */
@@ -4056,6 +4093,7 @@ export class LogApplicationSession {
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
+    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()
