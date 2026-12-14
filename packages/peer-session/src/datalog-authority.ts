@@ -872,7 +872,7 @@ export function domainUsesAt(regs: Pick<AuthorityRegistersRecord, 'domainUses'>,
   return found?.uses
 }
 /** The registry entry `name` has at `position` (the log's own, else the standard one). */
-export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry'>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
+export function registryAt(regs: Partial<Pick<AuthorityRegistersRecord, 'registry'>>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
   return registryEntryAt(regs.registry, name, position)
 }
 /** The lane in force for `domain` at `position`. */
@@ -1238,9 +1238,8 @@ function queueJoinRequest(requests: Map<string, JoinRequest>, device: string, re
 function assertionToPart(a: AuthorityAssertion): FactPart {
   switch (a.relation) {
     case 'admit':
-      // A keyring's scope rides as a third element, so an ordinary admit encodes as it always did (one
-      // naming an account too encodes as given, and does not decode)
-      return { kind: 'assertion', relation: 'admit', tuple: a.keyringScope !== undefined ? [a.principalHex, a.accountId ?? null, a.keyringScope] : [a.principalHex, a.accountId ?? null] }
+      // [key, account | null, keyring scope | null] (one naming both encodes as given, and does not decode)
+      return { kind: 'assertion', relation: 'admit', tuple: [a.principalHex, a.accountId ?? null, a.keyringScope ?? null] }
     case 'revoke_device':
       return { kind: 'assertion', relation: 'revoke_device', tuple: [a.principalHex] }
     case 'grant':
@@ -1483,12 +1482,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
   const t = part.tuple
   switch (part.relation) {
     case 'admit':
-      if (t.length === 3) {
-        if (!isStr(t[0]) || t[1] !== null || !isKeyringScope(t[2])) return null
-        return { relation: 'admit', principalHex: t[0], keyringScope: t[2] }
-      }
-      if (t.length !== 2 || !isStr(t[0]) || !(t[1] === null || isStr(t[1]))) return null
-      return { relation: 'admit', principalHex: t[0], ...(isStr(t[1]) ? { accountId: t[1] } : {}) }
+      // An account or a keyring scope, never both
+      if (t.length !== 3 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || !(t[2] === null || isKeyringScope(t[2])) || (t[1] !== null && t[2] !== null)) return null
+      return { relation: 'admit', principalHex: t[0], ...(isStr(t[1]) ? { accountId: t[1] } : {}), ...(isKeyringScope(t[2]) ? { keyringScope: t[2] } : {}) }
     case 'revoke_device':
       if (t.length !== 1 || !isStr(t[0])) return null
       return { relation: 'revoke_device', principalHex: t[0] }
@@ -2246,72 +2242,72 @@ export interface AuthorityRegistersRecord {
   readonly accounts: ReadonlyMap<string, string>
   /** Devices that joined with an attestation (or were let in from a join request), with their account. */
   readonly settledJoins: ReadonlyMap<string, string>
-  /** Each admitted keyring's scope (`admit` with `keyringScope`); left out while there is none. */
-  readonly keyringScopes?: ReadonlyMap<string, string>
+  /** Each admitted keyring's scope (`admit` with `keyringScope`). */
+  readonly keyringScopes: ReadonlyMap<string, string>
   readonly revoked: ReadonlySet<string>
   /** Grants by `grantKey`. */
   readonly grants: ReadonlyMap<string, GrantRegister>
   /** Role definitions by name (the genesis's role set, then `role` facts). */
   readonly roleDefs: ReadonlyMap<string, RoleDefinition>
   /** Declared program capabilities by name (`capability`). */
-  readonly capabilities?: ReadonlyMap<string, CapabilityRegister>
+  readonly capabilities: ReadonlyMap<string, CapabilityRegister>
   /** Group memberships by `groupMemberKey`. */
-  readonly groupMembers?: ReadonlyMap<string, GroupMemberRegister>
+  readonly groupMembers: ReadonlyMap<string, GroupMemberRegister>
   /** Targets below which inheritance is cut (`target_policy` `inherit: false`). */
-  readonly cuts?: ReadonlySet<string>
+  readonly cuts: ReadonlySet<string>
   /** The role an approval grants when it names none (`default_role`). */
-  readonly defaultRole?: string | null
+  readonly defaultRole: string | null
   /** Intake limits for keys that write without joining (`guest_limits`). */
-  readonly guestLimits?: GuestLimits | null
+  readonly guestLimits: GuestLimits | null
   /** The authority time of the last fact applied. */
-  readonly timeMs?: number
+  readonly timeMs: number
   readonly groups: ReadonlyMap<string, GroupEpochRegister>
   readonly imports: ReadonlyMap<string, ImportRegister>
   readonly badNotices: ReadonlyMap<string, BadNoticeRecord>
   readonly badNoticeConfirms: ReadonlyMap<string, BadNoticeRecord>
-  readonly bindings?: ReadonlyMap<string, BindRegister>
-  readonly seals?: ReadonlySet<string>
-  readonly wrapKeys?: ReadonlyMap<string, string>
-  readonly invites?: ReadonlyMap<string, InviteRegister>
-  readonly releases?: ReadonlyMap<string, ReleaseRegister>
-  readonly routes?: ReadonlyMap<string, string>
-  readonly admissionMode?: AdmissionMode
-  readonly approvalScope?: ApprovalScope
-  readonly joinRequests?: ReadonlyMap<string, JoinRequest>
-  readonly staleGroups?: ReadonlySet<string>
-  readonly branchPolicies?: ReadonlyMap<string, BranchPolicy>
+  readonly bindings: ReadonlyMap<string, BindRegister>
+  readonly seals: ReadonlySet<string>
+  readonly wrapKeys: ReadonlyMap<string, string>
+  readonly invites: ReadonlyMap<string, InviteRegister>
+  readonly releases: ReadonlyMap<string, ReleaseRegister>
+  readonly routes: ReadonlyMap<string, string>
+  readonly admissionMode: AdmissionMode
+  readonly approvalScope: ApprovalScope
+  readonly joinRequests: ReadonlyMap<string, JoinRequest>
+  readonly staleGroups: ReadonlySet<string>
+  readonly branchPolicies: ReadonlyMap<string, BranchPolicy>
   /** The organization groups each self-admitted device's attestation named when it joined. */
-  readonly joinGroups?: ReadonlyMap<string, readonly string[]>
+  readonly joinGroups: ReadonlyMap<string, readonly string[]>
   /** The page's governance quorum (`quorum`); none: holders act alone. */
-  readonly quorum?: QuorumConfig | null
+  readonly quorum: QuorumConfig | null
   /** Pending governance proposals by id. */
-  readonly proposals?: ReadonlyMap<string, ProposalRegister>
+  readonly proposals: ReadonlyMap<string, ProposalRegister>
   /** Delegation rules (`delegate`) by import alias. */
-  readonly delegations?: ReadonlyMap<string, DelegationRegister>
+  readonly delegations: ReadonlyMap<string, DelegationRegister>
   /** The page's recovery guardians (`guardians`); absent: none. */
-  readonly guardians?: LogGuardiansRegister | null
+  readonly guardians: LogGuardiansRegister | null
   /** Pending recovery requests by requesting device. */
-  readonly recoveryRequests?: ReadonlyMap<string, RecoveryRequestRegister>
+  readonly recoveryRequests: ReadonlyMap<string, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); absent: the default. */
-  readonly historyRetention?: HistoryRetention | null
+  readonly historyRetention: HistoryRetention | null
   /** Banned keys and accounts (`ban`). */
-  readonly banned?: ReadonlySet<string>
+  readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`). */
-  readonly withdrawn?: ReadonlySet<string>
+  readonly withdrawn: ReadonlySet<string>
   /** Members' display names, by `displayNameKey`. */
-  readonly displayNames?: ReadonlyMap<string, string>
+  readonly displayNames: ReadonlyMap<string, string>
   /** Each domain's lane segments (`domain_lane`), seeded from the genesis. */
-  readonly domainLane?: ReadonlyMap<string, readonly LaneSegment[]>
+  readonly domainLane: ReadonlyMap<string, readonly LaneSegment[]>
   /** Each domain's finality segments (`domain_finality`), seeded from the genesis. */
-  readonly domainFinality?: ReadonlyMap<string, readonly FinalitySegment[]>
+  readonly domainFinality: ReadonlyMap<string, readonly FinalitySegment[]>
   /** Each domain's privacy segments (`domain_privacy`), seeded from the genesis. */
-  readonly domainPrivacy?: ReadonlyMap<string, readonly PrivacySegment[]>
+  readonly domainPrivacy: ReadonlyMap<string, readonly PrivacySegment[]>
   /** Each domain's declared registry names (`domain_uses`), for domains that declare them. */
-  readonly domainUses?: ReadonlyMap<string, readonly UsesSegment[]>
+  readonly domainUses: ReadonlyMap<string, readonly UsesSegment[]>
   /** Registry entries' segments by name (`registry_entry`). */
-  readonly registry?: ReadonlyMap<string, readonly RegistrySegment[]>
+  readonly registry: ReadonlyMap<string, readonly RegistrySegment[]>
   /** The authority rule set's segments (`authority_rules`), seeded from the genesis. */
-  readonly authorityRules?: readonly AuthorityRulesSegment[]
+  readonly authorityRules: readonly AuthorityRulesSegment[]
 }
 
 /** Entries one list of a branch policy or quorum holds at most. */
@@ -2890,22 +2886,24 @@ export class AuthorityRegisters {
     return r
   }
 
-  /** The registers as plain maps and sets, for a store (`fromRecord` reads them back). */
+  /**
+   * The registers as plain maps and sets, for a store (`fromRecord` reads them back). Every register
+   * is present, empty or not: one record shape, so one root per state.
+   */
   toRecord(): AuthorityRegistersRecord {
     return {
       devices: this.devices,
       accounts: this.accounts,
       settledJoins: this.settledJoins,
-      // Left out while empty, so a log without keyrings commits the registers it always did
-      ...(this.keyringScopes.size > 0 ? { keyringScopes: this.keyringScopes } : {}),
+      keyringScopes: this.keyringScopes,
       revoked: this.revoked,
       grants: this.grants,
       roleDefs: this.roleDefs,
-      ...(this.capabilities.size > 0 ? { capabilities: this.capabilities } : {}),
-      ...(this.groupMembers.size > 0 ? { groupMembers: this.groupMembers } : {}),
-      ...(this.cuts.size > 0 ? { cuts: this.cuts } : {}),
-      ...(this.defaultRole !== null ? { defaultRole: this.defaultRole } : {}),
-      ...(this.guestLimits !== null ? { guestLimits: this.guestLimits } : {}),
+      capabilities: this.capabilities,
+      groupMembers: this.groupMembers,
+      cuts: this.cuts,
+      defaultRole: this.defaultRole,
+      guestLimits: this.guestLimits,
       timeMs: this.timeMs,
       groups: this.groups,
       imports: this.imports,
@@ -2918,27 +2916,25 @@ export class AuthorityRegisters {
       releases: this.releases,
       routes: this.routes,
       admissionMode: this.admissionMode,
-      ...(this.approvalScope !== 'unnamed' ? { approvalScope: this.approvalScope } : {}),
+      approvalScope: this.approvalScope,
       joinRequests: this.joinRequests,
       staleGroups: this.staleGroups,
       branchPolicies: this.branchPolicies,
       joinGroups: this.joinGroups,
-      // Left out while unset, so a log without a quorum commits the registers it always did
-      ...(this.quorum !== null ? { quorum: this.quorum } : {}),
-      ...(this.proposals.size > 0 ? { proposals: this.proposals } : {}),
-      ...(this.delegations.size > 0 ? { delegations: this.delegations } : {}),
-      ...(this.guardians !== null ? { guardians: this.guardians } : {}),
-      ...(this.recoveryRequests.size > 0 ? { recoveryRequests: this.recoveryRequests } : {}),
-      ...(this.historyRetention !== null ? { historyRetention: this.historyRetention } : {}),
-      ...(this.banned.size > 0 ? { banned: this.banned } : {}),
-      ...(this.withdrawn.size > 0 ? { withdrawn: this.withdrawn } : {}),
-      ...(this.displayNames.size > 0 ? { displayNames: this.displayNames } : {}),
+      quorum: this.quorum,
+      proposals: this.proposals,
+      delegations: this.delegations,
+      guardians: this.guardians,
+      recoveryRequests: this.recoveryRequests,
+      historyRetention: this.historyRetention,
+      banned: this.banned,
+      withdrawn: this.withdrawn,
+      displayNames: this.displayNames,
       domainLane: this.domainLane,
       domainFinality: this.domainFinality,
       domainPrivacy: this.domainPrivacy,
-      // Left out while no domain declares its names, so such a log commits the registers it always did
-      ...(this.domainUses.size > 0 ? { domainUses: this.domainUses } : {}),
-      ...(this.registry.size > 0 ? { registry: this.registry } : {}),
+      domainUses: this.domainUses,
+      registry: this.registry,
       authorityRules: this.authorityRules,
     }
   }
@@ -2948,47 +2944,47 @@ export class AuthorityRegisters {
     for (const [k, v] of record.devices) r.devices.set(k, v)
     for (const [k, v] of record.accounts) r.accounts.set(k, v)
     for (const [k, v] of record.settledJoins) r.settledJoins.set(k, v)
-    for (const [k, v] of record.keyringScopes ?? []) r.keyringScopes.set(k, v)
+    for (const [k, v] of record.keyringScopes) r.keyringScopes.set(k, v)
     for (const v of record.revoked) r.revoked.add(v)
     for (const [k, v] of record.grants) r.grants.set(k, v)
     for (const [k, v] of record.roleDefs) r.roleDefs.set(k, v)
-    for (const [k, v] of record.capabilities ?? []) r.capabilities.set(k, v)
-    for (const [k, v] of record.groupMembers ?? []) r.groupMembers.set(k, v)
-    for (const v of record.cuts ?? []) r.cuts.add(v)
-    r.defaultRole = record.defaultRole ?? null
-    r.guestLimits = record.guestLimits ?? null
-    r.timeMs = record.timeMs ?? 0
+    for (const [k, v] of record.capabilities) r.capabilities.set(k, v)
+    for (const [k, v] of record.groupMembers) r.groupMembers.set(k, v)
+    for (const v of record.cuts) r.cuts.add(v)
+    r.defaultRole = record.defaultRole
+    r.guestLimits = record.guestLimits
+    r.timeMs = record.timeMs
     for (const [k, v] of record.groups) r.groups.set(k, v)
     for (const [k, v] of record.imports) r.imports.set(k, v)
     for (const [k, v] of record.badNotices) r.badNotices.set(k, v)
     for (const [k, v] of record.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
-    for (const [k, v] of record.bindings ?? []) r.bindings.set(k, v)
-    for (const v of record.seals ?? []) r.seals.add(v)
-    for (const [k, v] of record.wrapKeys ?? []) r.wrapKeys.set(k, v)
-    for (const [k, v] of record.invites ?? []) r.invites.set(k, v)
-    for (const [k, v] of record.releases ?? []) r.releases.set(k, v)
-    for (const [k, v] of record.routes ?? []) r.routes.set(k, v)
-    r.admissionMode = record.admissionMode ?? 'attested'
-    r.approvalScope = record.approvalScope ?? 'unnamed'
-    for (const [k, v] of record.joinRequests ?? []) r.joinRequests.set(k, v)
-    for (const [k, v] of record.branchPolicies ?? []) r.branchPolicies.set(k, v)
-    for (const v of record.staleGroups ?? []) r.staleGroups.add(v)
-    for (const [k, v] of record.joinGroups ?? []) r.joinGroups.set(k, v)
-    r.quorum = record.quorum ?? null
-    for (const [k, v] of record.proposals ?? []) r.proposals.set(k, v)
-    for (const [k, v] of record.delegations ?? []) r.delegations.set(k, v)
-    r.guardians = record.guardians ?? null
-    for (const [k, v] of record.recoveryRequests ?? []) r.recoveryRequests.set(k, v)
-    r.historyRetention = record.historyRetention ?? null
-    for (const v of record.banned ?? []) r.banned.add(v)
-    for (const v of record.withdrawn ?? []) r.withdrawn.add(v)
-    for (const [k, v] of record.displayNames ?? []) r.displayNames.set(k, v)
-    for (const [k, v] of record.domainLane ?? []) r.domainLane.set(k, v)
-    for (const [k, v] of record.domainFinality ?? []) r.domainFinality.set(k, v)
-    for (const [k, v] of record.domainPrivacy ?? []) r.domainPrivacy.set(k, v)
-    for (const [k, v] of record.domainUses ?? []) r.domainUses.set(k, v)
-    for (const [k, v] of record.registry ?? []) r.registry.set(k, v)
-    r.authorityRules = record.authorityRules ?? []
+    for (const [k, v] of record.bindings) r.bindings.set(k, v)
+    for (const v of record.seals) r.seals.add(v)
+    for (const [k, v] of record.wrapKeys) r.wrapKeys.set(k, v)
+    for (const [k, v] of record.invites) r.invites.set(k, v)
+    for (const [k, v] of record.releases) r.releases.set(k, v)
+    for (const [k, v] of record.routes) r.routes.set(k, v)
+    r.admissionMode = record.admissionMode
+    r.approvalScope = record.approvalScope
+    for (const [k, v] of record.joinRequests) r.joinRequests.set(k, v)
+    for (const [k, v] of record.branchPolicies) r.branchPolicies.set(k, v)
+    for (const v of record.staleGroups) r.staleGroups.add(v)
+    for (const [k, v] of record.joinGroups) r.joinGroups.set(k, v)
+    r.quorum = record.quorum
+    for (const [k, v] of record.proposals) r.proposals.set(k, v)
+    for (const [k, v] of record.delegations) r.delegations.set(k, v)
+    r.guardians = record.guardians
+    for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
+    r.historyRetention = record.historyRetention
+    for (const v of record.banned) r.banned.add(v)
+    for (const v of record.withdrawn) r.withdrawn.add(v)
+    for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
+    for (const [k, v] of record.domainLane) r.domainLane.set(k, v)
+    for (const [k, v] of record.domainFinality) r.domainFinality.set(k, v)
+    for (const [k, v] of record.domainPrivacy) r.domainPrivacy.set(k, v)
+    for (const [k, v] of record.domainUses) r.domainUses.set(k, v)
+    for (const [k, v] of record.registry) r.registry.set(k, v)
+    r.authorityRules = record.authorityRules
     return r
   }
 

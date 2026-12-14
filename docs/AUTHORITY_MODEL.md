@@ -279,6 +279,14 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
+**One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
+`[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
+refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
+`authority-index/v6` rows) hold every register whether it is empty or not. An unset scalar
+(`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
+row with its unset value. So a state has exactly one root, whatever the history that reached it,
+and no field is kept out of the root just so that older roots stay the same.
+
 ## 4. Migrating the presets
 
 There are no compatibility readers. Step 5 deletes `AdmissionPreset`, `genesis.admissionPreset`

@@ -374,5 +374,29 @@
     "replace": "          if (false) {",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "refuses keyrings in the account form: no keyring:<scope> account, and no keyring_migrate relation"
+  },
+  {
+    "id": "authority-admit-noncanonical-decodes",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      if (t.length !== 3 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || !(t[2] === null || isKeyringScope(t[2])) || (t[1] !== null && t[2] !== null)) return null",
+    "replace": "      if (t.length < 2 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || (t[1] !== null && isKeyringScope(t[2]))) return null",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "encodes admit in one form, [key, account | null, keyring scope | null], and decodes no other"
+  },
+  {
+    "id": "authority-register-map-omitted-when-empty",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      keyringScopes: this.keyringScopes,\n",
+    "replace": "      ...(this.keyringScopes.size > 0 ? { keyringScopes: this.keyringScopes } : {}),\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "commits every register, empty or not: one record shape and one row set per state"
+  },
+  {
+    "id": "authority-register-scalar-omitted-when-unset",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      quorum: this.quorum,\n",
+    "replace": "      ...(this.quorum !== null ? { quorum: this.quorum } : {}),\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "commits every register, empty or not: one record shape and one row set per state"
   }
 ]
