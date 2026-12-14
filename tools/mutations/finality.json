@@ -214,5 +214,13 @@
     "replace": "    const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen"
+  },
+  {
+    "id": "finality-bench-wait-check-blind",
+    "source": "packages/verify/src/bench-finality-waits.ts",
+    "find": "  return source.match(/\\bwhenFinal\\(/gu)?.length ?? 0\n",
+    "replace": "  return source.length < 0 ? 1 : 0\n",
+    "suite": "packages/verify/src/bench-finality-waits.test.ts",
+    "test": "finds no whenFinal( call in bench/*.ts or check-bench-regression.ts beyond the allowlist"
   }
 ]
