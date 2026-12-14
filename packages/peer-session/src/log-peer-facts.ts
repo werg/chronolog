@@ -9,7 +9,9 @@
  * lacks (`facts`, `envelopes`, `anchors`) and asks for what it lacks (`want`).
  *
  * After that, each side pushes new facts and statements as they arrive (its own writes and
- * statements, and what other links gave it), at most once per link and item.
+ * statements, and what other links gave it), at most once per link and item. A member who keys a
+ * group hands the peer the lockboxes it sealed to it (`lockboxes`), so a member a link admitted
+ * reads at once, with no service request.
  *
  * Program bodies (docs/SOVEREIGN_DOMAINS.md §4): a member asks a peer for a body a registry entry
  * names by ref (`body-want`); the peer answers with its bytes in chunks (`body`) or that it has none
@@ -32,6 +34,7 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { programRef } from './program-bodies.js'
 import type { LogSession } from './log-session.js'
 import type { AnchorStatement } from './log-anchors.js'
+import type { GroupLockbox } from './log-session-identity.js'
 
 export const PEER_FACT_PROTOCOL_VERSION = 2
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
@@ -74,6 +77,8 @@ export type PeerFactMessage =
   | { readonly v: 2; readonly t: 'body'; readonly ref: string; readonly at: number; readonly total: number; readonly bytes: Uint8Array }
   /** The peer has no body `ref` to give (it holds none, the registry names none, or its budget is spent). */
   | { readonly v: 2; readonly t: 'body-none'; readonly ref: string }
+  /** Group keys sealed to the receiving member (opened and checked against the log there). */
+  | { readonly v: 2; readonly t: 'lockboxes'; readonly lockboxes: readonly GroupLockbox[] }
 
 /** Thrown for a message that breaks the protocol: the link is closed. */
 export class PeerFactProtocolError extends Error {
@@ -147,6 +152,11 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       const a = at as number, n = total as number
       if (n < 1 || n > PEER_BODY_MAX_BYTES || bytes.byteLength < 1 || bytes.byteLength > PEER_BODY_CHUNK_BYTES || a < 0 || a + bytes.byteLength > n) fail('PEER_FACT_BODY_INVALID')
       return { v: 2, t: 'body', ref, at: a, total: n, bytes }
+    }
+    case 'lockboxes': {
+      const lockboxes = list('lockboxes', BATCH_ITEMS)
+      if (!lockboxes.every(lb => isRecord(lb) && lb.encapsulatedKey instanceof Uint8Array && lb.ciphertext instanceof Uint8Array)) fail('PEER_FACT_LOCKBOX_INVALID')
+      return { v: 2, t: 'lockboxes', lockboxes: lockboxes as unknown as GroupLockbox[] }
     }
     default:
       return fail('PEER_FACT_MESSAGE_UNKNOWN')
@@ -331,6 +341,18 @@ export class PeerFactLink {
     void this.#sendItems(domain, 'a', ids)
   }
 
+  /** Hand the peer group keys sealed to it (the caller picks those whose recipient is the peer). */
+  sendLockboxes(lockboxes: readonly GroupLockbox[]): void {
+    if (this.#closed) return
+    for (const batch of batches(lockboxes)) this.#send({ v: 2, t: 'lockboxes', lockboxes: batch })
+  }
+
+  /** Reconcile every domain both sides read again (this device just gained a group's key). */
+  reconcileShared(): void {
+    if (this.#closed) return
+    for (const domain of this.#shared()) this.reconcile(domain)
+  }
+
   /** Send signed presence frames (on open: the current set). */
   sendPresence(frames: readonly Uint8Array[]): void {
     for (let at = 0; at < frames.length; at += MAX_PRESENCE_FRAMES) this.#send({ v: 2, t: 'presence', frames: frames.slice(at, at + MAX_PRESENCE_FRAMES) })
@@ -481,6 +503,11 @@ export class PeerFactLink {
         const result = await session.ingestPeerEnvelopes(message.d, message.envelopes)
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
+        this.#reject(result.rejected)
+        return
+      }
+      case 'lockboxes': {
+        const result = await session.ingestPeerLockboxes(message.lockboxes)
         this.#reject(result.rejected)
         return
       }

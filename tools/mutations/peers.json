@@ -606,5 +606,21 @@
     "replace": "    this.#stop.abort(new Error('LOG_PEERS_CLOSED'))\n    const links = [...this.#links]\n",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a closing session's offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after"
+  },
+  {
+    "id": "peers-link-authority-status-unrefreshed",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (this.#closed) return\n    this.#emitStatus()\n    void this.#deliverKeysOverLinks().catch(() => {})",
+    "replace": "    if (this.#closed) return\n    void this.#deliverKeysOverLinks().catch(() => {})",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member a link makes a writer hears it at once and takes its key group's key over the link, with no service request on any side"
+  },
+  {
+    "id": "peers-link-authority-keys-undelivered",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (this.#closed) return\n    this.#emitStatus()\n    void this.#deliverKeysOverLinks().catch(() => {})",
+    "replace": "    if (this.#closed) return\n    this.#emitStatus()",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member a link makes a writer hears it at once and takes its key group's key over the link, with no service request on any side"
   }
 ]

@@ -26,6 +26,7 @@ import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'
 import { PeerFactLink, type PeerFactStats } from './log-peer-facts.js'
 import { LOG_ALL_TOPICS, LOG_RTC_SIGNAL_TOPIC, signalMember, signalMemberDevice, type LogPresenceMember, type LogSignal, type LogSignals } from './log-signals.js'
 import type { LogSession } from './log-session.js'
+import type { GroupLockbox } from './log-session-identity.js'
 import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 
 export const DEFAULT_MAX_NEIGHBOURS = 8
@@ -212,9 +213,26 @@ export class LogPeerMesh {
     this.#unsubscribe.push(host.session.onAnchors(domains => {
       for (const link of this.#links.values()) for (const d of domains) link.facts.pushAnchors(d)
     }))
+    // A group key a link brought opens the group's domains: ask the links for what they hold there
+    this.#unsubscribe.push(host.session.onPeerKeys(() => {
+      for (const link of this.#links.values()) link.facts.reconcileShared()
+    }))
     this.#listenForDials()
     host.signals.presence.start()
     this.#reconcileSoon()
+  }
+
+  /** Hand each linked member the lockboxes sealed to it; returns the recipients that got theirs. */
+  pushLockboxes(lockboxes: readonly GroupLockbox[]): Set<string> {
+    const reached = new Set<string>()
+    if (lockboxes.length === 0) return reached
+    for (const link of this.#links.values()) {
+      const theirs = lockboxes.filter(lb => lb.recipientHex === link.peer)
+      if (theirs.length === 0) continue
+      link.facts.sendLockboxes(theirs)
+      reached.add(link.peer)
+    }
+    return reached
   }
 
   /** Look again at who to link (the log's authority changed). */

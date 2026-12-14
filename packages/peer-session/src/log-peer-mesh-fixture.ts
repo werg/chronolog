@@ -38,6 +38,8 @@ export interface Gate {
   relayDelayMs?: number
   /** This device's relay sends: frames, their bytes, and the most in flight at once. */
   relayed: { frames: number; bytes: number; inFlight: number; maxInFlight: number }
+  /** Every service call this device made, by method, in order (signal streams and relay sends included). */
+  requests: string[]
 }
 
 /** A host's pushed signal streams (`watchSignals`), as a deployed service serves them over a socket. */
@@ -51,6 +53,7 @@ function pushHub(service: LogService) {
 
 function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, gate: Gate): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
+    gate.requests.push(m)
     if (gate.paused && PULLS.has(m)) {
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
@@ -59,6 +62,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
   }]))
   // Frames go on the device's signal stream
   methods.relaySignalFrame = (logId: string, frame: Uint8Array, to: string | null = null) => {
+    gate.requests.push('relaySignalFrame')
     if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
     if (gate.socketDown === true) return Promise.reject(new Error('SIGNAL_STREAM_UNAVAILABLE'))
     const r = gate.relayed
@@ -74,6 +78,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     gate.streams = (gate.streams ?? 0) + 1
+    gate.requests.push('watchSignals')
     if (gate.socketDown === true) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
     const first = await service.authorizeSignalWatch(request)
     onSignals({ ...first, signals: relayed(first.signals) })
@@ -185,7 +190,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   }
   const network = createMemoryRtcNetwork()
   const watchers = pushHub(service)
-  const gates = identities.map((): Gate => ({ paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 } }))
+  const gates = identities.map((): Gate => ({ paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 }, requests: [] }))
   const stores = identities.map(() => new MemoryBytesStore())
   const apps: LogApplicationSession[] = []
   const iceCalls = identities.map(() => 0)
@@ -228,7 +233,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
       return app
     },
     async openSession(i, name) {
-      const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 } }
+      const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 }, requests: [] }
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: 0,
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),

@@ -1028,6 +1028,26 @@ export class LogApplicationSession {
       for (const w of [...this.#settleWaiters]) w()
       for (const w of [...this.#foldWaiters]) w()
     })
+    // Authority a link brought, and keys a link handed over, take effect here at once: no sync
+    const stopAuthority = session.onPeerFacts(event => {
+      if (event.source === 'peer' && event.domain === AUTHORITY_DOMAIN) this.#authorityFromLink()
+    })
+    const stopKeys = session.onPeerKeys(() => this.#emitStatus())
+    const stopChanges = this.#unsubscribe
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys() }
+  }
+
+  /**
+   * Authority facts a link brought (a member admitted or removed, a role given, a key epoch
+   * started) change what this device may do, whom it links and whom it owes keys, as a sync that
+   * pulled them would: say so (`onStatus`, the signal engine, the mesh) and seal keys to the linked
+   * members they entitle, over their links. No service request: the service is for members no
+   * link reaches, and the next sync stores what is still due there.
+   */
+  #authorityFromLink(): void {
+    if (this.#closed) return
+    this.#emitStatus()
+    void this.#deliverKeysOverLinks().catch(() => {})
   }
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
@@ -2321,6 +2341,8 @@ export class LogApplicationSession {
       if (res.code === 'AUTHORITY_QUORUM_REQUIRED') Object.assign(err, { assertions: assertions.filter(isProposable) })
       throw err
     }
+    // Linked members take their keys over the link, after the fact that commits them
+    if (lockboxes !== undefined) this.#mesh?.pushLockboxes(lockboxes)
     this.#emitStatus()
   }
 
@@ -2916,6 +2938,8 @@ export class LogApplicationSession {
   }
 
   readonly #delivered = new Set<string>()
+  /** Lockboxes handed over links only (`#deliverKeysOverLinks`): the next delivery still stores them on the service. */
+  readonly #linkDelivered = new Set<string>()
   /** The delivery in progress: deliveries run one at a time, each after the one before it. */
   #delivering: Promise<void> = Promise.resolve()
 
@@ -2987,10 +3011,58 @@ export class LogApplicationSession {
       )
     } else if (lockboxes.length > 0) {
       await this.session.storeLockboxes(lockboxes)
+      this.#mesh?.pushLockboxes(lockboxes)
     }
     // Keys sealed to a member whose admission is not final yet are followed until it is
     await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) this.#delivered.add(t.id)
+  }
+
+  /**
+   * Seal each group's keys to the linked members the authority entitles and hand them over their
+   * links (`LogPeerMesh.pushLockboxes`), with no service request: a member a link admitted reads at
+   * once. Members no link reaches, and the service's copies, wait for the next delivery
+   * (`#deliverKeysNow`), which asks the service what it holds. A hidden-sender epoch's writer needs a
+   * pseudonym listed on the log, an authority write, so it waits for that delivery too.
+   */
+  #deliverKeysOverLinks(): Promise<void> {
+    const run = this.#delivering.catch(() => {}).then(() => this.#deliverKeysOverLinksNow())
+    this.#delivering = run
+    return run
+  }
+
+  async #deliverKeysOverLinksNow(): Promise<void> {
+    const mesh = this.#mesh
+    const at = this.session.authority?.latest()
+    if (mesh === null || at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    const linked = new Set(mesh.list().map(info => info.peer))
+    if (linked.size === 0) return
+    const lockboxes: GroupLockbox[] = []
+    const sealed: { group: string; epoch: number; recipientHex: string; id: string }[] = []
+    for (const [group, g] of at.registers.groups) {
+      const members = this.#recipients(group).filter(m => linked.has(m.principalHex))
+      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+        const key = this.session.getGroupKey(group, epoch)
+        if (key === null || key.epoch !== epoch) continue
+        const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
+        for (const m of members) {
+          if (hidden && m.capabilities.includes('write')) continue
+          const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
+          if (this.#delivered.has(id) || this.#linkDelivered.has(id)) continue
+          lockboxes.push(await sealGroupLockbox({
+            logId: this.logId, group, epoch, epochKey: key.key,
+            recipientPublicKeyHex: m.principalHex,
+            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
+          }))
+          sealed.push({ group, epoch, recipientHex: m.principalHex, id })
+        }
+      }
+    }
+    const reached = mesh.pushLockboxes(lockboxes)
+    const handed = sealed.filter(t => reached.has(t.recipientHex))
+    // Keys handed to a member whose admission is not final yet are followed until it is
+    await this.#watchProvisional(handed)
+    for (const t of handed) this.#linkDelivered.add(t.id)
   }
 
   // --- sync and status ---

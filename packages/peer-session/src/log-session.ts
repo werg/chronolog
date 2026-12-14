@@ -349,6 +349,8 @@ function assertLogSessionOptions(options: LogSessionOptions): void {
 
 /** Whether two JSON values are the same (canonical CBOR; absent reads as `null`), as the authority compares initial states. */
 const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
+/** Lockboxes from links kept while their epoch is not on this device's authority yet. */
+const MAX_HELD_PEER_LOCKBOXES = 256
 
 export class LogSession {
   readonly logId: string
@@ -4101,6 +4103,74 @@ export class LogSession {
 
   #linkNewsAt = -Infinity
 
+  /** Lockboxes a link brought for epochs this device's authority does not commit yet, by `group@epoch`. */
+  readonly #heldPeerLockboxes = new Map<string, GroupLockbox>()
+  readonly #peerKeyListeners = new Set<(keys: readonly { readonly group: string; readonly epoch: number }[]) => void>()
+
+  /** Call `listener` when this device opens group keys a linked member sealed to it (`ingestPeerLockboxes`). */
+  onPeerKeys(listener: (keys: readonly { readonly group: string; readonly epoch: number }[]) => void): () => void {
+    this.#peerKeyListeners.add(listener)
+    return () => this.#peerKeyListeners.delete(listener)
+  }
+
+  /**
+   * Take lockboxes a linked member sealed to this device (the fact lane's `lockboxes`): each opens
+   * with this device's keys and must hold the key the log commits for its epoch, as one fetched
+   * from the service must (`#openLockbox`). No service request: a member who may key a group hands
+   * the key over the link, and the service keeps its copy only for members it reaches offline.
+   * `rejected` counts lockboxes for another recipient and keys the log does not commit (a forgery);
+   * one this device cannot open (sealed to a wrap key it no longer uses) is noted in
+   * `lockboxFailures`, and one for an epoch not on its authority yet waits for that fact.
+   */
+  async ingestPeerLockboxes(lockboxes: readonly GroupLockbox[]): Promise<{ readonly opened: number; readonly rejected: number }> {
+    let rejected = 0
+    const opened: { group: string; epoch: number }[] = []
+    for (const lb of lockboxes) {
+      if (lb.recipientHex !== this.identity.publicKeyHex || typeof lb.group !== 'string' || !Number.isSafeInteger(lb.epoch) || lb.epoch < 1) { rejected += 1; continue }
+      const result = await this.#openPeerLockbox(lb)
+      if (result === 'opened') opened.push({ group: lb.group, epoch: lb.epoch })
+      else if (result === 'forged') rejected += 1
+    }
+    this.#emitPeerKeys(opened)
+    return { opened: opened.length, rejected }
+  }
+
+  async #openPeerLockbox(lb: GroupLockbox): Promise<'opened' | 'held' | 'waiting' | 'unopened' | 'forged'> {
+    if (this.getGroupKey(lb.group, lb.epoch)?.epoch === lb.epoch) return 'held'
+    if (this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) !== true) {
+      // Bounded: one per group epoch, and only while the log has not committed it
+      if (this.#heldPeerLockboxes.size < MAX_HELD_PEER_LOCKBOXES) this.#heldPeerLockboxes.set(`${lb.group}@${lb.epoch}`, lb)
+      return 'waiting'
+    }
+    try {
+      await this.#openLockbox(lb, lb.group, lb.epoch)
+      return 'opened'
+    } catch (err) {
+      // It opened, but to a key (or pseudonym) the log does not commit: whoever sealed it forged it
+      if (/^GROUP_(?:KEY|PSEUDONYM)_NOT_ON_LOG:/u.test(errorMessage(err))) return 'forged'
+      this.#lockboxFailures.set(`${lb.group}@${lb.epoch}`, errorMessage(err))
+      return 'unopened'
+    }
+  }
+
+  async #openHeldPeerLockboxes(): Promise<void> {
+    if (this.#heldPeerLockboxes.size === 0) return
+    const opened: { group: string; epoch: number }[] = []
+    for (const [id, lb] of [...this.#heldPeerLockboxes]) {
+      if (this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) !== true) continue
+      this.#heldPeerLockboxes.delete(id)
+      if (await this.#openPeerLockbox(lb) === 'opened') opened.push({ group: lb.group, epoch: lb.epoch })
+    }
+    this.#emitPeerKeys(opened)
+  }
+
+  #emitPeerKeys(keys: readonly { readonly group: string; readonly epoch: number }[]): void {
+    if (keys.length === 0) return
+    for (const l of this.#peerKeyListeners) {
+      try { l(keys) } catch { /* A listener's failure is its own */ }
+    }
+  }
+
   /** When this device last wrote a fact or took new facts or anchor statements from a link (`Date.now()`). */
   get linkNewsAt(): number { return this.#linkNewsAt }
 
@@ -4264,6 +4334,8 @@ export class LogSession {
       await this.#ingestEntriesNow(domain, entries, [], true)
       await this.#refold([AUTHORITY_DOMAIN])
       this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      // A lockbox a link brought before the epoch it keys was on this device's authority
+      await this.#openHeldPeerLockboxes()
     } else if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
       this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
