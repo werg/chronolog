@@ -111,6 +111,7 @@ import type {
   TransferredCasNode,
   RelayedSignal,
   AuthorityFactResult,
+  StartingEpochKey,
   RebindTopicResult,
   BindTopicResult,
   LogSessionSnapshot,
@@ -185,6 +186,7 @@ export {
   type LogServiceInfo,
   type OpenLogParams,
   type AuthorityFactResult,
+  type StartingEpochKey,
   type RebindTopicResult,
   type BindTopicResult,
   type LogSessionSnapshot,
@@ -1653,27 +1655,84 @@ export class LogSession {
     return this.#whileOpen(() => restoreHost(this.#recoveryAccess))
   }
 
-  /** Settle authority assertions signed by this session's identity, then fold them in. */
+  /**
+   * Settle authority assertions signed by this session's identity, then fold them in. `epochKeys`
+   * are the keys of the epochs its `group_epoch` assertions start: each is held from the fold that
+   * first shows its epoch under its commitment (no reader sees this device's own epoch without its
+   * key), never when the fact is refused or another device's epoch of that number comes first, and
+   * dropped again if the fold later puts another device's epoch there.
+   */
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: {
     readonly lockboxes?: readonly GroupLockbox[]
     /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
     readonly authorTimeMs?: number
+    readonly epochKeys?: readonly StartingEpochKey[]
   }): Promise<AuthorityFactResult> {
     this.#assertOpen()
     if (options?.authorTimeMs !== undefined) this.#assertAfterGenesis(options.authorTimeMs)
+    const starting = (options?.epochKeys ?? []).map(k => {
+      const commitment = epochKeyCommitment(k.key)
+      if (!assertions.some(a => a.relation === 'group_epoch' && a.group === k.group && a.epoch === k.epoch && a.keyCommitment === commitment)) {
+        throw new Error(`SESSION_EPOCH_KEY_UNASSERTED:${k.group}@${k.epoch}`)
+      }
+      return { commitment, start: { group: k.group, epoch: k.epoch, key: Uint8Array.from(k.key), ...(k.pseudonymSeed !== undefined ? { pseudonymSeed: Uint8Array.from(k.pseudonymSeed) } : {}) } }
+    })
     const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    if (!this.host && options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
+    // Waiting from before the fact can fold. A submission that fails part way keeps them: only this
+    // fact names these commitments, so a later pull that brings it in installs them
+    for (const s of starting) this.#startingKeys.set(s.commitment, s.start)
+    let res: AuthorityFactResult
     if (!this.host) {
-      if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
-      return this.#authorAuthorityLocally(fact)
+      res = await this.#authorAuthorityLocally(fact)
+    } else {
+      // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
+      const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
+      res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
+      if (res.ok) {
+        for (const chunk of rest) await this.#storeLockboxChunk(chunk)
+        await this.#pullAuthority()
+      }
     }
-    // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
-    const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
-    const res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
-    if (res.ok) {
-      for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-      await this.#pullAuthority()
-    }
+    // A refused fact starts nothing: its keys are no epoch's
+    if (!res.ok) for (const s of starting) this.#startingKeys.delete(s.commitment)
     return res
+  }
+
+  /** Keys of epochs this device is starting (`submitAuthority`'s `epochKeys`) not folded yet, by key commitment. */
+  readonly #startingKeys = new Map<string, StartingEpochKey>()
+  /** Epochs this device started and holds the key of, by `group@epoch`, with that key's commitment. */
+  readonly #startedKeys = new Map<string, { readonly group: string; readonly epoch: number; readonly commitment: string }>()
+
+  /**
+   * Hold the key of each epoch this device is starting that the authority now shows under the key's
+   * commitment, and forget one whose epoch shows another key; drop the key of an epoch this device
+   * started that the authority no longer shows under it (another device's epoch of that number came
+   * first, or the fact left the fold). Runs in the same synchronous step as each change of the
+   * authority's fold, so no reader ever sees this device's own epoch without its key.
+   */
+  #settleStartedKeys(): void {
+    if (this.#startingKeys.size === 0 && this.#startedKeys.size === 0) return
+    const groups = this.#authorityView?.latest().registers.groups
+    if (groups === undefined) return
+    for (const [commitment, s] of this.#startingKeys) {
+      const onLog = groups.get(s.group)?.commitments.get(s.epoch)
+      if (onLog === undefined) continue
+      this.#startingKeys.delete(commitment)
+      if (onLog !== commitment) continue
+      this.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
+      this.#startedKeys.set(`${s.group}@${s.epoch}`, { group: s.group, epoch: s.epoch, commitment })
+    }
+    for (const [id, s] of this.#startedKeys) {
+      if (groups.get(s.group)?.commitments.get(s.epoch) === s.commitment) continue
+      this.#startedKeys.delete(id)
+      const held = this.#groupKeys.get(s.group)?.get(s.epoch)
+      // A key that came for the epoch since (the winner's, from its lockbox) is kept
+      if (held === undefined || epochKeyCommitment(held) !== s.commitment) continue
+      this.#groupKeys.get(s.group)!.delete(s.epoch)
+      this.#pseudonymSeeds.delete(id)
+      this.#store?.deleteGroupKey(s.group, s.epoch)
+    }
   }
 
 
@@ -2659,6 +2718,8 @@ export class LogSession {
       // Their hooks compile here, asynchronously, not in the fold
       await prepareAuthorityHooks({ facts: authorityFacts })
       added = view.ingest(authorityFacts)
+      // In the same step: this device's own new epoch is never seen without its key
+      this.#settleStartedKeys()
       for (const f of authorityFacts) ingested.push(computeFactId(f))
       // A fact sorting inside what the settled folds used: they are folded again
       if (added > 0 && (finalThrough === null || oldest <= finalThrough)) this.#settledEngines.clear()
@@ -3272,6 +3333,8 @@ export class LogSession {
       this.#settledEngines.clear()
       this.#liveFolds.clear()
     }
+    // Once, after the last round: a trial round's exclusions are not the fold
+    this.#settleStartedKeys()
     // Only the fixpoint's cut counts towards the ratchet
     const result = this.#ratchet(AUTHORITY_DOMAIN, this.#verifiers.commit(AUTHORITY_DOMAIN, facts))
     this.#decisions.set(AUTHORITY_DOMAIN, result)
