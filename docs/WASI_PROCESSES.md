@@ -442,6 +442,51 @@ limits in its pre-state and the reference engine applies them as the runtime doe
 run is proven under its limits; adoption requires them to be the packages' own
 ([process proofs](WASI_PROCESS_PROOFS.md)).
 
+## Stopping a runaway program
+
+Every runaway program must be stoppable, so no page waits on a run it cannot stop.
+
+- **Jobs run in slices.** A resident process (a job) compiled with `polls: 'io+fuel'`
+  ([continuations](WASM_CONTINUATIONS.md)) stops where it waits and also at the first fuel check
+  once its step's `quantumFuel` is used. A program that never waits (`while True: pass`, a C
+  infinite loop) then runs as a series of short steps, each a fact of its own. Give a job a slice
+  well below its `maxFuel` (`halt.quantumFuel`, for instance 500 M fuel with `fuelPolicy:
+  'per-transition'`). Resuming slice after slice gives the same output, fuel and memory as one
+  long step. The stop is a fuel count, never a clock, so every replica stops at the same point.
+- **Signals land at the next boundary.** A boundary is where a step resumes the program and where
+  it stops. A queued signal (a proc-tree `signal`, or Ctrl-C at the terminal) takes effect at the
+  next one: a program that exports `raise` runs its handler there (CPython raises
+  KeyboardInterrupt), a program that takes signals itself through `sig_next` keeps them queued
+  until it asks, and any other program gets the default action: SIGHUP, SIGINT, SIGQUIT,
+  SIGTERM, SIGUSR1, SIGUSR2 and every other signal whose default ends a process end it with exit
+  status `128 + n` (the step's output names `signal: n`); SIGCHLD, SIGCONT, SIGURG, SIGWINCH and
+  the stop signals stay queued and change nothing. SIGKILL always ends the process at once. The
+  signal is a recorded input of the step and the boundary is a fuel count, so the executing
+  replica, a trusting one and a reopened one agree on where it landed. A signal to a process that
+  has ended is refused (`proc:already_terminated`). Under `polls: 'fuel'` and `'io'` the same
+  default actions apply at their stops.
+- **Children run inside a step.** A program a job spawns (`posix_spawn`, `chronolog_proc.spawn`)
+  runs to completion inside the job's step, and it is not a continuation: it cannot stop at a
+  slice, and a signal queued for the job reaches it only when the step ends. Its own budget
+  (`tool.limits.maxFuel`, [program limits](#program-limits)) bounds it.
+- **A run this device prepares can be aborted.** `LogApplicationSession.submit` and `simulate`
+  (also through a page's owner port) take an `AbortSignal`. An abort while the device prepares
+  the write, including running its derivations before signing (`attest: true`), rejects with the
+  signal's reason and leaves no fact and no claim: nothing it computed is recorded, so nothing
+  needs to be deterministic about it. A run in progress finishes before the abort takes effect,
+  because Wasm cannot be interrupted on its own thread; a sliced job step is bounded by its
+  slice. Once the write is stored the abort has no effect.
+- **Proofs.** A `posix/v1` [process proof](WASI_PROCESS_PROOFS.md) proves a whole one-shot run
+  and refuses a step (`WASI_PROCESS_QUANTUM_UNSUPPORTED`), so no proof can place a signal at
+  another point. Proving a sliced job means proving each step from its checkpoint and recorded
+  inputs; the boundaries are fuel counts, so such proofs would agree with every replica.
+
+The bounded model [QuantumSignals](../specs/tla/QuantumSignals.tla) checks that a step does at
+most one slice of work, that a signal lands only at a boundary, that no signal waits behind
+running code unless the program takes its signals itself, that an ignored signal ends nothing
+and that a finished process takes no signals. Tests:
+`wasm-continuation-slices.test.ts` and `proc-tree-interrupt.test.ts`.
+
 ## Optional execution engines for wasi-proc-v3
 
 An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.

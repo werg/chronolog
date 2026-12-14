@@ -55,10 +55,21 @@ Options:
   stops only where the program waits: a `fd_read` or `poll_oneoff` that would block (`EAGAIN`) or an
   `await_input` that finds nothing stops, then calls again once resumed, and `sched_yield` stops
   after its call. A quantum then runs until the program waits or exits, and Asyncify instruments
-  only the functions that can reach such a call.
-- Under `io`, a program that exports its libc `raise(signo)` gets its signals where it waits: a
-  wait that would block first raises each queued signal (CPython's handler raises
-  KeyboardInterrupt on SIGINT) and answers `EINTR`. The export is removed.
+  only the functions that can reach such a call. `io+fuel` stops where the program waits, as
+  `io` does, and also at the first fuel check once its quantum's fuel is used, so a program that
+  never waits still runs in bounded quanta. The program makes that test itself, against a slice
+  mark the host sets each quantum (`__chronolog_continuation_slice`, never in a checkpoint), so
+  only a quantum's last check calls the host. A function with no loop and no call that can run
+  long gets no such stop: it cannot run long, and Asyncify leaves it as it was. Use it for jobs
+  ([stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program)).
+- Under `io` and `io+fuel`, a program that exports its libc `raise(signo)` (and does not take
+  signals itself through `wasi_ext.sig_next`) gets its signals where it waits: a wait that would
+  block first raises each queued signal (CPython's handler raises KeyboardInterrupt on SIGINT) and
+  answers `EINTR`. Under `io+fuel` it also raises them where it resumes after a fuel stop. The
+  export is removed.
+- A program that takes no signals (neither `raise` nor `sig_next`) gets each signal's default
+  action from the host at a quantum boundary, under every `polls`: see
+  [stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program).
 - `optimize`: `fast` (and `auto`) runs Asyncify at optimization level 1, which merges each
   function's temporaries before Asyncify adds the code that saves every local, and then cleans each
   function on its own, so memory stays bounded by the largest function. Without it a function
