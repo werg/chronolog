@@ -950,5 +950,21 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-presence-chain.test.ts",
     "test": "the service relay takes a tick only for a chain it carried, once, at its time, hashing back"
+  },
+  {
+    "id": "peers-relayed-signal-whole-keys",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "from: signalKeyId(author), to: to === null ? null : signalKeyId(to),",
+    "replace": "from: author, to,",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-relayed-signal-watch-by-key",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const signerId = signalKeyId(signerHex)\n",
+    "replace": "    const signerId = signerHex\n",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   }
 ]

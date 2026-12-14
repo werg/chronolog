@@ -474,7 +474,7 @@ export class LogService {
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
       }
-      this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() }, log)
+      this.#emitSignal(logId, { seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() }, log)
     }
   }
 
@@ -3022,7 +3022,8 @@ export class LogService {
       return { author: f.author, topic: f.topic, ring }
     })
     ring.seq += 1
-    ring.items.push({ seq: ring.seq, from: author, to, topic, payload: { f: frame }, sentAtMs: this.#now() })
+    // Sender and recipient by key id: the frame names its author, and nobody trusts these fields
+    ring.items.push({ seq: ring.seq, from: signalKeyId(author), to: to === null ? null : signalKeyId(to), topic, payload: { f: frame }, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
     this.#emitSignal(logId, ring.items[ring.items.length - 1]!)
     return { ring: ring.id, seq: ring.seq }
@@ -3054,7 +3055,7 @@ export class LogService {
   }
 
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
-  readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: string; readonly push: (signal: RelayedSignal) => void }>()
+  readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: string; readonly signerId: string; readonly push: (signal: RelayedSignal) => void }>()
 
   /** A relayed signal to the host's listener and to in-process watchers: a change notice as each watcher may see it (`#signalFor`). */
   #emitSignal(logId: string, signal: RelayedSignal, log?: HostLogState): void {
@@ -3064,7 +3065,7 @@ export class LogService {
       // A host's push failure is its own
     }
     for (const w of this.#watchers) {
-      if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
+      if (w.logId !== logId || signal.from === w.signerId || (signal.to !== null && signal.to !== w.signerId)) continue
       w.push(log === undefined ? signal : this.#signalFor(log, w.signerHex, signal))
     }
   }
@@ -3090,7 +3091,7 @@ export class LogService {
     if (signal.aborted) return
     let cursor = first.cursor
     const watcher = {
-      logId: request.logId, signerHex: first.signerHex,
+      logId: request.logId, signerHex: first.signerHex, signerId: first.signerId,
       push: (item: RelayedSignal) => {
         cursor = Math.max(cursor, item.seq)
         const batch = { ring: first.ring, cursor, signals: [item] }
@@ -3111,16 +3112,18 @@ export class LogService {
   /**
    * Operator: check a listener's signed `signal_poll` request (the first frame of a signal socket)
    * and answer the signals it has not seen. The host then pushes it the signals `signalListener`
-   * reports that are addressed to it.
+   * reports that are addressed to it: not `from` its `signerId`, and `to` none or it. `signerHex`
+   * is for `canReadLog`.
    */
   async authorizeSignalWatch(
     request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
-  ): Promise<{ readonly signerHex: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
+  ): Promise<{ readonly signerHex: string; readonly signerId: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
     const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal_poll'))
+    const signerId = signalKeyId(signerHex)
     const body = (request.body ?? {}) as { ring?: unknown; after?: unknown }
     const after = body.ring === ring.id && typeof body.after === 'number' && Number.isSafeInteger(body.after) ? body.after : 0
-    const signals = ring.items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
-    return { signerHex, ring: ring.id, cursor: ring.seq, signals }
+    const signals = ring.items.filter(i => i.seq > after && i.from !== signerId && (i.to === null || i.to === signerId))
+    return { signerHex, signerId, ring: ring.id, cursor: ring.seq, signals }
   }
 
   /** Operator: whether `principalHex` may still receive signals on `logId` (a host re-checks pushed listeners). */

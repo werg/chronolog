@@ -543,9 +543,9 @@ async function pushedNotesLog() {
   const { utf8 } = await import('@chronolog/canonical')
   const slackMs = 1_500
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+  const listeners = new Set<{ readonly signerId: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
   service.signalListener = (_logId, signal) => {
-    for (const l of listeners) if (signal.from !== l.signerHex && (signal.to === null || signal.to === l.signerHex)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
+    for (const l of listeners) if (signal.from !== l.signerId && (signal.to === null || signal.to === l.signerId)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
   }
   // A host that pushes notices as a page host does: the session keeps no polling timer while its stream is open
   const host = new Proxy(service, {
@@ -553,7 +553,7 @@ async function pushedNotesLog() {
       if (key === 'watchSignals') {
         return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
           const answer = await service.authorizeSignalWatch(request)
-          const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+          const l = { signerId: answer.signerId, ring: answer.ring, onSignals }
           listeners.add(l)
           onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
           await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
@@ -618,9 +618,9 @@ describe('notices of new facts pushed by the service', () => {
     const { utf8 } = await import('@chronolog/canonical')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     // A host that pushes as a page host does: each listener's stream hears what signalListener reports
-    const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+    const listeners = new Set<{ readonly signerId: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
     service.signalListener = (_logId, signal) => {
-      for (const l of listeners) if (signal.from !== l.signerHex && (signal.to === null || signal.to === l.signerHex)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
+      for (const l of listeners) if (signal.from !== l.signerId && (signal.to === null || signal.to === l.signerId)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
     }
     let pulls = 0
     const host = new Proxy(service, {
@@ -628,7 +628,7 @@ describe('notices of new facts pushed by the service', () => {
         if (key === 'watchSignals') {
           return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
             const answer = await service.authorizeSignalWatch(request)
-            const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+            const l = { signerId: answer.signerId, ring: answer.ring, onSignals }
             listeners.add(l)
             onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
             await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
@@ -698,16 +698,16 @@ describe('a new member\'s key on pushed notices alone', () => {
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+    const listeners = new Set<{ readonly signerId: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
     service.signalListener = (_logId, signal) => {
-      for (const l of listeners) if (signal.from !== l.signerHex && (signal.to === null || signal.to === l.signerHex)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
+      for (const l of listeners) if (signal.from !== l.signerId && (signal.to === null || signal.to === l.signerId)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
     }
     const host = new Proxy(service, {
       get(target, key) {
         if (key === 'watchSignals') {
           return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
             const answer = await service.authorizeSignalWatch(request)
-            const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+            const l = { signerId: answer.signerId, ring: answer.ring, onSignals }
             listeners.add(l)
             onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
             await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
@@ -756,7 +756,7 @@ describe('a waiting session keeps its timer while pushed', () => {
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+    const listeners = new Set<{ readonly signerId: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
     // Every notice of new facts is lost: only timers can sync
     service.signalListener = () => {}
     const pulls = new Map<string, number>()
@@ -765,7 +765,7 @@ describe('a waiting session keeps its timer while pushed', () => {
         if (key === 'watchSignals') {
           return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
             const answer = await service.authorizeSignalWatch(request)
-            const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+            const l = { signerId: answer.signerId, ring: answer.ring, onSignals }
             listeners.add(l)
             onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
             await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
@@ -2373,9 +2373,9 @@ describe('live signals pushed by the host', () => {
   it('receives over a pushed stream, and still reads only its own', async () => {
     const { LOG_SERVICE_METHODS } = await import('./log-session.js')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const watchers = new Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>()
+    const watchers = new Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>()
     service.signalListener = (logId, signal) => {
-      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
+      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
     }
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
@@ -2384,7 +2384,7 @@ describe('live signals pushed by the host', () => {
         const first = await service.authorizeSignalWatch(request)
         onSignals(first)
         let cursor = first.cursor
-        const w = { logId: request.logId, signerHex: first.signerHex, push: (signals: readonly RelayedSignal[]) => { cursor = Math.max(cursor, ...signals.map(s => s.seq)); onSignals({ ring: first.ring, cursor, signals }) } }
+        const w = { logId: request.logId, signerId: first.signerId, push: (signals: readonly RelayedSignal[]) => { cursor = Math.max(cursor, ...signals.map(s => s.seq)); onSignals({ ring: first.ring, cursor, signals }) } }
         watchers.add(w)
         await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
         watchers.delete(w)

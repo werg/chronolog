@@ -32,11 +32,11 @@ const SIZES = (process.env.CHRONOLOG_CENSUS_SIZES ?? '2').split(',').map(Number)
 const COLD_FACTS = Number(process.env.CHRONOLOG_CENSUS_FACTS ?? 40)
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
-type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
 function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
   }
   return watchers
 }
@@ -52,7 +52,7 @@ function host(service: LogService, watchers: Watchers, bytes: { relayed: number 
     onSignals(first)
     let cursor = first.cursor
     const w = {
-      logId: request.logId, signerHex: first.signerHex,
+      logId: request.logId, signerId: first.signerId,
       push: (signals: readonly RelayedSignal[]) => {
         cursor = Math.max(cursor, ...signals.map(x => x.seq))
         setTimeout(() => onSignals({ ring: first.ring, cursor, signals }), 0)

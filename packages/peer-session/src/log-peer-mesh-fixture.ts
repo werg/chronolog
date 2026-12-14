@@ -47,10 +47,10 @@ export interface Gate {
  * each signal as its listener may see it (`LogService.signalFor`).
  */
 function pushHub(service: LogService) {
-  const watchers = new Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>()
+  const watchers = new Set<{ logId: string; signerHex: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>()
   service.signalListener = (logId, signal) => {
     for (const w of watchers) {
-      if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
+      if (w.logId !== logId || signal.from === w.signerId || (signal.to !== null && signal.to !== w.signerId)) continue
       void service.signalFor(logId, w.signerHex, signal).then(seen => { if (seen !== null && watchers.has(w)) w.push([seen]) }, () => undefined)
     }
   }
@@ -90,7 +90,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     onSignals({ ...first, signals: relayed(first.signals) })
     let cursor = first.cursor
     const w = {
-      logId: request.logId, signerHex: first.signerHex,
+      logId: request.logId, signerHex: first.signerHex, signerId: first.signerId,
       push: (signals: readonly RelayedSignal[]) => {
         cursor = Math.max(cursor, ...signals.map(x => x.seq))
         // Pushed after the send returns, as over a socket

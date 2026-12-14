@@ -4,7 +4,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
+import { signalKeyId, signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
 import { admitAs, createAuthorityFact } from './datalog-authority.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
@@ -859,8 +859,8 @@ describe('hosted log service', () => {
     const hello = send(owner, 'hello')
     await host.relaySignalFrame(logId, hello, null)
     await expect(host.relaySignalFrame(logId, send(guest, 'here'), null)).resolves.toMatchObject({ seq: 2 })
-    const signals = [{ from: owner.publicKeyHex, payload: { f: hello } }]
-    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex, cursor: 2, signals })
+    const signals = [{ from: signalKeyId(owner.publicKeyHex), payload: { f: hello } }]
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex, signerId: signalKeyId(guest.publicKeyHex), cursor: 2, signals })
     expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
   })
 
@@ -882,7 +882,7 @@ describe('hosted log service', () => {
     // Addressed to the member: relayed to it, as the frame itself
     const addressed = frame(owner, member.publicKeyHex)
     await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).resolves.toMatchObject({ seq: 1 })
-    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ from: owner.publicKeyHex, to: member.publicKeyHex, topic: 'chat', payload: { f: addressed } }] })
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ from: signalKeyId(owner.publicKeyHex), to: signalKeyId(member.publicKeyHex), topic: 'chat', payload: { f: addressed } }] })
     // The same frame again is a replay
     await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
     // Handed to another recipient than the one it names

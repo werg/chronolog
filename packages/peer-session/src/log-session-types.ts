@@ -375,8 +375,12 @@ export interface PendingEntry {
 /** A relayed signal as a reader receives it. */
 export interface RelayedSignal {
   readonly seq: number
-  /** The sender's device key (hex): the signer of its send request. */
+  /**
+   * The sender's key id (`signalKeyId`, 64 hex: its principal id), as the relay read it from the
+   * frame; or the service's own, for its notices. Receivers verify the frame, never this field.
+   */
   readonly from: string
+  /** The recipient's key id, or null for every reader. */
   readonly to: string | null
   readonly topic: string
   readonly payload: unknown
