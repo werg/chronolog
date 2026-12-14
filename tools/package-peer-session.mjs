@@ -212,7 +212,7 @@ const inputs = [...new Set([
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/datalog/wasm/authority-jet.wasm',
+  'packages/datalog/wasm/authority-jet.wasm', 'packages/protocol/wasm/mldsa65.wasm',
   'packages/materializer/reducer-env.d.ts',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
@@ -238,6 +238,9 @@ files.set('wasm/authority-jet.wasm', await readFile(join(root, 'packages/datalog
 for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm']) {
   files.set(`wasm/${name}`, await readFile(join(root, 'packages/materializer/assets', name)));
 }
+// ML-DSA-65 as a module for runtimes that refuse to compile wasm at run time (workerd):
+// import it statically and pass it to `installMLDSA65Module` before the first signature.
+files.set('wasm/mldsa65.wasm', await readFile(join(root, 'packages/protocol/wasm/mldsa65.wasm')));
 files.set('wasm/manifest.json', sqliteManifestBytes);
 files.set('LICENSE', await readFile(join(root, 'LICENSE')));
 const readme = await readFile(join(root, 'packages/peer-session/README.md'), 'utf8');
@@ -254,6 +257,7 @@ const exportsMap = {
   './authority-jet.wasm': './wasm/authority-jet.wasm',
   './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
   './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
+  './mldsa65.wasm': './wasm/mldsa65.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',
   './reducer-env': { types: './reducer-env.d.ts' },
 };
