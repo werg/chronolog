@@ -7,6 +7,7 @@ import {
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { admitAs } from './datalog-authority.js'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
 
 const EMULATOR = new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url)))
@@ -65,7 +66,7 @@ describe('chronolog:derive in a log session', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const alice = createLogIdentity({ accountId: 'alice' })
       const erin = createLogIdentity({ accountId: 'erin' })
-      const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+      const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
       const session = async (identity: typeof alice, policy: DerivePolicy, attest = false) => {
         const { sandbox, counter } = counting(quickjs)
         const s = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy, attest } } })
@@ -106,7 +107,7 @@ describe('chronolog:derive in a log session', () => {
 
       // The attester runs it as ordered and publishes the claim in the same sync (a claim is a fact
       // of the log: its signer writes here)
-      expect((await submitter.s.submitAuthority([{ relation: 'admit', principalHex: bytesToHex(erin.publicKey), role: 'writer', accountId: 'erin' }])).ok).toBe(true)
+      expect((await submitter.s.submitAuthority(admitAs(bytesToHex(erin.publicKey), 'writer', 'erin'))).ok).toBe(true)
       await submitter.s.syncWithHost()
       const attester = await session(erin, { mode: 'execute' }, true)
       expect(attester.counter.runs).toBe(2)

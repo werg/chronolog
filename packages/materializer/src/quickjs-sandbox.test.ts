@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { applicationEffectId, type JsonValue } from '@chronolog/protocol'
+import type { DomainAuthorHead } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
-import { commitExecutionPartition, executionHandle, executionView } from './execution-state.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
-async function setup(source: string, sandbox = new QuickJsSandbox()): Promise<{ sandbox: QuickJsSandbox; input: (over?: Partial<ReducerInvocationInput>) => ReducerInvocationInput }> {
+async function setup(source: string, sandbox = new QuickJsSandbox(), partition: 'private' | 'public' = 'private'): Promise<{ sandbox: QuickJsSandbox; input: (over?: Partial<ReducerInvocationInput>) => ReducerInvocationInput }> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const hash = await cas.put(utf8(source), [], 'private')
+  const hash = await cas.put(utf8(source), [], partition)
   const input = (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
@@ -122,27 +122,22 @@ describe('QuickJsSandbox ctx', () => {
     };
   `
 
-  it('reads operation receipts and topic revisions from explicit execution state', async () => {
+  it('reads operation receipts and topic revisions from explicit execution state', async context => {
     const { sandbox, input } = await setup(CTX_PROBE)
-    const receipt = (opId: string, outcome: 'accepted' | 'rejected') => ({
-      outcome, code: null, stamp: { generation: 0, opId, author: TX.author, authorTimestampMs: '1' },
-      topics: ['t'], logId: 'ab'.repeat(32), operationId: opId, requestKey: executionHandle('ab'.repeat(32), 'encrypted/default', TX.author, opId),
-    })
-    const execution = await commitExecutionPartition(input().cas, {}, 'default', {
-      ops: {
-        ['a'.repeat(64)]: { receipt: receipt('a'.repeat(64), 'accepted') },
-        ['b'.repeat(64)]: { receipt: receipt('b'.repeat(64), 'rejected') },
-      },
-      topicHeads: { t: 'f'.repeat(64) },
-    })
+    context.onTestFinished(() => sandbox.dispose())
     const out = await value(sandbox, input({
       state: { s: 1 }, payload: { p: 2 }, config: { c: 3 },
       topics: { t: { v: 1 }, $mounts: { mounts: { m1: { topics: {} } } } },
-      executionState: executionView(execution, 'default', true),
+      executionState: {
+        private: {
+          outcomes: new Map<string, 'accepted' | 'rejected'>([['a'.repeat(64), 'accepted'], ['b'.repeat(64), 'rejected']]),
+          topics: new Map<string, string>([['t', 'f'.repeat(64)]]),
+        },
+      },
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['views', 'logId', 'keyExposures', 'observe', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
+      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,
@@ -154,6 +149,72 @@ describe('QuickJsSandbox ctx', () => {
       tx: { ...TX, payload: { p: 2 } }, state: { s: 1 },
       coercionThrows: true,
     } })
+  })
+
+  it('binds page-log grants, views and effect identity to each invocation', async context => {
+    const { sandbox, input } = await setup(`
+      export default { reduce(state, tx, ctx) {
+        if (!ctx.can('writer')) ctx.reject('denied');
+        return { ok: true, state: [ctx.topic('t'), ctx.views, ctx.effectId('send'), ctx.effectId('send', 1)] };
+      } };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    const request = { logId: 'ab'.repeat(32), topic: 'application', partition: 'public', author: TX.author, commandId: TX.operationId } as const
+    const run = (grants: string[]) => value(sandbox, input({
+      topics: { t: 3 }, interpretationContext: { version: 1 }, authorityGrants: { [TX.author]: grants },
+      effectIdentity: { request, prefix: '' },
+    }))
+    expect(await run(['writer'])).toEqual({ ok: true, state: [
+      3, { version: 1 }, applicationEffectId(request, 'send'), applicationEffectId(request, 'send', 1),
+    ] })
+    expect(await run([])).toMatchObject({ ok: false, code: 'denied' })
+  })
+
+  it('restricts nested control queries to public heads, outcomes and views', async () => {
+    const { sandbox, input } = await setup(`
+      export default { query(state, payload, ctx) {
+        const reads = [ctx.topicLastOpId('t'), ctx.authorLastOpId('a'), ctx.authorLastOpTime('a'), ctx.opOutcome('x'), ctx.views];
+        return payload ? reads : [reads, ctx.query('$admission', true)];
+      } };
+    `, new QuickJsSandbox(), 'public')
+    try {
+      expect(await value(sandbox, input({
+        method: 'query', topicBindings: { $admission: { module: 'app/m' } },
+        interpretationContext: 'private', publicInterpretationContext: 'public',
+        executionState: {
+          public: { authors: new Map<string, DomainAuthorHead>([['a', { opId: 'pub', authorTimestampMs: 1 }]]) },
+          private: {
+            authors: new Map<string, DomainAuthorHead>([['a', { opId: 'priv', authorTimestampMs: 2 }]]),
+            topics: new Map<string, string>([['t', 'priv']]),
+            outcomes: new Map<string, 'accepted'>([['x', 'accepted']]),
+          },
+        },
+      }))).toEqual([['priv', 'priv', 2, 'accepted', 'private'], [null, 'pub', 1, null, 'public']])
+    } finally { sandbox.dispose() }
+  })
+
+  it('reads domain heads and refuses unavailable history even when an in-memory view has an outcome', async context => {
+    const { sandbox, input } = await setup(`
+      export default { query(state, payload, ctx) {
+        const read = fn => { try { return fn(); } catch (error) { return error.message.split(':')[0]; } };
+        const author = '${'ab'.repeat(32)}';
+        return [read(() => ctx.topicLastOpId('t')), read(() => ctx.authorLastOpId(author)),
+          read(() => ctx.authorLastOpTime(author)), read(() => ctx.opOutcome('x'))];
+      } };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    const invoke = (known: boolean) => value(sandbox, input({
+      method: 'query',
+      executionState: { public: { outcomes: new Map<string, 'accepted'>([['x', 'accepted']]) } },
+      foldHeads: {
+        known,
+        topics: new Map<string, string>(known ? [['t', 'fact']] : []),
+        // Author heads are keyed by principal id (`authorHeadKey`)
+        authors: new Map<string, DomainAuthorHead>(known ? [['ab'.repeat(32), { opId: 'fact', authorTimestampMs: 42 }]] : []),
+      },
+    }))
+    expect(await invoke(true)).toEqual(['fact', 'fact', 42, 'op_outcome'])
+    expect(await invoke(false)).toEqual(['fold_heads', 'fold_heads', 'fold_heads', 'op_outcome'])
   })
 
   it('passes query/describe/onConflict arguments in their documented positions', async () => {
@@ -259,6 +320,72 @@ describe('QuickJsSandbox signature verification memo', () => {
     const warmed = perfCounters()['mldsa65.verify'] ?? 0
     expect(await new QuickJsSandbox().invoke(call)).toEqual(first)
     expect((perfCounters()['mldsa65.verify'] ?? 0) - warmed).toBe(1)
+  })
+
+  it('verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes', async () => {
+    const { signMLDSA65Sync, mldsa65PublicKeyFromSeedSync } = await import('@chronolog/crypto')
+    const seed = new Uint8Array(32).fill(9)
+    const pub = bytesToHex(mldsa65PublicKeyFromSeedSync(seed))
+    // Bytes that are not valid UTF-8, so no string could stand for them
+    const msg = Uint8Array.from([0xff, 0x00, 0x80, 0x7f, 0xc3, 0x28, 1, 2, 3])
+    const sig = bytesToHex(signMLDSA65Sync(seed, msg))
+    const { input } = await setup(`
+      import { verifyMLDSA65 } from 'chronolog:crypto';
+      export default {
+        reduce(_state, tx) {
+          const { pub, msg, sig, shape } = tx.payload;
+          const bytes = Uint8Array.from(msg);
+          const tampered = Uint8Array.from(msg); tampered[0] ^= 1;
+          const throws = (message) => { try { verifyMLDSA65(pub, message, sig); return 'returned'; } catch (e) { return String(e && e.message); } };
+          if (shape === 'object') return { ok: true, state: [throws({ 0: msg[0] }), throws(msg), throws(null), throws(7)] };
+          return { ok: true, state: [verifyMLDSA65(pub, bytes, sig), verifyMLDSA65(pub, tampered, sig), verifyMLDSA65(pub, bytes.subarray(1), sig)] };
+        },
+      };
+    `)
+    const call = (shape: string) => input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { pub, msg: [...msg], sig, shape } })
+    expect(await new QuickJsSandbox().invoke(call('bytes'))).toMatchObject({ ok: true, value: { state: [true, false, false] } })
+    // An object, a plain array, null and a number: the same error on every run, never `false`
+    const invalid = ['crypto:message_invalid', 'crypto:message_invalid', 'crypto:message_invalid', 'crypto:message_invalid']
+    expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
+    expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
+  })
+
+  it('takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes', async () => {
+    const { createHmac, generateKeyPairSync, sign } = await import('node:crypto')
+    // RFC 4231 test case 3: key 20 x 0xaa, data 50 x 0xdd (not UTF-8)
+    const hmacKey = 'aa'.repeat(20)
+    const data = new Array<number>(50).fill(0xdd)
+    const vector = '773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe'
+    expect(createHmac('sha256', Buffer.from(hmacKey, 'hex')).update(Uint8Array.from(data)).digest('hex')).toBe(vector)
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const jwk = publicKey.export({ format: 'jwk' })
+    const pub = '04' + Buffer.from(jwk.x!, 'base64url').toString('hex') + Buffer.from(jwk.y!, 'base64url').toString('hex')
+    const msg = [0xff, 0x00, 0x80, 0x7f, 0xc3, 0x28, 1, 2, 3]
+    const compact = sign('sha256', Uint8Array.from(msg), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('hex')
+    const der = sign('sha256', Uint8Array.from(msg), privateKey).toString('hex')
+    const { input } = await setup(`
+      import { hmacSha256, verifyP256 } from 'chronolog:crypto';
+      export default {
+        reduce(_state, tx) {
+          const { hmacKey, data, pub, msg, compact, der, shape } = tx.payload;
+          const bytes = Uint8Array.from(msg);
+          const tampered = Uint8Array.from(msg); tampered[0] ^= 1;
+          const throws = (call) => { try { call(); return 'returned'; } catch (e) { return String(e && e.message); } };
+          if (shape === 'invalid') return { ok: true, state: [{ 0: 1 }, msg, null, 7].flatMap(m => [throws(() => hmacSha256(hmacKey, m)), throws(() => verifyP256(pub, m, compact, 'compact'))]) };
+          return { ok: true, state: [
+            hmacSha256(hmacKey, Uint8Array.from(data)), hmacSha256(hmacKey, Uint8Array.from(data).subarray(1)),
+            verifyP256(pub, bytes, compact, 'compact'), verifyP256(pub, bytes, der, 'der'), verifyP256(pub, tampered, compact, 'compact'),
+          ] };
+        },
+      };
+    `)
+    const call = (shape: string) => input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { hmacKey, data, pub, msg, compact, der, shape } })
+    const shorter = createHmac('sha256', Buffer.from(hmacKey, 'hex')).update(Uint8Array.from(data.slice(1))).digest('hex')
+    expect(await new QuickJsSandbox().invoke(call('bytes'))).toMatchObject({ ok: true, value: { state: [vector, shorter, true, true, false] } })
+    // An object, a plain array, null and a number: the same error from both, on every run
+    const invalid = new Array<string>(8).fill('crypto:message_invalid')
+    expect(await new QuickJsSandbox().invoke(call('invalid'))).toMatchObject({ ok: true, value: { state: invalid } })
+    expect(await new QuickJsSandbox().invoke(call('invalid'))).toMatchObject({ ok: true, value: { state: invalid } })
   })
 })
 

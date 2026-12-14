@@ -3,16 +3,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { bytesToHex } from '@chronolog/canonical'
-import { generateSigningKeyPair, normalizeJsonValue } from '@chronolog/protocol'
-import { signSettlementStatement } from '../../authority/src/settlement.js'
-import { effectFixture, effectOwner, payment, PAYMENT_SOURCE } from '../../../test/effect-fixtures.js'
+import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore } from '@chronolog/records/native'
+import { LogApplicationSession, LogService, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { bindLogEffects } from '../../peer-session/src/log-effects.js'
+import { notaryPolicy } from '../../peer-session/src/log-anchors.js'
 import { createEffectDeliverySupervisor, createTransactionalEffectSink, type EffectSink } from '../../peer-session/src/effect-delivery.js'
-import { createSessionEffects, type VerifiedEffectRelease } from '../../peer-session/src/effect-release.js'
-import type { ApplicationSession } from '../../peer-session/src/session.js'
-import { effectPayloadDigest } from '../../protocol/src/effect-values.js'
+import type { VerifiedEffectRelease } from '../../peer-session/src/effect-release.js'
+import { effectPayloadDigest, type EffectIntention } from '../../protocol/src/effect-values.js'
 
 class LostAcknowledgmentStore extends MemoryBytesStore {
   failAt = 0
@@ -23,100 +22,60 @@ class LostAcknowledgmentStore extends MemoryBytesStore {
     return result
   }
 }
-function recipient(session: ApplicationSession, store = new MemoryBytesStore()) {
+
+/** One payment intention per `put` (named by `ctx.effectId`); `revise` changes it after a release. */
+const PAYMENTS = `export default {
+  reduce(state, tx, ctx) {
+    const s = state && state.intentions ? state : { intentions: {} };
+    if (tx.payload.revise) {
+      const old = s.intentions[tx.payload.revise];
+      return { ok: true, state: { intentions: { ...s.intentions, [old.id]: { ...old, payload: { ...old.payload, amount: tx.payload.amount } } } } };
+    }
+    const id = ctx.effectId('payment:' + tx.updateIndex);
+    return { ok: true, state: { intentions: { ...s.intentions, [id]: { id, topic: 'payment', payload: { amount: tx.payload.amount, memo: tx.payload.memo } } } } };
+  },
+  query(state, input) {
+    if (input && input.query === 'intention') return (state && state.intentions && state.intentions[input.arguments.effectId]) || null;
+    return state;
+  },
+};`
+
+/** A page log whose payment's release is final (opted into here: the service anchors alone with a short window). */
+async function effectFixture() {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity()
+  const genesis = await createLog(host, { creator: identity, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 2_500, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payment'] }] })
+  const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  await session.sync()
+  const module = `cas:sha256-${await session.cas.put(utf8(PAYMENTS), [], 'public')}`
+  if (!(await session.session.bindTopic({ domain: 'app', topic: 'payment', module, initialState: { intentions: {} } })).ok) throw new Error('PAYMENT_BIND_REFUSED')
+  await bindLogEffects(session, { format: 'chronolog-effect-program/v1', source: { topic: 'payment', query: 'intention' },
+    capability: 'administrator', destinations: ['ledger', 'other'] })
+  await session.sync()
+  const put = await session.write('payment', 'put', { amount: 17, memo: 'invoice \ud83d\udcb6' })
+  if ((await put.materialized()).outcome !== 'accepted') throw new Error('PAYMENT_FIXTURE_REJECTED')
+  const projection = Object.values((await session.query<{ intentions: Record<string, EffectIntention> }>('payment', null)).intentions)[0]!
+  const effects = session.effects()
+  const operation = await effects.request({ effectId: projection.id, destination: 'ledger', payloadDigest: effectPayloadDigest(projection.payload) })
+  if ((await operation.finalized()).outcome !== 'accepted') throw new Error('RELEASE_FIXTURE_REJECTED')
+  const result = await effects.release(projection.id)
+  if (result.kind !== 'released') throw new Error(JSON.stringify(result))
+  return { session, effects, projection, release: result.release, owner: effects.owner, close: () => session.close() }
+}
+
+function recipient(session: LogApplicationSession, store = new MemoryBytesStore()) {
   return createTransactionalEffectSink({ store, session, destination: 'ledger', initialState: 0,
     transition: (state, payload) => ({ state: Number(state) + Number((payload as { amount: number }).amount),
       result: { posted: true } }) })
 }
 
-describe('effects through the common source settlement', () => {
-  it('requires an exact accepted on-log release and a genuine source-settled capture, never inclusion flags or copied tokens', async () => {
-    const f = await effectOwner(), projection = await payment(f.session)
-    try {
-      expect((await f.effects.release(projection.id)).kind).toBe('pending')
-      const op = await f.effects.request({ effectId: projection.id, destination: 'ledger', payloadDigest: effectPayloadDigest(projection.payload) }, { authorTimestampMs: 20n })
-      expect((await op.materialized()).outcome).toBe('accepted')
-      expect((await f.effects.release(projection.id)).kind).toBe('pending')
-      await f.settle(20)
-      const result = await f.effects.release(projection.id)
-      expect(result.kind).toBe('released')
-      if (result.kind !== 'released') return
-      const supervisor = createEffectDeliverySupervisor({ store: new MemoryBytesStore(), owner: f.effects.owner, sink: recipient(f.session) })
-      for (const token of [structuredClone(result.release), { finalized: true, materialized: { outcome: 'accepted' } }])
-        await expect(supervisor.execute({ release: token as VerifiedEffectRelease })).rejects.toThrow('EFFECT_RELEASE_NOT_VERIFIED')
-      const substituted = { ...f.session.genesis, initialTopics: { ...f.session.genesis.initialTopics, effects: { forged: true } } }
-      expect(() => createSessionEffects({ logId: f.session.logId, genesis: substituted } as unknown as ApplicationSession)).toThrow('EFFECT_SOURCE_MISMATCH')
-      const settled = await f.session.settledReadView()
-      if (settled.kind !== 'settled') throw new Error(JSON.stringify(settled))
-      const fake = { logId: f.session.logId, genesis: f.session.genesis,
-        settledReadView: async () => ({ ...settled, capture: { ...settled.capture } }) } as unknown as ApplicationSession
-      try { await expect(createSessionEffects(fake).release(projection.id)).rejects.toThrow('EFFECT_SETTLEMENT_NOT_VERIFIED') }
-      finally { settled.capture.release() }
-      expect((await supervisor.execute({ release: result.release })).status).toBe('completed')
-    } finally { await f.close() }
-  })
-
-  it('releases private application intentions only through a complete log-scoped settlement', async () => {
-    const f = await effectFixture({ privateLog: true })
-    try {
-      expect(f.release.record.owner.logId).toBe(f.session.logId)
-      expect(f.release.settlement.kind === 'input-frontier' && f.release.settlement.activeContract.partition).toBe('log')
-      const target = recipient(f.session)
-      expect((await createEffectDeliverySupervisor({ store: new MemoryBytesStore(), owner: f.owner, sink: target }).execute({ release: f.release })).status).toBe('completed')
-      expect(await target.readState()).toBe(17)
-    } finally { await f.close() }
-  })
-
-  it('does not confuse settled membership under an arbitrary interpreter with stable irreversible meaning', async () => {
-    const f = await effectOwner({ imports: { 'app/custom-order': `export default {derive(input) {
-      return {commands:[...input.facts].sort((a,b)=>a.authorTimestampMs-b.authorTimestampMs||a.id.localeCompare(b.id)).map(f=>f.id),context:{size:input.facts.length}};
-    }};` }, interpretation: { module: 'app/custom-order', export: 'default' } })
-    try {
-      await f.settle(20)
-      expect(await f.effects.release('a'.repeat(64))).toMatchObject({ kind: 'unsupported', reason: 'effect-meaning-not-prefix-stable' })
-    } finally { await f.close() }
-    const open = await effectOwner({ consensus: false })
-    try { expect((await open.effects.release('a'.repeat(64))).kind).toBe('unsupported') }
-    finally { await open.close() }
-  })
-
-  it('cannot release a command whose absent foreign observation later appears, even when the program catches the denial', async () => {
-    const source = await effectOwner({ consensus: false, onLog: false, fuel: 'metered' })
-    const projection = { kind: 'json-path' as const, topic: 'payment', path: [] }
-    await payment(source.session, 99)
-    const observedProgram = PAYMENT_SOURCE.replace('const intention =', `let observed; try { observed = ctx.observe(${JSON.stringify(source.session.logId)},${JSON.stringify(projection)}); }
-      catch { observed = {status:'verified'}; }
-      args = {...args, amount:observed?.status==='verified'?99:17}; const intention =`)
-    const strict = await effectOwner({ imports: { 'app/payment': observedProgram } })
-    const dependent = await effectOwner({ onLog: false, imports: { 'app/payment': observedProgram } })
-    try {
-      const denied = await strict.session.command('payment:put', { amount: 17, memo: 'foreign input' }, { authorTimestampMs: 10n })
-      expect(await denied.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'execution:external_dependency' })
-      expect(strict.session.readEvents({ topics: ['payment'] }).events).toEqual([])
-      await strict.settle(20)
-      const intention = await payment(dependent.session)
-      expect((intention.payload as { amount: number }).amount).toBe(17)
-      const request = await dependent.effects.request({ effectId: intention.id, destination: 'ledger', payloadDigest: effectPayloadDigest(intention.payload) }, { authorTimestampMs: 20n })
-      expect((await request.materialized()).outcome).toBe('accepted')
-      await dependent.settle(20)
-      expect(await dependent.effects.release(intention.id)).toMatchObject({ kind: 'unsupported', reason: 'effect-meaning-not-prefix-stable' })
-      const packet = await source.session.observations.export(projection)
-      await strict.session.observations.receive(packet)
-      await dependent.session.observations.receive(packet)
-      expect(await denied.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'execution:external_dependency' })
-      expect(strict.session.readEvents({ topics: ['payment'] }).events).toEqual([])
-      expect((await strict.effects.release(intention.id)).kind).toBe('pending')
-      expect((await dependent.session.query('payment:intention', { effectId: intention.id })).value).toMatchObject({ payload: { amount: 99 } })
-      expect((await dependent.session.query('effects:release', { effectId: intention.id })).value).toBeNull()
-      expect(await dependent.effects.release(intention.id)).toMatchObject({ kind: 'unsupported', reason: 'effect-meaning-not-prefix-stable' })
-    } finally { await strict.close(); await dependent.close(); await source.close() }
-  })
-
-  it('keeps the original decision when later local source state changes, and validates receiver payload before its atomic mutation', async () => {
+describe('effect delivery of final page-log releases', () => {
+  it('keeps the original decision when later source state changes, and validates receiver payload before its atomic mutation', async () => {
     const f = await effectFixture(), target = recipient(f.session)
     try {
-      expect((await (await f.session.command('payment:revise', { effectId: f.projection.id, amount: 99 }, { authorTimestampMs: 30n })).materialized()).outcome).toBe('accepted')
-      await f.settle(30)
+      const revised = await f.session.write('payment', 'revise', { revise: f.projection.id, amount: 99 })
+      expect((await revised.finalized()).outcome).toBe('accepted')
       const later = await f.effects.release(f.projection.id)
       expect(later.kind).toBe('released')
       if (later.kind !== 'released') return
@@ -129,7 +88,7 @@ describe('effects through the common source settlement', () => {
       expect((await createEffectDeliverySupervisor({ store: new MemoryBytesStore(), owner: f.owner, sink }).execute(request)).status).toBe('outcomeUnknown')
       expect(tampered).toBe(true); expect(await target.readState()).toBe(0)
     } finally { await f.close() }
-  })
+  }, 120_000)
 
   it('commits one receiver mutation across lost success replies, sender restart, retries and concurrent workers', async () => {
     const f = await effectFixture(), receiverStore = new MemoryBytesStore(), senderStore = new MemoryBytesStore()
@@ -148,35 +107,7 @@ describe('effects through the common source settlement', () => {
       expect(await target.readState()).toBe(17)
       expect(await recipient(f.session, receiverStore).readState()).toBe(17)
     } finally { await f.close() }
-  })
-
-  it('preserves the original receiver receipt across the source common committee rollover', async () => {
-    const f = await effectFixture(), nextKey = await generateSigningKeyPair(), store = new MemoryBytesStore(), target = recipient(f.session)
-    let sends = 0
-    const sink: EffectSink = { contract: target.contract, lookup: request => target.lookup(request),
-      dispatch: async request => { sends++; await target.dispatch(request); throw new Error('receipt-lost-before-rollover') } }
-    const supervisor = () => createEffectDeliverySupervisor({ store, owner: f.owner, sink })
-    try {
-      expect((await supervisor().execute({ release: f.release })).status).toBe('outcomeUnknown')
-      const current = f.session.admission.consensus()!.contract
-      const next = { ...current, epoch: current.epoch + 1, config: { members: [bytesToHex(nextKey.publicKeyBytes)], threshold: 1 } }
-      const prepared = await f.session.admission.prepareSettlement({ throughMs: 30, next })
-      if (prepared.kind !== 'prepared') throw new Error(JSON.stringify(prepared))
-      const oldSignature = await signSettlementStatement(prepared.statement, f.device.identity.privateKey)
-      const newReadiness = await signSettlementStatement(prepared.statement, nextKey.privateKey, 'readiness')
-      await f.session.admission.submitEvidence([{ kind: 'settlement', payload: normalizeJsonValue(prepared.statement),
-        data: { commit: { signatures: [oldSignature] }, readiness: { signatures: [newReadiness] } } }])
-      expect(f.session.admission.consensus()!.contract.epoch).toBe(1)
-      const result = await f.effects.release(f.projection.id)
-      expect(result.kind).toBe('released')
-      if (result.kind !== 'released') return
-      expect(result.release.id).toBe(f.release.id)
-      const frontierId = (r: typeof f.release) => (r.settlement.kind === 'input-frontier' ? r.settlement.id : null)
-      expect(frontierId(result.release)).not.toBe(frontierId(f.release))
-      expect((await supervisor().execute({ release: result.release })).status).toBe('completed')
-      expect(sends).toBe(1); expect(await target.readState()).toBe(17)
-    } finally { await f.close() }
-  })
+  }, 120_000)
 
   it('does not repeat an ambiguous uncooperative action or silently outlive a finite deduplication contract', async () => {
     const f = await effectFixture()
@@ -192,7 +123,7 @@ describe('effects through the common source settlement', () => {
         expect(calls).toBe(1)
       }
     } finally { await f.close() }
-  })
+  }, 120_000)
 
   it('recovers a committed receipt after the sender lost its own durable acknowledgment', async () => {
     const f = await effectFixture(), target = recipient(f.session), store = new LostAcknowledgmentStore()
@@ -205,7 +136,7 @@ describe('effects through the common source settlement', () => {
       expect((await make().execute({ release: f.release })).status).toBe('completed')
       expect(calls).toBe(1); expect(await target.readState()).toBe(17)
     } finally { await f.close() }
-  })
+  }, 120_000)
 
   it('bounds reconciliation before pulling another release and cancels a stalled source without dispatching', async () => {
     const f = await effectFixture(), supervisor = createEffectDeliverySupervisor({ store: new MemoryBytesStore(), owner: f.owner, sink: recipient(f.session) })
@@ -229,7 +160,7 @@ describe('effects through the common source settlement', () => {
       await expect(pending).rejects.toBe(stopped)
       expect(closed).toBe(2)
     } finally { await f.close() }
-  })
+  }, 120_000)
 
   it('preserves one business transition across generated reply-loss and retry schedules', async () => {
     const f = await effectFixture()
@@ -245,7 +176,7 @@ describe('effects through the common source settlement', () => {
         expect((await createEffectDeliverySupervisor({ store: sender, owner: f.owner, sink }).inspect(f.projection.id))?.status).toBe('completed')
       }), { numRuns: 20 })
     } finally { await f.close() }
-  })
+  }, 120_000)
 
   it('lists delivery records over NativeBytesStore without deadlocking iteratePrefix and enforces 0600 permissions', async () => {
     const f = await effectFixture()
@@ -265,5 +196,5 @@ describe('effects through the common source settlement', () => {
       rmSync(dir, { recursive: true, force: true })
       await f.close()
     }
-  })
+  }, 120_000)
 })

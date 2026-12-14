@@ -15,6 +15,8 @@ export type ExecutionProfileId =
   | 'wasm-continuation-v1'
   | 'datalog-v1'
   | 'riscv-linux-v1'
+  /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */
+  | 'finality-verifier-v1'
 
 /**
  * Metering policy separated from execution semantics and local host policy.
@@ -187,7 +189,8 @@ export function isJetOutcome(value: unknown): value is JetOutcome {
 
 export const JET_MANIFEST_FORMAT = 'chronolog-jet-manifest/v1' as const
 
-export type JetAbi = 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1'
+/** `host-js`: a TypeScript accelerator running in the host's own JS engine (portable everywhere the host runs). */
+export type JetAbi = 'host-js' | 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1'
 
 /**
  * Signed/shareable descriptor advertising a conforming accelerator for a canonical program.

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
+import { domainOptionsOf } from './domain-records.js'
 import {
   createPageProofObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation,
   type PageProofCertificate,
@@ -83,7 +84,7 @@ describe('page-fact proofs', () => {
       .then(p => verifyPageObservation(p, { verifierWasm: wasm }))).rejects.toThrow()
     // The proof names its source: another page's genesis is not it
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const other = await createLog(service, { creator: createLogIdentity(), domains: source.genesis.domains })
+    const other = await createLog(service, { creator: createLogIdentity(), domains: source.genesis.domains.map(domainOptionsOf) })
     await expect(createPageProofObservation({ genesis: other, domain: source.domain, program: source.program, bundle })).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
   }, 120_000)
 

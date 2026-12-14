@@ -1,87 +1,80 @@
-# Optional synchronous consensus engines
+# Consensus engines: the Raft and Malachite cores
 
-`@chronolog/consensus-engines` contains one pinned Rust WebAssembly reactor with the actual
-`raft-rs` and Malachite cores. It is an asset-only package. Ordinary eventual-consistency sessions
-load no engine, driver or consensus journal.
+Status: kept as future producers for the `settled-sequence` lane (owner decision 1, 2026-12-14).
+They are not wired to `LogSession` yet. No page log loads them today.
 
-The core ABI is a synchronous step machine. A command returns a result or an explicit numbered
-effect; the host resolves that effect and resumes the same machine. Persistence, authentication,
-proposal availability and checkpoint acceptance are explicit effects. The machine cannot consume
-a new command while an effect remains unresolved. Native JSONL is a thin process adapter around
-the same machine. The WASI reactor has no stdin loop, Asyncify transform or continuation stack.
-It retains only the small explicit WASI imports declared by its platform adapter.
+Chronolog keeps two Rust agreement cores in [`protocols/`](../protocols/README.md): TiKV
+`raft-rs` and Informal Systems Malachite. Both run behind one synchronous step machine with a
+durable journal. One WebAssembly reactor carries both profiles and is loaded only on request.
 
-## Files and identity
+## The planned role: settled-sequence producers
 
-The package exports `./engine.wasm`, `./raft.manifest.json` and `./bft.manifest.json`. Both manifests
-name the same reactor bytes and their own protocol profile/core. The manifest commits the step
-wire version and permitted native/portable artifact hashes. A new artifact set changes engine
-identity and must be selected by an on-log contract; a host resolver cannot silently substitute it.
+A domain on the `settled-sequence` lane folds batches in an order agreed by a small named committee,
+not in authored order ([sovereign domains §2](SOVEREIGN_DOMAINS.md#2-ordering-lanes)). The two cores
+produce those batches. They produce evidence and have no other authority. Every replica, members
+included, accepts a batch only through the verifier the domain binds
+([§3](SOVEREIGN_DOMAINS.md#3-finality-verifiers), [Malachite and Raft](SOVEREIGN_DOMAINS.md#malachite-and-raft)):
 
-The factory verifies selected bytes before compilation. Driver safety storage is independent of
-rewindable application state. Its strict journal appends structural state deltas, checkpoints at a
-bounded interval and batches completed signatures. It does not fsync once per outbound recipient
-or rewrite cumulative application history on each vote. Ownership fences reject obsolete writers.
+| Core | Verifier | Evidence | Faults tolerated |
+| --- | --- | --- | --- |
+| Malachite (Tendermint) | `chronolog/finality/bft-qc` | `SettlementQC`: 2f + 1 weighted precommits over the batch hash | `f` Byzantine of `3f + 1` |
+| Raft | `chronolog/finality/crash-quorum` | each node signs `(height, batch digest)` it commits; a majority of the named nodes accepts a batch | `f` crashed of `2f + 1`, no liar |
 
-## Attach to an ordinary session
+The driver will run only on member devices of a domain whose binding names an engine. It publishes
+its certificates like anchor statements. A registry entry selects the engine
+([§4](SOVEREIGN_DOMAINS.md#4-registries-declared-in-the-log)). Wiring the driver is a later step.
+
+Reads come from the log. Neither core serves reads: Raft has no ReadIndex, and Malachite has no
+ordered-read barrier. A reader folds the domain's settled sequence like any other domain, and the
+verifier's decision is its finality ([one finality answer](SOVEREIGN_DOMAINS.md#one-finality-answer)).
+
+## Step ABI and journal
+
+The step machine (`chronolog-consensus-step/v1`, `protocols/src/step/`) is synchronous. A command
+returns a result or exactly one numbered effect. The host completes that effect and the same
+machine resumes. It accepts no new command while an effect is outstanding, and a stale or mismatched
+completion fences the instance until it is recovered. The effects (persist, authenticate, validate,
+validateCheckpoint, acceptCheckpoint) are listed in [the protocol README](../protocols/README.md#explicit-effects).
+
+The journal comes before the send. `ProtocolStepController` and `ProtocolStepJournal`
+(`packages/materializer/src/protocol-step-*.ts`) commit the state and the unsigned signing and
+delivery intents strictly before any signature or dependent output is exposed. The journal appends
+structural deltas, checkpoints at a bounded interval and fences obsolete writers. A lost
+acknowledgment requires recovery from durable state, so a restart never signs twice. The safety
+journal is separate from rewindable application state: restoring application state never restores
+votes, locks or a signing identity.
+
+## One WASI reactor, loaded lazily
+
+`packages/materializer/wasm/engine.wasm` is the `protocols/abi` crate built for `wasm32-wasip1`. It
+exports `chronolog_init(profile)` and the step entry points, and imports only `random_get`,
+`environ_get`, `environ_sizes_get`, `fd_write` (stderr) and `proc_exit`. It has no stdin loop,
+Asyncify transform or saved stack, and needs no SharedArrayBuffer.
+
+`@chronolog/materializer` ships it as `./engine.wasm`. Nothing imports it eagerly: a caller reads
+the bytes and asks for an engine.
 
 ```js
 import { readFile } from 'node:fs/promises'
-import { createWasiProtocolEngine, attachConsensusDriver } from '@chronolog/peer-session/consensus'
 
-const bytes = await readFile(new URL(import.meta.resolve('@chronolog/consensus-engines/engine.wasm')))
-const manifest = JSON.parse(await readFile(
-  new URL(import.meta.resolve('@chronolog/consensus-engines/raft.manifest.json')), 'utf8'))
-const engine = createWasiProtocolEngine({ bytes, manifest })
-
-// The session's authenticated contract already names engine.id and this committee.
-const driver = await attachConsensusDriver(session, {
-  engine, signingKey, store: safetyStore, owner: 'validator-process',
-  expectedFence: 0, create: true,
-})
+const { createWasiProtocolEngine } = await import('@chronolog/materializer/protocol-wasi')
+const { PROTOCOL_ENGINE_MANIFESTS } = await import('@chronolog/materializer/protocol-artifacts')
+const bytes = await readFile(new URL(import.meta.resolve('@chronolog/materializer/engine.wasm')))
+const raft = await createWasiProtocolEngine({ bytes, manifest: PROTOCOL_ENGINE_MANIFESTS.raft })
+const step = await raft.open() // one local protocol identity
 ```
 
-`create: true` and fence zero are for first creation. Reopening claims the observed durable fence;
-stale processes cannot continue signing. Hosts provide scheduling and message transport using
-the driver's explicit transport operations. Ordinary Chronolog replication carries the resulting
-admission evidence and public CAS deltas. The driver has no separate application storage or query
-executor. Session closure also closes its attached driver.
+`createWasiProtocolEngine` checks the bytes against the manifest's `wasm32-wasip1-step` hash before
+it compiles them. It also checks the import allowlist, the reactor ABI and a 256 MiB memory bound.
+A manifest (`chronolog-protocol-engine/v1`) names the profile (`raft-cft` or `tendermint-bft`), the
+pinned core, the step wire and the artifact hash. Its commitment is the engine id. A browser serves
+the same bytes from a URL it controls, and persists through the journal's asynchronous effects.
 
-A browser serves the same engine/manifests at deployment-controlled URLs. The reactor works with
-asynchronous IndexedDB persistence through its explicit effects and requires no SharedArrayBuffer.
-The native entrypoint provides `createNativeProtocolEngine` for the same driver. A volatile store
-is useful for tests; recovery guarantees require a genuinely durable atomic storage backend.
+## Build and checks
 
-## Authority, recovery and reads
-
-The active on-log contract owns committee, threshold, fault assumptions, profile and exact engine
-identity. The generic settlement verifier remains protocol-agnostic. A committee member obtains
-and validates receipt inputs through `session.admission.validateSettlement`; blind members can
-order encrypted envelopes without decrypting application state.
-
-Completed core decisions produce signature shares over the same normal settlement statement.
-The assembled evidence is submitted through `session.admission.submitEvidence`. Epoch readiness,
-old-signing closure and terminal delivery use the driver's durable journal, while the certified
-successor remains an ordinary on-log settlement transition.
-
-Fresh Raft reads use ReadIndex and the applied settlement watermark. Fresh BFT reads use an
-ordered invocation-bound challenge. Both return a retained session prefix capture; unavailable
-inputs, unsupported prefix semantics or absent quorum stay explicit. `session.readView()` remains
-the independent local read API. See [settlement semantics](FINALITY.md#input-settlement-in-applicationsession).
-
-## Build and qualification
-
-Run `node tools/build-protocol-wasm.mjs` with the pinned Rust toolchain, WASI target and locked
-Binaryen dependency. The reactor is built for size and optimized without Asyncify. Generated
-manifests record actual native and portable artifact hashes. `pnpm test:protocols` exercises the
-Rust safety cores, step ABI and attached session integration. `pnpm test:browser-consensus` runs
-actual browser/IndexedDB creation and restart qualification and records exact bundled input hashes.
-
-`pnpm package:consensus-engines` packages a committed checkpoint with source/tree identities,
-input/artifact hashes and locked Cargo dependency notices. A diagnostic `--allow-dirty` archive
-is labeled dirty and is not a downstream release input. The asset archive remains separate from
-the SDK so ordinary eventual installations do not acquire optional engine binaries.
-
-Stateright explores production adapter behavior and persistence/event schedules. It is a
-verification tool, not the consensus implementation. The actual agreement cores remain
-`raft-rs` and Malachite. [Protocol details and model scope](../protocols/README.md).
+`node tools/build-protocol-wasm.mjs` builds the reactor with the pinned toolchain
+(`tools/protocol-cargo.mjs`). It writes `engine.wasm`, `raft.manifest.json`, `bft.manifest.json` and
+`protocol-artifacts.generated.ts`. Commit them with the Rust change that produced them.
+`pnpm test:protocols` runs the crate's tests, including the Stateright models.
+`protocol-runtime-journal.test.ts` and the [recovery mutations](../tools/mutations/recovery.json)
+check the journal. [The protocol README](../protocols/README.md) lists the models and their bounds.

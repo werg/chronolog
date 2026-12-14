@@ -2,48 +2,43 @@ import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
 import {
-  ATTESTED_ADMISSION_RULES,
   AuthoritySnapshotStore,
-  DEFAULT_COST_SCHEDULE,
   FUEL_AND_NOTIFICATIONS_RULES,
   FuelExhaustedError,
-  MULTISIG_ADMISSION_RULES,
-  OPEN_ADMISSION_RULES,
-  PARANOID_AXES_RULES,
-  PUBLISHING_AND_BUILDERS_RULES,
-  SETTLEMENT_AND_HISTORY_RULES,
-  STANDARD_PRESETS,
-  UnsupportedRulesetOnWorkerError,
-  WasmAuthorityJet,
   analyzeProgram,
   commitAuthorityToProlly,
   compileProgramToSql,
   createNodeSqliteDriver,
-  evaluatePresetWithWasmJet,
+  delegationWorkloadFacts,
   evaluateProgram,
   evaluateSqlDbsp,
-  evaluateWasmAuthorityJet,
   fromJs,
-  getStandardJetAnalyzedProgram,
-  loadAuthorityJetModule,
+  delegationWorkloadProgram,
   parseProgram,
   proveAuthorityCan,
-  standardJetInputToFacts,
   vInt,
   vRecord,
   vString,
   valuesEqual,
   verifyAuthorityCanProof,
 } from './index.js'
+import {
+  ATTESTED_ADMISSION_RULES,
+  ENGINE_WORKLOADS,
+  MULTISIG_ADMISSION_RULES,
+  OPEN_ADMISSION_RULES,
+  PARANOID_AXES_RULES,
+  PUBLISHING_AND_BUILDERS_RULES,
+  type EngineWorkloadName,
+} from './engine-workloads.js'
 import type {
   DatalogTuple,
+  DelegationWorkloadInput,
   EvaluatorHooks,
-  JetGrantInput,
-  JetImpliesInput,
-  JetRevokeInput,
   SqliteDriver,
-  StandardPresetName,
-  WasmJetInput,
+  WorkloadGrant,
+  WorkloadImplies,
+  WorkloadRevoke,
 } from './index.js'
 
 function createTestCas(): ContentAddressedStore {
@@ -72,21 +67,21 @@ function shuffle<T>(items: readonly T[], rng: () => number): T[] {
   return out
 }
 
-function generateRandomAuthorityInput(seed: number): WasmJetInput {
+function generateRandomAuthorityInput(seed: number): DelegationWorkloadInput {
   const rng = makeRng(seed)
   const users = ['alice', 'bob', 'carol', 'dave', 'eve', 'frank']
   const caps = ['owner', 'admin', 'write', 'read']
   const resources = ['doc1', 'doc2', 'doc3']
   const evalPos = 50n
 
-  const implies: JetImpliesInput[] = [
+  const implies: WorkloadImplies[] = [
     { parentCap: 'owner', childCap: 'admin' },
     { parentCap: 'admin', childCap: 'write' },
     { parentCap: 'write', childCap: 'read' },
   ]
 
-  const grants: JetGrantInput[] = []
-  const revokes: JetRevokeInput[] = []
+  const grants: WorkloadGrant[] = []
+  const revokes: WorkloadRevoke[] = []
 
   const grantCount = 12 + Math.floor(rng() * 10)
   for (let i = 0; i < grantCount; i += 1) {
@@ -126,12 +121,12 @@ function generateRandomAuthorityInput(seed: number): WasmJetInput {
   return { grants, revokes, implies, statements, committees, thresholds, evalPos }
 }
 
-describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed === Rust WASM Jet)', () => {
-  it('produces bit-identical authorityRoot, can, settled, and order-independence across all 3 engines', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
+describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed)', () => {
+  it('produces bit-identical authorityRoot, can, settled, and order-independence across both engines', async () => {
+    const analyzed = delegationWorkloadProgram()
     expect(analyzed.ingressValid).toBe(true)
 
-    const input: WasmJetInput = {
+    const input: DelegationWorkloadInput = {
       evalPos: 25n,
       grants: [
         { hash: 'g1', issuer: 'root', subject: 'alice', cap: 'admin', resource: 'doc1', from: 1n, until: 100n },
@@ -164,16 +159,13 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       ],
     }
 
-    const facts = standardJetInputToFacts(input)
+    const facts = delegationWorkloadFacts(input)
     const refRes = evaluateProgram(analyzed, { facts })
     const sqlEval = evaluateSqlDbsp(analyzed, { facts })
-    const jetRes = await evaluateWasmAuthorityJet(input)
 
     try {
       expect(sqlEval.query('can')).toEqual(refRes.query('can'))
-      expect(jetRes.can).toEqual(refRes.query('can'))
       expect(sqlEval.query('settled')).toEqual(refRes.query('settled'))
-      expect(jetRes.settled).toEqual(refRes.query('settled'))
 
       // Expected specific decisions
       expect(refRes.contains('can', [vString('dave'), vString('read'), vString('doc1')])).toBe(true)
@@ -181,72 +173,62 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       expect(refRes.contains('can', [vString('eve'), vString('read'), vString('doc1')])).toBe(false)
       expect(refRes.contains('can', [vString('frank'), vString('read'), vString('doc1')])).toBe(false)
       expect(refRes.contains('can', [vString('grace'), vString('read'), vString('doc2')])).toBe(true)
-      expect(jetRes.settled).toEqual([[vString('s1'), vString('seq'), vInt(1n), vInt(1n)]])
+      expect(refRes.query('settled')).toEqual([[vString('s1'), vString('seq'), vInt(1n), vInt(1n)]])
 
-      // Bit-identical canonical Prolly authorityRoot across all 3 evaluators!
+      // Bit-identical canonical Prolly authorityRoot across both evaluators
       const casRef = createTestCas()
       const casSql = createTestCas()
-      const casJet = createTestCas()
 
       const commitRef = await commitAuthorityToProlly(casRef, analyzed, refRes)
       const commitSql = await commitAuthorityToProlly(casSql, analyzed, sqlEval)
-      const commitJet = await commitAuthorityToProlly(casJet, analyzed, jetRes)
 
       expect(commitSql.authorityRoot).toBe(commitRef.authorityRoot)
-      expect(commitJet.authorityRoot).toBe(commitRef.authorityRoot)
       expect(commitSql.relationRoots).toEqual(commitRef.relationRoots)
-      expect(commitJet.relationRoots).toEqual(commitRef.relationRoots)
 
       // Order-independence: shuffled input facts produce the exact same authorityRoot!
       const rng = makeRng(991)
-      const shuffledInput: WasmJetInput = {
+      const shuffledInput: DelegationWorkloadInput = {
         ...input,
         grants: shuffle(input.grants ?? [], rng),
         revokes: shuffle(input.revokes ?? [], rng),
         implies: shuffle(input.implies ?? [], rng),
         statements: shuffle(input.statements ?? [], rng),
       }
-      const jetShuffled = await evaluateWasmAuthorityJet(shuffledInput)
-      const commitShuffled = await commitAuthorityToProlly(createTestCas(), analyzed, jetShuffled)
+      const refShuffled = evaluateProgram(analyzed, { facts: delegationWorkloadFacts(shuffledInput) })
+      const commitShuffled = await commitAuthorityToProlly(createTestCas(), analyzed, refShuffled)
       expect(commitShuffled.authorityRoot).toBe(commitRef.authorityRoot)
     } finally {
       sqlEval.close()
     }
   })
 
-  it('passes 3-way differential parity across 15 randomly generated authority graphs (cycles, revocations, quorums)', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
-    const jet = await WasmAuthorityJet.create()
+  it('passes differential parity across 15 randomly generated authority graphs (cycles, revocations, quorums)', async () => {
+    const analyzed = delegationWorkloadProgram()
 
     for (let seed = 1; seed <= 15; seed += 1) {
       const input = generateRandomAuthorityInput(seed * 1337)
-      const facts = standardJetInputToFacts(input)
+      const facts = delegationWorkloadFacts(input)
       const refRes = evaluateProgram(analyzed, { facts })
       const sqlEval = evaluateSqlDbsp(analyzed, { facts })
-      const jetRes = jet.evaluate(input)
 
       try {
         expect(sqlEval.query('can')).toEqual(refRes.query('can'))
-        expect(jetRes.can).toEqual(refRes.query('can'))
         expect(sqlEval.query('settled')).toEqual(refRes.query('settled'))
-        expect(jetRes.settled).toEqual(refRes.query('settled'))
 
         const cas = createTestCas()
         const cRef = await commitAuthorityToProlly(cas, analyzed, refRes)
         const cSql = await commitAuthorityToProlly(cas, analyzed, sqlEval)
-        const cJet = await commitAuthorityToProlly(cas, analyzed, jetRes)
 
         expect(cSql.authorityRoot).toBe(cRef.authorityRoot)
-        expect(cJet.authorityRoot).toBe(cRef.authorityRoot)
       } finally {
         sqlEval.close()
       }
     }
   })
 
-  it('generates and pure-JS verifies thin-client Prolly inclusion & neighbour-absence proofs across all 3 engines', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
-    const input: WasmJetInput = {
+  it('generates and pure-JS verifies thin-client Prolly inclusion & neighbour-absence proofs across both engines', async () => {
+    const analyzed = delegationWorkloadProgram()
+    const input: DelegationWorkloadInput = {
       evalPos: 20n,
       grants: [
         { hash: 'g1', issuer: 'root', subject: 'alice', cap: 'admin', resource: 'doc1', from: 1n, until: 100n },
@@ -256,18 +238,15 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       revokes: [{ grantHash: 'g3', from: 5n }],
       implies: [{ parentCap: 'admin', childCap: 'write' }],
     }
-    const facts = standardJetInputToFacts(input)
+    const facts = delegationWorkloadFacts(input)
     const refRes = evaluateProgram(analyzed, { facts })
     const sqlEval = evaluateSqlDbsp(analyzed, { facts })
-    const jetRes = await evaluateWasmAuthorityJet(input)
 
     try {
       const cas = createTestCas()
       const commitRef = await commitAuthorityToProlly(cas, analyzed, refRes)
       const commitSql = await commitAuthorityToProlly(cas, analyzed, sqlEval)
-      const commitJet = await commitAuthorityToProlly(cas, analyzed, jetRes)
       expect(commitSql.authorityRoot).toBe(commitRef.authorityRoot)
-      expect(commitJet.authorityRoot).toBe(commitRef.authorityRoot)
 
       // Provenance parity between Reference Interpreter and SQL/DBSP
       const refCan = refRes.queryCan(vString('bob'), vString('write'), vString('doc1'))
@@ -289,13 +268,11 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       expect(allowProof.supportingFactProofs.length).toBeGreaterThanOrEqual(3)
       expect(allowProof.negatedAtomProofs.length).toBe(2) // g1 and g2 absent from active_revoke
 
-      // Verify against ALL 3 authorityRoots (bit-identical) using pure-JS verifier!
+      // Verify against both authorityRoots (bit-identical) using the pure-JS verifier
       const vRef = verifyAuthorityCanProof(commitRef.authorityRoot, allowProof)
       const vSql = verifyAuthorityCanProof(commitSql.authorityRoot, allowProof)
-      const vJet = verifyAuthorityCanProof(commitJet.authorityRoot, allowProof)
       expect(vRef.valid).toBe(true)
       expect(vSql.valid).toBe(true)
-      expect(vJet.valid).toBe(true)
       expect(vRef.allowed).toBe(true)
       expect(vRef.verifiedSupportingFacts).toBe(allowProof.supportingFactProofs.length)
       expect(vRef.verifiedNegatedAtoms).toBe(2)
@@ -304,7 +281,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       const denyProof = await proveAuthorityCan(
         cas,
         analyzed,
-        commitJet,
+        commitSql,
         { principal: vString('mallory'), action: vString('write'), resource: vString('doc1') },
       )
       expect(denyProof.allowed).toBe(false)
@@ -325,16 +302,15 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     }
   })
 
-  it('handles DRed recursive revocation on dual-path and cyclic delegation graphs with 3-way parity', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
-    const jet = await WasmAuthorityJet.create()
+  it('handles DRed recursive revocation on dual-path and cyclic delegation graphs with Reference parity', async () => {
+    const analyzed = delegationWorkloadProgram()
 
     // Dual-path delegation:
     //   Path 1: root -> alice (admin, doc1), alice -> bob (delegate, doc1), bob -> dave (delegate, doc1)
     //   Path 2: root -> carol (admin, doc1), carol -> bob (delegate, doc1)
     // Plus cyclic pair:
     //   root -> cycA (write, doc2), cycA -> cycB (delegate, doc2), cycB -> cycA (delegate, doc2)
-    const initialInput: WasmJetInput = {
+    const initialInput: DelegationWorkloadInput = {
       evalPos: 50n,
       grants: [
         { hash: 'g_alice', issuer: 'root', subject: 'alice', cap: 'admin', resource: 'doc1', from: 1n, until: 100n },
@@ -353,24 +329,20 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       ],
     }
 
-    const sqlEval = evaluateSqlDbsp(analyzed, { facts: standardJetInputToFacts(initialInput) })
+    const sqlEval = evaluateSqlDbsp(analyzed, { facts: delegationWorkloadFacts(initialInput) })
     const cas = createTestCas()
 
-    const assert3WayParity = async (expectedInput: WasmJetInput): Promise<string> => {
-      const refRes = evaluateProgram(analyzed, { facts: standardJetInputToFacts(expectedInput) })
-      const jetRes = jet.evaluate(expectedInput)
+    const assertParity = async (expectedInput: DelegationWorkloadInput): Promise<string> => {
+      const refRes = evaluateProgram(analyzed, { facts: delegationWorkloadFacts(expectedInput) })
       expect(sqlEval.query('can')).toEqual(refRes.query('can'))
-      expect(jetRes.can).toEqual(refRes.query('can'))
       const cRef = await commitAuthorityToProlly(cas, analyzed, refRes)
       const cSql = await commitAuthorityToProlly(cas, analyzed, sqlEval)
-      const cJet = await commitAuthorityToProlly(cas, analyzed, jetRes)
       expect(cSql.authorityRoot).toBe(cRef.authorityRoot)
-      expect(cJet.authorityRoot).toBe(cRef.authorityRoot)
       return cSql.authorityRoot
     }
 
     try {
-      await assert3WayParity(initialInput)
+      await assertParity(initialInput)
       expect(sqlEval.contains('can', [vString('dave'), vString('read'), vString('doc1')])).toBe(true)
       expect(sqlEval.contains('can', [vString('cycB'), vString('read'), vString('doc2')])).toBe(true)
 
@@ -379,11 +351,11 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       sqlEval.applyDeltas([{ relation: 'revoke', tuple: [vString('g_a_b'), vInt(10n)], weight: 1 }])
       expect(sqlEval.contains('can', [vString('bob'), vString('admin'), vString('doc1')])).toBe(true)
       expect(sqlEval.contains('can', [vString('dave'), vString('read'), vString('doc1')])).toBe(true)
-      const inputStep1: WasmJetInput = {
+      const inputStep1: DelegationWorkloadInput = {
         ...initialInput,
         revokes: [{ grantHash: 'g_a_b', from: 10n }],
       }
-      await assert3WayParity(inputStep1)
+      await assertParity(inputStep1)
 
       // Step 2: Revoke path 2 (`carol -> bob`). Now BOTH bob and dave must be retracted transitively!
       sqlEval.applyDeltas([{ relation: 'revoke', tuple: [vString('g_c_b'), vInt(12n)], weight: 1 }])
@@ -394,55 +366,55 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       // alice and carol remain unaffected
       expect(sqlEval.contains('can', [vString('alice'), vString('admin'), vString('doc1')])).toBe(true)
       expect(sqlEval.contains('can', [vString('carol'), vString('admin'), vString('doc1')])).toBe(true)
-      const inputStep2: WasmJetInput = {
+      const inputStep2: DelegationWorkloadInput = {
         ...initialInput,
         revokes: [
           { grantHash: 'g_a_b', from: 10n },
           { grantHash: 'g_c_b', from: 12n },
         ],
       }
-      await assert3WayParity(inputStep2)
+      await assertParity(inputStep2)
 
       // Step 3: Revoke cyclic root grant (`g_cyc_root`). DRed MUST break the self-supporting
       // `cycA <-> cycB` cycle and retract BOTH cycA and cycB!
       sqlEval.applyDeltas([{ relation: 'revoke', tuple: [vString('g_cyc_root'), vInt(15n)], weight: 1 }])
       expect(sqlEval.contains('can', [vString('cycA'), vString('write'), vString('doc2')])).toBe(false)
       expect(sqlEval.contains('can', [vString('cycB'), vString('read'), vString('doc2')])).toBe(false)
-      const inputStep3: WasmJetInput = {
+      const inputStep3: DelegationWorkloadInput = {
         ...inputStep2,
         revokes: [...(inputStep2.revokes ?? []), { grantHash: 'g_cyc_root', from: 15n }],
       }
-      await assert3WayParity(inputStep3)
+      await assertParity(inputStep3)
 
       // Step 4: Retract `revoke(g_a_b, 10)` via negative Z-set weight (-1) — restores bob & dave!
       sqlEval.applyDeltas([{ relation: 'revoke', tuple: [vString('g_a_b'), vInt(10n)], weight: -1 }])
       expect(sqlEval.contains('can', [vString('bob'), vString('admin'), vString('doc1')])).toBe(true)
       expect(sqlEval.contains('can', [vString('dave'), vString('read'), vString('doc1')])).toBe(true)
-      const inputStep4: WasmJetInput = {
+      const inputStep4: DelegationWorkloadInput = {
         ...initialInput,
         revokes: [
           { grantHash: 'g_c_b', from: 12n },
           { grantHash: 'g_cyc_root', from: 15n },
         ],
       }
-      await assert3WayParity(inputStep4)
+      await assertParity(inputStep4)
     } finally {
       sqlEval.close()
     }
   })
 
   it('supports historical @ position snapshots without perturbing tip DBSP state', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
+    const analyzed = delegationWorkloadProgram()
     const cas = createTestCas()
     const snapshots = new AuthoritySnapshotStore(cas)
 
-    const baseInput: WasmJetInput = {
+    const baseInput: DelegationWorkloadInput = {
       evalPos: 100n,
       grants: [],
       revokes: [],
       implies: [{ parentCap: 'admin', childCap: 'write' }],
     }
-    const sqlEval = evaluateSqlDbsp(analyzed, { facts: standardJetInputToFacts(baseInput) })
+    const sqlEval = evaluateSqlDbsp(analyzed, { facts: delegationWorkloadFacts(baseInput) })
 
     try {
       // Height 10: no grants yet
@@ -511,12 +483,11 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     }
   })
 
-  it('handles watermark snapshots and automatic watermark recompute rewind with 3-way parity', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
-    const jet = await WasmAuthorityJet.create()
+  it('handles watermark snapshots and automatic watermark recompute rewind with Reference parity', async () => {
+    const analyzed = delegationWorkloadProgram()
     const cas = createTestCas()
 
-    const wmInput: WasmJetInput = {
+    const wmInput: DelegationWorkloadInput = {
       evalPos: 50n,
       grants: [
         { hash: 'g_base', issuer: 'root', subject: 'alice', cap: 'admin', resource: 'doc1', from: 1n, until: 100n },
@@ -526,7 +497,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     }
 
     const sqlEval = evaluateSqlDbsp(analyzed, {
-      facts: standardJetInputToFacts(wmInput),
+      facts: delegationWorkloadFacts(wmInput),
       recomputeThresholdRatio: 0.5,
     })
 
@@ -535,13 +506,13 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       expect(snap.totalTuples).toBeGreaterThan(0)
 
       // Add 4 speculative window grants above the watermark
-      const windowGrants: JetGrantInput[] = [
+      const windowGrants: WorkloadGrant[] = [
         { hash: 'g_w1', issuer: 'alice', subject: 'u1', cap: 'delegate', resource: 'doc1', from: 1n, until: 100n },
         { hash: 'g_w2', issuer: 'u1', subject: 'u2', cap: 'delegate', resource: 'doc1', from: 1n, until: 100n },
         { hash: 'g_w3', issuer: 'u2', subject: 'u3', cap: 'delegate', resource: 'doc1', from: 1n, until: 100n },
         { hash: 'g_w4', issuer: 'root', subject: 'u4', cap: 'write', resource: 'doc2', from: 1n, until: 100n },
       ]
-      const toGrantTuple = (g: JetGrantInput): DatalogTuple => [
+      const toGrantTuple = (g: WorkloadGrant): DatalogTuple => [
         vString(g.hash),
         vString(g.issuer),
         vString(g.subject),
@@ -567,40 +538,34 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       expect(sqlEval.contains('can', [vString('u4'), vString('write'), vString('doc2')])).toBe(true)
       expect(sqlEval.contains('can', [vString('alice'), vString('write'), vString('doc1')])).toBe(true)
 
-      const survivingInput: WasmJetInput = {
+      const survivingInput: DelegationWorkloadInput = {
         ...wmInput,
         grants: [...(wmInput.grants ?? []), windowGrants[3]!],
       }
-      const refRes = evaluateProgram(analyzed, { facts: standardJetInputToFacts(survivingInput) })
-      const jetRes = jet.evaluate(survivingInput)
+      const refRes = evaluateProgram(analyzed, { facts: delegationWorkloadFacts(survivingInput) })
 
       const cRef = await commitAuthorityToProlly(cas, analyzed, refRes)
       const cSql = await commitAuthorityToProlly(cas, analyzed, sqlEval)
-      const cJet = await commitAuthorityToProlly(cas, analyzed, jetRes)
       expect(cSql.authorityRoot).toBe(cRef.authorityRoot)
-      expect(cJet.authorityRoot).toBe(cRef.authorityRoot)
 
       // Explicit full rewind back to wm-50 (zero replay deltas) matches wmInput bit-for-bit!
       sqlEval.rewindToWatermark('wm-50')
       const cWmRef = await commitAuthorityToProlly(
         cas,
         analyzed,
-        evaluateProgram(analyzed, { facts: standardJetInputToFacts(wmInput) }),
+        evaluateProgram(analyzed, { facts: delegationWorkloadFacts(wmInput) }),
       )
       const cWmSql = await commitAuthorityToProlly(cas, analyzed, sqlEval)
-      const cWmJet = await commitAuthorityToProlly(cas, analyzed, jet.evaluate(wmInput))
       expect(cWmSql.authorityRoot).toBe(cWmRef.authorityRoot)
-      expect(cWmJet.authorityRoot).toBe(cWmRef.authorityRoot)
     } finally {
       sqlEval.close()
     }
   })
 
-  it('enforces exact fuel-exhaustion boundaries, cold/warm UsageVector determinism, and atomic rollback across all 3 engines', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
-    const jet = await WasmAuthorityJet.create()
+  it('enforces exact fuel-exhaustion boundaries, cold/warm UsageVector determinism, and atomic rollback across both engines', async () => {
+    const analyzed = delegationWorkloadProgram()
 
-    const input: WasmJetInput = {
+    const input: DelegationWorkloadInput = {
       evalPos: 20n,
       grants: [
         { hash: 'g1', issuer: 'root', subject: 'alice', cap: 'admin', resource: 'doc1', from: 1n, until: 100n },
@@ -612,7 +577,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
         { parentCap: 'write', childCap: 'read' },
       ],
     }
-    const facts = standardJetInputToFacts(input)
+    const facts = delegationWorkloadFacts(input)
 
     // 1. Reference exact boundary
     const refFull = evaluateProgram(analyzed, { facts })
@@ -648,23 +613,10 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       sqlCold2.close()
     }
 
-    // 3. Rust WASM Jet exact step boundary (`exactSteps` succeeds, `exactSteps - 1` throws FuelExhaustedError)
-    const jetFull = jet.evaluate(input)
-    expect(jetFull.steps).toBeGreaterThan(0)
-    const jetAtExact = jet.evaluate({ ...input, budgetSteps: jetFull.steps })
-    expect(jetAtExact.can).toEqual(jetFull.can)
-    expect(() => jet.evaluate({ ...input, budgetSteps: jetFull.steps - 1 })).toThrow(FuelExhaustedError)
-
-    // maxFuel conversion parity on WASM Jet
-    const exactMaxFuel = jetFull.steps * DEFAULT_COST_SCHEDULE.sqlSteps
-    expect(jet.evaluate(input, { maxFuel: exactMaxFuel }).can).toEqual(jetFull.can)
-    expect(() => jet.evaluate(input, { maxFuel: exactMaxFuel - 1 })).toThrow(FuelExhaustedError)
-
-    // Tight budget (maxFuel = 1) fails identically with FuelExhaustedError (code === 'vm:fuel_exhausted') across ALL 3!
+    // Tight budget (maxFuel = 1) fails identically with FuelExhaustedError (code === 'vm:fuel_exhausted') in both
     for (const run of [
       () => evaluateProgram(analyzed, { facts, maxFuel: 1 }),
       () => evaluateSqlDbsp(analyzed, { facts, maxFuel: 1 }),
-      () => jet.evaluate(input, { maxFuel: 1 }),
     ]) {
       let caught: unknown
       try {
@@ -677,62 +629,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     }
   })
 
-  it('enforces Cloudflare Workers loud failure for custom non-jetted rulesets and predicate programs', async () => {
-    const mod = await loadAuthorityJetModule()
-    // Pre-compiled WebAssembly.Module synchronous instantiation (Cloudflare Workers path)
-    const workerJet = WasmAuthorityJet.fromModule(mod)
-
-    const validInput: WasmJetInput = {
-      evalPos: 10n,
-      grants: [
-        { hash: 'g1', issuer: 'root', subject: 'alice', cap: 'read', resource: 'doc1', from: 1n, until: 100n },
-      ],
-    }
-
-    // Standard jetted ruleset succeeds on Worker tier
-    const ok = workerJet.evaluate(validInput, {
-      tier: 'worker',
-      rulesetId: 'standard-authority-jet',
-    })
-    expect(ok.can).toEqual([[vString('alice'), vString('read'), vString('doc1')]])
-
-    // Custom non-jetted ruleset fails LOUDLY on Worker tier
-    expect(() =>
-      workerJet.evaluate(validInput, {
-        tier: 'worker',
-        rulesetId: 'custom-org-rbac-v1',
-      }),
-    ).toThrow(UnsupportedRulesetOnWorkerError)
-
-    // Custom program source fails LOUDLY on Worker tier
-    expect(() =>
-      workerJet.evaluate(validInput, {
-        tier: 'worker',
-        program: 'relation a(X) base; relation can(P, A, R) derived; can(X, "read", "doc") :- a(X).',
-      }),
-    ).toThrow(UnsupportedRulesetOnWorkerError)
-
-    // Predicate program fails LOUDLY on Worker tier (even with jetted rulesetId!)
-    let predErr: unknown
-    try {
-      workerJet.evaluate(validInput, {
-        tier: 'worker',
-        rulesetId: 'attestedAdmission',
-        program: `
-          relation req(U, A, R, P) base;
-          relation can(U, A, R) derived;
-          can(U, A, R) :- req(U, A, R, P), predicate("wasm:custom", P).
-        `,
-      })
-    } catch (e) {
-      predErr = e
-    }
-    expect(predErr).toBeInstanceOf(UnsupportedRulesetOnWorkerError)
-    expect((predErr as UnsupportedRulesetOnWorkerError).code).toBe('authority:unsupported_ruleset_on_worker')
-    expect((predErr as UnsupportedRulesetOnWorkerError).reason).toBe('predicate-program')
-  })
-
-  it('maintains Reference === SQL/DBSP bit-identical authorityRoots across all 7 standard presets and custom SqliteDriver', async () => {
+  it('maintains Reference === SQL/DBSP bit-identical authorityRoots across every engine workload and a custom SqliteDriver', async () => {
     const cas = createTestCas()
 
     // Custom wrapped SqliteDriver verifying driver-injection portability (DO SQLite / SQLite-CAS interface)
@@ -760,7 +657,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     expect(compiled.ddl.length).toBeGreaterThan(20)
     expect(compiled.rules.some(r => r.sql.includes('NOT EXISTS'))).toBe(true)
 
-    // Preset 1: attestedAdmission (using injected customDriver)
+    // Workload attestedAdmission (using injected customDriver)
     const p1Opts = {
       facts: {
         config: [
@@ -807,8 +704,8 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       inner.close?.()
     }
 
-    // Presets 2–7 parity check
-    const presetCases: readonly {
+    // The other workloads: parity
+    const workloadCases: readonly {
       readonly name: string
       readonly source: string
       readonly facts: Record<string, readonly DatalogTuple[]>
@@ -838,23 +735,6 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
           admit_approval: [
             [vString('dev-m'), vString('writer'), vString('a1')],
             [vString('dev-m'), vString('writer'), vString('a2')],
-          ],
-        },
-      },
-      {
-        name: 'settlementAndHistory',
-        source: SETTLEMENT_AND_HISTORY_RULES,
-        facts: {
-          config: [[vString('log_id'), vString('s-1')]],
-          statement: [[vString('st1'), vString('c1'), vInt(1n), vInt(1n)]],
-          committee: [
-            [vString('c1'), vInt(1n), vString('v1')],
-            [vString('c1'), vInt(1n), vString('v2')],
-          ],
-          quorum_threshold: [[vString('c1'), vInt(1n), vInt(2n)]],
-          signs: [
-            [vString('v1'), vString('st1')],
-            [vString('v2'), vString('st1')],
           ],
         },
       },
@@ -905,7 +785,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       },
     ]
 
-    for (const tc of presetCases) {
+    for (const tc of workloadCases) {
       const opts = {
         facts: tc.facts,
         ...(tc.currentTime !== undefined ? { currentTime: tc.currentTime } : {}),
@@ -924,13 +804,12 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     }
   })
 
-  it('benchmarks 500-node high-fan-out delegation revocation with O(affected) scaling and 3-way parity', async () => {
-    const analyzed = getStandardJetAnalyzedProgram()
-    const jet = await WasmAuthorityJet.create()
+  it('benchmarks 500-node high-fan-out delegation revocation with O(affected) scaling and Reference parity', async () => {
+    const analyzed = delegationWorkloadProgram()
 
     const FANOUT = 500
     const UNRELATED = 200
-    const grants: JetGrantInput[] = [
+    const grants: WorkloadGrant[] = [
       { hash: 'g_root', issuer: 'root', subject: 'hub', cap: 'admin', resource: 'org-doc', from: 1n, until: 1000n },
     ]
     // 500-node 2-level fan-out from `hub` (25 mid-managers × 20 leaf workers = 500 delegated nodes)
@@ -971,7 +850,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       })
     }
 
-    const baseInput: WasmJetInput = {
+    const baseInput: DelegationWorkloadInput = {
       evalPos: 50n,
       grants,
       revokes: [],
@@ -979,7 +858,7 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     }
 
     const tBuildStart = performance.now()
-    const sqlEval = evaluateSqlDbsp(analyzed, { facts: standardJetInputToFacts(baseInput) })
+    const sqlEval = evaluateSqlDbsp(analyzed, { facts: delegationWorkloadFacts(baseInput) })
     const buildMs = performance.now() - tBuildStart
 
     try {
@@ -1013,23 +892,19 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
       expect(revokeMs).toBeLessThan(2000)
       expect(subMs).toBeLessThan(500)
 
-      // Verify post-sub-revocation authorityRoot matches fresh Reference Interpreter AND Rust WASM Jet!
-      const postInput: WasmJetInput = {
+      // Verify post-sub-revocation authorityRoot matches a fresh Reference Interpreter run
+      const postInput: DelegationWorkloadInput = {
         ...baseInput,
         revokes: [{ grantHash: 'g_hub_m_0', from: 15n }],
       }
-      const refPost = evaluateProgram(analyzed, { facts: standardJetInputToFacts(postInput) })
-      const jetPost = jet.evaluate(postInput)
+      const refPost = evaluateProgram(analyzed, { facts: delegationWorkloadFacts(postInput) })
 
       expect(sqlEval.query('can')).toEqual(refPost.query('can'))
-      expect(jetPost.can).toEqual(refPost.query('can'))
 
       const cas = createTestCas()
       const cRef = await commitAuthorityToProlly(cas, analyzed, refPost)
       const cSql = await commitAuthorityToProlly(cas, analyzed, sqlEval)
-      const cJet = await commitAuthorityToProlly(cas, analyzed, jetPost)
       expect(cSql.authorityRoot).toBe(cRef.authorityRoot)
-      expect(cJet.authorityRoot).toBe(cRef.authorityRoot)
 
       // Emit concise benchmark metrics for test report visibility
       expect(buildMs).toBeGreaterThanOrEqual(0)
@@ -1042,17 +917,16 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
   })
 })
 
-describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/DBSP+DRed === Rust WASM Jet)', () => {
-  async function assert3WayPresetParity(
-    presetName: StandardPresetName,
+describe('Engine workloads: Differential Parity (Reference === SQL/DBSP+DRed)', () => {
+  async function assertWorkloadParity(
+    workloadName: EngineWorkloadName,
     facts: Readonly<Record<string, readonly DatalogTuple[]>>,
     options: {
       readonly hooks?: EvaluatorHooks
       readonly currentTime?: bigint
-      readonly tier?: 'node' | 'worker'
     } = {},
   ) {
-    const source = STANDARD_PRESETS[presetName]
+    const source = ENGINE_WORKLOADS[workloadName]
     const analyzed = analyzeProgram(parseProgram(source), { enforceIngressProfile: true })
     expect(analyzed.ingressValid).toBe(true)
 
@@ -1064,51 +938,35 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
 
     const refRes = evaluateProgram(analyzed, evalOpts)
     const sqlRes = evaluateSqlDbsp(analyzed, evalOpts)
-    const jetRes = await evaluatePresetWithWasmJet(presetName, facts, {
-      ...(options.hooks !== undefined ? { hooks: options.hooks } : {}),
-      ...(options.currentTime !== undefined ? { currentTime: options.currentTime } : {}),
-      ...(options.tier !== undefined ? { tier: options.tier, rulesetId: presetName, program: source } : {}),
-    })
 
     try {
-      // Every single declared base & derived relation must match bit-for-bit across all 3 engines!
+      // Every declared base & derived relation must match bit-for-bit
       for (const relName of analyzed.relations.keys()) {
-        expect(sqlRes.query(relName), `${presetName} SQL mismatch on '${relName}'`).toEqual(refRes.query(relName))
-        expect(jetRes.query(relName), `${presetName} WASM Jet mismatch on '${relName}'`).toEqual(refRes.query(relName))
+        expect(sqlRes.query(relName), `${workloadName} SQL mismatch on '${relName}'`).toEqual(refRes.query(relName))
       }
 
       // Biscuit checks / rejects must match identically
-      expect(sqlRes.checks, `${presetName} SQL checks mismatch`).toEqual(refRes.checks)
-      expect(jetRes.checks, `${presetName} WASM Jet checks mismatch`).toEqual(refRes.checks)
-      expect(jetRes.allChecksPassed).toBe(refRes.allChecksPassed)
-
-      if (options.currentTime !== undefined) {
-        expect(jetRes.gcStats).toEqual(refRes.gcStats)
-      }
+      expect(sqlRes.checks, `${workloadName} SQL checks mismatch`).toEqual(refRes.checks)
 
       // Bit-identical Prolly authorityRoot & relationRoots (both proof-relevant and all scopes!)
       const cas = createTestCas()
       const cRefProof = await commitAuthorityToProlly(cas, analyzed, refRes)
       const cSqlProof = await commitAuthorityToProlly(cas, analyzed, sqlRes)
-      const cJetProof = await commitAuthorityToProlly(cas, analyzed, jetRes)
-      expect(cSqlProof.authorityRoot, `${presetName} SQL proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
-      expect(cJetProof.authorityRoot, `${presetName} WASM Jet proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
-      expect(cJetProof.relationRoots).toEqual(cRefProof.relationRoots)
+      expect(cSqlProof.authorityRoot, `${workloadName} SQL proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
+      expect(cSqlProof.relationRoots).toEqual(cRefProof.relationRoots)
 
       const cRefAll = await commitAuthorityToProlly(cas, analyzed, refRes, { scope: 'all' })
       const cSqlAll = await commitAuthorityToProlly(cas, analyzed, sqlRes, { scope: 'all' })
-      const cJetAll = await commitAuthorityToProlly(cas, analyzed, jetRes, { scope: 'all' })
-      expect(cSqlAll.authorityRoot, `${presetName} SQL full authorityRoot`).toBe(cRefAll.authorityRoot)
-      expect(cJetAll.authorityRoot, `${presetName} WASM Jet full authorityRoot`).toBe(cRefAll.authorityRoot)
-      expect(cJetAll.relationRoots).toEqual(cRefAll.relationRoots)
+      expect(cSqlAll.authorityRoot, `${workloadName} SQL full authorityRoot`).toBe(cRefAll.authorityRoot)
+      expect(cSqlAll.relationRoots).toEqual(cRefAll.relationRoots)
 
-      return { refRes, jetRes, authorityRoot: cJetAll.authorityRoot }
+      return { refRes, authorityRoot: cRefAll.authorityRoot }
     } finally {
       sqlRes.close()
     }
   }
 
-  it('Preset 1 (attestedAdmission): self-admission, invite rank maxUses, guardians, rotation-on-removal, and Paranoid subject:device downgrade guard', async () => {
+  it('Workload attestedAdmission: self-admission, invite rank maxUses, guardians, rotation-on-removal, and Paranoid subject:device downgrade guard', async () => {
     const logId = vString('log:demo-3way')
     const validAttestPayload = fromJs({ subject: 'device', account: 'acct:alice', nonce: 'n-3way' })
     const deviceAttestRec = fromJs({ subject: 'device', account: 'acct:alice' })
@@ -1214,23 +1072,22 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
         valuesEqual(args[2]!, vInt(2n)),
     }
 
-    const { jetRes } = await assert3WayPresetParity('attestedAdmission', facts, {
+    const { refRes } = await assertWorkloadParity('attestedAdmission', facts, {
       hooks,
-      tier: 'worker',
     })
 
     // Spot-check critical decisions
-    expect(jetRes.contains('invite_admitted', [vString('dev-agent'), vString('admin'), vString('inv-1'), vInt(1n)])).toBe(true)
-    expect(jetRes.contains('invite_admitted', [vString('dev-inv1'), vString('admin'), vString('inv-1'), vInt(2n)])).toBe(true)
-    expect(jetRes.contains('can', [vString('dev-inv2'), vString('read'), logId])).toBe(false)
-    expect(jetRes.contains('can', [vString('dev-alice'), vString('downgrade_axis'), vString('admission')])).toBe(true)
-    expect(jetRes.contains('can', [vString('dev-agent'), vString('downgrade_axis'), vString('admission')])).toBe(false)
-    expect(jetRes.contains('group_epoch_valid', [vString('grp:treekem'), vInt(1n)])).toBe(true)
-    expect(jetRes.contains('group_write_blocked', [vString('grp:unrotated'), vInt(1n)])).toBe(true)
-    expect(jetRes.contains('group_epoch_valid', [vString('grp:mls'), vInt(1n)])).toBe(true)
+    expect(refRes.contains('invite_admitted', [vString('dev-agent'), vString('admin'), vString('inv-1'), vInt(1n)])).toBe(true)
+    expect(refRes.contains('invite_admitted', [vString('dev-inv1'), vString('admin'), vString('inv-1'), vInt(2n)])).toBe(true)
+    expect(refRes.contains('can', [vString('dev-inv2'), vString('read'), logId])).toBe(false)
+    expect(refRes.contains('can', [vString('dev-alice'), vString('downgrade_axis'), vString('admission')])).toBe(true)
+    expect(refRes.contains('can', [vString('dev-agent'), vString('downgrade_axis'), vString('admission')])).toBe(false)
+    expect(refRes.contains('group_epoch_valid', [vString('grp:treekem'), vInt(1n)])).toBe(true)
+    expect(refRes.contains('group_write_blocked', [vString('grp:unrotated'), vInt(1n)])).toBe(true)
+    expect(refRes.contains('group_epoch_valid', [vString('grp:mls'), vInt(1n)])).toBe(true)
   })
 
-  it('Preset 2 (openAdmission): zero-OAuth open join, transitive role hierarchy, grants, revocations, and seals', async () => {
+  it('Workload openAdmission: zero-OAuth open join, transitive role hierarchy, grants, revocations, and seals', async () => {
     const logId = vString('log:public-3way')
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [[vString('log_id'), logId]],
@@ -1255,14 +1112,14 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       seal: [[vString('bind'), logId]],
     }
 
-    const { jetRes } = await assert3WayPresetParity('openAdmission', facts, { tier: 'worker' })
-    expect(jetRes.contains('can', [vString('anon-1'), vString('read'), logId])).toBe(true)
-    expect(jetRes.contains('can', [vString('owner-1'), vString('bind'), logId])).toBe(false)
-    expect(jetRes.contains('can', [vString('guest'), vString('write'), logId])).toBe(true)
-    expect(jetRes.contains('can', [vString('guest2'), vString('read'), logId])).toBe(false)
+    const { refRes } = await assertWorkloadParity('openAdmission', facts)
+    expect(refRes.contains('can', [vString('anon-1'), vString('read'), logId])).toBe(true)
+    expect(refRes.contains('can', [vString('owner-1'), vString('bind'), logId])).toBe(false)
+    expect(refRes.contains('can', [vString('guest'), vString('write'), logId])).toBe(true)
+    expect(refRes.contains('can', [vString('guest2'), vString('read'), logId])).toBe(false)
   })
 
-  it('Preset 3 (multisigAdmission): M-of-N threshold admission and M-of-N threshold revocation', async () => {
+  it('Workload multisigAdmission: M-of-N threshold admission and M-of-N threshold revocation', async () => {
     const logId = vString('log:treasury-3way')
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
@@ -1292,133 +1149,13 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       ],
     }
 
-    const { jetRes } = await assert3WayPresetParity('multisigAdmission', facts, { tier: 'worker' })
-    expect(jetRes.contains('can', [vString('dev-ok'), vString('write'), logId])).toBe(true)
-    expect(jetRes.contains('can', [vString('dev-short'), vString('write'), logId])).toBe(false)
-    expect(jetRes.contains('can', [vString('dev-revoked'), vString('write'), logId])).toBe(false)
+    const { refRes } = await assertWorkloadParity('multisigAdmission', facts)
+    expect(refRes.contains('can', [vString('dev-ok'), vString('write'), logId])).toBe(true)
+    expect(refRes.contains('can', [vString('dev-short'), vString('write'), logId])).toBe(false)
+    expect(refRes.contains('can', [vString('dev-revoked'), vString('write'), logId])).toBe(false)
   })
 
-  it('Preset 4 (settlementAndHistory): all 8 history kinds, recovery_fence, competing takeover conflict, committee finality, equivocation & supersession', async () => {
-    const facts: Record<string, readonly DatalogTuple[]> = {
-      config: [[vString('clock_time'), vInt(10_000n)]],
-      committee: [
-        [vString('c-seq'), vInt(1n), vString('seq-1')],
-        [vString('c-bft'), vInt(1n), vString('v1')],
-        [vString('c-bft'), vInt(1n), vString('v2')],
-        [vString('c-bft'), vInt(1n), vString('v3')],
-      ],
-      threshold: [
-        [vString('c-seq'), vInt(1n), vInt(1n)],
-        [vString('c-bft'), vInt(1n), vInt(2n)],
-      ],
-      contract_kind: [
-        [vString('c-seq'), vInt(1n), vString('sequencer')],
-        [vString('c-bft'), vInt(1n), vString('committee')],
-        [vString('c-conflict'), vInt(1n), vString('sequencer')],
-      ],
-      statement: [
-        [vString('st-seq-10'), vString('c-seq'), vInt(1n), vInt(10n)],
-        [vString('st-seq-11-old'), vString('c-seq'), vInt(1n), vInt(11n)],
-        [vString('st-bft-5'), vString('c-bft'), vInt(1n), vInt(5n)],
-        [vString('st-bft-6a'), vString('c-bft'), vInt(1n), vInt(6n)],
-        [vString('st-bft-6b'), vString('c-bft'), vInt(1n), vInt(6n)],
-      ],
-      signs: [
-        [vString('seq-1'), vString('st-seq-10')],
-        [vString('seq-1'), vString('st-seq-11-old')],
-        [vString('v1'), vString('st-bft-5')],
-        [vString('v2'), vString('st-bft-5')],
-        [vString('v1'), vString('st-bft-6a')],
-        [vString('v2'), vString('st-bft-6a')],
-        [vString('v1'), vString('st-bft-6b')],
-        [vString('v3'), vString('st-bft-6b')],
-        [vString('fsig-1'), vString('fr-1')],
-        [vString('m1'), vString('mfr-1')],
-        [vString('m2'), vString('mfr-1')],
-        [vString('standby-ok'), vString('tk-seq-timed')],
-        [vString('standby-revoked'), vString('tk-revoked-standby')],
-        [vString('gov-1'), vString('tk-bft-below-cert')],
-        [vString('gov-2'), vString('tk-bft-below-cert')],
-        [vString('gov-1'), vString('tk-conf-1')],
-        [vString('gov-2'), vString('tk-conf-1')],
-        [vString('gov-1'), vString('tk-conf-2')],
-        [vString('gov-2'), vString('tk-conf-2')],
-      ],
-      domain_history_kind: [
-        [vString('d-open'), vString('open')],
-        [vString('d-sf'), vString('signed-frontier')],
-        [vString('d-tq'), vString('threshold-quorum')],
-        [vString('d-mq'), vString('member-quorum')],
-        [vString('d-opt'), vString('optimistic-challenge')],
-        [vString('d-ma'), vString('merkle-anchor')],
-        [vString('d-pc'), vString('pinned-checkpoint')],
-        [vString('d-pf'), vString('pinnedFrontier')],
-      ],
-      candidate_item: [
-        [vString('d-open'), vString('it-open'), vString('none'), vInt(1n)],
-        [vString('d-sf'), vString('it-sf'), vString('fr-1'), vInt(1n)],
-        [vString('d-tq'), vString('it-tq'), vString('st-bft-5'), vInt(5n)],
-        [vString('d-mq'), vString('it-mq'), vString('mfr-1'), vInt(1n)],
-        [vString('d-opt'), vString('it-opt-ok'), vString('prop-ok'), vInt(1n)],
-        [vString('d-opt'), vString('it-opt-challenged'), vString('prop-bad'), vInt(1n)],
-        [vString('d-ma'), vString('it-ma'), vString('st-anchor'), vInt(1n)],
-        [vString('d-pc'), vString('it-pc'), vString('cp-hash-7'), vInt(7n)],
-        [vString('d-pf'), vString('it-pf'), vString('pfr-9'), vInt(9n)],
-      ],
-      frontier_signer: [[vString('d-sf'), vString('fsig-1')]],
-      active_member: [
-        [vString('d-mq'), vString('m1')],
-        [vString('d-mq'), vString('m2')],
-      ],
-      member_quorum_threshold: [[vString('d-mq'), vInt(2n)]],
-      optimistic_proposal: [
-        [vString('d-opt'), vString('prop-ok'), vInt(1000n), vInt(5000n)],
-        [vString('d-opt'), vString('prop-bad'), vInt(1000n), vInt(5000n)],
-      ],
-      valid_challenge: [[vString('prop-bad'), vString('challenger-1')]],
-      anchor_proof: [[vString('st-anchor'), vString('anchor-root-1')]],
-      trusted_anchor: [[vString('anchor-root-1')]],
-      pinned_checkpoint: [[vString('d-pc'), vInt(7n), vString('cp-hash-7')]],
-      pinned_frontier: [[vString('d-pf'), vString('pfr-9')]],
-      recovery_fence: [
-        [vString('c-seq'), vInt(10n)],
-        [vString('c-bft'), vInt(1n)],
-        [vString('c-conflict'), vInt(1n)],
-      ],
-      recovery_signer: [
-        [vString('c-bft'), vString('gov-1')],
-        [vString('c-bft'), vString('gov-2')],
-        [vString('c-conflict'), vString('gov-1')],
-        [vString('c-conflict'), vString('gov-2')],
-      ],
-      revoked_recovery_signer: [[vString('c-seq'), vString('standby-revoked'), vInt(9n)]],
-      takeover_threshold: [
-        [vString('c-bft'), vInt(1n), vInt(2n)],
-        [vString('c-conflict'), vInt(1n), vInt(2n)],
-      ],
-      timed_takeover_allowed: [[vString('c-seq'), vInt(1n)]],
-      takeover_standby: [
-        [vString('c-seq'), vInt(1n), vString('standby-ok')],
-        [vString('c-seq'), vInt(1n), vString('standby-revoked')],
-      ],
-      takeover_proposal: [
-        [vString('tk-seq-timed'), vString('c-seq'), vInt(1n), vInt(2n), vInt(10n), vString('timed')],
-        [vString('tk-revoked-standby'), vString('c-seq'), vInt(1n), vInt(2n), vInt(8n), vString('timed')],
-        [vString('tk-bft-below-cert'), vString('c-bft'), vInt(1n), vInt(2n), vInt(4n), vString('governed')],
-        [vString('tk-conf-1'), vString('c-conflict'), vInt(1n), vInt(2n), vInt(5n), vString('governed')],
-        [vString('tk-conf-2'), vString('c-conflict'), vInt(1n), vInt(3n), vInt(5n), vString('governed')],
-      ],
-    }
-
-    const { jetRes } = await assert3WayPresetParity('settlementAndHistory', facts, { tier: 'worker' })
-    expect(jetRes.contains('takeover_activated', [vString('tk-seq-timed'), vString('c-seq'), vInt(1n), vInt(2n), vInt(10n)])).toBe(true)
-    expect(jetRes.contains('committee_certified_above', [vString('c-bft'), vInt(1n), vInt(4n)])).toBe(true)
-    expect(jetRes.contains('has_takeover_conflict', [vString('c-conflict'), vInt(1n)])).toBe(true)
-    expect(jetRes.contains('equivocation', [vString('c-bft'), vInt(1n), vInt(6n), vString('st-bft-6a'), vString('st-bft-6b')])).toBe(true)
-    expect(jetRes.contains('superseded', [vString('c-seq'), vInt(1n), vInt(11n), vString('st-seq-11-old')])).toBe(true)
-  })
-
-  it('Preset 5 (publishingAndBuilders): max-height releases, min-priority routes, servable + sanctioned builders, branch ACLs, and retention', async () => {
+  it('Workload publishingAndBuilders: max-height releases, min-priority routes, servable + sanctioned builders, branch ACLs, and retention', async () => {
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
         [vString('log_id'), vString('log:site-3way')],
@@ -1472,19 +1209,18 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
         (valuesEqual(drv, vString('drv-bad')) && valuesEqual(out, vString('tree-bad'))),
     }
 
-    const { jetRes } = await assert3WayPresetParity('publishingAndBuilders', facts, {
+    const { refRes } = await assertWorkloadParity('publishingAndBuilders', facts, {
       hooks,
-      tier: 'worker',
     })
-    expect(jetRes.contains('servable', [vString('main'), vString('tree-v2')])).toBe(true)
-    expect(jetRes.contains('sanctioned_builder', [vString('builder-rogue')])).toBe(true)
-    expect(jetRes.contains('servable', [vString('canary'), vString('tree-bad')])).toBe(false)
-    expect(jetRes.contains('resolved_branch', [vString('acct:boss'), vString('supervisor')])).toBe(true)
-    expect(jetRes.contains('resolved_branch', [vString('acct:guest'), vString('main')])).toBe(true)
-    expect(jetRes.contains('can_read_branch', [vString('acct:boss'), vString('members-only')])).toBe(true)
+    expect(refRes.contains('servable', [vString('main'), vString('tree-v2')])).toBe(true)
+    expect(refRes.contains('sanctioned_builder', [vString('builder-rogue')])).toBe(true)
+    expect(refRes.contains('servable', [vString('canary'), vString('tree-bad')])).toBe(false)
+    expect(refRes.contains('resolved_branch', [vString('acct:boss'), vString('supervisor')])).toBe(true)
+    expect(refRes.contains('resolved_branch', [vString('acct:guest'), vString('main')])).toBe(true)
+    expect(refRes.contains('can_read_branch', [vString('acct:boss'), vString('members-only')])).toBe(true)
   })
 
-  it('Preset 6 (fuelAndNotifications): tumbling fuel & ingress rate windows + GC, prepaid gas min_val, and bad_notice K-confirmation', async () => {
+  it('Workload fuelAndNotifications: tumbling fuel & ingress rate windows + GC, prepaid gas min_val, and bad_notice K-confirmation', async () => {
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
         [vString('clock_time'), vInt(125_000n)],
@@ -1541,20 +1277,19 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       ],
     }
 
-    const { jetRes } = await assert3WayPresetParity('fuelAndNotifications', facts, {
+    const { refRes } = await assertWorkloadParity('fuelAndNotifications', facts, {
       currentTime: 125_000n,
-      tier: 'worker',
     })
-    expect(jetRes.gcStats.expiredTuples).toBe(4)
-    expect(jetRes.contains('fuel_budget', [vString('alice'), vString('notes'), vInt(10_000n)])).toBe(true)
-    expect(jetRes.contains('fuel_budget', [vString('spammer'), vString('notes'), vInt(10_000n)])).toBe(false)
-    expect(jetRes.contains('prepaid_fuel_budget', [vString('tx-ok'), vString('alice'), vString('ledger'), vInt(20_000n)])).toBe(true)
-    expect(jetRes.contains('notify_revoked', [vString('grp:chat'), vString('spammer')])).toBe(true)
-    expect(jetRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(true)
-    expect(jetRes.contains('can', [vString('spammer'), vString('notify'), vString('grp:chat')])).toBe(false)
+    expect(refRes.gcStats.expiredTuples).toBe(4)
+    expect(refRes.contains('fuel_budget', [vString('alice'), vString('notes'), vInt(10_000n)])).toBe(true)
+    expect(refRes.contains('fuel_budget', [vString('spammer'), vString('notes'), vInt(10_000n)])).toBe(false)
+    expect(refRes.contains('prepaid_fuel_budget', [vString('tx-ok'), vString('alice'), vString('ledger'), vInt(20_000n)])).toBe(true)
+    expect(refRes.contains('notify_revoked', [vString('grp:chat'), vString('spammer')])).toBe(true)
+    expect(refRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(true)
+    expect(refRes.contains('can', [vString('spammer'), vString('notify'), vString('grp:chat')])).toBe(false)
   })
 
-  it('Preset 6 (fuelAndNotifications): the ingress window is config("ingress_window_ms"), not a fixed minute', async () => {
+  it('Workload fuelAndNotifications: the ingress window is config("ingress_window_ms"), not a fixed minute', async () => {
     const facts: Record<string, readonly DatalogTuple[]> = {
       config: [
         [vString('clock_time'), vInt(125_000n)],
@@ -1577,15 +1312,15 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
         [vString('grp:chat'), vString('bob')],
       ],
     }
-    const { jetRes } = await assert3WayPresetParity('fuelAndNotifications', facts)
-    expect(jetRes.contains('ingress_bucket_event', [vString('alice'), vInt(3n), vString('a0')])).toBe(true)
-    expect(jetRes.contains('rate_allowed', [vString('alice'), vInt(4n)])).toBe(false)
-    expect(jetRes.contains('rate_allowed', [vString('bob'), vInt(4n)])).toBe(true)
-    expect(jetRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(false)
-    expect(jetRes.contains('can', [vString('bob'), vString('notify'), vString('grp:chat')])).toBe(true)
+    const { refRes } = await assertWorkloadParity('fuelAndNotifications', facts)
+    expect(refRes.contains('ingress_bucket_event', [vString('alice'), vInt(3n), vString('a0')])).toBe(true)
+    expect(refRes.contains('rate_allowed', [vString('alice'), vInt(4n)])).toBe(false)
+    expect(refRes.contains('rate_allowed', [vString('bob'), vInt(4n)])).toBe(true)
+    expect(refRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(false)
+    expect(refRes.contains('can', [vString('bob'), vString('notify'), vString('grp:chat')])).toBe(true)
   })
 
-  it('Preset 7 (paranoidAxes): valid Paranoid config, downgrade guard, invalid blind-clock reject check, fuel boundary, and Worker tier guards', async () => {
+  it('Workload paranoidAxes: valid Paranoid config, downgrade guard, and invalid blind-clock reject check', async () => {
     const devRec = fromJs({ subject: 'device' })
     const agentRec = fromJs({ subject: 'agent' })
 
@@ -1610,15 +1345,13 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
         [vString('admin-agent'), vString('data_path')],
       ],
     }
-    const { jetRes: validJet } = await assert3WayPresetParity('paranoidAxes', validFacts, {
-      tier: 'worker',
-    })
-    expect(validJet.allChecksPassed).toBe(true)
-    expect(validJet.contains('paranoid_active', [vString('true')])).toBe(true)
-    expect(validJet.contains('can_downgrade_axis', [vString('owner-dev'), vString('data_path')])).toBe(true)
-    expect(validJet.contains('can_downgrade_axis', [vString('admin-agent'), vString('data_path')])).toBe(false)
+    const { refRes: validRes } = await assertWorkloadParity('paranoidAxes', validFacts)
+    expect(validRes.allChecksPassed).toBe(true)
+    expect(validRes.contains('paranoid_active', [vString('true')])).toBe(true)
+    expect(validRes.contains('can_downgrade_axis', [vString('owner-dev'), vString('data_path')])).toBe(true)
+    expect(validRes.contains('can_downgrade_axis', [vString('admin-agent'), vString('data_path')])).toBe(false)
 
-    // 7b. Invalid axis combination -> reject "no_invalid_axis_combinations" fails identically across all 3!
+    // 7b. Invalid axis combination -> reject "no_invalid_axis_combinations" fails identically in both engines
     const invalidFacts: Record<string, readonly DatalogTuple[]> = {
       trust_axis: [
         [vString('admission'), vString('hardened')],
@@ -1627,47 +1360,14 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       ],
       clock_config: [[vString('notes'), vString('blind'), vString('authored')]],
     }
-    const { jetRes: invalidJet } = await assert3WayPresetParity('paranoidAxes', invalidFacts, {
-      tier: 'worker',
-    })
-    expect(invalidJet.allChecksPassed).toBe(false)
-    expect(invalidJet.checks).toEqual([
+    const { refRes: invalidRes } = await assertWorkloadParity('paranoidAxes', invalidFacts)
+    expect(invalidRes.allChecksPassed).toBe(false)
+    expect(invalidRes.checks).toEqual([
       { index: 0, mode: 'reject', label: 'no_invalid_axis_combinations', passed: false },
     ])
-
-    // 7c. Exact fuel exhaustion boundary on preset WASM jet
-    expect(validJet.steps).toBeGreaterThan(0)
-    const atExact = await evaluatePresetWithWasmJet('paranoidAxes', validFacts, {
-      budgetSteps: validJet.steps,
-    })
-    expect(atExact.allChecksPassed).toBe(true)
-    await expect(
-      evaluatePresetWithWasmJet('paranoidAxes', validFacts, { budgetSteps: validJet.steps - 1 }),
-    ).rejects.toThrow(FuelExhaustedError)
-
-    // 7d. Worker tier rejects tampered source, unknown rulesets, and predicate(...) programs loudly
-    await expect(
-      evaluatePresetWithWasmJet('paranoidAxes', validFacts, {
-        tier: 'worker',
-        program: `${PARANOID_AXES_RULES}\n// tampered`,
-      }),
-    ).rejects.toThrow(UnsupportedRulesetOnWorkerError)
-
-    await expect(
-      evaluatePresetWithWasmJet('customNonJetted' as StandardPresetName, validFacts, {
-        tier: 'worker',
-      }),
-    ).rejects.toThrow(UnsupportedRulesetOnWorkerError)
-
-    await expect(
-      evaluatePresetWithWasmJet('paranoidAxes', validFacts, {
-        tier: 'worker',
-        usesPredicateProgram: true,
-      }),
-    ).rejects.toThrow(UnsupportedRulesetOnWorkerError)
   })
 
-  it('preserves 3-way parity on wire-escaping, negative floor buckets, duplicate-value sums, unmetered mode, lockbox blocking, authored clocks, and shuffled input order', async () => {
+  it('preserves parity on wire-escaping, negative floor buckets, duplicate-value sums, unmetered mode, lockbox blocking, authored clocks, and shuffled input order', async () => {
     // 1. Wire escaping (tabs, newlines, backslashes, Unicode) + shuffled order-independence on openAdmission
     const trickyLogId = vString('log:\t"alpha"\n\\beta\\—✓')
     const openFacts: Record<string, readonly DatalogTuple[]> = {
@@ -1679,13 +1379,13 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       ],
       admitted: [[vString('owner\r\n1'), vString('owner')]],
     }
-    const { authorityRoot: openRoot1 } = await assert3WayPresetParity('openAdmission', openFacts)
+    const { authorityRoot: openRoot1 } = await assertWorkloadParity('openAdmission', openFacts)
     const rng = makeRng(4242)
     const shuffledOpenFacts: Record<string, readonly DatalogTuple[]> = {
       ...openFacts,
       open_join: shuffle(openFacts.open_join!, rng),
     }
-    const { authorityRoot: openRoot2 } = await assert3WayPresetParity('openAdmission', shuffledOpenFacts)
+    const { authorityRoot: openRoot2 } = await assertWorkloadParity('openAdmission', shuffledOpenFacts)
     expect(openRoot2).toBe(openRoot1)
 
     // 2. Negative floor buckets (bucket(-1, 60000) == -1), duplicate Fuel values summed properly, unmetered enabled
@@ -1711,7 +1411,7 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       ingress_event: [[vString('alice'), vString('ev1'), vInt(-5_000n)]],
       label_holder: [[vString('grp:neg'), vString('alice')]],
     }
-    const { jetRes: fuelEdge } = await assert3WayPresetParity('fuelAndNotifications', fuelEdgeFacts)
+    const { refRes: fuelEdge } = await assertWorkloadParity('fuelAndNotifications', fuelEdgeFacts)
     expect(fuelEdge.contains('fuel_unmetered', [vString('alice'), vString('notes')])).toBe(true)
     expect(fuelEdge.contains('fuel_quota_ok', [vString('alice'), vString('notes'), vInt(-1n)])).toBe(false)
     expect(fuelEdge.contains('fuel_usage_bucket', [vString('alice'), vString('notes'), vInt(-2n), vString('f0'), vInt(999n)])).toBe(true)
@@ -1738,7 +1438,7 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       lockbox: [[vString('grp:locked'), vInt(2n), vString('dev-gone')]],
       group_write_attempt: [[vString('grp:locked'), vInt(1n)]],
     }
-    const { jetRes: attEdge } = await assert3WayPresetParity('attestedAdmission', attestedEdgeFacts, {
+    const { refRes: attEdge } = await assertWorkloadParity('attestedAdmission', attestedEdgeFacts, {
       hooks: { attests: () => true },
     })
     expect(attEdge.contains('self_admitted', [vString('dev-join'), vString('acct:a')])).toBe(false)
@@ -1766,7 +1466,7 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
         [vString('dev-rev'), vString('admission')],
       ],
     }
-    const { jetRes: axisEdge } = await assert3WayPresetParity('paranoidAxes', axisEdgeFacts)
+    const { refRes: axisEdge } = await assertWorkloadParity('paranoidAxes', axisEdgeFacts)
     expect(axisEdge.allChecksPassed).toBe(true)
     expect(axisEdge.contains('passkey_keyring_allowed', [vString('true')])).toBe(true)
     expect(axisEdge.contains('path_allowed', [vString('p-service')])).toBe(true)

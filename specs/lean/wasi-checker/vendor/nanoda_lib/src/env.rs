@@ -85,6 +85,12 @@ pub struct InductiveData<'a> {
 }
 
 impl<'a> InductiveData<'a> {
+    /// Structural metadata for commitments to a checked inductive family.
+    pub fn shape(&self) -> (bool, bool, u16, u16, &[NamePtr<'a>], &[NamePtr<'a>]) {
+        (self.is_recursive, self.is_nested, self.num_params, self.num_indices,
+         &self.all_ind_names, &self.all_ctor_names)
+    }
+
     pub fn aux_data_ck(&self, temp: &Self) -> bool {
         self.info.name == temp.info.name &&
         self.num_params == temp.num_params &&

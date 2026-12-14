@@ -1,14 +1,15 @@
+import { domainLabel } from './domain-records.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { decodeCasNode } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, effectiveRole, type AuthorityRole } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
-import type { BootCheckpoint, DomainSpec, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
+import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBundle, checkpointStateRoot, decodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 
@@ -21,7 +22,7 @@ export interface LogSessionCheckpointsAccess {
   /** Decide a domain's facts against the statements held (the authority's first). */
   decide(domain: string): DomainDecisions | null
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   authorityView: LogAuthorityView | null
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -51,7 +52,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
       const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
-      const { nodes, externalPublicRoots } = await contentClosure(session, state, spec.label === 'public')
+      const { nodes, externalPublicRoots } = await contentClosure(session, state, domainLabel(spec) === 'public')
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size }
@@ -141,7 +142,8 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
 export async function installCheckpoints(session: LogSessionCheckpointsAccess,
   candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
   options?: {
-    readonly trustedRoles?: readonly AuthorityRole[]
+    /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */
+    readonly trustedCap?: string
     /**
      * Domains to start again from the checkpoint though they hold history: ones the service's
      * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
@@ -150,12 +152,12 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
     readonly rebase?: ReadonlySet<string>
   },
 ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
-  const trustedRoles = new Set<AuthorityRole>(options?.trustedRoles ?? ['owner', 'admin'])
+  const trustedCap = options?.trustedCap ?? 'anchor'
   const rebase = options?.rebase ?? new Set<string>()
   const refused: { domain: string; reason: string }[] = []
   const installed: string[] = []
-  const host = session.host
-  if (!host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }
+  // Everything checked here is on this device (the claim, the authority at its cut, the bundle):
+  // a replica with no service (peers only) installs a checkpoint a peer handed it alike
   const genesis = await session.logGenesis()
   for (const { checkpoint, bundle } of candidates) {
       let domain = '?'
@@ -168,8 +170,7 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
         const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
         if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
         const regs = session.authorityView!.atTime(claim.throughMs).registers
-        const role = effectiveRole(regs, genesis, bytesToHex(claim.signer))
-        if (!role || !trustedRoles.has(role) || (role !== 'admin' && role !== 'owner')) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+        if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
         if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
         if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
         if (rebase.has(domain)) {

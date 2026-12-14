@@ -15,6 +15,6 @@ describe('examples/admission-trace fixture', () => {
       maxBuffer: 16 * 1024 * 1024,
     })
     expect(stdout).toContain('open {"holder":"Bob"')
-    expect(stdout).toContain('frontier {"holder":"Alice"')
+    expect(stdout).toContain('final {"holder":"Alice"')
   }, 300_000)
 })

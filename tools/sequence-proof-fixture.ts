@@ -1,9 +1,9 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { bytesToHex } from '@chronolog/canonical'
-import { encodeLogGenesis, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type OperationCore, type SignedOperation } from '@chronolog/protocol'
+import { encodeLogGenesis, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type OperationCore } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSequenceRecordsGenesis } from '../packages/materializer/src/std/sequence-records.js'
-import { createReplayCheckpoint } from '../packages/materializer/src/replay-derivation.js'
+import { replaySequenceRecords } from '../packages/verify/src/sequence-records-reference.js'
 
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 const dir = new URL('../proofs/sequence/fixtures/', import.meta.url)
@@ -19,8 +19,7 @@ if (!process.argv.includes('--template-only')) {
     updates: [{ topic: 'records', input: { action: 'put', key: 'membership', value: { enabled: true, amount: 37, label: 'private alpha' } } }] }
   const signed = await signOperationCore(core, signer.privateKey)
   const id = bytesToHex(operationIdDigest(core))
-  const checkpoint = await createReplayCheckpoint({ genesis, cas, inputs: [{ core, opId: operationIdDigest(core) }],
-    signedOperation: async (requested): Promise<SignedOperation | null> => requested === id ? signed : null })
+  const state = await replaySequenceRecords({ genesis, cas, operations: [signed] })
   const batch = { salt: Array.from({ length: 32 }, () => 73), operations: [{ core: [...signed.coreBytes], signature: [...signed.signature] }] }
   const witness = { mode: 'authenticate', genesis: [...encodeLogGenesis(genesis)], batches: [batch], program: '', snapshot_salt: [] as number[] }
   await writeFile(new URL('authenticate.json', dir), `${JSON.stringify(witness)}\n`)
@@ -29,6 +28,6 @@ if (!process.argv.includes('--template-only')) {
   await writeFile(new URL('attribute.json', dir), `${JSON.stringify({ ...witness, mode: 'project', program: JSON.stringify(program) })}\n`)
   await writeFile(new URL('authorization.json', dir), `${JSON.stringify({ ...witness, mode: 'project', program: JSON.stringify({ ...program, result: { op: 'le', left: { op: 'literal', value: 30 }, right: { op: 'field', path: ['value'] } } }) })}\n`)
   await writeFile(new URL('snapshot.json', dir), `${JSON.stringify({ ...witness, mode: 'project', program: JSON.stringify({ ...program, output: { kind: 'snapshot' } }), snapshot_salt: Array.from({ length: 32 }, () => 91) })}\n`)
-  await writeFile(new URL('expected-state.json', dir), `${JSON.stringify(checkpoint.cache.topics.records)}\n`)
+  await writeFile(new URL('expected-state.json', dir), `${JSON.stringify(state)}\n`)
   console.log(`Created current-format signed sequence fixture ${id}; independent full replay matched records.`)
 }

@@ -2,9 +2,6 @@ import { invocationEffectId, type InvocationEffectIdentity } from './effect-iden
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
-import { normalizeObservationProjection } from './observations.js'
-import { keyExposureKey } from './key-exposure.js'
-import { observationContextKey } from './observation-context.js'
 import {
   newQuickJSWASMModuleFromVariant,
   newVariant,
@@ -17,7 +14,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { clearMLDSA65Memo, HOST_PASS_SATISFIES, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
+import { clearMLDSA65Memo, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
   applicationEffectId,
   commandRequestKey,
@@ -57,7 +54,6 @@ import {
   type ChronologPackageNode,
   type ContentAddressedStore,
   type MerklePageSize,
-  CasMissingNodeError,
 } from '@chronolog/records'
 import {
   FuelExhaustedError,
@@ -71,7 +67,8 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
-import type { CostSchedule, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import { authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -79,10 +76,8 @@ import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHI
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
-import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
-import type { ReducerHost } from './reducer-host.js'
+import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
 import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
@@ -96,8 +91,8 @@ const verifyMemo = new Map<string, boolean>()
 
 /**
  * A signature check is a pure function of (algorithm, public key, signature, message), so its
- * result is remembered across calls, invocations and replays: one op's attestation verified in
- * authorize, verify and every nested query costs one verification. The caller charges fuel
+ * result is remembered across calls, invocations and replays: one signature verified in a
+ * reduce and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
 /** Forget remembered signature results, P-256 and ML-DSA-65 (benches measuring first verifications; tests). */
@@ -203,6 +198,8 @@ export { WASM_BUILTIN_ID }
 const MAX_REPEAT_FAULTS = 256
 /** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
 const MAX_DERIVATIONS_PER_INVOCATION = 64
+/** Host reads one invocation may wait on (`HostReadPendingError`: each fetched once, then answered from the worker). */
+const MAX_HOST_READS_PER_INVOCATION = 1024
 
 /**
  * Deterministic QuickJS stack budget (bytes) of a top-level invocation, and of each nested
@@ -215,7 +212,7 @@ const MAX_DERIVATIONS_PER_INVOCATION = 64
  * deterministic is the host engine's native stack, which the same frames also consume, by an
  * engine-dependent amount. The budget must therefore stay below the shadow-stack size at which the
  * first host overflows natively, on every host and for every recursion path, across the whole
- * nested chain (48 KiB + 4 x 6 KiB = 72 KiB). Measured safe single-runtime budgets (largest shadow
+ * nested chain (`QUICKJS_CHAIN_STACK_BYTES`, 48 KiB + 4 x 8 KiB = 80 KiB). Measured safe single-runtime budgets (largest shadow
  * budget that still ends in QuickJS's own error; Node 22 / Chromium, Firefox, WebKit):
  *
  *   plain JS recursion   412 KiB | 878 KiB | 630 KiB   (2044 frames would need 352 KiB)
@@ -232,7 +229,30 @@ const MAX_DERIVATIONS_PER_INVOCATION = 64
  * ends uncatchably as `vm:stack_exhausted` and the (then corrupted) QuickJS instance is discarded.
  */
 export const QUICKJS_STACK_BYTES = 48 * 1024
+/** A nested runtime's least stack: what a module of up to 64 KiB of source gets. */
 export const QUICKJS_NESTED_STACK_BYTES = 8 * 1024
+/**
+ * The whole chain's stack: the top-level runtime's and four nested ones at the floor (80 KiB, under
+ * the V8 `JSON.stringify` limit above). A nested runtime never takes more than the chain has left.
+ */
+export const QUICKJS_CHAIN_STACK_BYTES = QUICKJS_STACK_BYTES + 4 * QUICKJS_NESTED_STACK_BYTES
+/** A nested runtime's most stack: all the room the chain has under the top-level runtime. */
+export const QUICKJS_NESTED_STACK_MAX_BYTES = QUICKJS_CHAIN_STACK_BYTES - QUICKJS_STACK_BYTES
+/** Characters of entry-module source per byte of nested stack (a module's initialisers grow with it). */
+export const QUICKJS_SOURCE_CHARS_PER_STACK_BYTE = 8
+
+/**
+ * The stack of a nested `ctx.query()` / `ctx.mountQuery()` runtime whose entry module has
+ * `sourceChars` characters, under runtimes holding `enclosingBytes` of stack: one stack byte per
+ * `QUICKJS_SOURCE_CHARS_PER_STACK_BYTE` source characters, at least `QUICKJS_NESTED_STACK_BYTES`
+ * and at most `QUICKJS_NESTED_STACK_MAX_BYTES`, within what the chain has left. A function of the
+ * module and the chain alone, so every host gives the same stack. Below the floor the nested query
+ * is refused (`TOPIC_QUERY_STACK_EXCEEDED`).
+ */
+export function quickjsNestedStackBytes(sourceChars: number, enclosingBytes: number): number {
+  const wanted = Math.min(QUICKJS_NESTED_STACK_MAX_BYTES, Math.max(QUICKJS_NESTED_STACK_BYTES, Math.floor(sourceChars / QUICKJS_SOURCE_CHARS_PER_STACK_BYTE)))
+  return Math.max(0, Math.min(wanted, QUICKJS_CHAIN_STACK_BYTES - enclosingBytes))
+}
 
 /** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
 const QUICKJS_STACK_ERROR = /^(?:Maximum call stack size exceeded|stack overflow)$/u
@@ -307,7 +327,7 @@ export interface SqliteBuiltinDriver {
     readonly opId: string
     /**
      * `chronolog_tx.fact_id`: the id the fold's last-write lookups name this write by (a page log's
-     * `tx.factId`). Omitted, it is `opId` (`TopicKernel` names writes by operation id).
+     * `tx.factId`). Defaults to `opId` when omitted.
      */
     readonly factId?: string
     readonly opTimeMs: bigint
@@ -324,19 +344,8 @@ export interface SqliteBuiltinDriver {
 }
 
 export interface QuickJsSandboxOptions {
-  /** Verifier-owned read footprint, including absent ctx.observe lookups. */
-  readonly onObservationRead?: (key: string, value: JsonValue) => void
-  /** Verification can reject profiles whose execution depends on exposure evidence. */
-  readonly onKeyExposureRead?: () => void
   /** Optional verifier profile: reject a larger/unmetered resolved invocation without executing it. */
   readonly verificationMaxFuel?: number
-  /** Trusted build-time imports of supported proof verifiers, keyed by their instrumented code hash. */
-  readonly observationProofModules?: Readonly<Record<string, WebAssembly.Module>>
-  /**
-   * Where kernels run reducer calls (`reducer-host.ts`): default in process; a worker host keeps
-   * long calls off the session thread. Kernels and replays built from these options inherit it.
-   */
-  readonly reducerHost?: ReducerHost
   /** Optional static pre-compiled WebAssembly.Module (required on Cloudflare Workers). */
   readonly wasmModule?: WebAssembly.Module
   /** A loaded SQLite-CAS driver (eager). Without one, `builtins` can provide it when a program first needs it. */
@@ -367,19 +376,35 @@ export interface QuickJsSandboxOptions {
   readonly auditMode?: boolean
 }
 
-/** A domain fold's topic and author heads (structurally `DomainFoldHeads` of `@chronolog/kernel`). */
-export interface InvocationFoldHeads {
-  readonly topics: ReadonlyMap<string, string>
-  readonly authors: ReadonlyMap<string, { readonly opId: string; readonly authorTimestampMs: number }>
-  /** False for a fold that keeps no history (an ephemeral topic): every lookup fails. */
-  readonly known: boolean
-}
+/** A domain fold's topic and author heads; authors by principal id (`authorHeadKey`), asked by public key or principal id. */
+export type InvocationFoldHeads = DomainFoldHeads
 
 /** What a page-log program gets for a fact's outcome (`ctx.opOutcome`, SQL `chronolog_op`). */
 export const OP_OUTCOME_UNAVAILABLE = 'op_outcome:unavailable: a page-log program cannot read a fact\'s outcome (a checkpoint carries none); read topic or author last writes'
 
 /** A history lookup a page-log fold cannot answer: the program gets it as an ordinary error. */
 class FoldHistoryUnavailableError extends Error {}
+
+const HOST_READ_PENDING_BRAND = Symbol.for('chronolog.host-read-pending')
+
+/**
+ * A synchronous read the invocation's host answers asynchronously is not held yet (on a reducer
+ * worker: `ctx.importLocalView`, answered by the session, see `HOST_READS` in `reducer-host.ts`).
+ * Like a pending derivation it is uncatchable: the attempt ends, `load()` fetches what it needs,
+ * and the invocation runs again from the start. Only the final attempt's meter and result are
+ * reported, so outcome and fuel are those of a host that answered at once.
+ */
+export class HostReadPendingError extends Error {
+  readonly code = 'HOST_READ_PENDING' as const
+  readonly [HOST_READ_PENDING_BRAND] = true
+  constructor(readonly what: string, readonly load: () => Promise<void>) {
+    super(`HOST_READ_PENDING:${what}`)
+    this.name = 'HostReadPendingError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (HOST_READ_PENDING_BRAND in value || Object.prototype.isPrototypeOf.call(HostReadPendingError.prototype, value))
+  }
+}
 
 function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
   return `fold_heads:unknown: this fold keeps no history, so it does not know the last write of ${kind} ${key.slice(0, 16)}`
@@ -400,11 +425,10 @@ export interface ReducerInvocationInput {
   readonly publicInterpretationContext?: JsonValue | undefined
   /** Logical request identity for pure stable effect IDs; never a release authorization. */
   readonly effectIdentity?: InvocationEffectIdentity | undefined
-  readonly keyExposureValues?: Readonly<Record<string, JsonValue>> | undefined
   /**
    * The log's authority as data: each principal's capabilities at the command's authority height.
-   * When given, `ctx.can(capability, actor)` answers from it (a log with a Datalog authority);
-   * otherwise it asks the `$admission` topic.
+   * `ctx.can(capability, actor)` and SQL `chronolog_can()` answer from it; without it no principal
+   * holds any capability.
    */
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
   /**
@@ -419,7 +443,6 @@ export interface ReducerInvocationInput {
   readonly foldHeads?: InvocationFoldHeads | undefined
   /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
   readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
-  readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   /**
@@ -447,10 +470,10 @@ export interface ReducerInvocationInput {
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
   readonly exportName: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'orderKey' | 'orderBatch' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'orderKey' | 'orderBatch'
   /**
-   * Lowercase-hex log id exposed read-only as `ctx.logId` on every reducer/query/describe/authorize/
-   * verify/admit invocation. `null` only for log-independent derivations (`derive`).
+   * Lowercase-hex log id exposed read-only as `ctx.logId` on every reduce/query/describe/onConflict
+   * invocation. `null` only for log-independent derivations (`derive`).
    */
   readonly logId: string | null
   readonly state: JsonValue
@@ -478,7 +501,7 @@ export interface ReducerInvocationInput {
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
   }
   readonly conflict?: AssumptionFailureInfo
-  /** Immutable, committed execution-state roots visible to this invocation; no history callbacks. */
+  /** In-memory heads and outcomes for standalone calls. A page log supplies foldHeads instead. */
   readonly executionState: ExecutionStateView | null
   /** Restrict visible topics to controls, independently of whether CAS access is public-only. */
   readonly publicOnly: boolean
@@ -533,7 +556,7 @@ export interface ReducerInvocationInput {
   /** Include deterministic `UsageVector` on `ReducerInvocationResult` (always enabled when `costSchedule` is set). */
   readonly reportUsage?: boolean
   /**
-   * Run unmetered (`fuel-policy.ts`): `maxFuel` is ignored, the invocation keeps the deterministic
+   * Run unmetered: `maxFuel` is ignored, the invocation keeps the deterministic
    * memory and stack limits, and a LOCAL wall-clock watchdog (`unmeteredWatchdogMs`) stops a
    * consensus call that hangs with `ReducerStuckError` (never an outcome).
    */
@@ -542,8 +565,8 @@ export interface ReducerInvocationInput {
   readonly perfLabel?: string
   /**
    * True only for local, non-consensus reads (UI `query()`/`describe()`): enables the wall-clock
-   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce, authorize,
-   * verify, onConflict, admit, assumption queries) leave it unset: they are bounded by fuel alone
+   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce, onConflict,
+   * nested queries) leave it unset: they are bounded by fuel alone
    * and run in a fresh QuickJS runtime so GC/memory-limit behaviour is history-independent.
    */
   readonly local?: boolean
@@ -558,9 +581,9 @@ const _h = globalThis.__chronologHost;
 const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _applicationEffectId = _h.applicationEffectId, _commandRequestKey = _h.commandRequestKey, _Str = String;
 delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson; delete _h.applicationEffectId; delete _h.commandRequestKey;
 export function sha256(input) { return input instanceof Uint8Array ? _sha256(Array.from(input), true) : _sha256(input); }
-export function hmacSha256(keyHex, message) { return _hmacSha256(keyHex, message); }
-export function verifyMLDSA65(pubKeyHex, message, sigHex) { return _verifyMLDSA65(pubKeyHex, message, sigHex); }
-export function verifyP256(pubKeyHex, message, sigHex, format) { return _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
+export function hmacSha256(keyHex, message) { return message instanceof Uint8Array ? _hmacSha256(keyHex, Array.from(message), true) : _hmacSha256(keyHex, message); }
+export function verifyMLDSA65(pubKeyHex, message, sigHex) { return message instanceof Uint8Array ? _verifyMLDSA65(pubKeyHex, Array.from(message), sigHex, true) : _verifyMLDSA65(pubKeyHex, message, sigHex); }
+export function verifyP256(pubKeyHex, message, sigHex, format) { return message instanceof Uint8Array ? _verifyP256(pubKeyHex, Array.from(message), sigHex, _Str(format), true) : _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
 export function canonicalJson(value, limits) { return limits === undefined ? _canonicalJson(value) : _canonicalJson(value, limits); }
 export function applicationEffectId(request, slot, generation = 0) { return _applicationEffectId(request, slot, generation); }
 export function commandRequestKey(request) { return _commandRequestKey(request); }
@@ -681,7 +704,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
+  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -731,11 +754,12 @@ function deriveView(input: ReducerInvocationInput): DeriveView {
   return view
 }
 
-function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
+function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string, enclosingStackBytes: number): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
+  // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
   return JSON.stringify([
-    depth, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
+    depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
+    input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
     '\u0000' + configJson(input.authorityGrants) + '\u0000' + payloadJson
 }
@@ -758,7 +782,7 @@ const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -808,9 +832,9 @@ function withUsage(input: ReducerInvocationInput, result: ReducerInvocationResul
 }
 
 /** Everything phase 1 depends on. */
-function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
+function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null, enclosingStackBytes: number): string {
   return JSON.stringify([
-    depth, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
+    depth, enclosingStackBytes, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
     input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null, input.derive !== undefined,
   ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
 }
@@ -915,10 +939,12 @@ interface StackLatch {
   hostFault: HostFaultError | null
   /** Content outside the invocation's `contentReads` it reached for: the call ends `content:undeclared`. */
   undeclaredContent: string | undefined
+  /** Stack budgets of the runtimes running now, outermost first summed (`quickjsNestedStackBytes`). */
+  stackBytes: number
 }
 
 function newStackLatch(): StackLatch {
-  return { exhausted: false, corrupted: false, forbiddenDependency: undefined, hostFault: null, undeclaredContent: undefined }
+  return { exhausted: false, corrupted: false, forbiddenDependency: undefined, hostFault: null, undeclaredContent: undefined, stackBytes: 0 }
 }
 
 /** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
@@ -959,7 +985,7 @@ export class QuickJsSandbox {
    * Results of pure nested queries: key -> result JSON and the fuel the call consumed. Only
    * successful calls that touched no ctx member or stateful builtin are recorded, so the result is
    * a function of the key alone. Each runtime has its own deterministic stack budget
-   * (`QUICKJS_NESTED_STACK_BYTES`, set at the call site, independent of the caller's depth) and a
+   * (`quickjsNestedStackBytes`: of its module and the enclosing runtimes' budgets, in the key) and a
    * fresh runtime per consensus call, so a hit charges exactly the fuel a cold run would and ends
    * the same way.
    */
@@ -980,11 +1006,7 @@ export class QuickJsSandbox {
     return guardedCasOf(this, cas, () => this.#faultSink)
   }
 
-  readonly #onObservationRead: QuickJsSandboxOptions['onObservationRead']
-  readonly #onKeyExposureRead: QuickJsSandboxOptions['onKeyExposureRead']
   constructor(options: QuickJsSandboxOptions = {}) {
-    this.#onObservationRead = options.onObservationRead
-    this.#onKeyExposureRead = options.onKeyExposureRead
     this.#wasmModule = options.wasmModule
     // Warm the shared instance; invocations resolve it again (a retired instance is replaced).
     loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
@@ -993,7 +1015,7 @@ export class QuickJsSandbox {
     this.#watchdogMs = options.watchdogMs ?? 2_000
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
-    this.#nestedMemo = options.onObservationRead === undefined && options.onKeyExposureRead === undefined && options.nestedQueryMemo !== false
+    this.#nestedMemo = options.nestedQueryMemo !== false
     this.#jetRegistry = options.jetRegistry
     this.#auditMode = options.auditMode === true
     this.#wasmSandbox = new WasmSandbox({
@@ -1014,6 +1036,23 @@ export class QuickJsSandbox {
       if (err instanceof MissingDependencyError) return false
       throw err
     }
+  }
+
+  /**
+   * Whether this sandbox may run an image whose phase 1 imported `installed`, as a fresh phase 1
+   * would let it: images are shared per engine module, so another sandbox (another session, another
+   * runtime) may have built it. The import of a provided builtin goes through this sandbox's
+   * runtime: `chronolog:machine` must be loaded there (else a fresh phase 1 interrupts and loads it,
+   * so its state and progress show), and every use is noted (prefetch hints read it).
+   */
+  #imageBuiltinsProvided(installed: readonly HostBuiltin[], logId: string | null): boolean {
+    const builtins = this.#builtins
+    if (builtins === undefined) return true
+    for (const name of installed) {
+      if (name === 'chronolog:machine' && builtins.provider('chronolog:machine') !== undefined && builtins.ready('chronolog:machine') === undefined) return false
+    }
+    for (const name of installed) if (name === 'chronolog:machine' || name === 'chronolog:sqlite') builtins.noteUse(name, logId)
+    return true
   }
 
   get sqliteBuiltinId(): string | null {
@@ -1174,6 +1213,7 @@ export class QuickJsSandbox {
     // working set exceeds the LRU cache.
     const faulted = new Set<string>()
     let derivations = 0
+    let hostReads = 0
     let provisions = 0
     // One count per call, however many attempts it took
     perfCount(`vm.${input.method}`)
@@ -1264,6 +1304,13 @@ export class QuickJsSandbox {
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
+          if (err instanceof HostReadPendingError) {
+            // A read its host answers asynchronously (a reducer worker asking the session): fetch it
+            // and run again, as for a pending derivation
+            if (++hostReads > MAX_HOST_READS_PER_INVOCATION) throw new Error('HOST_READ_LIMIT', { cause: err })
+            await err.load()
+            continue
+          }
           throw err
         }
       }
@@ -1317,8 +1364,6 @@ export class QuickJsSandbox {
       interpretationContext: nestedPublicOnly ? input.publicInterpretationContext ?? input.interpretationContext : input.interpretationContext,
       publicInterpretationContext: input.publicInterpretationContext,
       effectIdentity: input.effectIdentity,
-      observationValues: input.observationValues,
-      keyExposureValues: input.keyExposureValues,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
@@ -1327,9 +1372,7 @@ export class QuickJsSandbox {
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
       publicOnly: nestedPublicOnly,
-      executionState: nestedPartition === 'public' && input.executionState !== null
-        ? { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') }
-        : input.executionState,
+      executionState: input.executionState,
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
       casPartition: nestedPartition,
@@ -1339,20 +1382,8 @@ export class QuickJsSandbox {
       ...(local ? { local } : {}),
     }
     // A nested query that read nothing beyond its own arguments is a pure function of them:
-    // replay its recorded result and fuel instead of compiling and running the module again
-    // (e.g. `ctx.can()` asking `$admission` once per op). For standard `$admission` `can` queries
-    // without an attestation or member `expiresAtMs`, `atMs` is never compared against anything, so
-    // normalize its value (preserving digit length for exact metered JSON-transfer fuel) across ops.
-    let memoInputJson = inputJson
-    if (this.#nestedMemo && topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' && !Array.isArray(rawQueryInput)) {
-      const q = rawQueryInput as Readonly<Record<string, unknown>>
-      if (q.kind === 'can' && q.attestation === undefined && typeof q.actor === 'string' && typeof q.atMs === 'number' &&
-          isStandardAdmissionModule(nestedInput.imports, nestedInput.moduleSpecifier, nestedInput.exportName, nestedInput.closedImports) &&
-          admissionActorIsTimeIndependent(topicState, q.actor)) {
-        memoInputJson = JSON.stringify({ ...q, atMs: `len:${String(q.atMs).length}` })
-      }
-    }
-    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, memoInputJson)
+    // replay its recorded result and fuel instead of compiling and running the module again.
+    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, inputJson, stack.stackBytes)
     const memo = this.#nestedMemo ? this.#nestedQueryMemo.get(memoKey) : undefined
     if (memo !== undefined) {
       perfCount('vm.query.memo')
@@ -1406,6 +1437,8 @@ export class QuickJsSandbox {
     purity?: PurityProbe,
   ): ReducerInvocationResult {
     const outerLatch = this.#faultLatch
+    // The runtime adds its stack to the chain's while it runs (`#invokeContext`)
+    const enclosingStackBytes = stack.stackBytes
     this.#faultLatch = stack
     try {
       const result = this.#invokeContext(qjs, input, depth, fuel, stack, purity)
@@ -1425,6 +1458,7 @@ export class QuickJsSandbox {
       return { ok: false, code: 'vm:stack_exhausted' }
     } finally {
       this.#faultLatch = outerLatch
+      stack.stackBytes = enclosingStackBytes
       // A native overflow unwound through QuickJS's WASM frames: never reuse this instance.
       if (depth === 0 && stack.corrupted) retiredQuickJs.add(qjs)
     }
@@ -1441,10 +1475,11 @@ export class QuickJsSandbox {
    */
   #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
     const local = input.local === true
-    const imageKey = this.#vmImages ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null) : null
+    const imageKey = this.#vmImages ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null, stack.stackBytes) : null
     const slot = imageKey === null ? undefined : vmImageSlot(this.#wasmModule, depth)
     let image = slot === undefined ? undefined : touchVmImage<VmShell>(slot, imageKey!)
     if (image !== undefined && !this.#imageModulesAvailable(image.shell.modules, input.cas, input.casPartition === 'public' ? 'public' : 'any')) image = undefined
+    if (image !== undefined && !this.#imageBuiltinsProvided(image.shell.installed, input.logId ?? null)) image = undefined
     if (slot !== undefined) {
       slot.busy = true
       if (image !== undefined) {
@@ -1468,7 +1503,7 @@ export class QuickJsSandbox {
     let openPageFiles: Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null = null
     let nextPageFileId = 1
     let openMachines: Map<number, MachineInstance> | null = null
-    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | MachineReplayDivergedError | null = null
+    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | HostReadPendingError | MachineReplayDivergedError | null = null
     /**
      * Every host bridge (`callHost`, `callMember`, `callView`, nested queries, the module loader and
      * normalizer, SQL's host functions) passes what it caught through here: a missing node, an
@@ -1477,7 +1512,7 @@ export class QuickJsSandbox {
      * cannot catch it.
      */
     const latchInterruption = (error: unknown): void => {
-      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError) interruption ??= error
+      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError) interruption ??= error
       else {
         const fault = hostFaultOf(error)
         if (fault !== null) stack.hostFault ??= fault
@@ -1561,32 +1596,22 @@ export class QuickJsSandbox {
       stateRoots ??= new Set(contentResourceHashes([input.state]))
       if (!stateRoots.has(hash)) input.onCasRead(hash)
     }
-    const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
-      ? (input.executionState.partitions.length === 1 && input.executionState.partitions[0]!.id === 'public'
-        ? input.executionState
-        : { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') })
-      : input.executionState
-    const readExecution = <T>(read: () => T): T => {
-      try { return read() } catch (error) {
-        if (error instanceof CasMissingNodeError) return tripMissing(error.hash, 'cas')
-        // The kernel wrote these registers: a read that fails otherwise is the device's fault
-        if (error instanceof MissingDependencyError || error instanceof HostFaultError) throw error
-        const fault = new HostFaultError(`execution state: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
-        stack.hostFault ??= fault
-        throw fault
-      }
-    }
+    // Scope standalone history here for both top-level and nested invocations.
+    const executionState = readPartition === 'public' || input.publicOnly ? publicExecutionView(input.executionState) : input.executionState
     // One lookup per question for SQL and `ctx` alike: a page-log fold's heads, else the execution state
     const foldHeads = input.foldHeads
-    const foldAuthorHead = (heads: InvocationFoldHeads, author: string): { readonly opId: string; readonly authorTimestampMs: number } | null => {
-      const head = heads.authors.get(author)
+    const authorHead = (author: string) => {
+      if (foldHeads === undefined) return executionAuthorHead(executionState, author)
+      const key = authorHeadKey(author)
+      if (key === null) return null
+      const head = foldHeads.authors.get(key)
       if (head !== undefined) return head
-      if (!heads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
+      if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
       return null
     }
     const opOutcome = (opId: string): 'accepted' | 'rejected' | null => {
       if (foldHeads !== undefined) throw new FoldHistoryUnavailableError(OP_OUTCOME_UNAVAILABLE)
-      return readExecution(() => executionReceipt(input.cas, executionState, opId)?.outcome ?? null)
+      return executionReceipt(executionState, opId)
     }
     const topicLastOpId = (topic: string): string | null => {
       if (foldHeads !== undefined) {
@@ -1595,18 +1620,10 @@ export class QuickJsSandbox {
         if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
         return null
       }
-      return input.publicOnly && !isControlTopic(topic) ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
+      return input.publicOnly && !isControlTopic(topic) ? null : executionTopicHead(executionState, topic)
     }
-    const authorLastOpId = (author: string): string | null => foldHeads !== undefined
-      ? foldAuthorHead(foldHeads, author)?.opId ?? null
-      : readExecution(() => executionAuthorHead(input.cas, executionState, author)?.opId ?? null)
-    const authorLastOpTime = (author: string): number | null => {
-      if (foldHeads !== undefined) return foldAuthorHead(foldHeads, author)?.authorTimestampMs ?? null
-      return readExecution(() => {
-        const head = executionAuthorHead(input.cas, executionState, author)
-        return head === null ? null : Number(head.authorTimestampMs)
-      })
-    }
+    const authorLastOpId = (author: string): string | null => authorHead(author)?.opId ?? null
+    const authorLastOpTime = (author: string): number | null => authorHead(author)?.authorTimestampMs ?? null
     const inspectModule = (hash: string): DecodedCasModule => {
       modules?.add(hash)
       return this.#inspectCasModuleSync(hash, cas, readPartition, h => tripMissing(h, 'module'))
@@ -1898,10 +1915,24 @@ export class QuickJsSandbox {
           return { error: new Error(`MODULE_NOT_FOUND:${requestedName}`) }
         },
       ]
+      // A nested runtime's stack follows its entry module's source size, within the chain's room
+      // (`quickjsNestedStackBytes`); an image of it was keyed by the same chain (`vmImageKey`)
+      let stackBytes = QUICKJS_STACK_BYTES
+      if (depth > 0) {
+        let sourceChars = 0
+        if (!input.moduleSpecifier.startsWith('chronolog:')) {
+          const entry = normalize(ENTRY_MODULE_NAME, input.moduleSpecifier)
+          const source = typeof entry === 'string' ? load(entry) : null
+          if (typeof source === 'string') sourceChars = source.length
+        }
+        stackBytes = quickjsNestedStackBytes(sourceChars, stack.stackBytes)
+        if (stackBytes < QUICKJS_NESTED_STACK_BYTES) throw new Error('TOPIC_QUERY_STACK_EXCEEDED')
+      }
+      stack.stackBytes += stackBytes
       let ctx: QuickJSContext
       if (image === undefined) {
         runtime.setMemoryLimit(input.maxMemoryBytes)
-        runtime.setMaxStackSize(depth === 0 ? QUICKJS_STACK_BYTES : QUICKJS_NESTED_STACK_BYTES)
+        runtime.setMaxStackSize(stackBytes)
         runtime.setInterruptHandler(() => cell.call.interrupt())
         runtime.setModuleLoader(name => cell.call.load(name), (base, requested) => cell.call.normalize(base, requested))
         perfCount('vm.newContext')
@@ -1925,7 +1956,7 @@ export class QuickJsSandbox {
         type HostFn = (...args: QuickJSHandle[]) => QuickJSHandle | void
         let hostImpls: Map<string, HostFn> | null = null
         const bindFn = (name: string, fn: HostFn): void => {
-          hostImpls ??= new Map()
+          hostImpls ??= new Map<string, HostFn>()
           hostImpls.set(name, fn)
         }
         let hostObj: QuickJSHandle
@@ -2022,7 +2053,8 @@ export class QuickJsSandbox {
               state: targetState,
               payload: normalizeJsonValue(rawQueryInput),
               topics: mt,
-              executionState: { partitions: Object.entries(roots).map(([id, root]) => ({ id, root: root as string })) },
+              // A mounted snapshot supplies topics only. Never inherit the caller's history.
+              executionState: null,
               publicOnly: mounted.privateLog,
               ...(binding.config === undefined ? {} : { config: binding.config }),
               cas: input.cas,
@@ -2079,21 +2111,31 @@ export class QuickJsSandbox {
               return ctx.newString(applicationEffectId(request, slot, generation))
             })
 
-            bindFn('hmacSha256', (keyH, msgH) => {
+            // A message (HMAC, ML-DSA, P-256) is a string (as UTF-8) or a Uint8Array, which the shim
+            // hands over as a byte array with `binary` set; anything else is the program's error
+            const cryptoMessage = (msgRaw: unknown, binary: boolean): Uint8Array => {
+              let msgBytes: Uint8Array
+              if (binary && Array.isArray(msgRaw) && msgRaw.every(v => Number.isInteger(v) && v >= 0 && v <= 255)) msgBytes = Uint8Array.from(msgRaw as number[])
+              else if (!binary && typeof msgRaw === 'string') msgBytes = utf8(msgRaw)
+              else throw new Error('crypto:message_invalid')
+              return msgBytes
+            }
+
+            bindFn('hmacSha256', (keyH, msgH, binaryH) => {
               const keyHex = exactString(keyH)
               if (!/^(?:[0-9a-f]{2})+$/u.test(keyHex) || keyHex.length > 2048) throw new Error('HMAC_KEY_INVALID')
-              const msgRaw = exactDump(msgH)
-              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
+              const hmacBinary = binaryH !== undefined && exactDump(binaryH) === true
+              const msgBytes = cryptoMessage(exactDump(msgH), hmacBinary)
               chargeBytes(msgBytes.byteLength)
               return ctx.newString(bytesToHex(hmacSha256Sync(hexToBytes(keyHex), msgBytes)))
             })
 
-            bindFn('verifyMLDSA65', (pubH, msgH, sigH) => {
+            // A message that is neither text nor bytes is the program's error, never `false`
+            bindFn('verifyMLDSA65', (pubH, msgH, sigH, binaryH) => {
               const pubHex = exactString(pubH)
-              const msgRaw = exactDump(msgH)
               const sigHex = exactString(sigH)
+              const msgBytes = cryptoMessage(exactDump(msgH), binaryH !== undefined && exactDump(binaryH) === true)
               if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
-              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
               fuel.chargeResource('sigVerifies', 1, SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
               // The rule remembers results (and the platform pre-verifies a merge batch into them).
@@ -2101,14 +2143,14 @@ export class QuickJsSandbox {
             })
 
             // verifyP256(pubKeyHex, message, sigHex, format): format is 'der' (WebAuthn) or 'compact' (r||s).
-            bindFn('verifyP256', (pubH, msgH, sigH, formatH) => {
+            bindFn('verifyP256', (pubH, msgH, sigH, formatH, binaryH) => {
               const pubHex = exactString(pubH)
-              const msgRaw = exactDump(msgH)
               const sigHex = exactString(sigH)
+              const p256Binary = binaryH !== undefined && exactDump(binaryH) === true
+              const msgBytes = cryptoMessage(exactDump(msgH), p256Binary)
               const format = formatH === undefined ? '' : exactString(formatH)
               if (format !== 'der' && format !== 'compact') return ctx.false
               if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
-              const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
               fuel.chargeResource('sigVerifies', 2, 2 * SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
               return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
@@ -2278,22 +2320,10 @@ export class QuickJsSandbox {
                 }
               },
               can: (capability: string, actor: string) => {
-                // A log with a Datalog authority: SQL's chronolog_can() reads the same grants as ctx.can
-                if (input.authorityGrants !== undefined) {
-                  if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new Error(unknownCapability(capability))
-                  return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability)
-                }
-                try {
-                  const qInput: Record<string, JsonValue> = {
-                    kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
-                    ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
-                  }
-                  return queryTopic('$admission', JSON.stringify(qInput)) === true
-                } catch (err) {
-                  latchInterruption(err)
-                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
-                  return false
-                }
+                // SQL's chronolog_can() reads the same grants as ctx.can
+                if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new Error(unknownCapability(capability))
+                const grants = input.authorityGrants
+                return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability)
               },
               get topics() {
                 if (cachedTopicsList === undefined) {
@@ -2335,7 +2365,7 @@ export class QuickJsSandbox {
                 fuel,
               })
               const id = nextDbId++
-              openDbs ??= new Map()
+              openDbs ??= new Map<number, SqliteDbHandle>()
               openDbs.set(id, db)
               return ctx.newNumber(id)
             })
@@ -2421,7 +2451,7 @@ export class QuickJsSandbox {
                 onMissingCas: (hash, parent) => tripMissing(hash, 'cas', parent),
               }))
               const id = nextPageFileId++
-              openPageFiles ??= new Map()
+              openPageFiles ??= new Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }>()
               openPageFiles.set(id, { file, readOnly })
               return ctx.newNumber(id)
             })
@@ -2790,7 +2820,7 @@ export class QuickJsSandbox {
               }) as number
               const m = log.live.get(id)
               if (m === undefined) throw new Error('MACHINE_HANDLE_CLOSED')
-              openMachines ??= new Map()
+              openMachines ??= new Map<number, MachineInstance>()
               openMachines.set(id, m)
               return ctx.newNumber(id)
             })
@@ -2964,7 +2994,7 @@ export class QuickJsSandbox {
             const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
             if (res.error) throw new VmThrow(res.error)
             cached = own(res.value)
-            topicCache ??= new Map()
+            topicCache ??= new Map<string, QuickJSHandle>()
             topicCache.set(key, cached)
           }
           return cached
@@ -2974,20 +3004,6 @@ export class QuickJsSandbox {
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
           switch (name as CtxMemberName) {
-            case 'keyExposures': {
-              requireExternalDependency('ctx.keyExposures')
-              this.#onKeyExposureRead?.()
-              return vmView(input.keyExposureValues?.[keyExposureKey(vmString(args[0]), vmString(args[1]), vmString(args[2]))] ?? [])
-            }
-            case 'observe': {
-              requireExternalDependency('ctx.observe')
-              const source = vmString(args[0])
-              const projection = normalizeObservationProjection(JSON.parse(vmStringifyInput(args[1])) as unknown)
-              const key = observationContextKey(source, projection)
-              const value = input.observationValues?.[key] ?? { status: 'pending', required: [], result: null }
-              this.#onObservationRead?.(key, value)
-              return vmView(value)
-            }
             case 'effectId': {
               if (input.effectIdentity === undefined) return vmView({ code: 'effect:command_required' })
               const slotH = args[0]
@@ -3018,25 +3034,10 @@ export class QuickJsSandbox {
               const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
                 ? (input.tx?.author ?? '')
                 : vmString(actorH)
-              if (input.authorityGrants !== undefined) {
-                if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new VmThrow(ctx.newError(unknownCapability(capability)))
-                fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
-                return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability) ? ctx.true : ctx.false
-              }
-              const qInput: Record<string, JsonValue> = {
-                kind: 'can',
-                capability,
-                actor,
-                atMs: input.tx?.authorTimestampMs ?? 0,
-                ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
-              }
-              try {
-                return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
-              } catch (err) {
-                latchInterruption(err)
-                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
-                return ctx.false
-              }
+              if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new VmThrow(ctx.newError(unknownCapability(capability)))
+              fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
+              const grants = input.authorityGrants
+              return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability) ? ctx.true : ctx.false
             }
             case 'mount': {
               const mountsH = readTopicCached('$mounts')
@@ -3216,25 +3217,19 @@ export class QuickJsSandbox {
           const fnRes = ctx.getProp(target, input.method)
           own(fnRes)
           if (ctx.typeof(fnRes) !== 'function') return { kind: 'missing' }
-          const argsJson = input.method === 'reduce' || input.method === 'authorize' || input.method === 'authorizeLogTarget' ? [input.state, txJson(input)]
-            : input.method === 'verify'
-              ? [
-                  (input.payload !== null && typeof input.payload === 'object' && !Array.isArray(input.payload) ? (input.payload as Record<string, JsonValue>).before ?? null : null),
-                  (input.payload !== null && typeof input.payload === 'object' && !Array.isArray(input.payload) ? (input.payload as Record<string, JsonValue>).after ?? null : null),
-                  txJson(input),
-                ]
-              : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
-                : input.method === 'query' || input.method === 'admit' ? [input.state, input.payload]
-                  : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' ? [input.payload]
-                    : [input.state]
+          const argsJson = input.method === 'reduce' ? [input.state, txJson(input)]
+            : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
+              : input.method === 'query' ? [input.state, input.payload]
+                : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' ? [input.payload]
+                  : [input.state]
           const args: QuickJSHandle[] = []
           for (const value of argsJson) {
             const argRes = vmView(value)
             if (argRes.error) return { kind: 'error', error: argRes.error }
             args.push(own(argRes.value))
           }
-          // ctx position: 3 for verify(before, after, tx, ctx), 1 for derive/orderKey/orderBatch/describe, 2 for reduce/authorize/onConflict/query/admit.
-          const ctxIndex = input.method === 'verify' ? 3 : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'describe' ? 1 : 2
+          // ctx position: 1 for derive/orderKey/orderBatch/describe, 2 for reduce/onConflict/query.
+          const ctxIndex = input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)
           if (callRes.error) return { kind: 'error', error: callRes.error }
@@ -3274,7 +3269,7 @@ export class QuickJsSandbox {
             const rej = dumped as { readonly code?: unknown; readonly detail?: unknown }
             const code = typeof rej.code === 'string' && rej.code.length > 0 ? rej.code : 'rejected'
             const detail = typeof rej.detail === 'string' && rej.detail.length > 0 ? rej.detail : undefined
-            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'admit') {
+            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch') {
               return { ok: false, code, ...(detail === undefined ? {} : { detail }) }
             }
             return {

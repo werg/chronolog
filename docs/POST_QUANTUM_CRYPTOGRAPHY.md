@@ -34,7 +34,7 @@ application recipient suite. External standards adapters are explicitly separate
 | --- | --- | --- |
 | Device and agent identity; operation, fork origin, record, checkpoint and attestation signatures | ML-DSA-65, checked by one protocol verification rule | `packages/protocol/src/primitives.ts`, `packages/protocol/src/v2.ts`, `packages/protocol/src/branches.ts`, `packages/authority/src/` |
 | Reducer verification and authority policies | `chronolog:crypto` `crypto@5`, `verifyMLDSA65`; signed messages retain their protocol domain and canonical encoding | `packages/materializer/src/quickjs-sandbox.ts`, `packages/materializer/src/std/` |
-| Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/signals/src/`, `packages/crypto/src/signatures.ts` |
+| Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/crypto/src/signatures.ts` |
 | Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/social-recovery.ts` |
 | Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/peer-session/src/key-groups.ts` |
 | Operation envelopes and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |
@@ -86,7 +86,7 @@ private keys: persist, scope, derive and erase them with the same care as an
 expanded secret key; never put them in participant metadata or logs.
 
 Signing handles are frozen capabilities whose methods execute in their owning
-bundle. Separately packaged sessions, authority and signals can share a handle;
+bundle. Separately packaged sessions and authority can share a handle;
 secret bytes remain inside its closure, export honors extractability, and
 destruction invalidates all consumers.
 
@@ -231,7 +231,7 @@ The retired device-specific proof backend, its Ed25519-era routes and its separa
 ML-DSA prototype have been removed. The unified backend verifies original
 ML-DSA-65 operation sequences with reusable private authentication or disclosed
 external-mu authentication, then computes bounded attributes or closed-profile records
-snapshot commitments. Authority and outbox queries use ordinary pinned-program replay. See [sequence proofs](SEQUENCE_PROOFS.md)
+snapshot commitments. See [sequence proofs](SEQUENCE_PROOFS.md)
 and the [current qualification status](../proofs/sequence/README.md).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,

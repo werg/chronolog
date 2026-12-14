@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { signFact } from '@chronolog/kernel'
 import {
+  STANDARD_AUTHORITY_RULES_REF,
+  STANDARD_ROLES_REF,
   AuthorityRegisters,
   applyAuthorityFact,
+  capable,
   createAuthorityFact,
   createLogIdentity,
   credentialPart,
@@ -66,18 +69,21 @@ const action: fc.Arbitrary<Action> = fc.oneof(
  */
 describe('join-carried display names (Layer 3)', () => {
   it('never change admission, name only the joining member, and follow a request to its approval', () => {
-    fc.assert(fc.property(fc.array(action, { minLength: 1, maxLength: 10 }), actions => {
+    // An open page (`@anyone` writes) lets every key read at once; a signed-in one keeps keys that
+    // join without an account, or while approval is required, as requests
+    fc.assert(fc.property(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), (open, actions) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'writer',
-        openRoles: ['writer'], maxAttestationSkewMs: 300_000,
+        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+        grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, ...(open ? [{ subject: '@anyone', role: 'writer', target: 'page' }] : [])],
+        trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
       const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
       let t = 1_000
       const attempt = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], from = regs) => {
         const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        return { fact, res: applyAuthorityFact(genesis, from, evaluateAuthority(genesis, from, t), fact, t) }
+        return { fact, res: applyAuthorityFact(genesis, from, evaluateAuthority(genesis, from), fact, t) }
       }
       const commit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         const { fact, res } = attempt(author, assertions)
@@ -87,8 +93,7 @@ describe('join-carried display names (Layer 3)', () => {
         }
         return res
       }
-      const reads = (r: AuthorityRegisters, d: LogPrincipalIdentity) =>
-        evaluateAuthority(genesis, r, t).contains('can', [vString(d.publicKeyHex), vString('read'), vString(LOG)])
+      const reads = (r: AuthorityRegisters, d: LogPrincipalIdentity) => capable(genesis, r, d.publicKeyHex, 'read', 'page', t)
 
       for (const a of actions) {
         t += 1
@@ -99,7 +104,10 @@ describe('join-carried display names (Layer 3)', () => {
         const device = devices[a.device]!
         if (a.kind === 'approve' || a.kind === 'decline') {
           const request = regs.joinRequests.get(device.publicKeyHex)
-          const res = commit(owner, [a.kind === 'approve' ? (request?.accountId !== undefined ? { relation: 'approve_join', principalHex: device.publicKeyHex } : { relation: 'admit', principalHex: device.publicKeyHex, role: 'writer' }) : { relation: 'decline_join', principalHex: device.publicKeyHex }])
+          // A request without an account is approved with a role; one with an account inherits the account's
+          const res = commit(owner, [a.kind === 'approve'
+            ? { relation: 'approve_join', principalHex: device.publicKeyHex, ...(request?.accountId === undefined ? { role: 'writer' } : {}) }
+            : { relation: 'decline_join', principalHex: device.publicKeyHex }])
           if (a.kind === 'approve' && res.ok && request?.displayName !== undefined && regs.accounts.get(device.publicKeyHex) === request.accountId) {
             expect(regs.displayNames.get(displayNameKey(device.publicKeyHex, request.accountId))).toBe(request.displayName)
           }
@@ -112,7 +120,7 @@ describe('join-carried display names (Layer 3)', () => {
           continue
         }
         const join: AuthorityAssertion = a.account === null
-          ? { relation: 'open_join', role: 'writer' }
+          ? { relation: 'open_join' }
           : {
               relation: 'join', accountId: a.account, issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
               signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId: a.account, issuedAtMs: t, expiresAtMs: t + 60_000 }),
@@ -152,7 +160,12 @@ describe('join-carried display names (Layer 3)', () => {
  */
 describe('guest names (Layer 3)', () => {
   it('add only a name, and only to a signed-in guest', () => {
-    const genesis = { logId: LOG, trustedIssuers: [issuer.publicKeyHex] }
+    const genesisFor = (who: 'signed-in' | 'anyone'): AuthorityGenesis => ({
+      logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+      authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+      grants: [{ subject: who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' }],
+      trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
+    })
     const guestKey = devices[0]!
     fc.assert(fc.property(
       fc.constantFrom<'signed-in' | 'anyone'>('signed-in', 'anyone'),
@@ -169,7 +182,10 @@ describe('guest names (Layer 3)', () => {
         const parts = [command, ...(credential === 'none' ? [] : [credentialPart('mail:ada', attestation)])]
         const fact = (withName: boolean) => signFact({ v: 1, author: guestKey.publicKey, authorTime: t, target: { kind: 'log', logId: LOG }, label: 'public',
           parts: [...parts, ...(withName && name !== null ? [guestNamePart(name)] : [])], nonce: new Uint8Array(12) }, guestKey.signingSeed)
-        const regs = { guestWrites: { who, topics: null }, banned: new Set(banned ? ['account:mail:ada'] : []) }
+        // Who writes without joining is a write grant to @signed-in or @anyone (here on the topic)
+        const genesis = genesisFor(who)
+        const regs = AuthorityRegisters.initial(genesis)
+        if (banned) regs.banned.add('account:mail:ada')
         const plain = guestStanding(genesis, regs, fact(false), 'book', t)
         const named = guestStanding(genesis, regs, fact(true), 'book', t)
         const { displayName, ...rest } = named ?? {}
@@ -181,8 +197,3 @@ describe('guest names (Layer 3)', () => {
     ), { numRuns: 60 })
   }, 300_000)
 })
-
-/** A Datalog string value, as `vString` (`@chronolog/datalog`) makes it. */
-function vString(value: string) {
-  return { kind: 'string' as const, value }
-}

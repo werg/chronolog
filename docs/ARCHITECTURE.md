@@ -2,7 +2,7 @@
 
 Chronolog is a **local-first, programmable interpretation and deterministic execution runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
 
-- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), `$admission` (membership, authorization and history admission), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
+- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), the authority domain (membership and authorization), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
 - **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
 - **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
 - **Challengeable derivations:** builds, page publications, state and control snapshots and notary checkpoints are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by signed claims. Clients independently verify the computation and use their own output on a mismatch, and a quorum-confirmed `$builders` challenge sanctions the dishonest signer or the false challenger. See [Derivations, claims, challenges and sanctions](DERIVATIONS.md).
@@ -25,20 +25,20 @@ Authenticated sets, authority relation indexes, settlement deltas, and exported 
 
 ### Unified Datalog Authority (`@chronolog/datalog`)
 
-Membership, capabilities, delegation, settlement verification, publishing rules, builder trust, fuel budgets, and trust axes are expressed in one deterministic, stratifiable Biscuit-style Datalog language specified in [Datalog Formal Specification](DATALOG_SPEC.md). Three evaluators obey a strict normative parity law producing bit-identical relation tuples and prolly-tree `authorityRoot`s, and the jet refuses (`DatalogJetUnsupportedError`) what it cannot reproduce. Fuel is normative only for the reference: its from-scratch `UsageVector` defines the `vm:fuel_exhausted` boundary, the incremental evaluator matches it on its first apply, and the WASM jet runs the same semi-naive, hash-indexed algorithm and counts exactly its `sqlSteps` component, not the whole vector ([spec §6.2, §7](DATALOG_SPEC.md)):
+Membership, capabilities, delegation, settlement verification, publishing rules, builder trust, fuel budgets, and trust axes are expressed in one deterministic, stratifiable Biscuit-style Datalog language specified in [Datalog Formal Specification](DATALOG_SPEC.md). Two evaluators obey a strict normative parity law producing bit-identical relation tuples and prolly-tree `authorityRoot`s. Fuel is normative only for the reference: its from-scratch `UsageVector` defines the `vm:fuel_exhausted` boundary, and the incremental evaluator matches it on its first apply ([spec §6.2, §7](DATALOG_SPEC.md)). The two evaluators are:
 
-1. **Reference Interpreter** (`packages/datalog/src/reference.ts`),
-2. **SQL/DBSP + DRed Evaluator** (`packages/datalog/src/sql-dbsp.ts`) for incremental Z-set maintenance and recursive deletion, and
-3. **Rust Pure-WASM Authority Jet** (`packages/datalog/wasm/authority-jet.wasm`, `packages/datalog/src/wasm-jet.ts`) for standard presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`, `settlementAndHistory`, `publishingAndBuilders`, `fuelAndNotifications`, `paranoidAxes`). Constrained serverless hosts (`tier: 'worker'`) allow statically bundled jets and fail loudly with `authority:unsupported_ruleset_on_worker` on custom or dynamic WASM predicate rulesets.
+1. **Reference Interpreter** (`packages/datalog/src/reference.ts`), and
+2. **SQL/DBSP + DRed Evaluator** (`packages/datalog/src/sql-dbsp.ts`) for incremental Z-set maintenance and recursive deletion.
 
-### Height-Stratified Clocks & Monotonic Takeover Fences
+A Rust authority jet was measured against the incremental path and deleted, because it never beat it ([performance](PERFORMANCE.md#authority-jet-measured-and-deleted)).
 
-`DomainSettlementTracker` (`packages/kernel/src/consensus-state.ts`) models sequencer, Raft CFT, Tendermint BFT, external notary, and clockless domains under one settlement contract:
+### Finality
 
-- **Height-stratified verification:** statement `h + 1` is verified strictly against committed state at height `h`, pinning exact dependency links (`maxLinkLagMs`).
-- **Monotonic `recoveryFence`:** revoking a standby/recovery principal advances `recoveryFence`, preventing a revoked standby from resurrecting itself by anchoring a timed takeover at an earlier height (`TAKEOVER_BELOW_RECOVERY_FENCE`). Only revocations and governed takeovers move the fence (a sequencer's signed `recoveryFence` is ignored), and the fence never binds a governed takeover.
-- **Anchored, clock-checked takeovers:** a takeover's `predecessor` must be the statement held at its anchor (an anchor no longer held fails closed). A timed takeover goes on only from the tip and is measured on the verifier's own clock (`applyStatement(…, { nowMs })`), never on the time the standby signs; without a clock it is refused. Contracts need `1 ≤ threshold ≤ n`, a strict majority for Raft and more than two thirds for Tendermint committees (`settlementContractProblem`).
-- **Conflict safety & supersession:** competing valid takeovers at the same `(preTakeoverEpoch, anchorHeight)` halt advancement (`takeover-conflict`); old-epoch statements arriving after a takeover are fenced as `superseded` without falsely slashing an honest partitioned primary, and a deposed epoch's equivocation is kept as evidence (`deposedEquivocations`) but never halts the current epoch; a governed takeover can always move a halted domain on; and `protectCertifiedPrefix` blocks weaker takeovers from rolling back certified committee prefixes that released irreversible effects.
+Finality has one model: genesis-named signers' hash-chained anchor statements (`packages/peer-session/src/log-anchors.ts`, [finality](FINALITY.md)). There is no settlement tracker, takeover fence or consensus driver.
+
+### Domain records
+
+A page log's genesis states each domain's initial record (`DomainRecord`: topics, ordering `lane`, `finality` verifier binding, `privacy`, `factFuel`), the authority domain's finality (`authorityFinality`) and the authority rule set it starts under (`authorityRules`, a `STANDARD_RULES` CAS ref). The authority domain keeps them as registers of segments `{ from, value }` seeded at `GENESIS_POSITION`, and an admin rotates them with `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry` and `authority_rules` facts; a fact at author time `r` takes effect from `r + 1`, and `seal` (`lane`, `finality`, `privacy`, `registry:<name>`, `authority_rules`) freezes a choice for good. `LogAuthorityView.privacyAt`, `finalityAt` and `laneAt` read them ([sovereign domains](SOVEREIGN_DOMAINS.md)).
 
 ### Sovereign 3-Layer Fuel & Gas
 
@@ -63,7 +63,7 @@ The same kept history answers observers. `LogSession.exportHistory` (`LogApplica
 
 ### Verified cross-log sharing
 
-[Observations](SHARING.md) connect independently governed logs through exact pinned-program replay or qualified narrow sequence proofs. Every receiver verifies the computation; source disclosure and target permissions remain separate. Evidence joins by exact source coverage and can retract maintained permissions and dependent writes. Verified dependencies form a bounded, anchored DAG. Authority and outboxes use the common replay path; see the guide for disclosure, retention and proof limits.
+[Observations](PAGE_OBSERVATIONS.md) connect independently governed page logs through exact replay of the signed facts or a page-fact proof. Every receiver verifies the computation; the source's on-log consent and the target's permissions remain separate. Evidence joins by exact source coverage. See the guide for exports, consent, the outbox, following and proof limits.
 
 ### Delegated roles from another log
 
@@ -91,7 +91,7 @@ A new device calls `requestRecovery({ label?, attestation? })` (a `recovery_requ
 
 Every domain fold keeps each topic's last write: the fact id of the last write accepted on it (`DomainFoldEngine.getTopicLastOp`), committed in the domain's state root and carried by checkpoints (`DomainFoldState.lastOps`). A read view gives it (`LogReadView.topicLastOpId(topic)`, `null` while no write changed the topic), and a write may assume it: `LogApplicationSession.submit({ updates, assumes: [{ topic, lastOpId }] })` signs the assumptions into the fact (`UnsignedFact.assumes`, at most `MAX_FACT_ASSUMPTIONS`, topics of the write's own domain, else `ASSUMPTION_CROSS_DOMAIN`). Wherever the fact folds (provisionally, then in settled order on every replica), a topic whose last write is no longer the assumed one refuses the whole write (`ASSUMPTION_FAILED:<topic>`), so it never applies over a change its author did not read. `simulate` takes the same assumptions.
 
-The fold keeps each author's last accepted write in the domain too (fact id and effective time), committed in the state root and carried by checkpoints (`DomainFoldState.authorLastOps`). Programs read both through `DomainFoldContext.foldHeads()` (`ReducerInvocationInput.foldHeads`): `ctx.topicLastOpId` and SQL `chronolog_topic_last_op`, `ctx.authorLastOpId`, `ctx.authorLastOpTime` and SQL `chronolog_author_last_op` answer fact ids, the ids `assumes` and `topicLastOpId` use. A program sees its own write's fact id as `tx.factId` (every part of a multi-part write shares it; `tx.opId` is the intent id), so it can compare the two. Inside a write they give the heads before it, in a read the heads of the read's state. A page log keeps no outcome per fact as state (a checkpoint carries none), so `ctx.opOutcome` and SQL `chronolog_op` fail with `op_outcome:unavailable` there rather than answer. An ephemeral topic keeps no heads, so its programs get `fold_heads:unknown` for every lookup. SQL `chronolog_tx` answers as `tx`: its `op_id` is `tx.opId` and its `fact_id` is `tx.factId`. On `TopicKernel`, which names writes by operation id, `fact_id` is the operation id (`op_id`, `tx.opId`; `tx.factId` is absent), so in both engines `fact_id` is the id `chronolog_topic_last_op` names the write by once it is accepted.
+The fold keeps each author's last accepted write in the domain too (fact id and effective time), keyed by the author's 32-byte principal id (`principalIdSync`, `SHA-256("chronolog/principal/v1" || publicKey)`), committed in the state root and carried by checkpoints (`DomainFoldState.authorLastOps`). A program may ask by public key or by principal id (`authorHeadKey`). Programs read both through `DomainFoldContext.foldHeads()` (`ReducerInvocationInput.foldHeads`): `ctx.topicLastOpId` and SQL `chronolog_topic_last_op`, `ctx.authorLastOpId`, `ctx.authorLastOpTime` and SQL `chronolog_author_last_op` answer fact ids, the ids `assumes` and `topicLastOpId` use. A program sees its own write's fact id as `tx.factId` (every part of a multi-part write shares it; `tx.opId` is the intent id), so it can compare the two. Inside a write they give the heads before it, in a read the heads of the read's state. A page log keeps no outcome per fact as state (a checkpoint carries none), so `ctx.opOutcome` and SQL `chronolog_op` fail with `op_outcome:unavailable` there rather than answer. An ephemeral topic keeps no heads, so its programs get `fold_heads:unknown` for every lookup. SQL `chronolog_tx` answers as `tx`: its `op_id` is `tx.opId` and its `fact_id` is `tx.factId`. On `TopicKernel`, which names writes by operation id, `fact_id` is the operation id (`op_id`, `tx.opId`; `tx.factId` is absent), so in both engines `fact_id` is the id `chronolog_topic_last_op` names the write by once it is accepted.
 
 A read view lists the writes its revision folded (`readEvents({ topics?, cursor?, limit? })`): one event per update with the write's fact id (`opId`), request id (`operationId`), author, author time, topic, command, payload, outcome and settlement (`null` while provisional), settled writes in the order the service settled them and provisional ones after; the cursor pages within that view (`LogSession.foldedCommands`). A domain that started from a checkpoint lists the writes after it.
 
@@ -105,58 +105,17 @@ Topics are not fixed at genesis: an administrator binds a new one later (`LogApp
 
 A log receives an unordered set of standalone ML-DSA-65-signed facts. A root log's identity is its genesis hash; a fork extends that identity with signed fork origins. Every operation signs its target `logId`, and state-defined admission decides whether the destination accepts selected source logs. Ordinary facts carry no causal parent links. Replication reconciles sets and fetches referenced CAS subgraphs; arrival order has no semantic authority.
 
-The runtime gives this fact set an explicit meaning in three steps:
+The runtime gives this fact set an explicit meaning per domain: the domain's sequencer settles its facts into an order, and the domain fold (`DomainFoldEngine`) runs each bound topic's pinned program over them. The same facts and bindings give the same state, outcomes and effects whatever order they were discovered in or how often they were delivered.
 
-| Object | What it commits | What does not change it |
-| --- | --- | --- |
-| `InterpretationInput` | Exact canonical fact cut, log/topic, pinned definition, imported evidence/views, baseline and proposal context. | Fact discovery order and duplicate delivery. |
-| `ExecutionPlan` | Exact command sequence, execution definition, semantic base, immutable context and limits. | Local cache layout or checkpoint frequency. |
-| `TopicRevision` | Input and plan identities, complete state, outcome and effect commitments, and visibility. | Additional equivalent evidence or where that computation is accepted. |
-
-`genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. The default `chronological` program orders by `(authorTimestampMs, author, opId)`. `proposalOrder` takes an explicit sequence from proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
+`genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
 
 The current kernel represents one application owner as topic `application`; its named state components retain their existing reducer bindings and privacy partitions. This is not a claim that independently governed topic owners or a validator network are already created automatically by `ApplicationSession`.
 
 `ctx.views` is an immutable part of the execution plan. The same production candidate pipeline serves replay, simulations and conflict alternatives, and copy-on-write storage keeps simulation effects isolated. A complete revision exists only when the exact plan has finished; missing inputs remain resumable dependencies rather than rejected commands. Checkpoints bind the exact plan, so a changed selection or context cannot silently reuse a different computation's prefix.
 
-### Authority and Messaging Are Pinned Programs
+### Consensus Engines
 
-The qualified `authorityChronological` interpretation derives one immutable public authority context using the same logical-request classifier as execution. Its canonical command/query component reads that context without maintaining a second authority state. Public ordinary facts remain part of the authority cut because they can consume a later endorsement's request identity. Private facts cannot alter public authority. Missing verified facts leave explicit history requirements; an unavailable interpreter blocks new reads of its stale context.
-
-The sealed outbox sender program uses ordinary admission, request binding, SQL state and named queries. A receiver verifies the source's executed `message` query and a ciphertext inclusion path. Delivery identity is the canonical logical effect ID, so a nonce alias cannot duplicate a message. The source and receiver have no native authority/outbox prepass, alternate retry ledger, contributor eligibility exception or history-filtering bypass. Genesis helpers compose the pinned programs while retaining friendly session APIs. See [verified sharing](VERIFIED_SHARING.md).
-
-### Evidence, Authority and Protocol Safety
-
-Verification produces an immutable capability; installation changes a separately fenced accepted frontier. `RevisionFrontierStore` requires explicit interpretation and execution claims, a complete continuation, and a matching predecessor/acceptance fence. Its atomic transaction installs the accepted relation and optional physical continuation pointer. Physical layout is excluded from semantic identity. Equivalent evidence and inherited assumptions join without changing the revision or accepted-relation identity. Conflicting execution roots for one plan, or different decisions for one protocol slot, are retained as conflict evidence and stop normal advancement.
-
-Portable ML-DSA-65 evidence distinguishes replay, certified closure, Raft crash-tolerant decisions and Tendermint Byzantine-tolerant decisions. The verifier checks the reader's authenticated configuration, exact claims, phase, definition, input/output bindings and distinct signers. A signature over ordering never silently becomes a signature over execution. Raft uses a strict majority and explicit crash assumptions; Tendermint uses any equal-weight committee of `n` members, tolerating `f = ⌊(n−1)/3⌋` Byzantine members with a threshold of more than two thirds (`⌊2n/3⌋ + 1`). Certified closure does not claim unique agreement.
-
-`ProtocolSafetyJournal` atomically persists protocol state and exact unsigned intents before signing. It persists each completed signature before exposing it, and records publication attempts before delivery. Identity fences and generations reject stale transitions. A verified accepted agreement can advance a monotonic `closedThrough` fence and archive finalized signing intents. New signatures at or below that fence are forbidden; exact old signatures and pending delivery obligations remain recoverable. Publication acknowledgments use fenced delivery metadata, so retirement during an in-flight delivery neither loses the retry nor recreates a malformed active intent. Active signing and transport limits bound unfinished work, rather than successful lifetime traffic.
-
-Protocol safety state is separate from application continuation state. Restoring a continuation never restores votes, locks or a signing identity. Governance handoff verifies an outgoing proposal, successor readiness and outgoing terminal activation against one predeclared target anchor, avoiding a certificate-hash cycle. The native engines currently have fixed membership and epoch; live membership replacement uses a separately verified handoff rather than editing their configuration in place.
-
-### Native Agreement Uses the Same Interpreter
-
-The [`protocols` crate](../protocols/README.md) adapts actual TiKV `raft-rs` and Informal Systems Malachite engines. Both have bounded native JSONL bridges, with parent callbacks for strict persistence, original-message authentication, application validation and checkpoint acceptance. The binary hash and pinned engine version are part of the authenticated protocol configuration. The native child has no signing keys or implicit network/storage authority.
-
-`NativeRaftReplica` and `NativeBftReplica`, available from `@chronolog/peer-session/native`, share `ProtocolRuntimeJournal` and `ProtocolInterpretationHost`. The common preparation service authenticates original operations, re-verifies observation evidence, evaluates the pinned interpreter and application through the production `TopicKernel`, and publishes a complete private CAS closure. Protocol values bind that proposal root, the resulting revision and its predecessor. Neither engine implements another application executor.
-
-| Profile | Native agreement and application validation | Safe retirement and catch-up |
-| --- | --- | --- |
-| Raft CFT | Actual elections, append/match/commit and recovery run in `raft-rs`. Committed capsule pointers are independently replayed before execution attestations or the local executed watermark advance. | `checkpoint()` creates a real Raft snapshot only at an executed, certified application position. Lagging replicas receive it through Raft's `MsgSnapshot`; an arbitrary committed index cannot synthesize an application snapshot. |
-| Tendermint BFT | Actual rounds, lock/valid-value rules and decisions run in Malachite. Each replica retrieves and executes a proposal before voting; original signed envelopes are authenticated again during recovery. | `advance()` compacts a completed height only after the application has accepted its certificate. The anchor retains the original proposal and distinct quorum precommits. `checkpoint()` and `installCheckpoint()` transfer that proof together with the portable application certificate. |
-
-A native process cannot release dependent effects until the parent acknowledges the exact strict journal commit. The parent then signs retained outbound intents and exposes stable retry bytes. BFT ingress coalesces identical semantic slots, rejects equivocation and bounds future-round admission. A `deferred` result leaves retransmission with the sender; it must not be acknowledged as accepted delivery. Unconsumed transport hints outside the documented round window can be discarded without discarding native locks or already signed obligations.
-
-Ordinary native `acceptCertificate()` corresponds to a locally executed committed or decided position. A replica that must jump protocol positions installs a qualified checkpoint instead. The common checkpoint verifier checks the same fixed configuration and epoch, distinct signer thresholds, full interpretation and execution claims, and containment of the locally accepted fact cut. Ordinary successor adoption still requires the direct predecessor. Checkpoint adoption may skip intermediate positions, but must be strictly newer and cannot erase known conflicts. The store retains each exact acceptance identity and position separately, including when several positions select the same computation.
-
-Checkpoint protocol state and application authority have separate durability steps. An incoming snapshot can be durably present while its application data is missing. In that state, native mutations and dependent output remain suspended; the accepted frontier and executed watermark do not advance. Once private dependencies become available, the host replays the full cut, publishes the complete continuation, atomically adopts its authority, and acknowledges execution to the native engine. Recovery repeats original evidence verification and resumes an interrupted acceptance. Revalidating an older retained snapshot never rewinds newer accepted state.
-
-Public native replicas expose a frozen reader for their frontier. `PreparedInterpretation`, the common host, proposal/restore helpers, and their matching verification functions are exported from the same native package owner for applications that need controlled lower-level composition. Verification receipts are process-local capabilities protected by an owner-local brand. Across independently bundled packages or processes, transfer original `DecisionCertificate`, `ProtocolCheckpoint` and proposal bytes, then call the receiving host's verifier or acceptance method. A serialized receipt or a receipt minted by another bundle is not an authority shortcut.
-
-The caller drives timers, delivers authenticated protocol messages, acknowledges accepted transport delivery, distributes certificates and replicates the authorized private CAS closure. Raft applications periodically call `checkpoint()` as accepted positions advance; BFT applications call `advance()` after accepted decisions. Active transcript, message and checkpoint byte limits are explicit backpressure/capacity boundaries. They do not silently truncate unfinished safety state. This native integration does not automatically create a validator network from `ApplicationSession`, and browser/WASI engine deployment remains a separate qualification target.
-
-The end-to-end gate starts real child-process engines with real ML-DSA signatures and SQLite journals, checks missing-data suspension and checkpoint catch-up, and reopens physical state. Stateright checks use the same production engine adapters with bounded schedules and separately documented assumptions; they are not an unbounded proof of either consensus algorithm. See [verification scope and bounds](VERIFICATION.md#production-consensus-cores-and-stateright).
+The [`protocols` crate](../protocols/README.md) keeps the actual TiKV `raft-rs` and Informal Systems Malachite cores behind one synchronous step machine with explicit effects for strict persistence, original-message authentication, validation and checkpoint acceptance. Its durable journal is written before anything is sent, so a restart never signs twice, and it is separate from rewindable application state. The only transport is one WASI reactor (`engine.wasm`, shipped in `@chronolog/materializer` and loaded only on request). The cores are kept as future producers for `settled-sequence` domains: Malachite batches carry a `bft-qc` certificate and Raft commits are node-signed for the `crash-quorum` verifier. They order batches and never execute the application, and reads come from the log. See [consensus engines](CONSENSUS_ENGINES.md) and [verification scope and bounds](VERIFICATION.md#production-consensus-cores-and-stateright).
 
 ### 2. Shared Rollback and Replay over One CAS
 
@@ -188,9 +147,9 @@ State is a map of named **topics**. The control topic `$reducers` maps specifier
 
 - **Scoped resolution and attenuation:** QuickJS-NG resolves `pkg:<pkgHash>/<path>`, relative imports and per-package `dependencies` (two packages can depend on incompatible versions of a library). Each package receives only the builtins in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
 - **Reducer context:** reducers see deep-frozen inputs and a `ctx` with immutable plan `ctx.views`, `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (on a log with Datalog authority, the grammar's words as `LOG_PROGRAM_CAPABILITIES` defines them: `reader` and `member` hold `read`, `writer` holds `write`, `publisher` holds `bind` (binds programs, publishes releases), `administrator` holds `bind` or `admin`, and `agent` is an agent account's device; `guardian`, `scope:<name>`, authority action names and any other name throw `capability:unknown`), `ctx.reject()`, `ctx.effectId(slot, generation = 0)`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@5`: SHA-256, HMAC-SHA256, canonical application-effect identity, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
-- **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. Unmetered execution requires the module hash in the signed `$reducers.unmetered` allowlist. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
+- **One deterministic fuel budget:** each fact part runs under its domain's `factFuel` ([CRDT contract](CRDT_CONTRACT.md)). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
-- **Evolving or frozen rules:** binding `$reducers` to `adminOnlyReducers` or `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
+- **Evolving or frozen rules:** a new `bind` fact changes a topic's program at an exact point in its domain's order ([templates](TEMPLATES.md#upgrade-logs-when-the-template-changes)). A `bind` seal on the topic freezes its program for good ([CRDT contract §7](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals)).
 
 ### 4. Derivations, `$builders` & Trusted Mirror Caching
 
@@ -251,23 +210,13 @@ Rollback-and-replay works for any deterministic reducer over CAS, so a relationa
 
 ## Admission, Seals, Encryption & Blind Hosting
 
-### Unified `$admission`
+### Authority
 
-One state-defined topic (`chronolog/admission`) holds membership, roles, scopes, invites, guardians, signal rules, per-topic access and the history schedule. Its module provides:
+A page log's permissions live in its `authority` domain: one rule set (`authority_rules`) derives each principal's capabilities, and one evaluator answers the fold, `ctx.can`, SQL `chronolog_can()` and the hosting service. Domains, registries and seals are authority facts as well. See [the interpretation and state contract](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals) and [the authority model](AUTHORITY_MODEL.md).
 
-- `authorizeLogTarget(state, tx, ctx)`: a target precondition on every operation, including admission-only operations; `tx.logId` is the signed target and `ctx.logId` is this destination;
-- `authorize(state, tx, ctx)`: a fail-closed role gate before operations that update non-admission topics (topic reducers can only tighten it);
-- `verify(before, after, tx, ctx)`: optional cross-topic post-conditions;
-- `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)`: history admission over candidate operations and external evidence;
-- signal rules for the live lane, and `query` with `{ kind: 'can' | 'roster' | 'signals' | 'schedule' | 'guardians' }`.
+### Seals
 
-Presets, all from `chronolog/admission`, are built by `defineAdmission(model)` from one shared core: `attestedAdmission` (the default: host-attested membership plus guardian M-of-N recovery), `openAdmission` (public logs with blocking and vouching), and `multisigAdmission` (M-of-N governance without a host). `createAdmission({ base, reduce?, authorizeLogTarget?, authorize?, verify?, admit?, query? })` overlays custom hooks on any preset. The target hook is replaceable; the role overlay only tightens the base decision. Standard `$admission.logTargets` rules configure allowed sources, topics, timestamps and exact operation hashes, with optional `$forks` registry grants. Every member record carries `admittedBy`. Host attestations use `chronolog/host-attestation/v2`: the payload names the `logId` and an `expiresAtMs`, and attested wrap keys must match the member record.
-
-The **history schedule** (`$admission.schedule`) is a list of time-scoped policies. `open` is the default; the other kinds are `signed-frontier`, `threshold-quorum`, `member-quorum` (`{ threshold, scope? }`; by convention the scope is `admission:attest`, and without one administrators sign), `optimistic-challenge`, `merkle-anchor` and `pinned-checkpoint`. History admission never assigns order, and missing checkpoints never block local authoring. `session.admission` exposes `status`, `opStatus`, `equivocations`, `schedulePolicy`, `pinCheckpoint`, `pinFrontier`, `createCheckpoint`, `bootstrapFromCheckpoint` and `submitEvidence`.
-
-### `$seals`
-
-A plain-data ratchet (`chronolog/seals`) that the kernel checks before every commit. `reducers[topic]: true` pins a topic's reducer binding forever, and `paths[topic][path]: 'frozen' | 'append-only'` locks JSON subtrees (for example `$admission.schedule` frozen while `$admission.members` stays mutable). Seals can never be removed or weakened, and a path seal also pins its topic's reducer unless `allowMutableReducer: true`. Because a reducer pin covers the full import map, sealing any reducer freezes the import map. On private logs, public `$seals.paths` may name only `$*` topics; application paths are sealed in the encrypted `chronolog.seals.<group>` topic of their key group and enforced inside that partition, so the blind host never sees private paths (`session.privateSeals(group)`).
+A page log's `seal` authority fact freezes one action on one resource for good, for example `bind` on a topic or `release` on a branch. Seals can never be removed or weakened. See [CRDT contract §7](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals).
 
 ### Key groups (`$keys`, `chronolog/groups`)
 
@@ -296,32 +245,29 @@ See [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md) for the threat ass
 
 ### Blind hosting
 
-On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `executionState`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
+On `privateLog: true`, the control topics (`$reducers`, `$seals`, `$keys`, `$publications`, `$mounts`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `executionState`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
 
 ### Snapshots, views and signals
 
 - **Page-log checkpoints:** a page-log reader starts each domain from the newest checkpoint an owner or admin claimed. It verifies the checkpoint against the sequencer's statement and the signed authority root, and folds only the facts after it. Replay from the genesis is opt-in (CRDT contract §4, "Page-log checkpoints").
 - **Kernel snapshots (`TopicKernel`):** a replica can stage a materialized snapshot while independently replaying its original facts. The candidate must match that replay before supplying verified reads or permissions. Explicit provisional UI views may present application data using verified code and controls. See the [CRDT contract](CRDT_CONTRACT.md).
 - **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation, over a v2 session or a page log's `LogApplicationSession`), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
-- **Signals:** `@chronolog/signals` is a signed, bounded, ephemeral live lane governed by the `$admission` signal rules.
+- **Signals:** a page log's signed, bounded, ephemeral live lane (`log-signals.ts`), carried by the peer mesh and governed by the log's signal rules.
 
 ---
 
 ## Standard Modules
 
-Chronolog pins 24 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade under its own `$reducers` governance and `$seals`.
+Chronolog pins 23 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade by binding a new program, unless a `bind` seal freezes the topic.
 
 | Category | Module | Purpose |
 | --- | --- | --- |
-| **Control plane** | `chronolog/admission` | `$admission`: `defineAdmission`, `attestedAdmission`, `openAdmission`, `multisigAdmission`, `createAdmission`, and `adminOnlyReducers`. |
-| | `chronolog/forks` | `registeredForks` (`$forks`): cooperative notices, selective operation grants, inclusion and closure. |
-| | `chronolog/seals` | `monotonicSeals` (`$seals`) and `privateSeals` (encrypted `chronolog.seals.<group>`): reducer pins and `frozen` / `append-only` paths. |
-| | `chronolog/groups` | `keyGroups` (`$keys`: flat or TreeKEM envelope groups, per-group policy, recovery vault, `needsRotation`) and `privateGroups` (sealed private groups). |
+| **Control plane** | `chronolog/groups` | `keyGroups` (`$keys`: flat or TreeKEM envelope groups, per-group policy, recovery vault, `needsRotation`) and `privateGroups` (sealed private groups). |
 | | `chronolog/keybox` | Shared lockbox rules: suites, suite ranking, `minSuite` checks and box validation. |
 | | `chronolog/reducer` | `defineReducer`: declarative reducers with schema validation, capability and scope checks, hooks and `describe()`. |
 | | `chronolog/publications` | `signedReleases`: static releases referencing public CAS and a `chronolog-tree/v1` `treeRoot`. |
 | | `chronolog/mounts` | `verifiedMounts`: signed snapshots of other logs, queried with `ctx.mountQuery()`. |
-| | `chronolog/builders` | `attestedBuilders` and `attestedReducers`: M-of-N builder and auditor governance. |
+| | `chronolog/builders` | `attestedBuilders`: builder, auditor and verifier keys, challenges resolved by a verifier quorum, sanctions and faults. |
 | **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
 | | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`, `sealRecipientsPolicy`, `groupBoxPolicy`. |
 | | `chronolog/sqlite-helpers` | `defineSqlReducer`, `withDb`, `rowsToObjects` for custom SQLite reducers. |
@@ -479,14 +425,13 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`@chronolog/authority`](../packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations, and portable `/interpretation` contracts. |
 | [`@chronolog/materializer`](../packages/materializer/README.md) | `TopicKernel`, pinned interpretation, isolated candidate execution, `QuickJsSandbox`, `WasmSandbox`, durable protocol journals, revision adoption and standard modules. |
 | [`chronolog-db`](../packages/sqlite-cas/README.md) | Deterministic SQLite + FTS5 + `sqlite-vec` WASM over a 4 KiB Merkle-paged CAS VFS. |
-| [`@chronolog/signals`](../packages/signals/README.md) | Signed, bounded, ephemeral live messages. |
 | [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md) | WebRTC data-channel and media transport with in-band negotiation. |
 | [`@chronolog/prolly`](../packages/prolly/src/index.ts) | History-independent prolly trees, O(Δ) diffs, and `hash-keyed` / `order-keyed` inclusion and absence proofs. |
-| [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, prolly commitments and `authority-jet.wasm`. |
+| [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, and prolly commitments. |
 | [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas and intrinsic Negentropy. |
 | [`@chronolog/derivations`](../packages/derivations/src/index.ts) | ML-DSA-65 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
 | [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
-| [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite adapters, both native bridges, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
+| [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite cores behind one step machine and WASI reactor, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
 | [`@chronolog/pack`](../packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |
 
 ---
@@ -504,7 +449,6 @@ Standalone tarballs:
 ```sh
 pnpm package:authority   # @chronolog/authority
 pnpm package:session     # @chronolog/peer-session (zero native builds)
-pnpm package:signals     # @chronolog/signals
 pnpm package:pack        # @chronolog/pack
 ```
 
@@ -515,7 +459,7 @@ pnpm package:pack        # @chronolog/pack
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
-- [Authored Operation-Set Guide](authored-operation-set.md): operation lifecycle, offline authoring, rewrapping, retention, views and checkpoints.
+- [Lifecycle of a write](authored-operation-set.md): authoring, the returned operation, ordering, reactive views and checkpoints on a page log.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
 - [Log templates](TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.
 - [Forking and merging](FORKS.md): Merkle fork identities, closed/open forks, registration, reviewed cherry-picks and selective merges.

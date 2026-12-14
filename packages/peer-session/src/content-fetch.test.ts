@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
 import { LogApplicationSession } from './log-application.js'
 import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { domainRecordOf } from './domain-records.js'
 import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogService, LogSession } from './log-session.js'
 
 const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
@@ -70,7 +71,7 @@ describe('bounded public content retrieval', () => {
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
       creator: identity,
-      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'] }],
+      domains: [{ domain: 'files', isDefaultDomain: true, topics: ['files'] }],
     })
     const source = await graph()
     const publisher = new LogSession({
@@ -106,7 +107,7 @@ describe('bounded public content retrieval', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const reader = new LogSession({
       logId: 'a'.repeat(64), identity: createLogIdentity(), host,
-      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'] }],
+      domains: [domainRecordOf({ domain: 'files', isDefaultDomain: true, topics: ['files'] })],
       modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
     })
     const read = source.cas.get.bind(source.cas)
@@ -134,7 +135,7 @@ describe('bounded public content retrieval', () => {
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
       creator: identity,
-      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'] }],
+      domains: [{ domain: 'files', isDefaultDomain: true, topics: ['files'] }],
     })
     const source = await graph()
     const publisher = new LogSession({
@@ -253,7 +254,7 @@ describe('bounded public content retrieval', () => {
     const identity = createLogIdentity()
     const session = (cas: ContentAddressedStore) => new LogSession({
       logId: 'offline-content', identity,
-      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'] }],
+      domains: [domainRecordOf({ domain: 'files', isDefaultDomain: true, topics: ['files'] })],
       modules: { cas, sandbox: new QuickJsSandbox() },
     })
     const complete = session(source.cas)

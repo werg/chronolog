@@ -41,6 +41,13 @@ export interface CostSchedule {
   readonly perStatementMaxFuel: number
 }
 
+/**
+ * Metered WASM instructions per fuel unit (one QuickJS interrupt tick is ~10k bytecodes). The
+ * reducer sandbox debits a WASM call at this rate, and the fold charges a call's reported
+ * `wasmOps` at the same rate, so a budget means the same work on both meters.
+ */
+export const WASM_INSTRUCTIONS_PER_FUEL = 10_000
+
 export const DEFAULT_COST_SCHEDULE: CostSchedule = Object.freeze({
   v: 1,
   format: 'chronolog-cost-schedule/v1',

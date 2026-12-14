@@ -4,8 +4,10 @@ import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
-import { accountBanSubject, credentialPart, guestNamePart, guestStanding } from './datalog-authority.js'
+import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { accountBanSubject, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
+import { authorityGenesisOf } from './log-session-genesis.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -23,13 +25,27 @@ const GUESTBOOK = `export default {
   query(state) { return state }
 }`
 
+/**
+ * Open guest writes as a page does: a grant of the `guest` role (read and write, no decide) to
+ * `@signed-in` or `@anyone` on each topic (`null`: the page, which opens the page: a visitor's write
+ * then joins it), and the service's intake limits.
+ */
+async function openGuests(app: LogApplicationSession, who: 'signed-in' | 'anyone', topics: readonly string[] | null, limits?: GuestLimits): Promise<void> {
+  if (!app.roles().some(r => r.name === 'guest')) await app.defineRole('guest', { label: 'Guest', caps: ['read', 'write'] })
+  const subject = who === 'anyone' ? ANYONE : SIGNED_IN
+  for (const target of topics === null ? ['page'] : topics.map(t => `topic:${t}`)) await app.grant({ subject, role: 'guest', target })
+  if (limits !== undefined) await app.setGuestLimits(limits)
+}
+
 async function guestbookPage() {
   const sequencer = createLogIdentity()
   const host = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  // Closed to anyone who has not joined: no genesis grant to `@signed-in` or `@anyone`
+  const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'] }],
+    grants: [],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book', 'admin'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -74,7 +90,7 @@ describe('guest names', () => {
   it('a signed-in guest writes under the name it keeps, or anonymously; anyone\'s write carries no name', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -82,7 +98,7 @@ describe('guest names', () => {
     expect((await setup.bindTopic({ domain: 'app', topic: 'book', module, initialState: {} })).ok).toBe(true)
     const owned = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await owned.sync()
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await openGuests(owned, 'signed-in', ['book'])
     const visitor = createLogIdentity()
     const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await guest.sync()
@@ -97,13 +113,13 @@ describe('guest names', () => {
     await (await guest.write('book', 'sign', 2)).finalized()
     expect(await last()).toBeNull()
     // A name the guest carries without a sign-in names no one: anyone's write is anonymous
-    await owned.setGuestWrites({ who: 'anyone', topics: ['book'] })
+    await openGuests(owned, 'anyone', ['book'])
     const stranger = createLogIdentity()
     const anyone = await LogApplicationSession.open({ genesis, identity: stranger, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await anyone.sync()
     const forged = signFact({ v: 1, author: stranger.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public',
       parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 3 }, guestNamePart('Mallory')], nonce: new Uint8Array(12) }, stranger.signingSeed)
-    expect(guestStanding({ logId: genesis.logId, trustedIssuers: [host.identity.publicKeyHex] }, { guestWrites: { who: 'anyone', topics: null }, banned: new Set() }, forged, 'book', Date.now())).toEqual({ account: null })
+    expect(guestStanding(authorityGenesisOf(genesis), owned.session.authority!.latest().registers, forged, 'book', Date.now())).toEqual({ account: null })
     await (await anyone.write('book', 'sign', 4)).finalized()
     expect(await last()).toBeNull()
     await anyone.close()
@@ -126,7 +142,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect((await book(owned)).n).toBe(0)
 
     // Signed-in guests may write the guestbook (and only it)
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await openGuests(owned, 'signed-in', ['book'])
     await guest.sync()
     guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: Date.now() }) })
     await (await guest.write('book', 'sign', { hi: 2 })).finalized()
@@ -135,7 +151,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 1, last: 'acct:visitor' })
     expect((await owned.query<{ n: number }>('admin', null)).n).toBe(0)
-    // The guest never joined: it holds no role, and the authority names no new device
+    // The guest never joined: it holds no grant of its own, and the authority names no new device
     expect(owned.members().some(m => m.principalHex === visitor.publicKeyHex)).toBe(false)
 
     // Without a credential, a signed-in-only log refuses it
@@ -147,7 +163,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect((await book(owned)).n).toBe(1)
 
     // Anyone: the stranger's write lands, as anyone's
-    await owned.setGuestWrites({ who: 'anyone', topics: null })
+    await openGuests(owned, 'anyone', ['book'])
     await stranger.sync()
     await (await stranger.write('book', 'sign', { hi: 4 })).finalized()
     await owned.sync()
@@ -161,9 +177,9 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('replicas decide guest writes from the fact itself: a forged or foreign credential is no sign-in', async () => {
     const { host, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'signed-in', topics: null })
+    await openGuests(owned, 'signed-in', ['book'])
     const regs = owned.session.authority!.latest().registers
-    const authority = { logId: genesis.logId, trustedIssuers: [host.identity.publicKeyHex] }
+    const authority = authorityGenesisOf(genesis)
     const visitor = createLogIdentity()
     const command = { kind: 'command' as const, topic: 'book', command: 'sign', input: {} }
     const now = Date.now()
@@ -184,7 +200,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('bans stop a guest key or a whole account; a withdrawn fact never happened: devices fold without it, a new checkpoint leaves it out, the service drops its body and refuses it again', async () => {
     const { host, sequencer, owner, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await openGuests(owned, 'signed-in', ['book'])
     const signIn = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
       ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
     const k1 = createLogIdentity()
@@ -265,7 +281,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('signed-in guest writers can simulate and run local ephemeral branches with their guest credential', async () => {
     const { host, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await openGuests(owned, 'signed-in', ['book'])
     const visitorId = createLogIdentity()
     const guest = await LogApplicationSession.open({ genesis, identity: visitorId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await guest.sync()
@@ -292,7 +308,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('signed-in guest writers can upload public CAS content (derivation outputs/files) while unauthenticated or banned guests are rejected', async () => {
     const { host, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await openGuests(owned, 'signed-in', ['book'])
     const visitorId = createLogIdentity()
     const guest = await LogApplicationSession.open({ genesis, identity: visitorId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await guest.sync()
@@ -321,7 +337,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('guest command facts may carry same-fact execution claims, but never checkpoint claims or command-less claims', async () => {
     const { host, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await openGuests(owned, 'signed-in', ['book'])
     const outHash = await owned.cas.put(new TextEncoder().encode('execution-output'), [], 'public')
     await owned.session.publishContent([outHash])
     const visitor = createLogIdentity()
@@ -334,12 +350,13 @@ describe('guest writes: writing to a public log without joining it', () => {
     const mk = (parts: Parameters<typeof signFact>[0]['parts']) =>
       signFact({ v: 1, author: visitor.publicKey, authorTime: now, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts, nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
 
-    // By default, guests are excluded from derivation_deciders even when guest_writes is open
+    // Guests write but do not decide: the guest role has no decide
     const refusedDefault = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cmd, cred, execClaim]) })
     expect(refusedDefault).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
-    // Once signed-in guests are opted into derivation_deciders, same-fact execution claims alongside an authorized guest command are accepted
-    await owned.setDerivationDeciders({ roles: ['writer'], guests: 'signed-in' })
+    // Once signed-in accounts decide (the writer role on the page, which has decide), same-fact
+    // execution claims alongside an authorized guest command are accepted
+    await owned.grant({ subject: SIGNED_IN, role: 'writer' })
     const okRes = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cmd, cred, execClaim]) })
     expect(okRes.ok, JSON.stringify(okRes)).toBe(true)
 
@@ -356,7 +373,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('a guest\'s content uploads count against the log\'s guest limits; a member\'s do not', async () => {
     const { host, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'anyone', topics: ['book'], limits: { perKey: 2, windowMs: 86_400_000 } })
+    await openGuests(owned, 'anyone', ['book'], { perKey: 2, windowMs: 86_400_000 })
     const guest = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await guest.sync()
     const put = async (app: LogApplicationSession, text: string) =>
@@ -372,7 +389,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
   it('a guest\'s facts and content uploads draw from one budget: per key, in either order', async () => {
     const { host, owned, genesis } = await guestbookPage()
-    await owned.setGuestWrites({ who: 'anyone', topics: ['book'], limits: { perKey: 2, windowMs: 86_400_000 } })
+    await openGuests(owned, 'anyone', ['book'], { perKey: 2, windowMs: 86_400_000 })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
@@ -425,7 +442,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     }
 
     // Per account: two keys of one account share its budget of 2, whatever they send
-    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'], limits: { perKey: 5, perAccount: 2, perLog: 100, windowMs: 86_400_000 } })
+    await openGuests(owned, 'signed-in', ['book'], { perKey: 5, perAccount: 2, perLog: 100, windowMs: 86_400_000 })
     const k1 = await open('acct:shared')
     const k2 = await open('acct:shared')
     const other = await open('acct:other')
@@ -438,7 +455,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     // All guests: a log budget of 5 this window, two already used by each account above; anyone's
     // upload takes the last, and every guest is refused after it
-    await owned.setGuestWrites({ who: 'anyone', topics: ['book'], limits: { perKey: 5, perAccount: 5, perLog: 5, windowMs: 86_400_000 } })
+    await openGuests(owned, 'anyone', ['book'], { perKey: 5, perAccount: 5, perLog: 5, windowMs: 86_400_000 })
     await Promise.all([k1.app.sync(), k2.app.sync(), other.app.sync()])
     const anon = await open(null)
     expect(await anon.put('log upload')).toBe(1)
@@ -453,9 +470,9 @@ describe('guest writes: writing to a public log without joining it', () => {
 it('runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'] }],
+    domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'] }],
   })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -475,7 +492,7 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
   const write = (app: LogApplicationSession, topic: string, command: string, args: Record<string, unknown>) =>
     app.write(topic, command, { command, arguments: args })
   expect(await (await write(admin, 'db', 'migrate', { statements: ['CREATE TABLE entries (value TEXT)'] })).finalized()).toMatchObject({ outcome: 'accepted' })
-  await admin.setGuestWrites({ who: 'anyone', topics: ['vfs', 'db', 'proc'] })
+  await openGuests(admin, 'anyone', ['vfs', 'db', 'proc'])
   const guest = await open(createLogIdentity())
   expect(guest.isWriter()).toBe(false)
   expect(await (await write(guest, 'vfs', 'writeFile', { path: '/note', text: 'guest' })).finalized()).toMatchObject({ outcome: 'accepted' })
@@ -486,4 +503,81 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
   expect(await (await write(admin, 'proc', 'spawn', { pid: 'admin', runFirstQuantum: false })).finalized()).toMatchObject({ outcome: 'accepted' })
   expect(await (await write(guest, 'proc', 'deliver', { pid: 'admin', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
   expect(await (await write(guest, 'proc', 'deliver', { pid: 'guest', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:continuation_fenced' })
+})
+
+/**
+ * An open page never gains a join step (docs/AUTHORITY_MODEL.md §2.8). A grant on the page itself
+ * (the old open role) makes a visitor's first write a member's: it lands at once, joins the page and
+ * carries the role's limits. A grant on topics only (the old guest writes) keeps the visitor a guest
+ * under the guest limits. The grants decide, never whether the key joined before.
+ */
+describe('a visitor\'s first write', () => {
+  const visitorOf = async (host: LogService, genesis: DomainLogGenesis) => {
+    const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    return app
+  }
+  const unjoinedFact = (genesis: DomainLogGenesis, parts: Parameters<typeof signFact>[0]['parts']) => {
+    const key = createLogIdentity()
+    return signFact({ v: 1, author: key.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public', parts,
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, key.signingSeed)
+  }
+  const sign = { kind: 'command' as const, topic: 'book', command: 'sign', input: {} }
+
+  it('on a page open to anyone lands at once as a member\'s, joins the page under its role, and draws no guest budget', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    // The page is open to anyone as a poster (read and write, no decide); a guest budget of one per key
+    await owned.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
+    await owned.grant({ subject: ANYONE, role: 'poster' })
+    await owned.setGuestLimits({ perKey: 1, windowMs: 86_400_000 })
+    const visitor = await visitorOf(host, genesis)
+    expect(visitor.isMember()).toBe(false)
+
+    // The first write is the visitor's at once, folded locally before any round trip
+    const first = await visitor.write('book', 'sign', { hi: 1 })
+    expect(await book(visitor)).toEqual({ n: 1, last: 'member' })
+    // A second write in the same window: a member's write, under no guest budget
+    const second = await visitor.write('book', 'sign', { hi: 2 })
+    expect((await first.finalized()).outcome).toBe('accepted')
+    expect((await second.finalized()).outcome).toBe('accepted')
+    // Another member sees both, as a member's
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 2, last: 'member' })
+    // The write joined the page: the visitor is a member under the role, with no approval step
+    await visitor.joining
+    await visitor.sync()
+    expect(visitor.isMember()).toBe(true)
+    const member = owned.members().find(m => m.principalHex === visitor.publicKeyHex)
+    expect(member?.capabilities).toContain('write')
+    expect(member?.capabilities).not.toContain('decide')
+
+    // Service ingress judges a fresh key the same way, from the grants: its command is taken (as a
+    // member's, past the guest budget), and the role's limits hold: no decide, so no execution claim
+    expect((await host.submitEntry(genesis.logId, { domain: 'app', publicFact: unjoinedFact(genesis, [sign]) })).ok).toBe(true)
+    const claim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), 'cas:sha256-' + 'b'.repeat(64), 'wasi-proc-v2', 'c'.repeat(64), 'd'.repeat(64)] }
+    expect(await host.submitEntry(genesis.logId, { domain: 'app', publicFact: unjoinedFact(genesis, [sign, claim]) })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    await Promise.all([visitor.close(), owned.close()])
+  }, 120_000)
+
+  it('on a page open to anyone on some topics lands at once as a guest\'s, under the guest limits, and joins nothing', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await openGuests(owned, 'anyone', ['book'], { perKey: 1, windowMs: 86_400_000 })
+    const visitor = await visitorOf(host, genesis)
+
+    const first = await visitor.write('book', 'sign', { hi: 1 })
+    expect(await book(visitor)).toEqual({ n: 1, last: 'anyone' })
+    expect((await first.finalized()).outcome).toBe('accepted')
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 1, last: 'anyone' })
+    // The guest budget holds: the key's second write in the window is refused at ingress
+    expect(visitor.joining).toBeUndefined()
+    const fact = signFact({ v: 1, author: visitor.session.identity.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [sign], nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.session.identity.signingSeed)
+    expect(await host.submitEntry(genesis.logId, { domain: 'app', publicFact: fact })).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED' })
+    // It stays a guest: no join, not a member
+    await visitor.sync()
+    expect(visitor.isMember()).toBe(false)
+    expect(owned.members().some(m => m.principalHex === visitor.publicKeyHex)).toBe(false)
+    await Promise.all([visitor.close(), owned.close()])
+  }, 120_000)
 })

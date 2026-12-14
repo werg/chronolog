@@ -116,8 +116,8 @@ beforeAll(async () => {
   genesis = await createLog(original, {
     creator: owner,
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] },
     ],
     initialGroups: [groupEpoch(group, key1)],
   })
@@ -212,8 +212,8 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ identity: sequencer, now, autoAnchor: false })
     const host = swappable(first)
     // The service is the log's only settlement signer (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, settlement: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    const g = await createLog(first, { creator: owner, finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })
     const device = await deviceSession(host.api, g, owner, new MemoryBytesStore())
     const write = async (text: string) => {
@@ -251,8 +251,8 @@ describe('restoring a log onto its service', () => {
   it('a device holding later statements than the restoring one hands the service its chain head back', async () => {
     const first = new LogService({ identity: sequencer, now, autoAnchor: false })
     const host = swappable(first)
-    const g = await createLog(first, { creator: owner, settlement: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    const g = await createLog(first, { creator: owner, finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })
     const stale = await deviceSession(host.api, g, owner, new MemoryBytesStore())
     const laterStore = new MemoryBytesStore()
@@ -296,8 +296,8 @@ describe('restoring a log onto its service', () => {
 
   it('a signing device that lost its store signs nothing before it read its statements back', async () => {
     const service = new LogService({ identity: sequencer, now, autoAnchor: false })
-    const g = await createLog(service, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    const g = await createLog(service, { creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })
     const device = await deviceSession(service, g, owner, new MemoryBytesStore())
     await device.bootFromHost()
@@ -327,8 +327,8 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ identity: sequencer, now })
     const host = swappable(first)
     // The owner's device anchors the log with a short window (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['notes'] },
+    const g = await createLog(first, { creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
+      { domain: 'public', isDefaultDomain: true, topics: ['notes'] },
     ] })
     const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({
       genesis: g, identity, host: host.api, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
@@ -421,7 +421,7 @@ describe('restoring a log onto its service', () => {
   it('an application session reports that its service lost the log, and restores it', async () => {
     const first = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
     const host = swappable(first)
-    const g = await createLog(first, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    const g = await createLog(first, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     await admitPrincipal(first, g.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
     clock.ms += 1
     const writer = await LogSession.open({ logId: g.logId, identity: member, host: host.api, now, domains: g.domains })

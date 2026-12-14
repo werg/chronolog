@@ -37,8 +37,7 @@ export function consumeTokenBucket(buckets, actor, nowMs, { capacity = 60, refil
 /**
  * One-line guard for open/public collaborative reducers: enforces payload size cap and
  * per-author cooldown/token bucket. Administrators are exempt; so are holders of `moderator`, a
- * capability the application names when its log has one (e.g. `'scope:moderate'` under
- * `$admission`; the page log has no scopes, so there administrators moderate).
+ * capability the application names (`ctx.can(moderator, author)`), when it names one.
  */
 export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, minIntervalMs = 0, capacity = 0, refillPerSec = 1, maxBuckets = 2048, moderator = null } = {}) {
   if (ctx.can('administrator', tx.author)) return { ok: true, buckets: buckets || {} };

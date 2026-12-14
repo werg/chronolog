@@ -113,9 +113,9 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'alice' })
     const peer = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'proc/1'] }],
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'proc/1'] }],
     })
 
     // Seed standard `chronolog/schema`, `chronolog/reducer`, `chronolog/vfs`, and `chronolog/proc` into CAS

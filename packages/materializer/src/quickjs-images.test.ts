@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { perfCounters, utf8 } from '@chronolog/canonical'
-import { operationIdDigest, type JsonValue, type LogGenesis, type OperationCore, type TopicUpdate } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule } from '@chronolog/kernel'
-import { MissingDependencyError, QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
-import { TopicKernel, type KernelOperationInput } from './kernel.js'
+import { MissingDependencyError, QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
@@ -250,59 +248,38 @@ describe('warm QuickJS images', () => {
     } finally { warm.dispose(); other.dispose() }
   })
 
-  it('replays ops to identical state roots and outcomes through kernels with and without images', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const worker = `cas:sha256-${await cas.put(utf8(WORKER), [], 'public')}`
-    const other = `cas:sha256-${await cas.put(utf8(OTHER), [], 'public')}`
-    const g: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      initialTopics: {
-        $reducers: {
-          runtime: { js: QUICKJS_RUNTIME_ID, builtins: {} },
-          imports: { 'app/w': worker, 'app/o': other },
-          topics: { w: { module: 'app/w' }, other: { module: 'app/o' } },
-        },
-        other: 7,
-      },
-      limits: { maxMemoryBytes: 8 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 2, maxFuel: 60 },
-      salt: new Uint8Array(16).fill(3),
-    }
-    const author = new Uint8Array(1952).fill(0xa1)
-    const kernels = [new TopicKernel({ genesis: g, cas, vmImages: false }), new TopicKernel({ genesis: g, cas })]
-    const op = (kernel: TopicKernel, i: number, payload: JsonValue): KernelOperationInput => {
-      const updates: TopicUpdate[] = [{ topic: 'w', input: payload }]
-      const core: OperationCore = {
-        version: 1, logId: kernel.logId, author, operationId: `op-${i}`, authorTimestampMs: BigInt(100 + i),
-        nonce: new Uint8Array(16).fill(i + 1), visibility: 'public', updates,
-      }
-      return { opId: operationIdDigest(core), core }
-    }
-    const payloads: JsonValue[] = [
-      { loop: 10 }, { mode: 'throw' }, { loop: 5_000_000 }, { mode: 'reject' }, { mode: 'oom' }, { mode: 'deep' },
-      { mode: 'query', n: 2 }, { mode: 'invalid' }, { loop: 100 },
+  it('isolates successive failures and recovers identically with and without images', async () => {
+    const input = await setup()
+    const calls: Partial<ReducerInvocationInput>[] = [
+      { payload: { loop: 10 } },
+      { payload: { mode: 'throw' } },
+      { payload: { loop: 5_000_000 }, maxFuel: 60 },
+      { payload: { mode: 'reject' } },
+      { payload: { mode: 'oom' } },
+      { payload: { mode: 'deep' } },
+      { payload: { mode: 'query', n: 2 } },
+      { payload: { mode: 'invalid' } },
+      { payload: { loop: 100 } },
     ]
-    const results = []
-    try {
-      for (const kernel of kernels) {
-        const ops = payloads.map((p, i) => op(kernel, i, p))
-        const res = await kernel.materialize(ops)
-        // Replaying again from a mid-sequence fork re-evaluates through warm images too.
-        const again = await kernel.materialize([...ops].reverse())
-        results.push({
-          root: res.revision.stateRoot,
-          history: res.revision.historyDigest,
-          again: again.revision.stateRoot,
-          outcomes: res.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode, o.rejectionDetail ?? null]),
-          w: kernel.topic('w'),
-        })
+    const replay = async (sandbox: QuickJsSandbox): Promise<ReducerInvocationResult[]> => {
+      const results: ReducerInvocationResult[] = []
+      for (const call of calls) {
+        results.push(await sandbox.invoke(input({ ...call, reportUsage: true })))
       }
-    } finally { for (const kernel of kernels) kernel.dispose() }
-    expect(results[1]).toEqual(results[0])
-    const codes = results[0]!.outcomes.map(o => o[2])
-    expect(codes).toContain('vm:fuel_exhausted')
-    expect(codes).toContain('vm:limit')
-    expect(codes).toContain('vm:stack_exhausted')
-    expect(codes).toContain('reducer:crash')
+      return results
+    }
+    const fresh = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      const expected = await replay(fresh)
+      expect(await replay(warm)).toEqual(expected)
+      expect(await replay(warm)).toEqual(expected)
+      expect(expected[1]).toMatchObject({ ok: false, code: 'reducer:crash' })
+      expect(expected[2]).toMatchObject({ ok: false, code: 'vm:fuel_exhausted' })
+      expect(expected[3]).toMatchObject({ ok: true, value: { ok: false, code: 'nope' } })
+      expect(expected[4]).toMatchObject({ ok: false, code: 'vm:limit' })
+      expect(expected[5]).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
+      expect(expected.at(-1)).toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
+    } finally { fresh.dispose(); warm.dispose() }
   })
 })

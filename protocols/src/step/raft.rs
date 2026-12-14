@@ -183,10 +183,6 @@ pub fn execute<E: Exchange>(
             }
             host.receive(&bytes, number(&request.params, "authenticatedSender")?)?;
         }
-        "readIndex" => {
-            fields(&request.params, &["context"])?;
-            host.read_index(bytes(&request.params, "context")?)?;
-        }
         "propose" => {
             fields(&request.params, &["value"])?;
             host.propose(bytes(&request.params, "value")?)?;
@@ -240,7 +236,7 @@ pub fn execute<E: Exchange>(
                 io,
             })?;
             return Ok(json!({
-                "outbound":effects.outbound, "execute":effects.execute, "executeSnapshot":effects.execute_snapshot, "reads":effects.reads,
+                "outbound":effects.outbound, "execute":effects.execute, "executeSnapshot":effects.execute_snapshot,
                 "ready":host.has_ready(), "term":host.term(), "committed":host.committed()
             }));
         }

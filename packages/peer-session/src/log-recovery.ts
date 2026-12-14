@@ -9,7 +9,7 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { combineShares, mlkemOpenBase, mlkemSealBase, splitSecret } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import type { AuthorityRole, LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './datalog-authority.js'
+import type { LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './datalog-authority.js'
 import { deriveLogPrincipal, type LogPrincipalIdentity } from './log-session.js'
 
 /** The HKDF `info` the recovery keyring derives under (salted with the log id). */
@@ -91,7 +91,6 @@ export async function createGuardians(params: {
   readonly logId: string
   readonly guardians: readonly RecoveryGuardianSpec[]
   readonly threshold: number
-  readonly role: AuthorityRole
   readonly delayMs: number
 }): Promise<LogGuardiansConfig> {
   const n = params.guardians.length
@@ -122,7 +121,7 @@ export async function createGuardians(params: {
     }
     return {
       threshold: params.threshold, keyringHex: keyring.publicKeyHex, keyringWrapKeyHex: bytesToHex(keyring.wrapPublicKey),
-      role: params.role, delayMs: params.delayMs, guardians,
+      delayMs: params.delayMs, guardians,
     }
   } finally {
     secret.fill(0)

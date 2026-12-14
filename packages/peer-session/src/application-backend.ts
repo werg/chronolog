@@ -1,55 +1,45 @@
-import type { CommandOptions as InlineCommandOptions } from './session-types.js'
 import { normalizeJsonValue } from '@chronolog/protocol'
+import type { LogCommandOptions } from './application-binding.js'
+import type { ApplicationDefinition, ApplicationDescription } from './definition.js'
+import type { LogApplicationSession, LogChange, LogOperation, LogReadEventsOptions, LogReadView, LogRevision } from './log-application.js'
 
-/** The part of an application session a host adapter uses: any session that has these. */
-export interface BackendSession {
-  readonly applicationId: string
-  readonly identity?: unknown
-  readonly definition?: unknown
-  readonly status: unknown
-  readonly signal: AbortSignal
-  readonly operations: unknown
-  onStatus(listener: (status: never) => void): () => void
-  submit(input: never): Promise<unknown>
-  query(name: string, input?: unknown, options?: never): Promise<unknown>
-  readView(options?: never): Promise<unknown>
-  command?(name: string, input?: unknown, options?: never): Promise<unknown>
-  topic?(name: string): unknown
-  describe?(): Promise<unknown>
-  changes?(options?: never): unknown
-  readEvents?(options?: never): unknown
+export type BackendSession = Pick<LogApplicationSession,
+  'applicationId' | 'publicKeyHex' | 'status' | 'signal' | 'operations' | 'onStatus' | 'onChange' |
+  'submit' | 'topic' | 'readView' | 'revision'> & {
+  readonly definition?: ApplicationDefinition
+  command?(name: string, input?: unknown, options?: LogCommandOptions): Promise<LogOperation>
+  describe?(): Promise<ApplicationDescription>
+  changes?(options?: { readonly signal?: AbortSignal }): AsyncIterable<LogChange>
+  query(name: string, input?: unknown): Promise<unknown>
 }
 
-/**
- * Host adapter is structurally typed, portable and carries no host ordering authority. Methods
- * the session does not have (an unbound log session has no `command`, `describe`, `changes` or
- * `readEvents`) are absent from the adapter too.
- */
+/** Bind local or message-port log methods to their owner without exposing a signing key. */
 export function createApplicationBackend(session: BackendSession) {
-  const optional = <K extends 'command' | 'topic' | 'describe' | 'changes' | 'readEvents'>(name: K) => {
-    const fn = session[name]
-    return typeof fn === 'function' ? (fn.bind(session) as NonNullable<BackendSession[K]>) : undefined
-  }
-  const readEvents = optional('readEvents')
   return {
     applicationId: session.applicationId,
-    identity: session.identity,
+    identity: { publicKey: session.publicKeyHex },
     get definition() { return session.definition },
     get status() { return session.status },
+    get revision(): LogRevision { return session.revision },
     signal: session.signal,
     onStatus: session.onStatus.bind(session),
+    onChange: session.onChange.bind(session),
+    changes: session.changes?.bind(session),
     submit: session.submit.bind(session),
-    command: optional('command'),
+    command: session.command?.bind(session),
     query: session.query.bind(session),
-    topic: optional('topic'),
-    describe: optional('describe'),
-    changes: optional('changes'),
-    readView: session.readView.bind(session),
+    topic: session.topic.bind(session),
+    describe: session.describe?.bind(session),
+    readView: (): Promise<LogReadView> => session.readView(),
     operations: session.operations,
     events: {
-      publish: (topic: string, payload: unknown, options: InlineCommandOptions = {}) =>
-        session.submit({ ...options, updates: [{ topic, input: normalizeJsonValue(payload) }] } as never),
-      ...(readEvents !== undefined ? { read: readEvents } : {}),
+      publish: (topic: string, payload: unknown, options: LogCommandOptions = {}) =>
+        session.submit({ ...options, updates: [{ topic, input: normalizeJsonValue(payload) }] }),
+      async read(options?: LogReadEventsOptions) {
+        const view = await session.readView()
+        try { return await view.readEvents(options) }
+        finally { view.release() }
+      },
     },
   }
 }

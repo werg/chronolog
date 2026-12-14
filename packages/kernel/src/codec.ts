@@ -137,61 +137,6 @@ export interface EncryptedFactEnvelope {
   readonly content?: readonly string[]
 }
 
-export interface LocalViewCutRef {
-  readonly height: number
-  readonly viewRoot: string
-}
-
-export interface ForeignImportCutRef {
-  readonly height: number
-  readonly statementHash: string
-  readonly root: string
-}
-
-/** Exact committed dependency cut for a settlement statement (§4.2, §4.4, §6.3, §8.2). */
-export interface CommittedDependencyLinks {
-  readonly authorityHeight: number
-  readonly authorityStatementHash: string
-  readonly localViews?: Readonly<Record<string, LocalViewCutRef>>
-  readonly foreignImports?: Readonly<Record<string, ForeignImportCutRef>>
-}
-
-export interface TakeoverMetadata {
-  readonly kind: 'governed' | 'timed'
-  readonly anchorHeight: number
-  readonly preTakeoverEpoch: number
-  readonly reason?: string
-}
-
-export interface SettlementStatementBody {
-  readonly v: 1
-  readonly log: string
-  readonly domain: string
-  readonly contract: string
-  readonly epoch: number
-  readonly height: number
-  readonly predecessor: string | null
-  readonly from: number
-  readonly to: number
-  readonly throughMs: number | null
-  readonly delta: string
-  readonly time: number
-  readonly links: CommittedDependencyLinks
-  readonly recoveryFence: number
-  readonly takeover?: TakeoverMetadata
-  readonly successor?: string
-  readonly context?: Readonly<Record<string, unknown>>
-}
-
-export interface StatementSignature {
-  readonly signer: Uint8Array
-  readonly signature: Uint8Array
-}
-
-export interface DomainSettlementStatement extends SettlementStatementBody {
-  readonly signatures: readonly StatementSignature[]
-}
-
 export interface LegacyDerivationRecordV1 {
   readonly v: 1
   readonly format: 'chronolog-drv/v1'
@@ -248,7 +193,6 @@ export class KernelCodecError extends Error {
 const FACT_SIGN_DOMAIN = utf8('chronolog/fact/v1')
 const INTENT_ID_DOMAIN = utf8('chronolog/intent/v1')
 const NOTICE_SIGN_DOMAIN = utf8('chronolog/notice-header/v1')
-const STATEMENT_SIGN_DOMAIN = utf8('chronolog/statement/v1')
 
 /** Assertion relations that carry optional evidence/claims rather than semantic intent. */
 export const EVIDENCE_ASSERTION_RELATIONS: ReadonlySet<string> = new Set([
@@ -580,94 +524,6 @@ export function verifyOuterNoticeHeader(header: OuterNoticeHeader): boolean {
       signer: header.signer,
     })
     return verifyMLDSA65Sync(header.signer, concatBytes(NOTICE_SIGN_DOMAIN, payload), header.signature)
-  } catch {
-    return false
-  }
-}
-
-export function encodeStatementBody(body: SettlementStatementBody): Uint8Array {
-  if (body.v !== 1) throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'Expected statement v1')
-  assertHashHex(body.log, 'statement.log')
-  assertHashHex(body.contract, 'statement.contract')
-  assertHashHex(body.delta, 'statement.delta')
-  if (body.predecessor !== null) assertHashHex(body.predecessor, 'statement.predecessor')
-  if (body.successor !== undefined) assertHashHex(body.successor, 'statement.successor')
-  if (!Number.isSafeInteger(body.height) || body.height < 0) {
-    throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'height must be >= 0')
-  }
-  if (!Number.isSafeInteger(body.recoveryFence) || body.recoveryFence < 0) {
-    throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'recoveryFence must be >= 0')
-  }
-  // Every count and time a verifier compares must be an exact non-negative integer: NaN or
-  // Infinity would make delay and staleness comparisons silently pass.
-  const nonNegativeInt = (value: unknown, field: string): void => {
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new KernelCodecError('CODEC_INVALID_STATEMENT', `${field} must be a non-negative safe integer`)
-    }
-  }
-  nonNegativeInt(body.epoch, 'epoch')
-  nonNegativeInt(body.from, 'from')
-  nonNegativeInt(body.to, 'to')
-  nonNegativeInt(body.time, 'time')
-  if (body.throughMs !== null) nonNegativeInt(body.throughMs, 'throughMs')
-  if (typeof body.links !== 'object' || body.links === null) {
-    throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'links must be a record')
-  }
-  nonNegativeInt(body.links.authorityHeight, 'links.authorityHeight')
-  if (body.takeover !== undefined) {
-    const t = body.takeover
-    if (typeof t !== 'object' || t === null || (t.kind !== 'governed' && t.kind !== 'timed')) {
-      throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'takeover.kind must be governed or timed')
-    }
-    nonNegativeInt(t.anchorHeight, 'takeover.anchorHeight')
-    nonNegativeInt(t.preTakeoverEpoch, 'takeover.preTakeoverEpoch')
-  }
-  const canonicalBody: Record<string, unknown> = {
-    v: body.v,
-    log: body.log,
-    domain: body.domain,
-    contract: body.contract,
-    epoch: body.epoch,
-    height: body.height,
-    predecessor: body.predecessor,
-    from: body.from,
-    to: body.to,
-    throughMs: body.throughMs,
-    delta: body.delta,
-    time: body.time,
-    links: body.links,
-    recoveryFence: body.recoveryFence,
-  }
-  if (body.takeover !== undefined) canonicalBody['takeover'] = body.takeover
-  if (body.successor !== undefined) canonicalBody['successor'] = body.successor
-  if (body.context !== undefined) canonicalBody['context'] = body.context
-  return encodeKernelCbor(canonicalBody)
-}
-
-export function computeStatementHash(body: SettlementStatementBody): string {
-  return bytesToHex(sha256Sync(encodeStatementBody(body)))
-}
-
-export function signStatement(
-  body: SettlementStatementBody,
-  signerPublicKey: Uint8Array,
-  signingSeed: Uint8Array,
-): StatementSignature {
-  assertPublicKey(signerPublicKey, 'signerPublicKey')
-  const bodyBytes = encodeStatementBody(body)
-  const signature = signMLDSA65Sync(signingSeed, concatBytes(STATEMENT_SIGN_DOMAIN, bodyBytes))
-  return { signer: signerPublicKey, signature }
-}
-
-export function verifyStatementSignature(
-  body: SettlementStatementBody,
-  sig: StatementSignature,
-): boolean {
-  try {
-    assertPublicKey(sig.signer, 'sig.signer')
-    assertSignature(sig.signature, 'sig.signature')
-    const bodyBytes = encodeStatementBody(body)
-    return verifyMLDSA65Sync(sig.signer, concatBytes(STATEMENT_SIGN_DOMAIN, bodyBytes), sig.signature)
   } catch {
     return false
   }

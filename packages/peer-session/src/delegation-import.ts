@@ -48,7 +48,7 @@ export async function readDelegationImport(
   source: Pick<LogServiceApi, 'readExportedView'>,
   params: { readonly sourceLogId: string; readonly viewName: string; readonly cutTimeMs?: number; readonly held?: ImportRegister },
 ): Promise<{ readonly cut: ExportedViewPage; readonly facts: readonly DelegationViewChanges[] }> {
-  const base = params.held?.cut ?? params.held?.grants
+  const base = params.held?.grants
   const read = async (since: number | undefined): Promise<{ cut: ExportedViewPage; entries: ExportedViewPage['entries'][number][] }> => {
     const entries: ExportedViewPage['entries'][number][] = []
     let page = await source.readExportedView(params.sourceLogId, params.viewName, {

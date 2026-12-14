@@ -13,8 +13,8 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-    { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    { domain: 'fs', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
   ] })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -32,7 +32,9 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   expect(await admin.session.bindTopic({ domain: 'fs', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { policy: {
     accountsTopic: 'accounts', homePrefix: '/home', adminPaths: ['/system'], lockedPaths: [{ prefix: '/demo', topic: 'flags', flag: 'locked' }], maxFileBytes: 4,
   } } })).toMatchObject({ ok: true })
-  await admin.setGuestWrites({ who: 'anyone', topics: ['vfs'], limits: { perAccount: 256, perKey: 256 } })
+  // Anyone writes the VFS as a guest, without joining: a write grant to @anyone on its topic
+  await admin.grant({ subject: '@anyone', role: 'writer', target: 'topic:vfs' })
+  await admin.setGuestLimits({ perAccount: 256, perKey: 256 })
   const guestId = createLogIdentity()
   const guest = await open(guestId)
   guest.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: guestId.publicKeyHex, accountId, issuedAtMs: Date.now() }) })

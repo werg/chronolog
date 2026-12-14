@@ -28,9 +28,12 @@ const nativeRtc = !values['no-native-rtc'];
 if (values.release && (!nativeRtc || values['allow-dirty'])) throw new Error('Release archives require the clean universal profile');
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
-const portableEntries = Object.fromEntries([
-  'index', 'native', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
-].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
+const sessionDir = join(root, 'packages/peer-session');
+const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'utf8'));
+// Keep the public name and its actual implementation together, including renamed log modules.
+const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
+  .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
+  .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
 
 const entries = {
   ...portableEntries,
@@ -120,7 +123,8 @@ assert(
 );
 
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
-for (const entry of ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'testing', 'effects', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service']) {
+for (const entry of Object.keys(portableEntries)) {
+  if (entry === 'native' || entry === 'workerd-plugin') continue;
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing bundled entry: ${entry}`);
@@ -130,6 +134,10 @@ for (const entry of ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror',
     visited.add(path);
     const metadata = bundled.metafile.outputs[path];
     assert(metadata, `Missing bundled dependency: ${path}`);
+    for (const [source, input] of Object.entries(metadata.inputs)) {
+      if (input.bytesInOutput > 0) assert(!/(?:^|\/)werift(?:\/|$)|transport-webrtc\/src\/native\.ts$|\.node$/u.test(source),
+        `Worker-compatible entry ${entry} bundles native runtime: ${source}`);
+    }
     for (const dependency of metadata.imports) {
       if (dependency.kind === 'dynamic-import') continue;
       assert(!dependency.external || (!dependency.path.startsWith('node:') && dependency.path !== 'werift'),
@@ -150,7 +158,7 @@ const runtimeModules = Object.fromEntries(Object.entries(allOutputs).map(([path,
 }]));
 
 const eagerHeavyImpl = path =>
-  /^(?:packages\/peer-session\/src\/(?:browser-storage-selector|browser-capabilities|session|content|network-content)\.ts|packages\/materializer\/src\/(?:kernel|quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u.test(path);
+  /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u.test(path);
 
 for (const entry of ['index', 'browser', 'worker']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
@@ -165,7 +173,7 @@ for (const entry of ['index', 'browser', 'worker']) {
     for (const input of mod.inputs) {
       assert(!eagerHeavyImpl(input), `Passive ${entry} entry eagerly loads heavy implementation: ${input}`);
       if (entry === 'browser') {
-        assert(!/^packages\/peer-session\/src\/(?:session|runtime|device|browser-device|network)\.ts$/u.test(input),
+        assert(!/^packages\/peer-session\/src\/(?:browser-device|log-service-runtime|log-application)\.ts$/u.test(input),
           `Page ${entry} entry loads participant ownership: ${input}`);
       }
     }
@@ -204,16 +212,15 @@ const sqliteManifestBytes = await readFile(sqliteManifestPath);
 const sqliteManifest = JSON.parse(sqliteManifestBytes.toString('utf8'));
 assert.equal(hash(sqliteWasmBytes), sqliteManifest.wasmSha256, 'sqlite-cas.wasm digest mismatch against manifest.json');
 
-const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace'].map(name => `examples/${name}.mjs`);
-exampleFiles.push('examples/admission-trace.json.gz');
+const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace', 'interpretation'].map(name => `examples/${name}.mjs`);
 const declaration = declarations(Object.values(entries));
 const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs, ...exampleFiles,
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/datalog/wasm/authority-jet.wasm', 'packages/protocol/wasm/mldsa65.wasm',
-  'packages/materializer/reducer-env.d.ts',
+  'packages/protocol/wasm/mldsa65.wasm',
+  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/sequence-verifier.wasm', 'packages/materializer/assets/sequence-verifier-metered.wasm',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -221,7 +228,7 @@ const inputs = [...new Set([
 const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim();
 if (changed && !values['allow-dirty']) throw new Error('PEER_SESSION_PACKAGE_REQUIRES_CLEAN_INPUTS');
 const dirty = Boolean(changed);
-const baseVersion = JSON.parse(await readFile(join(root, 'packages/peer-session/package.json'), 'utf8')).version;
+const baseVersion = manifest.version;
 const suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}${nativeRtc ? '' : '-relay'}`;
 const version = values.release ? baseVersion : `${baseVersion}${baseVersion.includes('-') ? '.' : '-'}g${suffix}`;
 
@@ -231,10 +238,12 @@ const files = new Map();
 for (const path of exampleFiles) files.set(path, await readFile(join(root, path)));
 for (const file of allOutputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
 for (const [path, content] of declaration.files) files.set(path, content);
-for (const name of Object.keys(entries)) files.set(`${name}.d.ts`, `export * from './types/packages/peer-session/src/${name}.js';\n`);
+for (const [name, sourceFile] of Object.entries(entries)) {
+  const declarationPath = relative(root, sourceFile).replaceAll('\\', '/').replace(/\.ts$/u, '.js');
+  files.set(`${name}.d.ts`, `export * from './types/${declarationPath}';\n`);
+}
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
-files.set('wasm/authority-jet.wasm', await readFile(join(root, 'packages/datalog/wasm/authority-jet.wasm')));
 for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm']) {
   files.set(`wasm/${name}`, await readFile(join(root, 'packages/materializer/assets', name)));
 }
@@ -254,7 +263,6 @@ const exportsMap = {
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
-  './authority-jet.wasm': './wasm/authority-jet.wasm',
   './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
   './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
   './mldsa65.wasm': './wasm/mldsa65.wasm',

@@ -1,6 +1,7 @@
 import {
   assertCanonicalCbor,
   bytesToHex,
+  CanonicalError,
   compareBytes,
   copyBytes,
   createSha256,
@@ -334,14 +335,35 @@ function lowerHexAt(bytes: Uint8Array, start: number): boolean {
   return true
 }
 
+const VALUE_LIMITS = { ...DEFAULT_DECODE_LIMITS, maxDepth: 32, maxBignumBytes: 0 }
+
+function collectCasRefs(item: CborValue, found: Set<string>): void {
+  if (Array.isArray(item)) {
+    const items = item as readonly CborValue[]
+    if (items.length === 2 && items[0] === 'cas' && items[1] instanceof Uint8Array && items[1].length === 32) {
+      found.add(bytesToHex(items[1]))
+      return
+    }
+    for (const child of items) collectCasRefs(child, found)
+  } else if (item instanceof Map) {
+    // Canonical map keys are scalars.
+    const map: ReadonlyMap<CborMapKey, CborValue> = item
+    for (const child of map.values()) collectCasRefs(child, found)
+  }
+}
+
 /**
- * CAS links of a value blob: every `cas:sha256-<64 lowercase hex>` reference its bytes name, sorted
- * and unique. A value naming a CAS root (a file's page root in a directory tree) therefore links it,
+ * CAS links of a value blob: ASCII `cas:sha256-<64 lowercase hex>` and canonical CBOR
+ * `['cas', bstr(32)]` references, sorted and unique. A value naming a CAS root therefore links it,
  * so the closure of a tree root (GC, export, sync) holds everything its values reference. A pure
  * function of the value bytes: a value's CAS hash is `computeCasHash(value, prollyValueLinks(value))`.
  */
 export function prollyValueLinks(value: Uint8Array): readonly string[] {
-  let found: Set<string> | null = null
+  // The smallest typed reference takes 39 bytes and must be in an array or map.
+  const major = value.length === 0 ? 0 : value[0]! >> 5
+  const binary = value.length >= 39 && (major === 4 || major === 5)
+  if (!binary && value.length < CAS_REF_PREFIX.length + 64) return []
+  const found = new Set<string>()
   const first = CAS_REF_PREFIX[0]!
   const last = value.length - CAS_REF_PREFIX.length - 64
   for (let i = 0; i <= last; i++) {
@@ -353,13 +375,20 @@ export function prollyValueLinks(value: Uint8Array): readonly string[] {
     if (!match) continue
     const start = i + CAS_REF_PREFIX.length
     if (!lowerHexAt(value, start)) continue
-    found ??= new Set()
     let hex = ''
     for (let k = start; k < start + 64; k++) hex += String.fromCharCode(value[k]!)
     found.add(hex)
     i = start + 63
   }
-  return found === null ? [] : [...found].sort()
+  if (binary) {
+    try {
+      collectCasRefs(assertCanonicalCbor(value, VALUE_LIMITS), found)
+    } catch (err) {
+      // Arbitrary blobs are legal. Keep their ASCII links even when CBOR decoding fails.
+      if (!(err instanceof CanonicalError)) throw err
+    }
+  }
+  return [...found].sort()
 }
 
 export interface ProllyMerkleStep {

@@ -1,0 +1,203 @@
+/**
+ * The authority model's vocabulary (docs/AUTHORITY_MODEL.md §2): principals and subjects, targets,
+ * capabilities, roles, and the standard role set and rule set every page starts under.
+ *
+ * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
+ * kernel worker alike.
+ */
+import { encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
+import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
+import { casRef, computeBlobDagHash } from '@chronolog/records'
+
+/** The ten capabilities the runtime enforces (§2.3). Runtime names have no dot. */
+export const RUNTIME_CAPABILITIES = Object.freeze([
+  'read', 'write', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate',
+] as const)
+export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES)[number]
+const RUNTIME_SET: ReadonlySet<string> = new Set(RUNTIME_CAPABILITIES)
+
+export const isRuntimeCapability = (cap: string): cap is RuntimeCapability => RUNTIME_SET.has(cap)
+
+/** A program capability: `<ns>.<name>` (`os.login`, `escrow.arbiter`), declared by a `capability` fact. */
+export const PROGRAM_CAPABILITY = /^[a-z][a-z0-9]{0,31}\.[a-z][a-z0-9_.-]{0,63}$/u
+
+/** Why `cap` is not a capability name (runtime or program), or null. */
+export function capabilityProblem(cap: unknown): string | null {
+  if (typeof cap !== 'string') return 'a capability is a string'
+  if (RUNTIME_SET.has(cap) || PROGRAM_CAPABILITY.test(cap)) return null
+  return `unknown capability ${cap}: runtime names are ${RUNTIME_CAPABILITIES.join(', ')}; program names are <ns>.<name>`
+}
+
+/** Expiry never reached: a grant or membership without `until`. */
+export const NEVER = Number.MAX_SAFE_INTEGER
+
+// ---------------------------------------------------------------------------------------------
+// Subjects
+
+/** Any key. */
+export const ANYONE = '@anyone'
+/** Any device signed in as an attested account. */
+export const SIGNED_IN = '@signed-in'
+
+export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org' | 'keyring'
+
+const HEX32 = /^[0-9a-f]{64}$/u
+const ACCOUNT = /^acct:[^\s\0]{1,256}$/u
+const GROUP = /^grp:[a-z0-9][a-z0-9._-]{0,63}$/u
+const ORG = /^org:[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
+const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
+
+/** The subject a device key acts as: `pid:<principal id>` (SHA-256 of `chronolog/principal/v1` ‖ key). */
+export const deviceSubject = (principalIdHex: string): string => `pid:${principalIdHex}`
+export const accountSubject = (accountId: string): string => `acct:${accountId}`
+export const groupSubject = (name: string): string => `grp:${name}`
+/** An organization group an issuer attested at join (`github-org:acme`). */
+export const orgSubject = (group: string): string => `org:${group}`
+/** The page's keyrings kept for `scope` (`keyring:recovery`): every key admitted with that `keyringScope`. */
+export const keyringSubject = (scope: string): string => `keyring:${scope}`
+
+/** The kind of a subject, or null when it is not one. */
+export function subjectKind(subject: unknown): SubjectKind | null {
+  if (typeof subject !== 'string') return null
+  if (subject === ANYONE) return 'anyone'
+  if (subject === SIGNED_IN) return 'signed-in'
+  if (subject.startsWith('pid:')) return HEX32.test(subject.slice(4)) ? 'device' : null
+  if (subject.startsWith('pn:')) return HEX32.test(subject.slice(3)) ? 'pseudonym' : null
+  if (ACCOUNT.test(subject)) return 'account'
+  if (GROUP.test(subject)) return 'group'
+  if (ORG.test(subject)) return 'org'
+  if (KEYRING.test(subject)) return 'keyring'
+  return null
+}
+
+/**
+ * A subject whose holders no one enumerates: any key, any sign-in, an organization's members.
+ * `anchor` never goes to one, so a finality committee stays a list (`AUTHORITY_ANCHOR_UNBOUNDED`).
+ */
+export function isUnboundedSubject(subject: string): boolean {
+  const kind = subjectKind(subject)
+  return kind === 'anyone' || kind === 'signed-in' || kind === 'org'
+}
+
+/** Groups nest at most this deep (a member's chain of groups), and never in a cycle. */
+export const MAX_GROUP_DEPTH = 4
+
+// ---------------------------------------------------------------------------------------------
+// Targets
+
+export type TargetKind = 'page' | 'domain' | 'keys' | 'branch' | 'topic'
+
+export const PAGE = 'page'
+const DOMAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
+const KEY_GROUP = /^(?:default|[0-9a-f]{64})$/u
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
+const TOPIC = /^[^\s\0]{1,256}$/u
+
+export const domainTarget = (domain: string): string => `domain:${domain}`
+export const topicTarget = (topic: string): string => `topic:${topic}`
+export const keysTarget = (group: string): string => `keys:${group}`
+export const branchTarget = (branch: string): string => `branch:${branch}`
+
+/** The kind of a target, or null when it is not one. */
+export function targetKind(target: unknown): TargetKind | null {
+  if (typeof target !== 'string') return null
+  if (target === PAGE) return 'page'
+  const colon = target.indexOf(':')
+  if (colon < 0) return null
+  const rest = target.slice(colon + 1)
+  switch (target.slice(0, colon)) {
+    case 'domain': return DOMAIN_NAME.test(rest) ? 'domain' : null
+    case 'keys': return KEY_GROUP.test(rest) ? 'keys' : null
+    case 'branch': return BRANCH.test(rest) ? 'branch' : null
+    case 'topic': return TOPIC.test(rest) ? 'topic' : null
+    default: return null
+  }
+}
+
+/** The part of a target after its kind (`chat` of `topic:chat`); `page` for the page. */
+export const targetName = (target: string): string => (target === PAGE ? PAGE : target.slice(target.indexOf(':') + 1))
+
+/**
+ * A target's parent: a topic's is its domain (the page when the topic is in none), every other
+ * target's is the page, and the page has none.
+ */
+export function targetParent(target: string, domainOfTopic: (topic: string) => string | undefined): string | null {
+  if (target === PAGE) return null
+  if (target.startsWith('topic:')) {
+    const domain = domainOfTopic(target.slice(6))
+    return domain === undefined ? PAGE : domainTarget(domain)
+  }
+  return PAGE
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roles
+
+export const ROLE_NAME = /^[a-z][a-z0-9-]{0,31}$/u
+export const MAX_ROLE_LABEL = 64
+/** The most capabilities one role names. */
+export const MAX_ROLE_CAPS = 64
+
+export interface RoleDefinition {
+  readonly name: string
+  readonly label: string
+  /** Sorted, distinct capability names. */
+  readonly caps: readonly string[]
+}
+
+/** Why `role` is not a role definition, or null. */
+export function roleProblem(role: unknown): string | null {
+  if (role === null || typeof role !== 'object') return 'a role is { name, label, caps }'
+  const r = role as Record<string, unknown>
+  if (typeof r['name'] !== 'string' || !ROLE_NAME.test(r['name'])) return `role name ${String(r['name'])}`
+  if (typeof r['label'] !== 'string' || r['label'].length === 0 || r['label'].length > MAX_ROLE_LABEL) return `label of role ${r['name']}`
+  const raw: unknown = r['caps']
+  if (!Array.isArray(raw) || raw.length > MAX_ROLE_CAPS) return `caps of role ${r['name']}`
+  const caps = raw as unknown[]
+  for (const cap of caps) {
+    const problem = capabilityProblem(cap)
+    if (problem !== null) return problem
+  }
+  const names = caps as string[]
+  if (new Set(names).size !== names.length || [...names].sort().join('\0') !== names.join('\0')) return `caps of role ${r['name']} are sorted and distinct`
+  return null
+}
+
+/** `a` dominates `b` when it holds every capability `b` does (no rank, no inheritance). */
+export const roleDominates = (a: Pick<RoleDefinition, 'caps'>, b: Pick<RoleDefinition, 'caps'>): boolean =>
+  b.caps.every(c => a.caps.includes(c))
+
+const role = (name: string, label: string, caps: readonly string[]): RoleDefinition =>
+  Object.freeze({ name, label, caps: Object.freeze([...caps].sort()) })
+
+/**
+ * The standard role set (`chronolog-standard-roles/v1`, §2.4). Every page starts with these five;
+ * a page edits them with `role` facts afterwards.
+ */
+export const STANDARD_ROLES: readonly RoleDefinition[] = Object.freeze([
+  role('owner', 'Owner', RUNTIME_CAPABILITIES),
+  role('admin', 'Administrator', ['read', 'write', 'decide', 'courier', 'admit', 'bind', 'anchor']),
+  role('courier', 'Key courier', ['read', 'courier']),
+  role('writer', 'Can edit', ['read', 'write', 'decide']),
+  role('reader', 'Can read', ['read']),
+])
+
+export const STANDARD_ROLES_TAG = 'chronolog-standard-roles/v1'
+
+/** The canonical bytes of a role set: `[tag, [[name, label, [caps...]], ...]]`, roles by name. */
+export function roleSetBytes(roles: readonly RoleDefinition[], tag = STANDARD_ROLES_TAG): Uint8Array {
+  const sorted = [...roles].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return encodeCanonicalCbor([tag, sorted.map(r => [r.name, r.label, [...r.caps]])])
+}
+
+/** The content address of the standard role set, which a genesis names. */
+export const STANDARD_ROLES_REF: string = casRef(computeBlobDagHash(roleSetBytes(STANDARD_ROLES)))
+
+// ---------------------------------------------------------------------------------------------
+// The standard rule set
+
+/**
+ * The content address of the standard rule set's source (`STANDARD_AUTHORITY_RULES`, §2.6), which a
+ * genesis names. The source stays with the Datalog engine, so its tests and benchmarks run it.
+ */
+export const STANDARD_AUTHORITY_RULES_REF: string = casRef(computeBlobDagHash(utf8(STANDARD_AUTHORITY_RULES)))

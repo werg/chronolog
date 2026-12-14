@@ -1,8 +1,4 @@
-/**
- * Partition-scoped settlement domains: the one implementation shared by host TypeScript
- * (`@chronolog/authority/settlement`, `@chronolog/protocol`) and the on-log `chronolog/admission`
- * program (`tools/compile-std-programs.mjs`). Import nothing here but `standard-constants.ts`.
- */
+/** Shared scope helpers for the on-log `chronolog/admission` program. */
 import { HASH_HEX } from './standard-constants.js'
 
 /** Partition-scoped settlement domain: whole log, public control, one encrypted key group, or a disjoint public topic set. */
@@ -40,25 +36,10 @@ export function normalizePartitionOrNull(raw: unknown): Partition | null {
   return null
 }
 
-/** Validate and canonically normalize a settlement scope, throwing on invalid input. */
-export function normalizePartition(raw: unknown): Partition {
-  if (raw !== 'public' && raw !== 'log' && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) {
-    throw new Error('SETTLEMENT_OBJECT_INVALID')
-  }
-  const normalized = normalizePartitionOrNull(raw)
-  if (normalized === null) throw new Error('CONSENSUS_PARTITION_INVALID')
-  return normalized
-}
-
 /** Canonical map key for an already-normalized settlement scope. */
 export function partitionKey(scope: Partition): string {
   if (scope === 'public' || scope === 'log') return scope
   return scope.kind === 'group' ? `group:${scope.group}` : `topics:${scope.topics.join(',')}`
-}
-
-/** True when two normalized settlement scopes represent the exact same domain. */
-export function partitionsEqual(a: Partition, b: Partition): boolean {
-  return partitionKey(a) === partitionKey(b)
 }
 
 /** True when two normalized settlement scopes overlap and therefore cannot co-exist in one log. */
@@ -72,12 +53,4 @@ export function partitionsOverlap(a: Partition, b: Partition): boolean {
     return b.topics.some(topic => set.has(topic))
   }
   return true
-}
-
-/** A replay or snapshot's partition: the whole log, or only its public control partition. */
-export type ReplayPartition = Extract<Partition, 'log' | 'public'>
-
-/** The claim kind sealing a replay of a partition: `control` for the public control partition, else `state`. */
-export function replayClaimKind(partition: ReplayPartition): 'state' | 'control' {
-  return partition === 'public' ? 'control' : 'state'
 }

@@ -5,6 +5,7 @@ import {
   equalBytes,
 } from '@chronolog/canonical'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+import { ProllyMissingNodeError } from './errors.js'
 import {
   chunkItems,
   decodeProllyNodeCached,
@@ -82,11 +83,12 @@ function getCasSync(
   hash: string,
   partition: CasPartition | 'any',
   onMissingCas?: (hash: string) => never,
+  kind: ProllyMissingNodeError['kind'] = 'node',
 ): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
   const node = store.getSync(hash, partition)
   if (node === null) {
     if (onMissingCas !== undefined) onMissingCas(hash)
-    throw new Error(`PROLLY_NODE_MISSING: ${hash}`)
+    throw new ProllyMissingNodeError(hash, kind)
   }
   return node
 }
@@ -371,7 +373,7 @@ export function getProllyEntrySync(
   const entryIdx = findEntryIndex(leaf.entries, storageKey)
   if (entryIdx < 0) return null
   const valHash = leaf.entries[entryIdx]!.valueHash
-  const valNode = getCasSync(store, valHash, partition, options.onMissingCas)
+  const valNode = getCasSync(store, valHash, partition, options.onMissingCas, 'value')
   return valNode.bytes
 }
 
@@ -633,7 +635,7 @@ export function rangeProllyEntriesSync(
     for (const entry of leaf.entries) {
       if (options.start !== undefined && compareBytes(entry.storageKey, options.start) < 0) continue
       if (options.end !== undefined && compareBytes(entry.storageKey, options.end) >= 0) return out
-      const valNode = getCasSync(store, entry.valueHash, partition, options.onMissingCas)
+      const valNode = getCasSync(store, entry.valueHash, partition, options.onMissingCas, 'value')
       out.push({ key: entry.storageKey, value: valNode.bytes, valueHash: entry.valueHash })
       if (out.length >= limit) return out
     }

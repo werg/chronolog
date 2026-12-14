@@ -1,51 +1,41 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { createApplicationSession, createLogGenesis, MemoryBytesStore, openApplicationDevice } from '@chronolog/peer-session'
+import { bindApplicationSession, createLiveView, defineApplication } from '@chronolog/peer-session'
+import { openLocalLog } from './local-log.mjs'
 
-// Composition changes pinned interpretation code, while retaining one application executor.
-const interpretationSource = `
-import { chronological } from 'chronolog/interpretation';
-export const withFactCount = {
-  derive(input) {
-    const plan = chronological.derive(input);
-    return { commands: plan.commands, context: { ...plan.context, factCount: input.facts.length } };
-  }
-};
-`
-const applicationSource = `
-import { defineReducer } from 'chronolog/reducer';
+const input = { type: 'integer' }
+const definition = defineApplication({
+  id: 'counter', version: '1',
+  commands: { add: { topic: 'counter', command: 'add', description: 'Add a number', input } },
+  queries: { total: { topic: 'counter', query: 'total', description: 'Read the total', input: { type: 'null' } } },
+})
+const source = `import { defineReducer } from 'chronolog/reducer'
 export default defineReducer({
   initialState: 0,
-  commands: {
-    add: {
-      input: { type: 'object', properties: { delta: { type: 'integer' } }, required: ['delta'] },
-      requiredCapability: 'writer',
-      run(state, args) { return state + args.delta; }
-    }
-  },
-  queries: {
-    total: {
-      input: { type: 'object', properties: {} },
-      run(state, args, ctx) { return { total: state, interpretedFacts: ctx.views.factCount }; }
-    }
-  }
-});
-`
-const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-const created = await createLogGenesis({
-  creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey },
-  privateLog: false,
-  imports: { 'app/interpretation': interpretationSource, 'app/counter': applicationSource },
-  interpretation: { module: 'app/interpretation', export: 'withFactCount' },
-  topics: { counter: { module: 'app/counter', initialState: 0 } },
+  commands: { add: { input: { type: 'integer' }, run(state, delta) { return state + delta } } },
+  queries: { total: { input: { type: 'null' }, run(state) { return state } } },
+})`
+const [session] = await openLocalLog({
+  imports: { counter: source }, topics: { counter: { module: 'counter' } },
+}, 1)
+const app = bindApplicationSession(session, definition)
+// Read the value and the order that produced it from the same immutable view.
+const totals = createLiveView(app, async view => {
+  const { events } = await view.readEvents({ topics: ['counter'] })
+  return { total: view.topic('counter'), deltas: events.map(event => event.payload.arguments) }
 })
-const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
 try {
+  await totals.ready()
+  const start = Date.now()
   for (const delta of [2, 1]) {
-    const receipt = await (await session.command('counter.add', { delta })).materialized()
-    assert.equal(receipt.outcome, 'accepted', receipt.rejectionCode ?? undefined)
+    const operation = await app.command('add', delta, { authorTimeMs: start + delta })
+    assert.equal((await operation.materialized()).outcome, 'accepted')
   }
-  const result = await session.query('counter.total', {})
-  assert.deepEqual(result.value, { total: 3, interpretedFacts: 2 })
-  console.log(JSON.stringify({ value: result.value, revision: result.revision.digest }, null, 2))
-} finally { await session.close(); await device.close() }
+  const { value, revision } = await totals.refresh()
+  assert.deepEqual(value, { total: 3, deltas: [1, 2] })
+  assert.equal((await app.query('total', null)).value, value.total)
+  console.log(JSON.stringify({ value, revision: revision.digest }, null, 2))
+} finally {
+  totals.close()
+  await app.close()
+}

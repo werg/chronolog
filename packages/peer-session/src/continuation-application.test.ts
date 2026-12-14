@@ -20,8 +20,8 @@ describe('a signed reducer command with a locally installed continuation adapter
   it('uses the same executed step as independent replay and never advances from a received claim alone', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'] },
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [
+      { domain: 'public', isDefaultDomain: true, topics: ['counter'] },
     ] })
     const e = await pinnedFixture(genesis.logId)
     const pkg = await putPackageDag(e.cas, { name: 'test/continuation', version: '1.0.0', runtime: 'esm-quickjs',
@@ -130,9 +130,9 @@ describe('a signed reducer command with a locally installed continuation adapter
   it('keeps private bindings and ungranted descriptor calls away from the installed runner', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'] },
-      { domain: 'private', label: group, isDefaultDomain: false, topics: ['secret'] },
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [
+      { domain: 'public', isDefaultDomain: true, topics: ['counter'] },
+      { domain: 'private', privacy: { content: { group } }, isDefaultDomain: false, topics: ['secret'] },
     ], initialGroups: [groupEpoch(group, key)] })
     const e = await pinnedFixture(genesis.logId)
     const pkg = await putPackageDag(e.cas, { name: 'test/continuation', version: '1.0.0', runtime: 'esm-quickjs',

@@ -4,8 +4,9 @@
  * the last `partial`), and recomputes the signed view root from the prolly tree it keeps. Under
  * random sequences of cuts, chunk sizes, expiring grants and a relayer that tampers with the
  * changes (drops one, changes a role, adds an entry, or abandons a partial import):
- *   - an honest import leaves exactly the cut's grants (less those lapsed), and every account and
- *     device holds the delegated role a page importing the whole cut at once gives it;
+ *   - an honest import leaves exactly the cut's grants, and the page derives from it the delegated
+ *     grants (each with its source expiry) and capabilities a page importing the whole cut at once
+ *     derives;
  *   - a tampered import is refused when it completes and leaves the held grants as they were, and
  *     its staging never spoils another author's later import of the same cut;
  *   - an earlier cut is refused;
@@ -17,7 +18,11 @@ import fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
+  STANDARD_AUTHORITY_RULES_REF,
+  STANDARD_ROLES_REF,
   AuthorityRegisters,
+  admitAs,
+  capable,
   RegisterRowOrder,
   applyAuthorityFact,
   chunkDelegationChanges,
@@ -25,12 +30,13 @@ import {
   createAuthorityFact,
   createLog,
   createLogIdentity,
-  delegatedAccountRole,
-  delegatedRole,
+  delegatedGrants,
   delegationGrantKey,
   delegationViewChanges,
   delegationViewEntries,
+  deviceSubjectOf,
   evaluateAuthority,
+  NEVER,
   LogService,
   publishExportedView,
   registerRowAt,
@@ -40,7 +46,6 @@ import {
   type AuthorityAssertion,
   type AuthorityGenesis,
   type AuthorityIndexState,
-  type DelegableRole,
   type DelegationGrant,
   type DelegationViewChanges,
   type DomainLogGenesis,
@@ -53,7 +58,9 @@ import {
 const sha = (s: string): string => bytesToHex(sha256Sync(utf8(s)))
 const num = (s: string): number => parseInt(sha(s).slice(0, 8), 16)
 const LOG = 'e'.repeat(64)
-const DELEGABLE: readonly DelegableRole[] = ['reader', 'writer', 'key-courier', 'admin']
+const DELEGABLE: readonly string[] = ['reader', 'writer', 'courier', 'admin']
+/** Each source role as the same role here, capped at admin. */
+const DELEGATION = { map: { admin: 'admin', courier: 'courier', reader: 'reader', writer: 'writer' }, max: 'admin' }
 
 const owner = createLogIdentity({ accountId: 'acct:owner' })
 const relayer = createLogIdentity({ accountId: 'acct:relayer' })
@@ -92,8 +99,8 @@ beforeAll(async () => {
 
 const genesis: AuthorityGenesis = {
   logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-  admissionPreset: 'attestedAdmission', trustedIssuers: [], defaultSelfAdmitRole: 'writer',
-  openRoles: [], maxAttestationSkewMs: 300_000,
+  authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+  grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
 }
 
 /** One page log, and its registers as stored rows (as a service keeps them) and its authority index. */
@@ -118,7 +125,7 @@ class Page {
 
   submit(author: typeof owner, assertions: AuthorityAssertion[], t: number) {
     const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-    const res = applyAuthorityFact(genesis, this.regs, evaluateAuthority(genesis, this.regs, t), fact, t)
+    const res = applyAuthorityFact(genesis, this.regs, evaluateAuthority(genesis, this.regs), fact, t)
     if (res.ok) {
       const prev = this.regs
       this.regs = res.registers
@@ -143,7 +150,7 @@ class Page {
   /** The changes from the held cut to cut `k`, in facts of at most `maxBytes`. */
   changesTo(k: number, maxBytes: number): DelegationViewChanges[] {
     const held = this.imported()
-    return chunkDelegationChanges(delegationViewChanges(held?.cut ?? held?.grants ?? null, grantMap(cuts[k]!.grants)), maxBytes)
+    return chunkDelegationChanges(delegationViewChanges(held?.grants ?? null, grantMap(cuts[k]!.grants)), maxBytes)
   }
 }
 
@@ -185,7 +192,7 @@ describe('incremental delegation imports (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 7 }), async steps => {
       const page = new Page()
       let t = 990
-      expect(page.submit(owner, [{ relation: 'admit', principalHex: relayer.publicKeyHex, role: 'reader' }], t).ok).toBe(true)
+      expect(page.submit(owner, admitAs(relayer.publicKeyHex, 'reader'), t).ok).toBe(true)
       let current = -1
       let lastOk = t
       let delegated = false
@@ -207,9 +214,8 @@ describe('incremental delegation imports (Layer 3)', () => {
               if (i < assertions.length - 1 || s.tamper === 'abandon') expect(res.ok, `${label}: partial ${i}`).toBe(true)
               else expect(res, label).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
             }
-            if (before !== null) expect(sortedGrants(page.imported()?.grants)?.map(([k]) => k), label).toEqual(
-              // Nothing but lapses moved the held grants
-              before.filter(([, g]) => !delegated || g.expiresAtMs === undefined || lastOk <= g.expiresAtMs).map(([k]) => k))
+            // The held grants did not move (an expiry lapses a delegated grant, never the import)
+            if (before !== null) expect(sortedGrants(page.imported()?.grants), label).toEqual(before)
           }
         }
         const assertions = page.importFacts(s.cut, page.changesTo(s.cut, s.maxBytes))
@@ -223,37 +229,41 @@ describe('incremental delegation imports (Layer 3)', () => {
         if (!ok) continue
         current = s.cut
         if (!delegated) {
-          expect(page.submit(owner, [{ relation: 'delegate', alias: 'home', maxRole: 'admin' }], ++t).ok).toBe(true)
+          expect(page.submit(owner, [{ relation: 'delegate', alias: 'home', delegation: DELEGATION }], ++t).ok).toBe(true)
           lastOk = t
           delegated = true
         }
 
-        // Exactly the cut, less what lapsed by the last fact
+        // Exactly the cut
         const imp = page.imported()!
         const cut = grantMap(cuts[current]!.grants)
-        expect(sortedGrants(imp.cut ?? imp.grants), label).toEqual(sortedGrants(cut))
-        expect(sortedGrants(imp.grants), label).toEqual(sortedGrants(cut)!.filter(([, g]) => g.expiresAtMs === undefined || lastOk <= g.expiresAtMs))
-        // The roles a page importing the whole cut at once gives
+        expect(sortedGrants(imp.grants), label).toEqual(sortedGrants(cut))
+        // The grants and capabilities a page importing the whole cut at once derives
         const whole = new Page()
-        expect(whole.submit(owner, [...whole.importFacts(current, [delegationViewChanges(null, cut)])[0]!, { relation: 'delegate', alias: 'home', maxRole: 'admin' }], lastOk).ok).toBe(true)
-        for (const accountId of [...ACCOUNTS, INTRUDER.accountId]) {
-          expect(delegatedAccountRole(page.regs, accountId), `${label}: ${accountId}`).toBe(delegatedAccountRole(whole.regs, accountId))
+        expect(whole.submit(owner, [...whole.importFacts(current, [delegationViewChanges(null, cut)])[0]!, { relation: 'delegate', alias: 'home', delegation: DELEGATION }], lastOk).ok).toBe(true)
+        const rows = (r: AuthorityRegisters) => delegatedGrants(r).map(g => JSON.stringify(g)).sort()
+        expect(rows(page.regs), label).toEqual(rows(whole.regs))
+        // Each entry holds its role on the page until its source expiry, and nothing else does
+        const want = cuts[current]!.grants.map(g => JSON.stringify([g.accountId !== undefined ? `acct:${g.accountId}` : deviceSubjectOf(g.deviceHex!), g.role, 'page', g.expiresAtMs ?? NEVER])).sort()
+        expect(rows(page.regs), label).toEqual(want)
+        expect(rows(page.regs).some(r => r.includes(INTRUDER.accountId!)), label).toBe(false)
+        for (const d of DEVICES) {
+          for (const c of ['read', 'write', 'courier', 'admit']) expect(capable(genesis, page.regs, d, c, 'page', lastOk), `${label}: ${c}`).toBe(capable(genesis, whole.regs, d, c, 'page', lastOk))
         }
-        for (const d of DEVICES) expect(delegatedRole(page.regs, d), label).toBe(delegatedRole(whole.regs, d))
       }
 
       // The stored rows read back to the same imports, and the index root is a whole build's
       const rows = [...page.rows.entries()].map(([path, stored]) => ({ ...stored, row: registerRowAt(path, stored.row.value) }))
       const loaded = registersFromRows(rows)
       const same = (r: AuthorityRegisters) => [...r.imports].map(([alias, imp]) => ({
-        ...imp, grants: sortedGrants(imp.grants), cut: sortedGrants(imp.cut),
+        ...imp, grants: sortedGrants(imp.grants),
         staged: imp.staged === undefined ? null : { ...imp.staged, changes: [...imp.staged.changes].sort(([a], [b]) => (a < b ? -1 : 1)) }, alias,
       }))
       expect(same(loaded)).toEqual(same(page.regs))
-      const evaluation = evaluateAuthority(genesis, page.regs, lastOk)
+      const evaluation = evaluateAuthority(genesis, page.regs)
       const whole = await commitAuthorityIndex(page.cas, null, page.regs, evaluation)
-      expect((await commitAuthorityIndex(page.cas, null, loaded, evaluateAuthority(genesis, loaded, lastOk))).root).toBe(whole.root)
-      const start = await commitAuthorityIndex(page.cas, null, AuthorityRegisters.initial(genesis), evaluateAuthority(genesis, AuthorityRegisters.initial(genesis), lastOk))
+      expect((await commitAuthorityIndex(page.cas, null, loaded, evaluateAuthority(genesis, loaded))).root).toBe(whole.root)
+      const start = await commitAuthorityIndex(page.cas, null, AuthorityRegisters.initial(genesis), evaluateAuthority(genesis, AuthorityRegisters.initial(genesis)))
       expect((await commitAuthorityIndex(page.cas, start, page.regs, evaluation)).root).toBe(whole.root)
     }), { numRuns: 15 })
   }, 300_000)

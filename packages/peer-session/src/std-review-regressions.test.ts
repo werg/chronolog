@@ -8,7 +8,6 @@ import { createSqliteCasDriver } from 'chronolog-db'
 const LOG = 'a'.repeat(64)
 const ADMIN = 'b'.repeat(64)
 const PUBLISHER = 'c'.repeat(64)
-const HASH = 'd'.repeat(64)
 
 /** Drives one standard program (or a small app module over it) straight through the sandbox. */
 async function harness(app: Record<string, string> = {}) {
@@ -75,30 +74,4 @@ describe('standard program review regressions', () => {
     expect(byAdmin).toMatchObject({ ok: true, value: { ok: true } })
   })
 
-  it('rejects malformed outbox content cleanly instead of crashing the reducer', async () => {
-    const { cas, invoke } = await harness({
-      'app/opening': `
-        import { verifyMessage } from 'chronolog/outbox';
-        export default {
-          reduce(state, tx, ctx) {
-            const { batch, opening } = tx.payload;
-            return verifyMessage({ logId: ctx.logId, query: () => ({ batch }) }, opening);
-          },
-        };`,
-    })
-    const node = async (bytes: string) => casRef(await cas.put(utf8(bytes), [], 'public'))
-    const opening = { source: LOG, requestKey: HASH, salt: HASH, index: 0, value: 'hi' }
-    const badLink = await node(JSON.stringify({ format: 'chronolog-outbox-node/v1', left: 'zz', right: 'zz' }))
-    const batches = [
-      { count: 1, root: await node('') },
-      { count: 1, root: await node('not json') },
-      { count: 1, root: await node('{"format":"chronolog-outbox-leaf/v1","index":0,"leaf":{}}') },
-      { count: 2, root: badLink },
-      { count: 0, root: badLink },
-    ]
-    for (const batch of batches) {
-      const res = await invoke('app/opening', 'default', 'reduce', { batch, opening })
-      expect(res).toMatchObject({ ok: true, value: { ok: false, code: 'outbox:content_invalid' } })
-    }
-  })
 })

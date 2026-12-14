@@ -1,18 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  ATTESTED_ADMISSION_RULES,
   DEFAULT_COST_SCHEDULE,
   DatalogParseError,
   FUEL_AND_NOTIFICATIONS_RULES,
   FuelExhaustedError,
   IngressProfileError,
-  MULTISIG_ADMISSION_RULES,
-  OPEN_ADMISSION_RULES,
-  PARANOID_AXES_RULES,
-  PUBLISHING_AND_BUILDERS_RULES,
-  SETTLEMENT_AND_HISTORY_RULES,
-  STANDARD_PRESETS,
+  STANDARD_AUTHORITY_RULES,
   SafetyError,
   StratificationError,
   analyzeProgram,
@@ -37,7 +31,16 @@ import {
   vString,
   valuesEqual,
 } from './index.js'
-import type { DatalogValue, StandardPresetName } from './index.js'
+import {
+  ATTESTED_ADMISSION_RULES,
+  ENGINE_WORKLOADS,
+  MULTISIG_ADMISSION_RULES,
+  OPEN_ADMISSION_RULES,
+  PARANOID_AXES_RULES,
+  PUBLISHING_AND_BUILDERS_RULES,
+  type EngineWorkloadName,
+} from './engine-workloads.js'
+import type { DatalogValue } from './index.js'
 
 describe('@chronolog/datalog values', () => {
   it('round-trips all 7 value kinds through canonical CBOR and preserves deterministic total order', () => {
@@ -185,6 +188,27 @@ describe('@chronolog/datalog stratifier and ingress-profile classifier', () => {
     expect(() => analyzeProgram(parseProgram('a(1). a(1, 2).'))).toThrow(SafetyError)
   })
 
+  it('refuses recursion that derives values outside the active domain, and keeps bounded recursion, the standard rule sets and every engine workload', () => {
+    const code = (source: string): string | null => {
+      try {
+        analyzeProgram(parseProgram(source))
+        return null
+      } catch (err) {
+        return err instanceof SafetyError ? err.code : String(err)
+      }
+    }
+    // Arithmetic, a binding and a constructed value each feed the cycle: refused
+    expect(code('m(X) :- n(X). m(Y) :- m(X), Y = X + 1, Y < 100.')).toBe('UNBOUNDED_RECURSION')
+    expect(code('m(X) :- n(X). m(X + 1) :- m(X), X < 100.')).toBe('UNBOUNDED_RECURSION')
+    expect(code('a(X) :- n(X). b(Y) :- a(X), Y = concat(X, "x"). a(Y) :- b(Y).')).toBe('UNBOUNDED_RECURSION')
+    // The same arithmetic outside any cycle is bounded
+    expect(code('m(Y) :- n(X), Y = X + 1.')).toBeNull()
+    // Transitive closure over held values is bounded
+    expect(code('reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).')).toBeNull()
+    expect(code('r("root"). r(Y) :- r(X), edge(X, Y).')).toBeNull()
+    for (const [name, source] of Object.entries({ STANDARD_AUTHORITY_RULES, ...ENGINE_WORKLOADS })) expect(code(source), name).toBeNull()
+  })
+
   it('rejects scanning Cartesian joins, unkeyed NOT EXISTS, scanning aggregates, sliding windows, and predicate programs in ingress profile', () => {
     // 1. Cartesian product scan
     expect(() =>
@@ -279,11 +303,11 @@ describe('@chronolog/datalog stratifier and ingress-profile classifier', () => {
     ).toBe(true)
   })
 
-  it('validates ALL 7 standard presets pass stratification and strict ingress-profile classification', () => {
-    for (const [name, src] of Object.entries(STANDARD_PRESETS) as [StandardPresetName, string][]) {
+  it('validates the intake program and every engine workload pass stratification and strict ingress-profile classification', () => {
+    for (const [name, src] of Object.entries(ENGINE_WORKLOADS) as [EngineWorkloadName, string][]) {
       const analyzed = analyzeProgram(parseProgram(src), { enforceIngressProfile: true })
-      expect(analyzed.ingressValid, `preset ${name} failed ingress validation`).toBe(true)
-      expect(analyzed.ingressViolations, `preset ${name} had violations`).toEqual([])
+      expect(analyzed.ingressValid, `workload ${name} failed ingress validation`).toBe(true)
+      expect(analyzed.ingressViolations, `workload ${name} had violations`).toEqual([])
       expect(analyzed.strata.length).toBeGreaterThan(0)
     }
   })
@@ -560,8 +584,8 @@ describe('@chronolog/datalog Reference Interpreter core semantics', () => {
   })
 })
 
-describe('Standard Presets end-to-end validation', () => {
-  it('Preset 1: attestedAdmission checks the issuer of every invite, grant and revocation', () => {
+describe('Engine workloads end-to-end validation', () => {
+  it('Workload attestedAdmission checks the issuer of every invite, grant and revocation', () => {
     const logId = vString('log:issuers')
     const grant = (hash: string, issuer: string, subject: string, action: string) =>
       [vString(hash), vString(issuer), vString(subject), vString(action), logId, vInt(0), vInt(5000), logId]
@@ -617,7 +641,7 @@ describe('Standard Presets end-to-end validation', () => {
     expect(can('dev-guest', 'scope:deploy')).toBe(false)
   })
 
-  it('Preset 1: attestedAdmission (self-admission freshness, roles/scopes/expiry, ranked invites, guardians, rotation-on-removal, subject:device downgrade guard)', () => {
+  it('Workload attestedAdmission (self-admission freshness, roles/scopes/expiry, ranked invites, guardians, rotation-on-removal, subject:device downgrade guard)', () => {
     const logId = vString('log:demo')
     const validAttestPayload = fromJs({ subject: 'device', account: 'acct:alice', nonce: 'n1' })
     const agentAttestRec = fromJs({ subject: 'agent', account: 'acct:alice' })
@@ -759,7 +783,7 @@ describe('Standard Presets end-to-end validation', () => {
     expect(authorClockRes.queryCan(vString('dev-alice'), vString('read'), logId).allowed).toBe(false)
   })
 
-  it('Preset 2: openAdmission (zero-OAuth join, revocation, and seals)', () => {
+  it('Workload openAdmission (zero-OAuth join, revocation, and seals)', () => {
     const logId = vString('log:public')
     const res = evaluateProgram(OPEN_ADMISSION_RULES, {
       enforceIngressProfile: true,
@@ -795,7 +819,7 @@ describe('Standard Presets end-to-end validation', () => {
     expect(res.queryCan(vString('owner-1'), vString('bind'), logId).allowed).toBe(false)
   })
 
-  it('Preset 3: multisigAdmission (M-of-N admission and M-of-N revocation)', () => {
+  it('Workload multisigAdmission (M-of-N admission and M-of-N revocation)', () => {
     const logId = vString('log:treasury')
     const res = evaluateProgram(MULTISIG_ADMISSION_RULES, {
       enforceIngressProfile: true,
@@ -833,165 +857,7 @@ describe('Standard Presets end-to-end validation', () => {
     expect(res.queryCan(vString('dev-revoked'), vString('write'), logId).allowed).toBe(false)
   })
 
-  it('Preset 4: settlementAndHistory (quorum settled, all 8 history kinds, takeover fences, conflicts, equivocation vs supersession)', () => {
-    const res = evaluateProgram(SETTLEMENT_AND_HISTORY_RULES, {
-      enforceIngressProfile: true,
-      facts: {
-        config: [[vString('clock_time'), vInt(10_000)]],
-        // Committee statements & quorum settlement
-        committee: [
-          [vString('c-seq'), vInt(1), vString('seq-1')],
-          [vString('c-bft'), vInt(1), vString('v1')],
-          [vString('c-bft'), vInt(1), vString('v2')],
-          [vString('c-bft'), vInt(1), vString('v3')],
-        ],
-        threshold: [
-          [vString('c-seq'), vInt(1), vInt(1)],
-          [vString('c-bft'), vInt(1), vInt(2)],
-        ],
-        contract_kind: [
-          [vString('c-seq'), vInt(1), vString('sequencer')],
-          [vString('c-bft'), vInt(1), vString('committee')],
-          [vString('c-conflict'), vInt(1), vString('sequencer')],
-        ],
-        statement: [
-          // Sequencer statement at height 10 and post-takeover superseded statement at height 11
-          [vString('st-seq-10'), vString('c-seq'), vInt(1), vInt(10)],
-          [vString('st-seq-11-old'), vString('c-seq'), vInt(1), vInt(11)],
-          // BFT committee statement at height 5 + same-epoch equivocation at height 6!
-          [vString('st-bft-5'), vString('c-bft'), vInt(1), vInt(5)],
-          [vString('st-bft-6a'), vString('c-bft'), vInt(1), vInt(6)],
-          [vString('st-bft-6b'), vString('c-bft'), vInt(1), vInt(6)],
-        ],
-        signs: [
-          [vString('seq-1'), vString('st-seq-10')],
-          [vString('seq-1'), vString('st-seq-11-old')],
-          [vString('v1'), vString('st-bft-5')],
-          [vString('v2'), vString('st-bft-5')],
-          // Same-epoch equivocation on st-bft-6a and st-bft-6b
-          [vString('v1'), vString('st-bft-6a')],
-          [vString('v2'), vString('st-bft-6a')],
-          [vString('v1'), vString('st-bft-6b')],
-          [vString('v3'), vString('st-bft-6b')],
-          // History admission signatures
-          [vString('fsig-1'), vString('fr-1')],
-          [vString('m1'), vString('mfr-1')],
-          [vString('m2'), vString('mfr-1')],
-          // Takeover signatures
-          [vString('standby-ok'), vString('tk-seq-timed')],
-          [vString('standby-revoked'), vString('tk-revoked-standby')],
-          [vString('gov-1'), vString('tk-bft-below-cert')],
-          [vString('gov-2'), vString('tk-bft-below-cert')],
-          [vString('gov-1'), vString('tk-conf-1')],
-          [vString('gov-2'), vString('tk-conf-1')],
-          [vString('gov-1'), vString('tk-conf-2')],
-          [vString('gov-2'), vString('tk-conf-2')],
-        ],
-        // All 8 history admission kinds
-        domain_history_kind: [
-          [vString('d-open'), vString('open')],
-          [vString('d-sf'), vString('signed-frontier')],
-          [vString('d-tq'), vString('threshold-quorum')],
-          [vString('d-mq'), vString('member-quorum')],
-          [vString('d-opt'), vString('optimistic-challenge')],
-          [vString('d-ma'), vString('merkle-anchor')],
-          [vString('d-pc'), vString('pinned-checkpoint')],
-          [vString('d-pf'), vString('pinnedFrontier')],
-        ],
-        candidate_item: [
-          [vString('d-open'), vString('it-open'), vString('none'), vInt(1)],
-          [vString('d-sf'), vString('it-sf'), vString('fr-1'), vInt(1)],
-          [vString('d-tq'), vString('it-tq'), vString('st-bft-5'), vInt(5)],
-          [vString('d-mq'), vString('it-mq'), vString('mfr-1'), vInt(1)],
-          [vString('d-opt'), vString('it-opt-ok'), vString('prop-ok'), vInt(1)],
-          [vString('d-opt'), vString('it-opt-challenged'), vString('prop-bad'), vInt(1)],
-          [vString('d-ma'), vString('it-ma'), vString('st-anchor'), vInt(1)],
-          [vString('d-pc'), vString('it-pc'), vString('cp-hash-7'), vInt(7)],
-          [vString('d-pf'), vString('it-pf'), vString('pfr-9'), vInt(9)],
-        ],
-        frontier_signer: [[vString('d-sf'), vString('fsig-1')]],
-        active_member: [
-          [vString('d-mq'), vString('m1')],
-          [vString('d-mq'), vString('m2')],
-        ],
-        member_quorum_threshold: [[vString('d-mq'), vInt(2)]],
-        optimistic_proposal: [
-          [vString('d-opt'), vString('prop-ok'), vInt(1000), vInt(5000)],
-          [vString('d-opt'), vString('prop-bad'), vInt(1000), vInt(5000)],
-        ],
-        valid_challenge: [[vString('prop-bad'), vString('challenger-1')]],
-        anchor_proof: [[vString('st-anchor'), vString('anchor-root-1')]],
-        trusted_anchor: [[vString('anchor-root-1')]],
-        pinned_checkpoint: [[vString('d-pc'), vInt(7), vString('cp-hash-7')]],
-        pinned_frontier: [[vString('d-pf'), vString('pfr-9')]],
-        // Takeover, fences, revocations, conflicts
-        recovery_fence: [
-          [vString('c-seq'), vInt(10)],
-          [vString('c-bft'), vInt(1)],
-          [vString('c-conflict'), vInt(1)],
-        ],
-        recovery_signer: [
-          [vString('c-bft'), vString('gov-1')],
-          [vString('c-bft'), vString('gov-2')],
-          [vString('c-conflict'), vString('gov-1')],
-          [vString('c-conflict'), vString('gov-2')],
-        ],
-        revoked_recovery_signer: [[vString('c-seq'), vString('standby-revoked'), vInt(9)]],
-        takeover_threshold: [
-          [vString('c-bft'), vInt(1), vInt(2)],
-          [vString('c-conflict'), vInt(1), vInt(2)],
-        ],
-        timed_takeover_allowed: [[vString('c-seq'), vInt(1)]],
-        takeover_standby: [
-          [vString('c-seq'), vInt(1), vString('standby-ok')],
-          [vString('c-seq'), vInt(1), vString('standby-revoked')],
-        ],
-        takeover_proposal: [
-          // Valid timed takeover on sequencer at height 10 (at fence 10)
-          [vString('tk-seq-timed'), vString('c-seq'), vInt(1), vInt(2), vInt(10), vString('timed')],
-          // Revoked standby trying to self-resurrect at height 8 (below fence & revoked!)
-          [vString('tk-revoked-standby'), vString('c-seq'), vInt(1), vInt(2), vInt(8), vString('timed')],
-          // Committee finality violation: governed takeover trying to anchor at height 4 below certified height 5!
-          [vString('tk-bft-below-cert'), vString('c-bft'), vInt(1), vInt(2), vInt(4), vString('governed')],
-          // Competing takeovers on c-conflict epoch 1 -> must halt!
-          [vString('tk-conf-1'), vString('c-conflict'), vInt(1), vInt(2), vInt(5), vString('governed')],
-          [vString('tk-conf-2'), vString('c-conflict'), vInt(1), vInt(3), vInt(5), vString('governed')],
-        ],
-      },
-    })
-
-    // Quorum settled
-    expect(res.contains('settled', [vString('st-bft-5')])).toBe(true)
-    expect(res.contains('settled', [vString('st-seq-10')])).toBe(true)
-
-    // All 8 history admission kinds
-    expect(res.contains('history_admitted', [vString('d-open'), vString('it-open')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-sf'), vString('it-sf')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-tq'), vString('it-tq')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-mq'), vString('it-mq')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-opt'), vString('it-opt-ok')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-opt'), vString('it-opt-challenged')])).toBe(false)
-    expect(res.contains('history_admitted', [vString('d-ma'), vString('it-ma')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-pc'), vString('it-pc')])).toBe(true)
-    expect(res.contains('history_admitted', [vString('d-pf'), vString('it-pf')])).toBe(true)
-
-    // Timed takeover succeeded, revoked standby rejected, committee finality protected
-    expect(res.contains('takeover_activated', [vString('tk-seq-timed'), vString('c-seq'), vInt(1), vInt(2), vInt(10)])).toBe(true)
-    expect(res.contains('takeover_activated', [vString('tk-revoked-standby'), vString('c-seq'), vInt(1), vInt(2), vInt(8)])).toBe(false)
-    expect(res.contains('takeover_activated', [vString('tk-bft-below-cert'), vString('c-bft'), vInt(1), vInt(2), vInt(4)])).toBe(false)
-
-    // Competing takeovers detected and halted!
-    expect(res.contains('has_takeover_conflict', [vString('c-conflict'), vInt(1)])).toBe(true)
-    expect(res.contains('takeover_activated', [vString('tk-conf-1'), vString('c-conflict'), vInt(1), vInt(2), vInt(5)])).toBe(false)
-
-    // Same-epoch equivocation vs epoch supersession
-    expect(res.contains('equivocation', [vString('c-bft'), vInt(1), vInt(6), vString('st-bft-6a'), vString('st-bft-6b')])).toBe(true)
-    expect(res.contains('superseded', [vString('c-seq'), vInt(1), vInt(11), vString('st-seq-11-old')])).toBe(true)
-    // Old-epoch superseded statement is NOT slashable equivocation!
-    expect(res.query('equivocation').every(t => !valuesEqual(t[0]!, vString('c-seq')))).toBe(true)
-  })
-
-  it('Preset 5: publishingAndBuilders (releases, routing, servable verified builds, service-enforced read ACLs, retention, sanctions)', () => {
+  it('Workload publishingAndBuilders (releases, routing, servable verified builds, service-enforced read ACLs, retention, sanctions)', () => {
     const res = evaluateProgram(PUBLISHING_AND_BUILDERS_RULES, {
       enforceIngressProfile: true,
       hooks: {
@@ -1070,7 +936,7 @@ describe('Standard Presets end-to-end validation', () => {
     expect(res.contains('retained_root', [vString('log:site'), vString('root-drop')])).toBe(false)
   })
 
-  it('Preset 6: fuelAndNotifications (fuel_budget, unmetered, tumbling quotas + GC, prepaid gas, ingress rate limits, bad_notice revocation)', () => {
+  it('Workload fuelAndNotifications (fuel_budget, unmetered, tumbling quotas + GC, prepaid gas, ingress rate limits, bad_notice revocation)', () => {
     const baseFacts = {
       config: [
         [vString('clock_time'), vInt(125_000)],
@@ -1159,7 +1025,7 @@ describe('Standard Presets end-to-end validation', () => {
     expect(res.queryCan(vString('spammer'), vString('notify'), vString('grp:chat')).allowed).toBe(false)
   })
 
-  it('Preset 7: paranoidAxes (3-axis configuration, Paranoid preset, blind-clock arrival check, downgrade guard)', () => {
+  it('Workload paranoidAxes (3-axis configuration, Paranoid preset, blind-clock arrival check, downgrade guard)', () => {
     const devRec = fromJs({ subject: 'device' })
     const agentRec = fromJs({ subject: 'agent' })
 

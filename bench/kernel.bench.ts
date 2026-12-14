@@ -2,7 +2,7 @@
  * Chronolog Comprehensive Performance Benchmark Suite.
  *
  * Measures every core capability end-to-end:
- *   1. 10k-member authority roster checks/sec (SQL/DBSP+DRed, Rust pure-WASM jet, Reference Interpreter)
+ *   1. 10k-member authority roster checks/sec (SQL/DBSP+DRed, Reference Interpreter)
  *   2. High-fan-out delegation revocation (1,000 nodes) + ordered `rank` updates (invite `maxUses`)
  *   3. Prolly-tree throughput: 10k-key build, single-key incremental mutation, O(diff) on 10k trees (10 changed keys),
  *      inclusion & neighbour-absence proof generation, and pure-JS `verifyProllyProof` latency (μs/proof)
@@ -19,23 +19,23 @@ import { performance } from 'node:perf_hooks'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
-  ATTESTED_ADMISSION_RULES,
   AuthoritySnapshotStore,
-  WasmAuthorityJet,
+  delegationWorkloadFacts,
+  delegationWorkloadProgram,
   evaluateProgram,
   evaluateSqlDbsp,
-  getStandardJetAnalyzedProgram,
-  standardJetInputToFacts,
   vInt,
   vString,
   verifyAuthorityCanProof,
 } from '@chronolog/datalog'
+// A ranked-invite program: an engine workload, not authority
+import { ATTESTED_ADMISSION_RULES } from '../packages/datalog/src/engine-workloads.js'
 import type {
   DatalogTuple,
+  DelegationWorkloadInput,
   FactDelta,
-  JetGrantInput,
-  JetRevokeInput,
-  WasmJetInput,
+  WorkloadGrant,
+  WorkloadRevoke,
 } from '@chronolog/datalog'
 import { CheckpointLadder, extractClaimAssertions, signClaimFact } from '@chronolog/derivations'
 import {
@@ -100,16 +100,16 @@ function makeDeterministicId(tag: string): {
 }
 
 // ============================================================================
-// 1. 10k-member authority roster checks/sec (SQL/DBSP+DRed, WASM Jet, Reference)
+// 1. 10k-member authority roster checks/sec (SQL/DBSP+DRed, Reference)
 // ============================================================================
 
 async function benchAuthorityRoster10k() {
   const MEMBER_COUNT = 10_000
   const QUERY_COUNT = 10_000
-  const analyzed = getStandardJetAnalyzedProgram()
+  const analyzed = delegationWorkloadProgram()
 
-  const grants: JetGrantInput[] = new Array<JetGrantInput>(MEMBER_COUNT)
-  const revokes: JetRevokeInput[] = []
+  const grants: WorkloadGrant[] = new Array<WorkloadGrant>(MEMBER_COUNT)
+  const revokes: WorkloadRevoke[] = []
   const caps = ['admin', 'write', 'read'] as const
 
   for (let i = 0; i < MEMBER_COUNT; i++) {
@@ -129,7 +129,7 @@ async function benchAuthorityRoster10k() {
     }
   }
 
-  const input: WasmJetInput = {
+  const input: DelegationWorkloadInput = {
     evalPos: 50n,
     grants,
     revokes,
@@ -138,7 +138,7 @@ async function benchAuthorityRoster10k() {
       { parentCap: 'write', childCap: 'read' },
     ],
   }
-  const facts = standardJetInputToFacts(input)
+  const facts = delegationWorkloadFacts(input)
 
   // Pre-build 10,000 query tuples (mix of hits and revoked/missing misses)
   const queries: DatalogTuple[] = new Array<DatalogTuple>(QUERY_COUNT)
@@ -185,21 +185,7 @@ async function benchAuthorityRoster10k() {
   const sqlCanCount = sqlEval.query('can').length
   sqlEval.close()
 
-  // (b) Rust pure-WASM authority-jet.wasm
-  const jet = await WasmAuthorityJet.create()
-  const tJetEval0 = performance.now()
-  const jetRes = jet.evaluate(input)
-  const jetEvalMs = performance.now() - tJetEval0
-
-  let jetHits = 0
-  const tJetCheck0 = performance.now()
-  for (let i = 0; i < QUERY_COUNT; i++) {
-    if (jetRes.contains('can', queries[i]!)) jetHits++
-  }
-  const jetCheckMs = performance.now() - tJetCheck0
-  const jetChecksPerSec = (QUERY_COUNT / jetCheckMs) * 1000
-
-  // (c) Reference Interpreter
+  // (b) Reference Interpreter
   const tRefEval0 = performance.now()
   const refRes = evaluateProgram(analyzed, { facts })
   const refEvalMs = performance.now() - tRefEval0
@@ -212,29 +198,20 @@ async function benchAuthorityRoster10k() {
   const refCheckMs = performance.now() - tRefCheck0
   const refChecksPerSec = (QUERY_COUNT / refCheckMs) * 1000
 
-  // Strict 3-way parity check
-  assert(sqlHits === jetHits && jetHits === refHits, `hit parity mismatch: sql=${sqlHits} jet=${jetHits} ref=${refHits}`)
-  assert(
-    sqlCanCount === jetRes.can.length && jetRes.can.length === refRes.query('can').length,
-    `can count parity mismatch: sql=${sqlCanCount} jet=${jetRes.can.length} ref=${refRes.query('can').length}`,
-  )
+  // Strict parity check
+  assert(sqlHits === refHits, `hit parity mismatch: sql=${sqlHits} ref=${refHits}`)
+  assert(sqlCanCount === refRes.query('can').length, `can count parity mismatch: sql=${sqlCanCount} ref=${refRes.query('can').length}`)
 
   return {
     memberCount: MEMBER_COUNT,
-    derivedCanTuples: jetRes.can.length,
+    derivedCanTuples: sqlCanCount,
     queryCount: QUERY_COUNT,
-    hits: jetHits,
+    hits: refHits,
     sqlDbsp: {
       buildMs: round(sqlBuildMs),
       checksMs: round(sqlCheckMs),
       checksPerSec: Math.round(sqlChecksPerSec),
       incrementalDeltaMs: round(sqlDeltaMs, 3),
-    },
-    wasmJet: {
-      evalMs: round(jetEvalMs),
-      checksMs: round(jetCheckMs),
-      checksPerSec: Math.round(jetChecksPerSec),
-      steps: jetRes.steps,
     },
     reference: {
       evalMs: round(refEvalMs),
@@ -249,11 +226,11 @@ async function benchAuthorityRoster10k() {
 // ============================================================================
 
 async function benchDelegationAndRank() {
-  const analyzed = getStandardJetAnalyzedProgram()
+  const analyzed = delegationWorkloadProgram()
   const TEAM_LEADS = 20
   const WORKERS_PER_LEAD = 49 // 1 root lead + 20 team leads + 980 workers = 1,001 nodes
 
-  const grants: JetGrantInput[] = [
+  const grants: WorkloadGrant[] = [
     { hash: 'g_root', issuer: 'root', subject: 'lead', cap: 'admin', resource: 'doc1', from: 1n, until: 1000n },
   ]
   for (let t = 0; t < TEAM_LEADS; t++) {
@@ -281,7 +258,7 @@ async function benchDelegationAndRank() {
   }
   const totalNodes = 1 + TEAM_LEADS + TEAM_LEADS * WORKERS_PER_LEAD
 
-  const input: WasmJetInput = {
+  const input: DelegationWorkloadInput = {
     evalPos: 50n,
     grants,
     revokes: [],
@@ -290,7 +267,7 @@ async function benchDelegationAndRank() {
       { parentCap: 'write', childCap: 'read' },
     ],
   }
-  const facts = standardJetInputToFacts(input)
+  const facts = delegationWorkloadFacts(input)
 
   // (a) SQL/DBSP+DRed full build + single-root revocation of 1,001-node tree + sub-branch revocation
   const tBuild0 = performance.now()
@@ -316,22 +293,7 @@ async function benchDelegationAndRank() {
   assert(sqlEval.query('can').length === 0, 'full-tree revoke must drop all can tuples')
   sqlEval.close()
 
-  // (b) WASM Jet evaluation on 1,001-node delegation graph (active vs revoked)
-  const jet = await WasmAuthorityJet.create()
-  const tJetActive0 = performance.now()
-  const jetActive = jet.evaluate(input)
-  const jetActiveMs = performance.now() - tJetActive0
-  assert(jetActive.can.length === totalNodes * 3, 'jet active delegation count mismatch')
-
-  const tJetRevoked0 = performance.now()
-  const jetRevoked = jet.evaluate({
-    ...input,
-    revokes: [{ grantHash: 'g_root', from: 25n }],
-  })
-  const jetRevokedMs = performance.now() - tJetRevoked0
-  assert(jetRevoked.can.length === 0, 'jet revoked delegation count mismatch')
-
-  // (c) Ordered `rank` updates (invite `maxUses = 25` over 50 redemptions)
+  // (b) Ordered `rank` updates (invite `maxUses = 25` over 50 redemptions)
   const MAX_USES = 25
   const REDEMPTION_COUNT = 50
   const redemptions: DatalogTuple[] = []
@@ -391,8 +353,6 @@ async function benchDelegationAndRank() {
     sqlDbspSubBranchFuel: subRevRes.totalFuel,
     sqlDbspFullTreeRevokeMs: round(fullRevokeMs),
     sqlDbspFullTreeFuel: fullRevRes.totalFuel,
-    wasmJetActiveMs: round(jetActiveMs),
-    wasmJetRevokedMs: round(jetRevokedMs),
     rankInviteMaxUses: MAX_USES,
     rankRedemptions: REDEMPTION_COUNT,
     rankBuildMs: round(rankBuildMs),
@@ -527,11 +487,11 @@ async function benchProlly10k() {
 async function benchHistoricalSnapshots50() {
   const HEIGHT_COUNT = 50
   const BASE_MEMBERS = 200
-  const analyzed = getStandardJetAnalyzedProgram()
+  const analyzed = delegationWorkloadProgram()
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const store = new AuthoritySnapshotStore(cas)
 
-  const grants: JetGrantInput[] = []
+  const grants: WorkloadGrant[] = []
   for (let i = 0; i < BASE_MEMBERS; i++) {
     grants.push({
       hash: `hg_${i}`,
@@ -543,8 +503,7 @@ async function benchHistoricalSnapshots50() {
       until: 1000n,
     })
   }
-  const revokes: JetRevokeInput[] = []
-  const jet = await WasmAuthorityJet.create()
+  const revokes: WorkloadRevoke[] = []
 
   const tCommit0 = performance.now()
   for (let h = 1; h <= HEIGHT_COUNT; h++) {
@@ -560,11 +519,13 @@ async function benchHistoricalSnapshots50() {
     })
     revokes.push({ grantHash: `hg_${h - 1}`, from: BigInt(h) })
 
-    const res = jet.evaluate({
-      evalPos: BigInt(h),
-      grants,
-      revokes,
-      implies: [{ parentCap: 'write', childCap: 'read' }],
+    const res = evaluateProgram(analyzed, {
+      facts: delegationWorkloadFacts({
+        evalPos: BigInt(h),
+        grants,
+        revokes,
+        implies: [{ parentCap: 'write', childCap: 'read' }],
+      }),
     })
     await store.commitHeight(h, analyzed, res)
   }
@@ -645,8 +606,7 @@ async function benchBootCatchupAndNegentropy() {
 
   const genesis = await createLog(host, {
     creator: alice,
-    admissionPreset: 'attestedAdmission',
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
@@ -1068,7 +1028,6 @@ async function main() {
   const roster10k = await benchAuthorityRoster10k()
   console.log(
     `1. 10k Authority Roster: SQL/DBSP build=${roster10k.sqlDbsp.buildMs}ms ${roster10k.sqlDbsp.checksPerSec}/s (delta=${roster10k.sqlDbsp.incrementalDeltaMs}ms) | ` +
-      `WASM Jet eval=${roster10k.wasmJet.evalMs}ms ${roster10k.wasmJet.checksPerSec}/s | ` +
       `Reference eval=${roster10k.reference.evalMs}ms ${roster10k.reference.checksPerSec}/s`,
   )
 
@@ -1076,7 +1035,6 @@ async function main() {
   console.log(
     `2. Delegation (${delegationAndRank.delegationNodes} nodes) & Rank: SQL build=${delegationAndRank.sqlDbspBuildMs}ms ` +
       `subRevoke=${delegationAndRank.sqlDbspSubBranchRevokeMs}ms fullRevoke=${delegationAndRank.sqlDbspFullTreeRevokeMs}ms | ` +
-      `Jet active=${delegationAndRank.wasmJetActiveMs}ms revoked=${delegationAndRank.wasmJetRevokedMs}ms | ` +
       `Rank build=${delegationAndRank.rankBuildMs}ms delta=${delegationAndRank.rankIncrementalUpdateMs}ms`,
   )
 
@@ -1140,7 +1098,6 @@ async function main() {
     }
     // Generous-for-CI-noise ceilings that still catch real algorithmic/memory regressions
     checkMax('peakRssMiB', peakRssMiB, 1024)
-    checkMax('roster10k.wasmJet.evalMs', roster10k.wasmJet.evalMs, 2500)
     checkMax('roster10k.sqlDbsp.incrementalDeltaMs', roster10k.sqlDbsp.incrementalDeltaMs, 500)
     checkMax('delegationAndRank.sqlDbspFullTreeRevokeMs', delegationAndRank.sqlDbspFullTreeRevokeMs, 1500)
     checkMax('prolly10k.singleMutationMs', prolly10k.singleMutationMs, 50)

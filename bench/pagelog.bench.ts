@@ -104,7 +104,7 @@ async function pageLog() {
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })

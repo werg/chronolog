@@ -13,7 +13,7 @@ const root = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
 const outputFlag = args.indexOf('--output');
 const output = resolve(outputFlag >= 0 ? args[outputFlag + 1] : args.find(value => !value.startsWith('--')) ?? join(root, 'artifacts/authority'));
-const names = ['index', 'codec', 'definition', 'admission', 'interpretation', 'settlement'];
+const names = ['index', 'codec', 'definition', 'admission', 'interpretation'];
 const authorityRoot = join(root, 'packages/authority');
 const workspace = JSON.parse(await readFile(join(authorityRoot, 'package.json'), 'utf8'));
 const entries = Object.fromEntries(names.map(name => {
@@ -40,7 +40,7 @@ const compiler = ts.createProgram(Object.values(entries), { ...parsed.options, n
 const typeInputs = compiler.getSourceFiles().filter(file => !file.fileName.includes('/node_modules/') && file.fileName.startsWith(root + '/'))
   .map(file => relative(root, file.fileName).replaceAll('\\', '/'));
 const inputs = [...new Set([...Object.keys(result.metafile.inputs), ...typeInputs, 'tools/package-authority.mjs',
-  'packages/datalog/wasm/authority-jet.wasm', 'packages/protocol/wasm/mldsa65.wasm',
+  'packages/protocol/wasm/mldsa65.wasm',
   'LICENSE', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'package.json', 'pnpm-lock.yaml', 'packages/authority/package.json', 'packages/authority/README.md', 'tsconfig.base.json'])].sort();
 if (Object.keys(result.metafile.inputs).some(path => /(?:materializer|peer-session|sqlite-cas|node:)/u.test(path)))
   throw new Error('Portable authority must not import application execution, SQL or native transports');
@@ -66,19 +66,17 @@ if (git('rev-parse', 'HEAD') !== source || git('rev-parse', 'HEAD^{tree}') !== s
 const exports = {
   ...Object.fromEntries(names.map(name => [name === 'index' ? '.' : `./${name}`,
     { types: `./${name}.d.ts`, import: `./${name}.mjs` }])),
-  './wasm/authority-jet.wasm': './wasm/authority-jet.wasm',
   // ML-DSA-65 for workerd, which compiles no wasm at run time: pass it to `installMLDSA65Module`.
   './mldsa65.wasm': './wasm/mldsa65.wasm',
 };
 await mkdir(join(output, 'wasm'), { recursive: true });
-await writeFile(join(output, 'wasm/authority-jet.wasm'), await readFile(join(root, 'packages/datalog/wasm/authority-jet.wasm')));
 await writeFile(join(output, 'wasm/mldsa65.wasm'), await readFile(join(root, 'packages/protocol/wasm/mldsa65.wasm')));
 await writeFile(join(output, 'README.md'), await readFile(join(authorityRoot, 'README.md')));
 await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), await bundledNpmNotices(root, Object.keys(result.metafile.inputs)));
 await writeFile(join(output, 'LICENSE'), await readFile(join(root, 'LICENSE')));
 // Shared chunks preserve a single verifier capability registry across public subpaths.
 const modules = Object.keys(result.metafile.outputs).map(path => relative(output, resolve(root, path)).replaceAll('\\', '/')).sort();
-const files = [...modules, ...names.map(name => `${name}.d.ts`), 'wasm/authority-jet.wasm', 'wasm/mldsa65.wasm', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'];
+const files = [...modules, ...names.map(name => `${name}.d.ts`), 'wasm/mldsa65.wasm', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'];
 await writeFile(join(output, 'package.json'), JSON.stringify({
   name: '@chronolog/authority', version, license: 'MIT', type: 'module',
   description: 'Portable Chronolog signed records, application descriptions, and admission-evidence verification',

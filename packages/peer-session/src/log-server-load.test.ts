@@ -204,7 +204,7 @@ async function scenario(members: number) {
   const identities = Array.from({ length: members }, () => createLogIdentity())
   const genesis = await createLog(service, {
     creator: identities[0]!,
-    domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }],
+    domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })

@@ -7,35 +7,58 @@ that call stalls with it: heartbeats, sync links, WebRTC relaying, storing incom
 local queries and signing the user's own writes.
 
 Reducer calls therefore run on a **reducer worker**: a dedicated thread (a nested dedicated Worker
-in the browser, a `worker_threads` Worker in Node) behind one interface, `ReducerHost`, with an
-in-process implementation for hosts that cannot spawn threads (Cloudflare Workers: the blind host
-and hosted MCP) and for tests.
+in the browser, a `worker_threads` Worker in Node) behind one interface, `ReducerHost`. Page logs
+(`LogApplicationSession`) use a `WorkerReducerHost` by default (`defaultReducerHost()`): in a browser
+page Worker the tab owner's pool (`serveTabWorkerOwner`), in Node the pool of
+`createNodeReducerHostAt(...)` when passed as `reducerHost`. Where no worker can run (no `spawn`,
+Cloudflare Workers, a Node process that passed none) the same host runs every call on its
+**in-process endpoint**: the worker protocol served on the calling thread, so messages, host reads,
+proxies and errors take one code path. A bare `QuickJsSandbox` (`inProcessReducerHost`) remains for
+tests and callers that pass `sandbox`.
 
 ## The boundary
 
-The boundary is the reducer invocation (`ReducerSandbox.invoke`), not the `TopicKernel`.
+The boundary is the reducer invocation (`ReducerSandbox.invoke`), not the domain fold (`DomainFoldEngine`).
 
 Measured against the code, everything that can run unboundedly long on a session thread is inside
 `QuickJsSandbox.invoke` (QuickJS, `chronolog:wasm`, the SQLite-CAS VM and every
-nested `ctx.query()`), or `verifyReplayStep` (the `$builders` `prove` verdict, a bounded replay).
-The kernel's own work per operation (ordering, assumption bookkeeping, execution-state staging,
-snapshots, commit) is small, already sliced and yields every ~20 ms.
+nested `ctx.query()`).
+The fold's own work per fact (ordering, authority checks, state staging, checkpoints, commit) is
+small, already sliced and yields every ~20 ms.
 
-Moving the kernel itself would put ~30 synchronous getters (`topic`, `outcomes`, `revision`,
-frontier sets, execution state, ...) and every consumer (`ReplicaKernels`, admission passes, key
-groups, roster, read views, snapshots, forks) behind a mirrored-state proxy. Cutting at the
+Moving the fold itself would put its synchronous getters (topic state, outcomes, cuts, ...) and
+every consumer (authority registers, key groups, read views, checkpoints, forks) behind a
+mirrored-state proxy. Cutting at the
 invocation keeps every caller unchanged and makes the worker stateless with respect to consensus:
 it holds caches only.
 
 | Thread | Owns |
 | --- | --- |
-| Session | `TopicKernel`s (main, control, probe, final), canonical order, outcomes, commit, snapshots, the CAS store and its persistence, facts and outbox, signing, sync, network, participation, queries' kernel-side caches |
-| Reducer worker | `QuickJsSandbox` instances (one per kernel), QuickJS images and module cache, the SQLite-CAS driver, the WASM sandbox, a read-through CAS cache per session CAS, mirrors of the topic states it was last sent |
+| Session | domain folds, canonical order, outcomes, commit, checkpoints, the CAS store and its persistence, facts and outbox, signing, sync, network, participation, queries' kernel-side caches |
+| Reducer worker | `QuickJsSandbox` instances (one per kernel), QuickJS images and module cache, the SQLite-CAS driver (loaded on demand), the WASM sandbox, a read-through CAS cache per session CAS, mirrors of the topic states it was last sent |
 
-Two lanes, each its own worker (spawned lazily): **consensus** (`reduce`, `authorize`, `verify`,
-`admit`, `onConflict`, assumption queries, `derive`, `verifyReplayStep`) and **local**
-(`local: true` UI `query()` / `describe()`). A long consensus call never delays a query, and a
-query never delays replay.
+## The pool: no call waits behind a long one
+
+A worker runs one call at a time, so the host keeps a small **pool** (`WorkerReducerHost`):
+
+- A call goes to a worker with nothing in flight, the oldest first (warm caches).
+- When every worker is busy, the call waits for the first to free up or for a fresh worker, and one
+  more worker starts for each call waiting. So a long call (a 58 s Linux boot run as a
+  `chronolog:derive` derivation, a heavy metered reduce, a long query) never delays the next
+  write's reduce. A call suspended on a host read keeps its worker, so the derivation it resolves
+  runs on another worker and never deadlocks behind it.
+- Once every worker has been busy for `spareAfterMs` (100 ms), a spare starts, so the next call does
+  not wait for a worker to load while a long call runs.
+- Until a first worker listens (its module graph still loading), calls run on the in-process
+  endpoint, so a cold boot is never delayed by a worker start.
+- A worker beyond the first stops after `idleMs` (30 s) idle while another is free: a second worker
+  exists only while something long runs.
+
+Which worker ran a call never changes its result: workers hold caches only, and each call's fuel,
+meter, outcome and state are those of the in-process sandbox (`page-log-host-parity.test.ts`).
+`poolStats()` counts workers spawned, calls per path and calls that waited (regression counters,
+`page-log-reducer-pool.test.ts`). This replaced the v2 `consensus` / `local` lanes and
+`callRunningFor` (no page-log caller).
 
 ## Message protocol (plain structured clone; no SharedArrayBuffer, no COOP/COEP)
 
@@ -47,32 +70,101 @@ Session to worker:
   (`ReducerHost.useSqliteWasm`), so it is never downloaded or compiled twice.
 - `open { sid, options }` / `close { sid }`: one sandbox per kernel (engine options only).
 - `invoke { id, sid, cid, input, topics, capTopics }`: the invocation input without its `cas`
-  object and callbacks; `cid` names the session CAS it reads and writes. Topic states are sent as a
+  object and callbacks; `cid` names the session CAS it reads and writes. A callback the session
+  answers (`derive`, `localViewReader`) is named in `input.hostReads` instead (see below). Topic states are sent as a
   delta against what this sandbox was last sent, compared by reference (kernel topic values are
   immutable, so an unchanged topic is the same object); `state` that is one of the topics is sent
   as a reference to it. Live execution-state partitions are sent as a portable view (below).
-- `verify { id, cid, args }`: `verifyReplayStep`.
+- `job { id, sid, cid, job, hostReads }`: a derivation job (below): plain data, the session
+  callbacks it may ask named in `hostReads`.
 - `cas { rid, values }`: the reply to a worker CAS read.
+- `read { rid, reply }`: the reply to a host read, `{ value }` or `{ error }` (a `WireError`).
 
 Worker to session:
 
 - `get { rid, cid, keys }`: CAS keys the worker's cache misses (a fault, or its read-ahead).
-- `done { id, value | error, puts, reads, perf }`: the result, every node the call `putSync`'d
-  (in order), the hashes `onCasRead` observed, and the worker's perf-counter deltas (merged into
-  the session's `perfCounters()`, so boot budgets keep seeing `vm.*` and `reducer.*`).
+- `read { rid, id, read: { kind, payload } }`: a host read of call `id` (below).
+- `use { sid, builtin, logId }`: sandbox `sid` used a builtin (`chronolog:machine`,
+  `chronolog:sqlite`) on `logId` for the first time on this worker; the host calls the session
+  runtime's `noteUse(builtin, logId)` (the runtime of the sandbox's `QuickJsSandboxOptions.builtins`),
+  which its prefetch hints read. Fire-and-forget, no reply.
+- `done { id, value | error, puts, durable?, reads, perf }`: the result, every node the call
+  `putSync`'d (in order), for a job the nodes it stored durably (`{ hash, bytes, partition }`,
+  stored with `putManyVerified` before the job answers), the hashes `onCasRead` observed, and the
+  worker's perf-counter deltas (merged into the session's `perfCounters()`, so boot budgets keep
+  seeing `vm.*` and `reducer.*`).
 
 A worker announces itself with `ready` once it listens (a browser Worker drops messages delivered
-before that), and nothing waits for it: until a lane is ready its calls run in process, so a worker
+before that), and nothing waits for it: until a worker is ready calls run in process, so a worker
 still loading its module graph (seconds on a slow or failing network) never delays a session's
 first materialization (a new device's key and enrolment, a cold boot). The worker takes over at its
-first call after `ready`. A worker that fails to load, or is not ready within 20 s, is given up and
-every call runs in process. With `deferStart` no worker starts before `host.start()`: a browser page Worker
+first call after `ready`. A worker that fails to load, or is not ready within 20 s, while no worker
+ever listened, is given up and every call runs on the in-process endpoint. With `deferStart` no worker starts before `host.start()`: a browser page Worker
 starts its reducer workers shortly after its session opens, so their module loads (each worker
 evaluates the page Worker's module graph again) never compete with the page's boot.
 
-Each lane runs one invocation at a time, in arrival order. Errors cross by kind:
+Each worker runs one invocation at a time, in arrival order (the in-process endpoint runs them
+concurrently, as a bare sandbox does). Errors cross by kind:
 `MissingDependencyError` (hash, kind, parent), `CasMissingNodeError`,
 `ReducerStuckError`, `OperationalTimeoutError`, otherwise `Error` with its message and name.
+
+## Host reads: session callbacks on a worker
+
+An invocation can carry callbacks that read session state: `derive` (`chronolog:derive`, a
+`DeriveHost`) and `localViewReader` (`ctx.importLocalView`). Functions cannot be posted, so the
+host strips them and names their kinds; the worker gives the sandbox proxies that ask the session
+over one generic channel (`HOST_READS` in `reducer-host.ts`, `HostReads` and `HOST_READ_PROXIES`
+in `reducer-worker.ts`):
+
+| Kind | Payload | The session answers |
+| --- | --- | --- |
+| `derive` | `{ request }` | `input.derive.resolve(request, view)`, then `input.derive.answer(request, view, input.tx?.factId)`, with `view` = `{ topics, topicBindings, imports }` |
+| `localView` | `{ domain, view, key }` | `input.localViewReader(domain, view, key)` |
+| `topicQuery` | `{ topic, query }` | a job's `queryTopic(topic, query)` (`chronolog_proc.log_query` of a descriptor with `queriesLog`) |
+| `builtin` | `{ builtin: 'chronolog:machine' }` | `builtins.load(builtin, { logId })` on the session sandbox's runtime, answered `{ builtinId }` |
+
+- `derive`: the proxy's `answer` reads the call's answers; a miss ends the attempt with the
+  sandbox's existing `DerivationPendingError`, whose retry calls the proxy's async `resolve`, which
+  asks the session and keeps the answer.
+- `localView` is synchronous: a miss throws `HostReadPendingError` (uncatchable, latched like a
+  pending derivation), the sandbox's retry loop awaits its `load()`, and the call runs again
+  (`HOST_READ_LIMIT` after 1024 reads per call; each distinct key costs one attempt).
+- A session callback that throws (the kernel's `LOCAL_VIEW_IN_DURABLE_REDUCE` refusal) is replied
+  as its `WireError` and thrown by the proxy where the callback would have thrown, with the same
+  name, message and code. If that error ends the call, the host rethrows the session's own error
+  object (a `FoldInterruptedError` stays one).
+- `builtin`: a worker sandbox whose session sandbox has a `chronolog:machine` provider
+  (`WireSandboxOptions.machine`) gets a provider of its own that asks the session, so the first
+  import of the machine loads it through the session's runtime: its state and load progress
+  (`fetching`, `ready`) show where the application looks. It is asked under the running call's id.
+- Each handler says from its `HostReadContext` (`{ input?, job?, builtins? }`) whether a call
+  offers it (`offered`) and answers it (`serve`).
+- Only the final attempt's meter and result are reported, so outcome, state and fuel equal the
+  in-process sandbox's. To add a kind (lazy `ctx.can` / holders reads), add its payload to
+  `HostReadPayloads`, its handler to `HOST_READS` and its proxy to `HOST_READ_PROXIES` (an
+  invocation field) or `JOB_READ_PROXIES` (a job's).
+
+## Derivation jobs: WASI derivations on a worker
+
+`DerivationTable` runs `wasi-proc-v3` and `wasi-process` descriptors itself, not through a reducer
+call. They run as **jobs** (`derivation-job.ts`): `ReducerSandbox.runJob(job, env)` takes a worker
+from the pool as a call does, posts the job (descriptor, inputs, context, partition, `drvHash`,
+`auditMode`, the receipt verifier's bytes), and the worker runs `runDerivationJob` on its CAS. A
+sandbox without `runJob` (a bare `QuickJsSandbox`) runs the same function in process, so output,
+reads, fuel and the content written are the same whichever ran it
+(`page-log-host-parity.test.ts`). A long WASI run (a Linux boot) holds one worker; the reduce
+that asked waits on another; writes, ingest and queries take a third
+(`page-log-reducer-pool.test.ts`).
+
+- Log queries (`queriesLog`) cross as `topicQuery` host reads.
+- Durable writes (the run's derivation and result nodes, streams as blobs) are recorded by the
+  worker's store and stored in the session CAS before the job answers; staged writes cross as a
+  call's `puts`.
+- Errors cross as a call's do (`MissingDependencyError` stays one, so the fold waits for the
+  content).
+- Jets: a `JetRegistry` holds functions and native modules, so it does not cross; a worker runs the
+  canonical engine (same results, by the jet contract). The in-process endpoint keeps the session's
+  jets. A page log has none unless the application registers one (`setDefaultJetRegistry`).
 
 ## CAS, missing data and writes
 
@@ -107,12 +199,10 @@ log through the in-process and the worker host and compares state roots and dige
 
 ## Queries, writes, receiving and persistence during a long call
 
-- **Queries** run on the local lane against the kernel's committed state (`TopicKernel` commits
-  atomically at the end of a pass), so they answer from the last committed snapshot, never from
-  half-applied state. Reads (`query`, `readView`, `describe`) still wait for pending
-  materialization as before (read-your-writes), except while one consensus call has been running
-  for 250 ms on a worker host (`ReducerHost.callRunningFor`): then they answer at once from the
-  committed state, and `onChange` reports the revision that follows.
+- **Queries and writes in other domains** run on a free worker of the pool while the long call
+  holds its own, so they answer and fold at once. Writes to the domain the long call folds wait
+  for it: a domain folds its facts in order under its lock (an author who must not wait uses
+  `attest: 'deferred'`).
 - **Local writes** never touched the materialization lane: signing, the outbox and durable storage
   run at once; the operation's outcome stays pending until the kernel reaches it.
 - **Receiving**: facts used to be merged inside the session's serial lane, behind a running
@@ -132,13 +222,15 @@ log through the in-process and the worker host and compares state roots and dige
 
 - Browser: `createBrowserReducerHost()` spawns nested dedicated Workers from the owner Worker's own
   script (`self.location.href`, type `module`, a reserved `name`); `serveTabWorkerOwner` serves the
-  reducer protocol when it finds itself started under that name. Nested dedicated workers work in
+  reducer protocol when it finds itself started under that name. The tab owner creates this pool
+  (deferred), registers it as `defaultReducerHost()`, passes it to `openSession` as `reducerHost`,
+  starts it once the session is open, and closes it with the owner. Nested dedicated workers work in
   Chrome, Firefox and Safari (15.5+); no extra asset or bundle entry is needed.
 - Node: `createNodeReducerHostAt({ workerUrl })` (`@chronolog/peer-session/native`) runs a
   worker entry that serves `@chronolog/peer-session/reducer-worker` in `worker_threads` (idle
   workers are unref'd).
-- Cloudflare Workers (blind host, hosted MCP): no host option, so reducer calls stay in process
-  (`hosted_cpu_budget` still bounds them).
+- Cloudflare Workers (blind host, hosted MCP): no `spawn`, so the host's in-process endpoint runs
+  reducer calls (`hosted_cpu_budget` still bounds them).
 
 ## Risks
 
@@ -147,7 +239,12 @@ log through the in-process and the worker host and compares state roots and dige
   Watched by the Tendriller bench gate.
 - Cold worker CAS: the first calls fault in modules and state pages from the session (batched
   read-ahead, one round trip per level).
-- Memory: one QuickJS and SQLite instance per lane plus their CAS caches (byte-bounded).
+- Memory: one QuickJS and SQLite instance per worker plus their CAS caches (byte-bounded); a second
+  worker only while a call runs long, stopped when idle.
+- Jets (`JetRegistry`) do not cross to a worker: a worker runs the canonical WebAssembly (same
+  results, by the jet contract), so a program with a native jet (Chronolog OS's wasmtime WASI jet,
+  its Cranelift RISC-V jet) runs at the canonical engine's speed there.
 - A topic value mutated in place after being sent would leave a stale mirror; kernel topic values
   are immutable and the determinism test guards it.
-- `simulate()` uses the consensus lane and waits behind a long call.
+- A spare worker loads its module graph before it serves (seconds in Node from source, less in a
+  browser with a warm cache): the first call that finds every worker busy waits that long.

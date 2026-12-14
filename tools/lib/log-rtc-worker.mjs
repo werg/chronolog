@@ -1,0 +1,87 @@
+import { hexToBytes } from '@chronolog/peer-session'
+import {
+  connectLogService, createLogIdentity, IndexedDbBytesStore, LogApplicationSession, QuickJsSandbox,
+} from '../../packages/peer-session/src/log-service.ts'
+
+const identity = createLogIdentity()
+const wasmModule = await globalThis.WebAssembly.compileStreaming(globalThis.fetch('/quickjs.wasm'))
+const signals = []
+let app, store, genesis, disconnected = false
+const host = connectLogService(globalThis.location.origin + '/log', {
+  webSocket: false,
+  fetch(url, init) {
+    if (disconnected) throw new Error('OFFLINE')
+    return globalThis.fetch(url, init)
+  },
+})
+
+async function close() {
+  await app?.close()
+  await store?.close()
+  app = undefined
+  store = undefined
+}
+async function open(mesh) {
+  await close()
+  store = await IndexedDbBytesStore.open(genesis.logId)
+  app = await LogApplicationSession.open({
+    identity, genesis, host, store, syncIntervalMs: 0, sandbox: new QuickJsSandbox({ wasmModule }),
+    ...(mesh ? { peers: { ice: { iceServers: [] }, endpoint: globalThis } } : {}),
+  })
+  if (!mesh) app.setOnline(false)
+}
+async function listen(session) {
+  for await (const signal of session.signals.subscribe({ topics: ['typing'], signal: session.signal })) {
+    if (signal.via === 'peer') signals.push(signal.authorId)
+  }
+}
+async function state() {
+  const view = await app.readView()
+  try {
+    const { events } = await view.readEvents({ topics: ['messages'] })
+    return {
+      root: view.stateRoot, messages: await view.query('messages', null),
+      facts: events.map(event => event.opId).sort(), signals,
+    }
+  } finally { view.release() }
+}
+
+async function handle(action, input) {
+  switch (action) {
+    case 'identity': return identity.publicKeyHex
+    case 'open':
+      genesis = input.genesis
+      await open(true)
+      app.session.setGroupKey(input.group, 1, hexToBytes(input.key))
+      await app.sync()
+      return app.isWriter()
+    case 'connect':
+      if (!app.peers.enabled) await open(true)
+      void listen(app)
+      return (await app.peers.connect(input, { signal: globalThis.AbortSignal.timeout(45000) })).peer
+    case 'reopen':
+      await open(false)
+      return state()
+    case 'offline':
+      disconnected = true
+      app.setOnline(false)
+      return
+    case 'write': {
+      const op = await app.write('messages', 'say', input.text, { operationId: input.id })
+      return { id: op.id, outcome: (await op.materialized()).outcome }
+    }
+    case 'state': return state()
+    case 'signal':
+      await app.signals.send('typing', 'browser live', { to: input })
+      return
+    case 'close': return close()
+    default: throw new Error('Unknown RTC test action')
+  }
+}
+globalThis.addEventListener('message', ({ data }) => {
+  if (!data?.port || !data.action) return
+  void handle(data.action, data.input).then(
+    value => data.port.postMessage({ value }),
+    error => data.port.postMessage({ error: String(error) }),
+  )
+})

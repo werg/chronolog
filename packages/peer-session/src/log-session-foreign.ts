@@ -1,13 +1,14 @@
+import { domainLabel } from './domain-records.js'
 import { compareAuthored, signExportedViewCut, verifyExportedViewCut, validLogEntry } from './log-entries.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
-import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
+import type { DomainRecord, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, isGrantList } from './log-session-wire-limits.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -25,7 +26,7 @@ export interface LogSessionForeignAccess {
   readonly identity: LogSession['identity']
   hostNow(): number
   authorNow(domain: string): number
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly submitAuthority: LogSession['submitAuthority']
   readonly checkpointBases: Map<string, LogCheckpointBase>
@@ -67,6 +68,18 @@ export async function subscribeToForeignExport(session: LogSessionForeignAccess,
   }
   session.foreignSubscriptions.set(params.localAlias, record)
   return record
+}
+
+/**
+ * End the subscription `subscribeToForeignExport` made under `localAlias`, at the source's service
+ * (`unregisterSubscription`) and here. An alias with no subscription is no change (`false`).
+ */
+export async function unsubscribeForeignExport(session: LogSessionForeignAccess, localAlias: string): Promise<boolean> {
+  const sub = session.foreignSubscriptions.get(localAlias)
+  if (sub === undefined) return false
+  const { removed } = await sub.sourceHost.unregisterSubscription(session.request('unsubscribe', sub.sourceLogId, { subscriptionId: sub.subscriptionId }))
+  if (session.foreignSubscriptions.get(localAlias) === sub) session.foreignSubscriptions.delete(localAlias)
+  return removed
 }
 
 /**
@@ -260,7 +273,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   if (!base || !session.host || (after && after.authorTimeMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
   const genesis = await session.logGenesis()
   const spec = session.domainSpecs.get(domain)
-  if (!spec || spec.label !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
+  if (!spec || domainLabel(spec) !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
   // The service pages in its own order: gather everything behind the checkpoint, then sort
   const behind: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
   let cursor = ''
@@ -292,12 +305,12 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
 export async function importFamilyFacts(session: LogSessionForeignAccess,
   domain: string,
   facts: readonly SignedFact[],
-  options?: { readonly admitAuthors?: AuthorityRole },
+  options?: { readonly admitAuthors?: string },
 ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const spec = session.domainSpecs.get(domain)
   if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-  if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+  if (domainLabel(spec) !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
   const root = familyRootOf(await session.logGenesis())
   const known = session.knownFacts.get(domain)
   const results: ({ factId: string; ok: true; known: boolean } | { factId: string; ok: false; code: string; reason: string })[] = []
@@ -333,7 +346,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
       }
       const admitted = new Set<string>()
       for (const [principalHex, t] of earliest) {
-        const res = await session.submitAuthority([{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })
+        const res = await session.submitAuthority(admitAs(principalHex, role), { authorTimeMs: Math.max(0, t - 1) })
         if (res.ok) admitted.add(principalHex)
         else for (const { index, fact } of refused) {
           if (bytesToHex(fact.author) === principalHex) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }

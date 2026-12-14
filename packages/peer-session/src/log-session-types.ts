@@ -8,7 +8,7 @@ import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { AuthorityRegisters } from './datalog-authority.js'
-import type { BindRegister, AuthorityAssertion, AuthorityRejection, AuthorityRole } from './datalog-authority.js'
+import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant } from './datalog-authority.js'
 import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
@@ -28,19 +28,60 @@ export interface AuthorityChange {
   readonly authorTimeMs: number
 }
 
-export interface TrustAxesConfig {
-  readonly admission: 'default' | 'intermediate' | 'hardened'
-  readonly dataPath: 'default' | 'hardened'
-  readonly metadata: 'default' | 'hardened'
+/**
+ * How a domain is ordered (docs/SOVEREIGN_DOMAINS.md §2): in authored order `(authorTime, factId)`,
+ * or by certified batches. Only `authored-order` is supported so far (`DOMAIN_LANE_UNSUPPORTED`).
+ */
+export type OrderingLane = 'authored-order' | 'settled-sequence'
+
+/** What makes a domain final (§3): a verifier and its policy. Only the anchor quorum for now. */
+export interface VerifierBinding {
+  readonly verifier: 'anchor-quorum'
+  readonly policy: SettlementPolicy
 }
 
-export interface DomainSpec {
+/** What a domain exposes, one field per concern (§6). */
+export interface DomainPrivacy {
+  /** `public`, or sealed under a key group's epochs (ML-KEM-768 lockboxes). */
+  readonly content: 'public' | { readonly group: string }
+  /** `sealed`: envelopes seal the author time and sync items carry time 0. */
+  readonly authorTime: 'shown' | 'sealed'
+  /** `pseudonym`: private facts travel under the epoch's hidden-sender pseudonyms. */
+  readonly author: 'shown' | 'pseudonym'
+  /** What the hosting service may do with the domain's data. */
+  readonly hostView: 'store-and-relay' | 'opaque'
+  /** Whether page observations and exports may disclose the domain's facts. */
+  readonly disclosure: { readonly exports: 'none' | 'consented' | 'public' }
+}
+
+/**
+ * A domain's declaration (§1). The genesis lists each domain's initial record; on-log governance
+ * rotates its lane, finality and privacy at a cut (`domain_lane`, `domain_finality`, `domain_privacy`).
+ */
+export interface DomainRecord {
   readonly domain: string
-  readonly label: FactLabel
-  readonly isDefaultDomain: boolean
   readonly topics: readonly string[]
-  /** Who anchors this domain, overriding the genesis `settlement` (docs/FINALITY.md). */
-  readonly settlement?: SettlementPolicy
+  readonly isDefaultDomain: boolean
+  readonly lane: OrderingLane
+  readonly finality: VerifierBinding
+  readonly privacy: DomainPrivacy
+  /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
+  readonly factFuel?: number
+}
+
+/** A domain as `createLog` takes it: everything but its name and topics has a default. */
+export interface DomainOptions {
+  readonly domain: string
+  readonly topics: readonly string[]
+  readonly isDefaultDomain?: boolean
+  /** Default `authored-order`. */
+  readonly lane?: OrderingLane
+  /** Who anchors the domain; default the log's `finality`. */
+  readonly finality?: SettlementPolicy
+  /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
+  readonly privacy?: Partial<DomainPrivacy>
+  /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
+  readonly factFuel?: number
 }
 
 export interface ForkOriginMetadata {
@@ -57,22 +98,28 @@ export interface ForkOriginMetadata {
 export type LogChangeSource = 'local' | 'store'
 
 export interface DomainLogGenesis {
-  readonly v: 1
+  readonly v: 2
   /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
   readonly logId: string
   readonly nonce: string
-  /** Who anchors the log's domains (the authority domain included) and how windows close. */
-  readonly settlement: SettlementPolicy
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
-  readonly admissionPreset: 'attestedAdmission' | 'openAdmission'
-  readonly trustAxes: TrustAxesConfig
-  readonly domains: readonly DomainSpec[]
+  /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
+  readonly authorityRules: string
+  /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
+  readonly roles: string
+  /**
+   * What the page grants from its start, besides the creator's `owner` grant on the page: a
+   * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
+   */
+  readonly grants: readonly GenesisGrant[]
+  /** What makes the authority domain final (`authorityRecordOf`). */
+  readonly authorityFinality: VerifierBinding
+  /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
+  readonly domains: readonly DomainRecord[]
   readonly badNoticeThreshold: number
   readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
-  readonly defaultSelfAdmitRole: AuthorityRole
-  readonly openRoles: readonly AuthorityRole[]
   readonly maxAttestationSkewMs: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
@@ -80,18 +127,23 @@ export interface DomainLogGenesis {
 }
 
 export interface CreateDomainLogOptions {
-  /** Who anchors the log (default `DEFAULT_SETTLEMENT`: its owners and admins, a majority). */
-  readonly settlement?: SettlementPolicy
+  /**
+   * Who anchors the authority domain and every domain that names no `finality` of its own
+   * (default `DEFAULT_SETTLEMENT`: the log's owners and admins, a majority).
+   */
+  readonly finality?: SettlementPolicy
   readonly creator: LogPrincipalIdentity
   readonly createdAtMs?: number
-  readonly admissionPreset?: 'attestedAdmission' | 'openAdmission'
-  readonly trustAxes?: Partial<TrustAxesConfig>
-  readonly domains?: readonly DomainSpec[]
+  /** Default: one public domain `public` with topic `app`. */
+  readonly domains?: readonly DomainOptions[]
   readonly badNoticeThreshold?: number
   readonly trustedIssuers?: readonly string[]
-  readonly defaultSelfAdmitRole?: AuthorityRole
-  /** Roles anyone may join with: none on an attested log, writer and reader on an open one, unless named. */
-  readonly openRoles?: readonly AuthorityRole[]
+  /**
+   * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
+   * `@signed-in`, every account the trusted issuers attest). An open page grants `@anyone`
+   * (`openGrants`); an invitation-only page grants nothing (`[]`).
+   */
+  readonly grants?: readonly GenesisGrant[]
   readonly maxAttestationSkewMs?: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
@@ -100,8 +152,8 @@ export interface CreateDomainLogOptions {
   readonly initialGroups?: readonly GroupEpochSpec[]
   readonly initialLockboxes?: readonly GroupLockbox[]
   /**
-   * Authority assertions the creator states in its first fact, before its group epochs: who holds
-   * each key group (`group_policy`), say, so no group is ever without its policy.
+   * Authority assertions the creator states in its first fact, before its group epochs: who reads
+   * each key group (`grant` on `keys:<group>`), say, so no group is ever without its holders.
    */
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }
@@ -408,11 +460,9 @@ export interface LogSessionOptions {
    * one it is otherwise read from the service's boot answer.
    */
   readonly genesis?: DomainLogGenesis
-  readonly domains: readonly DomainSpec[]
+  readonly domains: readonly DomainRecord[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
-  readonly trustAxes?: Partial<TrustAxesConfig>
-  readonly hideMetadata?: boolean
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
   /**

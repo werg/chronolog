@@ -2,17 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
-  DomainSettlementTracker,
   NegentropyReconciler,
   computeFactId,
-  computeStatementHash,
   signFact,
   signOuterNoticeHeader,
-  signStatement,
   verifySignedFact,
-  type DomainSettlementStatement,
-  type SettlementContract,
-  type SettlementStatementBody,
 } from './index.js'
 
 const hashHex = (n: number): string => n.toString(16).padStart(64, '0')
@@ -50,111 +44,6 @@ describe('kernel security & consensus regressions', () => {
     }
     expect([...clientNeeds]).toEqual([allItems[252]!.id])
     expect([...serverNeeds]).toEqual([])
-  })
-
-  it('DomainSettlementTracker ignores forged competing takeovers and preserves irreversible-effect floor across snapshot/restore', () => {
-    const seq = makeDsa('seq')
-    const gov = makeDsa('gov')
-    const attacker = makeDsa('attacker')
-    const succ = makeDsa('succ')
-
-    const contract: SettlementContract = {
-      contractId: hashHex(11),
-      kind: 'committee-tendermint',
-      domain: 'app',
-      epoch: 1,
-      order: 'arrival',
-      committee: new Set([seq.hex]),
-      threshold: 1,
-      authorityMode: 'linked',
-      maxLinkLagMs: 60_000,
-      watermarkLagMs: 0,
-      faultModel: { kind: 'tendermint-bft', byzantineThreshold: 1 },
-      closedEnvironment: false,
-      takeoverClause: {
-        governedSigners: new Set([gov.hex]),
-        governedThreshold: 1,
-        protectCertifiedPrefix: true,
-      },
-    }
-    const tracker = new DomainSettlementTracker(contract)
-
-    const b0: SettlementStatementBody = {
-      v: 1,
-      log: hashHex(9),
-      domain: 'app',
-      contract: contract.contractId,
-      epoch: 1,
-      height: 0,
-      predecessor: null,
-      from: 0,
-      to: 0,
-      throughMs: 100,
-      delta: hashHex(1),
-      time: 100,
-      links: { authorityHeight: 0, authorityStatementHash: hashHex(0) },
-      recoveryFence: 0,
-    }
-    const s0: DomainSettlementStatement = { ...b0, signatures: [signStatement(b0, seq.pub, seq.seed)] }
-    expect(tracker.applyStatement(s0).status).toBe('accepted')
-
-    const b1: SettlementStatementBody = {
-      ...b0,
-      height: 1,
-      predecessor: computeStatementHash(s0),
-      from: 1,
-      to: 1,
-      throughMs: 200,
-      delta: hashHex(2),
-      time: 200,
-    }
-    const s1: DomainSettlementStatement = { ...b1, signatures: [signStatement(b1, seq.pub, seq.seed)] }
-    expect(tracker.applyStatement(s1).status).toBe('accepted')
-    tracker.markIrreversibleEffectReleased(1)
-
-    // Snapshot & restore must preserve maxIrreversibleEffectHeight and block takeover below it
-    const restored = DomainSettlementTracker.restore(tracker.snapshot(), contract)
-    const succContract: SettlementContract = { ...contract, epoch: 2, committee: new Set([succ.hex]) }
-
-    const belowBody: SettlementStatementBody = {
-      ...b0,
-      epoch: 2,
-      height: 1,
-      predecessor: computeStatementHash(s0),
-      delta: hashHex(3),
-      time: 300,
-      recoveryFence: 1,
-      takeover: { kind: 'governed', preTakeoverEpoch: 1, anchorHeight: 0 },
-    }
-    const belowStmt: DomainSettlementStatement = { ...belowBody, signatures: [signStatement(belowBody, gov.pub, gov.seed)] }
-    const belowRes = restored.applyStatement(belowStmt, { successorContract: succContract })
-    expect(belowRes.status).toBe('rejected')
-    expect(restored.halted).toBe(false)
-
-    // Genuine authorized takeover at height 1 succeeds
-    const legitBody: SettlementStatementBody = {
-      ...b1,
-      epoch: 2,
-      height: 2,
-      predecessor: computeStatementHash(s1),
-      delta: hashHex(4),
-      time: 350,
-      recoveryFence: 1,
-      takeover: { kind: 'governed', preTakeoverEpoch: 1, anchorHeight: 1 },
-    }
-    const legitStmt: DomainSettlementStatement = { ...legitBody, signatures: [signStatement(legitBody, gov.pub, gov.seed)] }
-    expect(restored.applyStatement(legitStmt, { successorContract: succContract }).status).toBe('accepted')
-
-    // Unauthenticated forged competing takeover at the same (1, 1) must be rejected WITHOUT halting!
-    const forgedBody: SettlementStatementBody = {
-      ...legitBody,
-      delta: hashHex(5),
-      time: 360,
-    }
-    const forgedStmt: DomainSettlementStatement = { ...forgedBody, signatures: [signStatement(forgedBody, attacker.pub, attacker.seed)] }
-    const forgedRes = restored.applyStatement(forgedStmt, { successorContract: succContract })
-    expect(forgedRes.status).toBe('rejected')
-    expect(restored.halted).toBe(false)
   })
 
   it('verifySignedFact rejects mismatched outerNoticeHeader.signer on public facts', () => {

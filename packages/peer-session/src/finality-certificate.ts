@@ -25,7 +25,7 @@ import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from 
 import { AUTHORITY_DOMAIN, genesisLogId } from './datalog-authority.js'
 import { AnchorBook, decideDomain, verifyAnchorStatement, type AnchorStatement, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { settlementOf } from './log-session-genesis.js'
+import { finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 
 export const FINALITY_CERTIFICATE_FORMAT = 'chronolog-finality-certificate/v1'
@@ -345,7 +345,7 @@ export async function verifyFinalityCertificate(raw: FinalityCertificate, cas: C
     ceiling = bound.finalThroughMs
     if (c.cut.finalThroughMs > ceiling) fail('cut-beyond-authority')
   }
-  const policy = settlementOf(genesis, c.domain)
+  const policy = finalityOf(genesisRegistersOf(genesis), c.domain)
   if (policy === null) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:binding')
   // The reference recognizes one segment (bindings do not rotate yet), bound as the genesis states
   if (c.segments.length !== 1 || bytesToHex(encodeKernelCbor(c.segments[0]!.binding)) !== bytesToHex(encodeKernelCbor(anchorQuorumBinding(policy)))) fail('binding')
@@ -395,7 +395,7 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
   readonly held: ReadonlyMap<string, FinalityHeldFact>
   readonly evidence: readonly AnchorStatement[]
 }): Promise<{ readonly certificate: FinalityCertificate; readonly ref: string }> {
-  const policy = settlementOf(input.genesis, input.domain)
+  const policy = finalityOf(genesisRegistersOf(input.genesis), input.domain)
   if (policy === null) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:binding')
   let ceiling: number | null = null
   if (input.authority !== null) {

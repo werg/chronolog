@@ -215,12 +215,7 @@ impl Model for ProductionRaftModel {
                             let kind = Message::parse_from_bytes(&intent.bytes)
                                 .unwrap()
                                 .get_msg_type();
-                            matches!(
-                                kind,
-                                MessageType::MsgSnapshot
-                                    | MessageType::MsgReadIndex
-                                    | MessageType::MsgReadIndexResp
-                            ) || peers.insert(intent.to)
+                            kind == MessageType::MsgSnapshot || peers.insert(intent.to)
                         })
                     })
                 },

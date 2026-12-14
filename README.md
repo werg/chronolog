@@ -56,7 +56,7 @@ Classic CRDTs require specially designed commutative operations. A deterministic
 
 ![Alice and Bob each book the seat offline; after exchanging operations, both replicas sort by timestamp, Alice's replica rewinds and replays, and both agree that Bob holds the seat](docs/images/ordering-and-replay.svg)
 
-Applications can instead pin a public interpretation that selects a proposal's command sequence or derives context from committed dependency values. The native Raft and BFT hosts prepare and independently verify those same application computations before signing execution claims. Their protocol journals retain locks, original signatures and ownership fences independently of rewindable application state. [Production protocol models](protocols/README.md) exercise the actual Rust adapters with Stateright; [verification](docs/VERIFICATION.md) describes the bounds and assumptions.
+Applications can instead pin a public interpretation that selects a proposal's command sequence or derives context from committed dependency values. The Raft and Malachite cores are kept as future producers for domains whose order a committee agrees ([consensus engines](docs/CONSENSUS_ENGINES.md)). Their step journal retains locks, original signatures and ownership fences independently of rewindable application state. [Production protocol models](protocols/README.md) exercise the actual Rust adapters with Stateright; [verification](docs/VERIFICATION.md) describes the bounds and assumptions.
 
 A log's signed genesis pins its initial code and rules. Application bindings, permissions, membership, key groups, seals, branches, build trust, mounts and publications can evolve through signed operations under the log's governance. Seals can make selected rules permanent. The default chronological interpreter also has a native incremental index tied to its exact source identity; custom interpreters execute in the deterministic sandbox.
 
@@ -71,7 +71,7 @@ Logs can fork, import reviewed operations, mount verified snapshots and exchange
 Chronolog combines two layers in one repository: the deterministic log runtime (`TopicKernel`, `ApplicationSession`, `$*` control topics, QuickJS-NG + `sqlite-cas.wasm`, Key-Tagged TreeKEM, and `BlindHostControl`) and the modular v3 engine packages (`@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, `@chronolog/derivations`, and `LogService`/`LogSession`):
 
 - **`@chronolog/prolly`:** history-independent, content-defined Merkle search trees supporting O(Δ) diffs and selective-disclosure inclusion/absence proofs (`hash-keyed` for zero-plaintext-leakage revocations/capabilities, `order-keyed` for ranges).
-- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter, live incremental Semi-Naive + DRed authority views, and the general Rust pure-WASM stratified Datalog engine (`authority-jet.wasm`).
+- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter and live incremental Semi-Naive + DRed authority views.
 - **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, deterministic fuel (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`), content-intrinsic Negentropy set reconciliation, and scoped `(logId, label)` CAS handles.
 - **`@chronolog/derivations`:** first-class single-signed ML-DSA-65 `SignedFact` claims, challenges, sanctions, built-in session effect pipelines (`app.effects()` / `app.live()`), and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
 
@@ -130,13 +130,13 @@ Deterministic execution has a useful side effect: any computed output can be che
 - **Mounts:** a log can pin a signed snapshot of another log (a package registry, a catalog, a team directory) and query it from its reducers.
 - **Packages:** package registries are ordinary SQLite logs with full-text search. `@chronolog/pack` bundles TypeScript or JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism and emits installable packages. See [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
 
-### 5. Forks and reviewed imports
+### 5. Forks
 
-A fork is a new log whose signed origin links it to an exact parent history and that history's replayed state. The fork author may replace application state, reducers, admission, keys and seals, and later parent operations run under the child's rules. Cherry-picks and merges are new operations signed in the destination that carry the original operation as verified provenance. They run under the destination's rules and never impersonate the original author. See [Forking and merging](docs/FORKS.md).
+`session.fork()` branches a domain of a page log. A local fork is an in-memory candidate over the device's own cut, unsynced writes included. A settled fork starts from the state this device replayed from the settled history; with a service it can become a new page log whose genesis names its parent, the parent's final cut and the bootstrap derivation, and which keeps the parent's finality policy, grants and domains. A full-history fork inherits the parent's group keys; a clean fork rebuilds only the SQL tables and content it may disclose and inherits no keys. A fork never imports later parent facts and confers no authority in its parent. See [Forking](docs/FORKS.md).
 
 ### 6. Verified cross-log sharing
 
-[Observations](docs/SHARING.md) connect independently governed logs. A receiver verifies the computation behind every shared result, by strict replay or through a fixed proof-backed predicate, and what the source discloses stays separate from what the target permits. Shared evidence can later be retracted, together with the permissions and writes that depended on it. The first profiles are bounded and single-hop.
+[Observations](docs/PAGE_OBSERVATIONS.md) connect independently governed logs. A receiver verifies the computation behind every shared result, by strict replay or through a fixed proof-backed predicate, and what the source discloses stays separate from what the target permits. Shared evidence can later be retracted, together with the permissions and writes that depended on it. The first profiles are bounded and single-hop.
 
 ---
 
@@ -246,10 +246,10 @@ Chronolog ships pinned standard reducer modules that a log pins at genesis. They
 | --- | --- |
 | Interpretation and application | Exact pinned chronological index or metered custom interpretation; shared QuickJS-NG, SQLite and pure WebAssembly executor. |
 | Application storage | Memory, browser IndexedDB, or Node SQLite behind one content-addressed graph. |
-| Native agreement | Rust raft-rs and Malachite processes; bounded IPC, authenticated transport, durable safety journals and verified revision adoption. |
+| Consensus engines | Rust raft-rs and Malachite cores in one lazily loaded WASI reactor, with a durable step journal. Not yet wired to page logs. |
 | Replication | WebRTC, HTTP and untrusted content mirrors. |
 
-The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. Native agreement hosts require their separately built, hash-pinned Rust engine binaries. The application runtime remains available independently in Node, browsers and edge environments.
+The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. The consensus engine reactor is a hash-pinned artifact built from the Rust crate. The application runtime remains available independently in Node, browsers and edge environments.
 
 The application runtime requires **Node.js >= 22.15** outside the browser and has **no native C/C++ build dependencies**:
 
@@ -268,7 +268,7 @@ Start with `pnpm verify:changes` to identify coverage required for the current d
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
-pnpm test:protocols      # real native Raft and BFT process integration
+pnpm test:protocols      # Rust Raft and Malachite cores, step ABI and Stateright models
 pnpm test:verify-determinism --require-browser
 pnpm package:session     # standalone @chronolog/peer-session tarball (zero native builds)
 ```
@@ -282,7 +282,7 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 - [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
 - [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot verification.
 - [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
-- [Forking and merging](docs/FORKS.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
+- [Forking](docs/FORKS.md), [verified observations](docs/PAGE_OBSERVATIONS.md) and [log templates](docs/TEMPLATES.md).
 - [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).
 
 ## Ecosystem

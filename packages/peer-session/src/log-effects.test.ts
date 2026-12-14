@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { bindLogEffects } from './effects-program.js'
+import { bindLogEffects } from './log-effects.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
@@ -37,9 +37,9 @@ async function setup() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const device = new MemoryBytesStore()
@@ -70,9 +70,9 @@ describe('effects on the page log', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const group = 'a1'.repeat(32), key = generateEpochKey()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'] }],
+      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'] }],
     })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, host, identity: owner, store: new MemoryBytesStore(), syncIntervalMs: 0 })

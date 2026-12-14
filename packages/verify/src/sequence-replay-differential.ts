@@ -6,7 +6,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { encodeLogGenesis, generateSigningKeyPair, genesisLogId, operationIdDigest, signOperationCore, type OperationCore, type SignedOperation } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSequenceRecordsGenesis } from '../../materializer/src/std/sequence-records.js'
-import { createReplayCheckpoint } from '../../materializer/src/replay-derivation.js'
+import { replaySequenceRecords } from './sequence-records-reference.js'
 import { sequenceSnapshotCommitment } from '../../materializer/src/sequence-proof.js'
 
 const native = fileURLToPath(new URL('../../../proofs/sequence/target/debug/replay', import.meta.url))
@@ -29,8 +29,7 @@ const check = async (actions: (typeof action)[]) => {
     signed.set(bytesToHex(opId), await signOperationCore(core, author.privateKey))
     return { core, opId }
   }))
-  const checkpoint = await createReplayCheckpoint({ genesis, cas, inputs, signedOperation: async id => signed.get(id) ?? null })
-  const state = checkpoint.cache.topics.records as Record<string, Record<string, number | boolean | string>>
+  const state = await replaySequenceRecords({ genesis, cas, operations: inputs.map(input => signed.get(bytesToHex(input.opId))!) })
   const source = bytesToHex(genesisLogId(genesis)), coverage = [...signed.keys()].sort(), salt = new Uint8Array(32).fill(91)
   const program = { profile: { kind: 'records' }, filter: { op: 'literal', value: true }, output: { kind: 'snapshot' } }
   const operations = [...signed.values()].reverse().map(s => ({ core: [...s.coreBytes], signature: [] }))

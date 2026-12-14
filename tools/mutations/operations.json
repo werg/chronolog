@@ -1,19 +1,11 @@
 [
   {
-    "id": "operations-conflict",
-    "source": "packages/peer-session/src/operation-plan.ts",
-    "find": "if (inspection.materialized.conflictRecorded)",
-    "replace": "if (false)",
-    "suite": "packages/verify/src/operation-plan.test.ts",
-    "test": "a recorded conflict cannot release an effect, even at finality"
-  },
-  {
     "id": "operations-observer",
     "source": "packages/peer-session/src/operation-observer.ts",
-    "find": "for (const stop of stops.splice(0)) stop?.()",
+    "find": "for (const stop of stops.splice(0)) stop()",
     "replace": "stops.splice(0)",
-    "suite": "packages/verify/src/operation-plan.test.ts",
-    "test": "a parked observer releases subscriptions and reads the settled outcome on resume"
+    "suite": "packages/peer-session/src/operation-observer.test.ts",
+    "test": "releases its change and status subscriptions when the reader stops, at a terminal outcome and on abort"
   },
   {
     "id": "operations-write-drops-author-time",
@@ -42,7 +34,7 @@
   {
     "id": "operations-keys-wait-for-final-admission",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "      return groupAdmits(latest.registers, this.genesis, group, m.principalHex)\n",
+    "find": "      return groupAdmits(this.#authorityGenesis, latest.registers, group, m.principalHex)\n",
     "replace": "      return this.#finallyAdmitted(group, m.principalHex)\n",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"
@@ -62,5 +54,13 @@
     "replace": "    if (true) return\n",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"
+  },
+  {
+    "id": "operations-remote-subscribe-misses-abort",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "              if (lifetime.signal.aborted || params.signal?.aborted === true) done()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/operation-observer.test.ts",
+    "test": "observes settled operations locally and over a port and cancels idle reads"
   }
 ]

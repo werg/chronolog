@@ -10,7 +10,8 @@ import {
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
-import type { DomainLogGenesis, DomainSpec } from './log-session-types.js'
+import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
+import { admitAs } from './datalog-authority.js'
 import { createPageSequenceReplayObservation, verifyPageObservation } from './page-observation.js'
 
 /**
@@ -22,7 +23,7 @@ const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
-const DOMAIN: DomainSpec = { domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['list'] }
+const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const SLACK = 1_000
 const POLICY = { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 
@@ -46,10 +47,10 @@ async function finalLog() {
   const clock = { t: 10_000 }
   const owner = createLogIdentity({ accountId: 'owner' }), admin = createLogIdentity({ accountId: 'admin' }), writer = createLogIdentity({ accountId: 'writer' })
   const { genesis, facts } = buildLogGenesis({
-    creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
+    creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
     initialAuthority: [
-      { relation: 'admit', principalHex: admin.publicKeyHex, role: 'admin' },
-      { relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' },
+      ...admitAs(admin.publicKeyHex, 'admin'),
+      ...admitAs(writer.publicKeyHex, 'writer'),
     ],
   })
   const a = open(genesis, owner, clock), b = open(genesis, admin, clock), c = open(genesis, writer, clock)

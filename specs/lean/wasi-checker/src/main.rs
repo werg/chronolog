@@ -6,17 +6,23 @@
 //!
 //! Reads:
 //!   - `/inputs/cert/export.txt`: Lean 4 NDJSON export format (`format` semver 3.1.x)
-//!   - `/inputs/cert/theorems.txt`: newline-separated required theorem names and `ALLOWED_AXIOM <name>` lines
+//!   - `/inputs/cert/theorems.txt`: a JSON Policy
+//!   - `/inputs/cert/program.cbor`: optional exact deployed bytes for an AST requirement
 //!
 //! Writes canonical deterministic JSON to `/out/verdict.json`:
-//!   `{"axioms":[...],"checkedTheorems":[...],"declCount":N,"ok":true|false,"reason":null|"..."}`
+//!   axioms, checkedTheorems, declCount, ok, reason.
+//!   Successful checks also report envHash, theoremTypeDigests and astHash
+//!   after the kernel has checked the requested declarations.
+
+mod commitments;
+mod crl;
 
 use nanoda_lib::env::Declar;
 use nanoda_lib::parser::parse_export_file;
 use nanoda_lib::pretty_printer::PpOptions;
 use nanoda_lib::util::Config;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::panic;
@@ -33,24 +39,25 @@ thread_local! {
     static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    allowed_axioms: BTreeSet<String>,
+    #[serde(default)]
+    required_theorems: Vec<String>,
+    #[serde(default)]
+    required_theorem_types: BTreeMap<String, String>,
+    required_env_hash: Option<String>,
+    required_ast_decl: Option<(String, String)>,
+    #[serde(default)]
+    compare_program_bytes: bool,
+}
+
+fn emit(json: serde_json::Value) {
+    if let Err(err) = fs::write("/out/verdict.json", json.to_string()) {
+        eprintln!("failed to write /out/verdict.json: {err}");
+        process::exit(2);
     }
-    out.push('"');
-    out
 }
 
 fn write_verdict(
@@ -60,36 +67,60 @@ fn write_verdict(
     axioms: &BTreeSet<String>,
     decl_count: usize,
 ) {
-    let mut json = String::new();
-    json.push('{');
-    json.push_str("\"axioms\":[");
-    for (i, ax) in axioms.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
+    emit(serde_json::json!({
+        "axioms": axioms, "checkedTheorems": checked_theorems, "declCount": decl_count,
+        "ok": ok, "reason": reason,
+    }));
+}
+
+fn check_policy(
+    ef: &nanoda_lib::util::ExportFile<'_>,
+    policy: &Policy,
+    checked: &[String],
+    axioms: &BTreeSet<String>,
+) {
+    let program = policy
+        .required_ast_decl
+        .as_ref()
+        .map(|(name, _)| name.as_str());
+    let (env, types) = commitments::checked(ef, checked, program);
+    let mut ast_hash = None;
+    let result = (|| -> Result<(), String> {
+        for (name, expected) in &policy.required_theorem_types {
+            if types.get(name) != Some(expected) {
+                return Err(format!("theorem_type_mismatch:{name}"));
+            }
         }
-        json.push_str(&json_escape(ax));
-    }
-    json.push_str("],\"checkedTheorems\":[");
-    for (i, thm) in checked_theorems.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
+        if policy
+            .required_env_hash
+            .as_ref()
+            .is_some_and(|pin| pin != &env)
+        {
+            return Err("environment_mismatch".into());
         }
-        json.push_str(&json_escape(thm));
-    }
-    json.push_str("],\"declCount\":");
-    json.push_str(&decl_count.to_string());
-    json.push_str(",\"ok\":");
-    json.push_str(if ok { "true" } else { "false" });
-    json.push_str(",\"reason\":");
-    match reason {
-        Some(r) => json.push_str(&json_escape(r)),
-        None => json.push_str("null"),
-    }
-    json.push('}');
-    if let Err(err) = fs::write("/out/verdict.json", json.as_bytes()) {
-        eprintln!("failed to write /out/verdict.json: {}", err);
-        process::exit(2);
-    }
+        if let Some((name, expected)) = &policy.required_ast_decl {
+            let bytes = crl::quote(ef, name)?;
+            ast_hash = Some(crl::digest(&bytes));
+            if ast_hash.as_ref() != Some(expected) {
+                return Err(format!("ast_mismatch:{name}"));
+            }
+            if policy.compare_program_bytes {
+                let deployed =
+                    fs::read("/inputs/cert/program.cbor").map_err(|_| "missing_program")?;
+                if deployed != bytes {
+                    return Err(format!("ast_mismatch:{name}"));
+                }
+            }
+        } else if policy.compare_program_bytes {
+            return Err("missing_ast_requirement".into());
+        }
+        Ok(())
+    })();
+    emit(serde_json::json!({
+        "axioms": axioms, "checkedTheorems": checked, "declCount": ef.declars.len(),
+        "ok": result.is_ok(), "reason": result.err(), "envHash": env,
+        "theoremTypeDigests": types, "astHash": ast_hash,
+    }));
 }
 
 fn is_sorry_axiom(name: &str) -> bool {
@@ -156,52 +187,26 @@ fn main() {
     let manifest_src = match fs::read_to_string("/inputs/cert/theorems.txt") {
         Ok(s) => s,
         Err(_) => {
-            write_verdict(false, Some("missing_theorems_manifest"), &[], &BTreeSet::new(), 0);
+            write_verdict(
+                false,
+                Some("missing_theorems_manifest"),
+                &[],
+                &BTreeSet::new(),
+                0,
+            );
             return;
         }
     };
 
-    let mut allowed_axioms: BTreeSet<String> = BTreeSet::new();
-    let mut required_theorems: Vec<String> = Vec::new();
-    let mut bound_consts: Vec<(String, String)> = Vec::new();
-    for raw in manifest_src.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("ALLOWED_AXIOM") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                let trimmed = rest.trim();
-                if !trimmed.is_empty() {
-                    if is_sorry_axiom(trimmed) {
-                        let mut ax = BTreeSet::new();
-                        ax.insert(trimmed.to_string());
-                        write_verdict(false, Some("sorry_axiom_forbidden"), &[], &ax, 0);
-                        return;
-                    }
-                    allowed_axioms.insert(trimmed.to_string());
-                }
-                continue;
-            }
-        }
-        if let Some(rest) = line.strip_prefix("BIND_CONST") {
-            if rest.starts_with(char::is_whitespace) {
-                let mut parts = rest.trim().splitn(2, char::is_whitespace);
-                if let (Some(name), Some(val)) = (parts.next(), parts.next()) {
-                    let val = val.trim();
-                    if !name.is_empty() && !val.is_empty() {
-                        bound_consts.push((name.to_string(), val.to_string()));
-                    }
-                }
-                continue;
-            }
-        }
-        required_theorems.push(line.to_string());
-    }
+    let Ok(policy) = serde_json::from_str::<Policy>(&manifest_src) else {
+        write_verdict(false, Some("invalid_policy"), &[], &BTreeSet::new(), 0);
+        return;
+    };
+    let allowed_axioms = &policy.allowed_axioms;
+    let mut required_theorems = policy.required_theorems.clone();
+    required_theorems.extend(policy.required_theorem_types.keys().cloned());
     required_theorems.sort();
     required_theorems.dedup();
-    bound_consts.sort();
-    bound_consts.dedup();
 
     let cfg = Config {
         export_file_path: None,
@@ -253,10 +258,28 @@ fn main() {
         let name_str = ef.name_to_string(*name_ptr);
         if is_sorry_axiom(&name_str) {
             axioms_used.insert(name_str);
-            write_verdict(false, Some("sorry_axiom_forbidden"), &[], &axioms_used, decl_count);
+            write_verdict(
+                false,
+                Some("sorry_axiom_forbidden"),
+                &[],
+                &axioms_used,
+                decl_count,
+            );
             return;
         }
         if matches!(declar, Declar::Axiom { .. }) {
+            if !allowed_axioms.contains(&name_str)
+                || !matches!(
+                    name_str.as_str(),
+                    "propext" | "Quot.sound" | "Classical.choice"
+                )
+                || ef.find_name(&name_str) != Some(*name_ptr)
+            {
+                let reason = format!("disallowed_axiom:{name_str}");
+                axioms_used.insert(name_str);
+                write_verdict(false, Some(&reason), &[], &axioms_used, decl_count);
+                return;
+            }
             axioms_used.insert(name_str);
         }
     }
@@ -269,43 +292,6 @@ fn main() {
 
     // Run the full nanoda_lib dependent-type kernel serially (single-threaded WASI).
     ef.check_all_declars_serial();
-
-    // Verify every required bound string constant (e.g. `Chronolog.Verified.<sym>.contractHash`
-    // and `Chronolog.Verified.<sym>.bodyHash`) is genuinely defined in the type-checked export
-    // with the exact expected literal string value!
-    for (const_name, expected_val) in &bound_consts {
-        let Some(name_ptr) = ef.find_name(const_name) else {
-            write_verdict(
-                false,
-                Some(&format!("bound_const_missing:{}", const_name)),
-                &[],
-                &axioms_used,
-                decl_count,
-            );
-            return;
-        };
-        let Some(Declar::Definition { val, .. }) = ef.declars.get(&name_ptr) else {
-            write_verdict(
-                false,
-                Some(&format!("bound_const_not_def:{}", const_name)),
-                &[],
-                &axioms_used,
-                decl_count,
-            );
-            return;
-        };
-        let actual_str = ef.read_string_lit(*val);
-        if actual_str != Some(expected_val.as_str()) {
-            write_verdict(
-                false,
-                Some(&format!("bound_const_mismatch:{}", const_name)),
-                &[],
-                &axioms_used,
-                decl_count,
-            );
-            return;
-        }
-    }
 
     let mut checked = Vec::with_capacity(required_theorems.len());
     for req in &required_theorems {
@@ -344,5 +330,25 @@ fn main() {
         }
     }
 
-    write_verdict(true, None, &checked, &axioms_used, decl_count);
+    check_policy(&ef, &policy, &checked, &axioms_used);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policy;
+
+    #[test]
+    fn only_a_json_policy_can_select_obligations() {
+        let json = r#"{"allowed_axioms":[],"required_theorem_types":{"Ledger.safe":"digest"},"required_env_hash":"env"}"#;
+        let policy: Policy = serde_json::from_str(json).unwrap();
+        assert_eq!(policy.required_theorem_types["Ledger.safe"], "digest");
+        assert_eq!(policy.required_env_hash.as_deref(), Some("env"));
+        for invalid in [
+            "Ledger.safe\n",
+            r#"{"required_theorems":["Ledger.safe"]}"#,
+            r#"{"allowed_axioms":[],"unknown":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Policy>(invalid).is_err());
+        }
+    }
 }

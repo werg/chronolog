@@ -7,7 +7,9 @@ import { committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPoli
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
-import type { DomainLogGenesis, DomainSpec } from './log-session-types.js'
+import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
+import { admitAs } from './datalog-authority.js'
+import { anchorBinding } from './domain-records.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -20,13 +22,13 @@ const LIST: DomainProgram = {
     return { state: [...(Array.isArray(state) ? state : []), input] }
   },
 }
-const DOMAIN: DomainSpec = { domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['list'] }
+const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const SLACK = 1_000
 const POLICY = { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 
 interface Clock { t: number }
 
-function options(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: Clock, extra: { host?: LogServiceApi; store?: MemoryBytesStore; domains?: readonly DomainSpec[] } = {}) {
+function options(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: Clock, extra: { host?: LogServiceApi; store?: MemoryBytesStore; domains?: readonly DomainRecord[] } = {}) {
   return {
     logId: genesis.logId,
     genesis,
@@ -72,10 +74,10 @@ describe('finality with no service', () => {
     const admin = createLogIdentity({ accountId: 'admin' })
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
+      creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
       initialAuthority: [
-        { relation: 'admit', principalHex: admin.publicKeyHex, role: 'admin' },
-        { relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' },
+        ...admitAs(admin.publicKeyHex, 'admin'),
+        ...admitAs(writer.publicKeyHex, 'writer'),
       ],
     })
     expect(genesis).not.toHaveProperty('notaryPublicKeyHex')
@@ -116,8 +118,8 @@ describe('finality with no service', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
-      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+      creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
@@ -155,8 +157,8 @@ describe('finality with no service', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
-      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+      creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
@@ -182,11 +184,11 @@ describe('finality with no service', () => {
     const clock = { t: 70_000 }
     const owner = createLogIdentity({ accountId: 'owner' })
     const newcomer = createLogIdentity({ accountId: 'new' })
-    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN] })
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     const a = open(genesis, owner, clock)
     await a.ingestPeerFacts('authority', facts)
     clock.t += 10
-    const admitted = await a.submitAuthority([{ relation: 'admit', principalHex: newcomer.publicKeyHex, role: 'writer' }])
+    const admitted = await a.submitAuthority(admitAs(newcomer.publicKeyHex, 'writer'))
     expect(admitted.ok).toBe(true)
     const n = open(genesis, newcomer, clock)
     await gossip(a, n)
@@ -209,10 +211,10 @@ describe('finality with no service', () => {
     const member = createLogIdentity({ accountId: 'member' })
     const group = bytesToHex(sha256Sync(utf8('test:group')))
     const key1 = generateEpochKey()
-    const secret: DomainSpec = { domain: 'secret', label: group, isDefaultDomain: false, topics: ['secret'] }
+    const secret: DomainOptions = { domain: 'secret', privacy: { content: { group } }, isDefaultDomain: false, topics: ['secret'] }
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN, secret],
-      initialAuthority: [{ relation: 'admit', principalHex: member.publicKeyHex, role: 'writer' }, { relation: 'group_policy', group, policy: { roles: ['writer'] } }],
+      creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN, secret],
+      initialAuthority: admitAs(member.publicKeyHex, 'writer'),
       initialGroups: [groupEpoch(group, key1)],
     })
     const a = open(genesis, owner, clock)
@@ -247,8 +249,8 @@ describe('finality with no service', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const writer = createLogIdentity({ accountId: 'writer' })
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
-      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+      creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const a = open(genesis, owner, clock)
     const w = open(genesis, writer, clock)
@@ -276,7 +278,7 @@ describe('finality with no service', () => {
   it('keeps finality across a reopen from the device store', async () => {
     const clock = { t: 110_000 }
     const owner = createLogIdentity({ accountId: 'owner' })
-    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN] })
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     const store = new MemoryBytesStore()
     const a = open(genesis, owner, clock, { store })
     await a.ingestPeerFacts('authority', facts)
@@ -298,8 +300,8 @@ describe('finality with no service', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, domains: [DOMAIN],
-      settlement: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }),
+      creator: owner, createdAtMs: clock.t, finality: POLICY,
+      domains: [{ ...DOMAIN, finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }) }],
     })
     const a = open(genesis, owner, clock)
     const s1 = open(genesis, k[0]!, clock)
@@ -309,10 +311,24 @@ describe('finality with no service', () => {
     clock.t += 10
     const id = await write(a, 'c')
     await gossip(a, s1, s2)
-    // Two members list it in its window (the third never shows up): accepted, a quorum of two
+    // Two members list it in its window (the third never shows up): a quorum of two, but the
+    // domain's binding is known only through the authority domain's final cut (a rotation could
+    // still apply there), so the fact is decided once the owner's statements make that cut pass it
     await settle(clock, 0, s1, s2)
     await gossip(a, s1, s2)
-    expect(a.factStatus('notes', id)).toBe('accepted')
+    expect(a.factStatus('notes', id)).toBe('provisional')
+    // The added latency (docs/PERFORMANCE.md): the quorum listed the fact as it was written; the
+    // owner signs every 100 ms here (its interval). Acceptance comes with the authority domain's
+    // first statement a slack past the fact: slack plus at most one authority interval
+    const quorumAt = clock.t
+    while (a.factStatus('notes', id) !== 'accepted') {
+      expect(clock.t - quorumAt).toBeLessThan(10 * SLACK)
+      await settle(clock, 100, a)
+      await gossip(a, s1, s2)
+    }
+    const added = clock.t - quorumAt
+    expect(added).toBeGreaterThanOrEqual(SLACK)
+    expect(added).toBeLessThanOrEqual(SLACK + 100)
     // One closes its window: refusing would take two, so the cut waits for a second
     await settle(clock, SLACK + 10, s1)
     await gossip(a, s1)
@@ -322,6 +338,43 @@ describe('finality with no service', () => {
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('final')
   }, 120_000)
+  it('a verifier rotation applies only once the authority domain is final behind it; earlier facts keep their binding', async () => {
+    const clock = { t: 150_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const notary = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, domains: [DOMAIN], finality: POLICY })
+    const a = open(genesis, owner, clock)
+    const n = open(genesis, notary, clock)
+    await a.ingestPeerFacts('authority', facts)
+    clock.t += 10
+    const before = await write(a, 'before')
+    await settle(clock, SLACK + 10, a)
+    await settle(clock, SLACK + 10, a)
+    expect(a.factStatus('notes', before)).toBe('final')
+    // The owner rotates notes to a notary; the rotation starts a segment after its author time
+    clock.t += 10
+    await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: anchorBinding(notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })) }])
+    clock.t += 10
+    const after = await write(a, 'after')
+    await gossip(a, n)
+    // Not yet final behind the rotation: notes is judged by its genesis binding only
+    expect(a.finalityRecord('notes').segments).toHaveLength(1)
+    await settle(clock, SLACK + 10, a)
+    await settle(clock, SLACK + 10, a)
+    // Final behind it: two segments. The owner's statements no longer decide the later write
+    const record = a.finalityRecord('notes')
+    expect(record.segments.map(s => s.program)).toEqual([record.segments[0]!.program, record.segments[0]!.program])
+    expect(record.segments[1]!.bindingRef).not.toBe(record.segments[0]!.bindingRef)
+    expect(a.factStatus('notes', before)).toBe('final')
+    expect(a.factStatus('notes', after)).toBe('provisional')
+    expect(a.finality('notes').waitingOn).toEqual([notary.publicKeyHex])
+    // The notary's statements do
+    await settle(clock, 0, n)
+    await settle(clock, SLACK + 10, n)
+    await gossip(a, n)
+    expect(a.factStatus('notes', after)).toBe('final')
+    expect(record.segments[0]!.accepted.has(before)).toBe(true)
+  }, 120_000)
 })
 
 describe('finality with an untrusted service', () => {
@@ -330,7 +383,7 @@ describe('finality with an untrusted service', () => {
     const notary = createLogIdentity()
     const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, domains: [DOMAIN], settlement: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
+    const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
     // A relay that hands entries back reversed, drops every other anchor statement on the first
     // pass and forges one more statement under a key the policy does not name
     const stranger = createLogIdentity()

@@ -21,8 +21,6 @@ const PACKAGE_BUILDERS = {
   'peer-session': { npmName: '@chronolog/peer-session', script: 'tools/package-peer-session.mjs', outDir: 'artifacts/peer-session', prefix: 'chronolog-peer-session-' },
   authority: { npmName: '@chronolog/authority', script: 'tools/package-authority.mjs', outDir: 'artifacts/authority', prefix: 'chronolog-authority-' },
   pack: { npmName: '@chronolog/pack', script: 'tools/package-pack.mjs', outDir: 'artifacts/pack', prefix: 'chronolog-pack-' },
-  signals: { npmName: '@chronolog/signals', script: 'tools/package-signals.mjs', outDir: 'artifacts/signals', prefix: 'chronolog-signals-' },
-  'consensus-engines': { npmName: '@chronolog/consensus-engines', script: 'tools/package-consensus-engines.mjs', outDir: 'artifacts/consensus-engines', prefix: 'chronolog-consensus-engines-' },
 }
 
 const STANDALONE_SLUGS = {

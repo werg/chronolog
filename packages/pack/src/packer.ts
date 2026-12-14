@@ -16,7 +16,6 @@ import {
   type VerifyResultNode,
 } from '@chronolog/records'
 import type { verifyReducerPackage } from '@chronolog/materializer'
-import type { GenesisCasNode } from '@chronolog/peer-session'
 import { lintDeterminism, type DeterminismDiagnostic } from './linter.js'
 import { createLockfile, type ChronologLockEntry, type ChronologLockfile } from './lockfile.js'
 import { parseCanonicalTarball } from './tarball.js'
@@ -25,6 +24,11 @@ import {
   type PackBuildLock, type PackBuildParams,
 } from './pinned-build.js'
 
+export interface PackedCasNode {
+  readonly hash: string
+  readonly partition: CasPartition
+  readonly bytes: Uint8Array
+}
 
 export interface PackEntryInput {
   /** Absolute or cwd-relative path to an entry .ts/.js file on disk. */
@@ -89,7 +93,7 @@ export interface PackedEntryResult {
 
 export interface PackedBundleResult {
   readonly imports: Readonly<Record<string, string>>
-  readonly casNodes: readonly GenesisCasNode[]
+  readonly casNodes: readonly PackedCasNode[]
   readonly entries: Readonly<Record<string, PackedEntryResult>>
   readonly lockfile: ChronologLockfile
   readonly diagnostics: readonly DeterminismDiagnostic[]
@@ -152,7 +156,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
   const entriesOut: Record<string, PackedEntryResult> = {}
   const lockEntries: Record<string, ChronologLockEntry> = {}
   const allDiagnostics: DeterminismDiagnostic[] = []
-  const collectedNodes = new Map<string, GenesisCasNode>()
+  const collectedNodes = new Map<string, PackedCasNode>()
 
   for (const [alias, rawEntry] of Object.entries(options.entries).sort(compareEntryKeys)) {
     const entry: PackEntryInput = typeof rawEntry === 'string' ? { path: rawEntry } : rawEntry
@@ -301,7 +305,7 @@ export async function packNpmTarball(options: {
   readonly version?: string
   readonly cas?: ContentAddressedStore
   readonly lint?: 'error' | 'warn' | 'off'
-}): Promise<PackedEntryResult & { readonly casNodes: readonly GenesisCasNode[]; readonly sourceTreeRef: string }> {
+}): Promise<PackedEntryResult & { readonly casNodes: readonly PackedCasNode[]; readonly sourceTreeRef: string }> {
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   const tarEntries = parseCanonicalTarball(options.tarball, {
     ...(options.integrity === undefined ? {} : { integrity: options.integrity }),

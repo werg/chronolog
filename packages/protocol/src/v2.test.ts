@@ -2,15 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborMapKey, type CborValue } from '@chronolog/canonical'
 import { generateSigningKeyPair } from './primitives.js'
 import {
-  compareOperationOrder,
-  decodeEncryptedEnvelope,
   decodeLogGenesis,
   decodeOperationCore,
-  encodeEncryptedEnvelope,
   encodeLogGenesis,
   encodeOperationCore,
-  encryptedEnvelopeDigest,
-  envelopeAad,
   genesisLogId,
   normalizeJsonValue,
   JSON_MAX_VALUES,
@@ -63,7 +58,7 @@ describe('protocol v2 codecs', () => {
     expect(() => encodeLogGenesis({ ...genesis, limits: partial as LogGenesis['limits'] })).toThrow(/Invalid genesis limits/)
   })
 
-  it('signs, verifies, and orders flat timestamp operations', async () => {
+  it('signs, verifies and round-trips flat timestamp operations', async () => {
     const keys = await generateSigningKeyPair()
     const logId = new Uint8Array(32).fill(1)
     const opA: OperationCore = {
@@ -82,50 +77,8 @@ describe('protocol v2 codecs', () => {
     expect(verified.opId).toEqual(operationIdDigest(opA))
 
     const opB: OperationCore = { ...opA, operationId: 'op-2', authorTimestampMs: 200n }
-    const idA = operationIdDigest(encodeOperationCore(opA))
-    const idB = operationIdDigest(encodeOperationCore(opB))
-    expect(compareOperationOrder(
-      { authorTimestampMs: opA.authorTimestampMs, author: opA.author, opId: idA },
-      { authorTimestampMs: opB.authorTimestampMs, author: opB.author, opId: idB },
-    )).toBeLessThan(0)
+    expect(operationIdDigest(encodeOperationCore(opB))).not.toEqual(operationIdDigest(encodeOperationCore(opA)))
     expect(decodeOperationCore(encodeOperationCore(opB))).toEqual(opB)
-  })
-
-  it('produces distinct envelopeDigests for rewrapped epochs of the same opId', () => {
-    const logId = new Uint8Array(32).fill(3)
-    const opId = new Uint8Array(32).fill(4)
-    const author = new Uint8Array(1952).fill(5)
-    const env0 = { version: 1 as const, logId, opId, author, epoch: 0, nonce: new Uint8Array(24).fill(1), ciphertext: new Uint8Array([1, 2, 3]) }
-    const env1 = { version: 1 as const, logId, opId, author, epoch: 1, nonce: new Uint8Array(24).fill(2), ciphertext: new Uint8Array([4, 5, 6]) }
-    expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope(env0))).toEqual(env0)
-    expect(bytesToHex(encryptedEnvelopeDigest(env0))).not.toBe(bytesToHex(encryptedEnvelopeDigest(env1)))
-  })
-
-  it('has one envelope AEAD suite: only 24-byte HKDF salts, no suite field, key group bound into the AAD', () => {
-    const logId = new Uint8Array(32).fill(3)
-    const opId = new Uint8Array(32).fill(4)
-    const author = new Uint8Array(1952).fill(5)
-    const legacy = { version: 1 as const, logId, opId, author, epoch: 0, nonce: new Uint8Array(12).fill(1), ciphertext: new Uint8Array([1]) }
-    expect(() => encodeEncryptedEnvelope(legacy)).toThrow('Invalid ciphertext/nonce')
-    // A field-8 suite string (the removed legacy selector) is not a valid mailbox tag.
-    const env = { ...legacy, nonce: new Uint8Array(24).fill(1) }
-    const map = assertCanonicalCbor(encodeEncryptedEnvelope(env), DEFAULT_DECODE_LIMITS) as Map<CborMapKey, CborValue>
-    map.set(8n, 'hkdf-aes-256-gcm')
-    expect(() => decodeEncryptedEnvelope(encodeCanonicalCbor(map))).toThrow()
-    const group = 'ab'.repeat(32)
-    const grouped = { ...env, group, mailboxTag: new Uint8Array(3309).fill(9) }
-    expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope(grouped))).toEqual(grouped)
-    // The group travels as an opaque 32-byte id; readable labels are not valid group ids.
-    const groupMap = assertCanonicalCbor(encodeEncryptedEnvelope(grouped), DEFAULT_DECODE_LIMITS) as Map<CborMapKey, CborValue>
-    expect(groupMap.get(7n)).toBeInstanceOf(Uint8Array)
-    expect(() => encodeEncryptedEnvelope({ ...env, group: 'team' })).toThrow()
-    groupMap.set(7n, 'team')
-    expect(() => decodeEncryptedEnvelope(encodeCanonicalCbor(groupMap))).toThrow()
-    // The default group is the omitted field.
-    expect(decodeEncryptedEnvelope(encodeEncryptedEnvelope({ ...env, group: 'default' })).group).toBeUndefined()
-    expect(bytesToHex(envelopeAad(logId, opId, author, 'default'))).not.toBe(bytesToHex(envelopeAad(logId, opId, author, group)))
-    expect(() => envelopeAad(logId, opId, author, '')).toThrow()
-    expect(() => envelopeAad(logId, opId, author, 'team')).toThrow()
   })
 
   it('rejects non-JSON / non-finite / -0 values cleanly', () => {

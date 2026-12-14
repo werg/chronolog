@@ -1,11 +1,17 @@
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { hexToBytes, perfCounters, principalIdHexSync, resetPerfCounters } from '@chronolog/canonical'
+import { authorHeadKey, type SignedFact } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, groupEpoch, generateEpochKey, publishCheckpointClaim, publishExportedView } from './log-session.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { signCheckpointClaim } from './log-signatures.js'
+import {
+  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, publishCheckpointClaim, publishExportedView,
+  type DomainLogGenesis, type LogPrincipalIdentity,
+} from './log-session.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 
@@ -38,10 +44,10 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    settlement,
+    finality: settlement,
     domains: [
-      { domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'tasks'] },
-      ...(options.extraDomains ?? []).map(domain => ({ domain, label: 'public', isDefaultDomain: false, topics: [domain] })),
+      { domain: 'app', isDefaultDomain: true, topics: ['counter', 'tasks'] },
+      ...(options.extraDomains ?? []).map(domain => ({ domain, isDefaultDomain: false, topics: [domain] })),
     ],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -451,7 +457,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     for (let i = 0; i < 6; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     const bundle = (await app.session.exportCheckpoint('app'))!
-    expect(bundle.header.state.authorLastOps).toEqual([[owner.publicKeyHex, app.session.topicLastOp('counter'), expect.any(Number)]])
+    expect(bundle.header.state.authorLastOps).toEqual([[principalIdHexSync(hexToBytes(owner.publicKeyHex)), app.session.topicLastOp('counter'), expect.any(Number)]])
     // An honest state, honestly claimed, in a format this reader does not read
     const other = { ...bundle.header, format: 'chronolog-checkpoint/v1' } as unknown as typeof bundle.header
     const { checkpointStateRoot, encodeCheckpointBundle } = await import('./log-session.js')
@@ -464,7 +470,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_NOT_THIS_LOG')
     expect(reader.session.checkpointBaseOf('app')).toBeUndefined()
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(6)
-    expect(reader.session.getEngine('app').foldHeads().authors.get(owner.publicKeyHex)?.opId).toBe(app.session.topicLastOp('counter'))
+    expect(reader.session.getEngine('app').foldHeads().authors.get(authorHeadKey(owner.publicKeyHex)!)?.opId).toBe(app.session.topicLastOp('counter'))
     await reader.close()
     await app.close()
   }, 120_000)
@@ -552,8 +558,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      settlement,
-      domains: [{ domain: 'app', label: groupId, isDefaultDomain: true, topics: ['counter'] }],
+      finality: settlement,
+      domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['counter'] }],
       initialGroups: [groupEpoch(groupId, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -591,5 +597,75 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect((await m2.query<{ n: number }>('counter', null)).n).toBe(25)
     expect(reduces()).toBeLessThan(10)
     for (const s of [m, m2, app]) await s.close()
+  }, 120_000)
+})
+
+describe('checkpoints with no service: peers only', () => {
+  const clock = { t: 10_000 }
+  /** The owner device signs finality itself (docs/FINALITY.md): no service anywhere. */
+  const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const
+
+  /** An owner device with no host: it binds a topic, folds `n` writes and makes them final, all on this device. */
+  async function hostlessOwner(n: number) {
+    const owner = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
+    expect(session.host).toBeNull()
+    await session.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    clock.t += 10
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    // A refusal as a value, so a guard that throws fails this assertion
+    expect(await session.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
+    for (let i = 0; i < n; i++) expect((await session.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: { i } })).provisionalOutcome?.status).toBe('accepted')
+    for (const ms of [0, SLACK + 10]) { clock.t += ms; await session.publishAnchors() }
+    expect(session.finality('app').finalThroughMs).not.toBeNull()
+    return { owner, genesis, session }
+  }
+  /** Another device with no host: it took the authority's facts and statements from a peer, and no domain history. */
+  async function hostlessPeer(genesis: DomainLogGenesis, identity: LogPrincipalIdentity, from: LogSession, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
+    const session = new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
+    expect((await session.ingestPeerFacts(AUTHORITY_DOMAIN, from.heldFacts(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
+    expect((await session.ingestPeerAnchors(AUTHORITY_DOMAIN, from.peerAnchors(AUTHORITY_DOMAIN, from.peerAnchorItems(AUTHORITY_DOMAIN).map(item => item.id)))).rejected).toBe(0)
+    expect(session.heldFacts('app') ?? []).toHaveLength(0)
+    return session
+  }
+
+  it('binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused', async () => {
+    const { owner, genesis, session: a } = await hostlessOwner(3)
+    expect(a.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
+    const bundle = (await a.exportCheckpoint('app'))!
+    expect(bundle).not.toBeNull()
+    const authority = a.heldFacts(AUTHORITY_DOMAIN)!
+    const sign = (signer: LogPrincipalIdentity) => ({
+      throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot,
+      claim: signCheckpointClaim(signer, { logId: genesis.logId, domain: 'app', stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs }),
+    })
+    const bytes = encodeCheckpointBundle(bundle)
+
+    // Refused with no host as with one: a claim by a key the log does not hold as owner or admin,
+    // and a bundle that does not hash to the claimed root
+    const refusing = await hostlessPeer(genesis, owner, a)
+    const altered = encodeCheckpointBundle({ ...bundle, header: { ...bundle.header, entryCount: bundle.header.entryCount + 1 } })
+    expect(await refusing.installCheckpoints([{ checkpoint: sign(createLogIdentity()), bundle: bytes }, { checkpoint: sign(owner), bundle: altered }])).toEqual({
+      installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }, { domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }],
+    })
+    expect(refusing.checkpointBaseOf('app')).toBeUndefined()
+
+    // The owner's claim installs: the peer starts from the state, folding none of the history
+    const bCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const b = await hostlessPeer(genesis, owner, a, bCas)
+    expect(await b.installCheckpoints([{ checkpoint: sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
+    expect(b.checkpointBaseOf('app')).toEqual({ throughMs: bundle.header.throughMs, entryCount: 3, withdrawn: 0 })
+    expect(b.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
+    expect(b.getEngine('app').computeStateRoot()).toBe(a.getEngine('app').computeStateRoot())
+    // And binds a topic with no host: a takes the bind fact from b as a peer
+    const module = `cas:sha256-${await bCas.put(new TextEncoder().encode(COUNTER.replace('n + 1', 'n + 2')), [], 'public')}`
+    expect(await b.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 100 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
+    expect(b.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
+    const fresh = b.heldFacts(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
+    expect(fresh).toHaveLength(1)
+    expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
+    expect(a.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
   }, 120_000)
 })

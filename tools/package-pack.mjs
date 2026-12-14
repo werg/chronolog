@@ -166,6 +166,8 @@ function declarations(entryPoints) {
     if (!path.endsWith('.d.ts')) return;
     for (const file of sourceFiles ?? []) inputs.add(relative(root, file.fileName).replaceAll('\\', '/'));
     const rewritten = content.replace(/(['"])(@chronolog\/[^'"]+|chronolog-db)\1/gu, (_match, quote, name) => {
+      // Preserve class identity across packages for consumers passing a session to RegistryClient.
+      if (name === '@chronolog/peer-session' || name.startsWith('@chronolog/peer-session/')) return _match;
       const sourcePath = parsed.options.paths?.[name]?.[0];
       assert(sourcePath, `Missing declaration alias: ${name}`);
       const destination = join(out, sourcePath.replace(/\.ts$/u, '.js'));

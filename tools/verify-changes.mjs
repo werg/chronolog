@@ -9,9 +9,9 @@ import { parseArgs } from 'node:util'
 
 const root = resolve(import.meta.dirname, '..')
 const source = /^(?:packages\/[^/]+\/(?:src|wasm|assets|c)\/|protocols\/(?:src|abi)\/|rust\/|specs\/lean\/wasi-checker\/src\/|proofs\/(?:common|sequence)\/).+\.(?:tsx?|[cm]?js|wasm|c|h|rs)$/u
-const fixture = /(?:\.(?:test|integration|generated|d)\.ts$|\/tests?\/|\/fixtures?\/|-fixture\.ts$|\/vendor\/|\/version\.ts$)/u
+const fixture = /(?:\.(?:test|generated|d)\.ts$|\/tests?\/|\/fixtures?\/|-fixture\.ts$|\/vendor\/|\/version\.ts$)/u
 const implementation = /^packages\/verify\/src\/(?!tla(?:-specs|-runner)\.test|lean-cert\.test).+\.test\.ts$/u
-const native = /^packages\/verify\/src\/native-.+\.integration\.ts$/u
+const engine = /^(?:protocols\/tests\/[^/]+\.rs|packages\/materializer\/src\/protocol-[^/]+\.test\.ts)$/u
 const model = /^specs\/tla\/[^/]+\.(?:tla|cfg)$/u
 const laws = /^specs\/lean\/ChronologCore\.lean$/u
 const symbolic = /^specs\/crypto\/[^/]+\.(?:pv|spthy)$/u
@@ -30,13 +30,12 @@ export function requirements(changed, evidence) {
     implementation, 'exercise the behavior in packages/verify/src/*.test.ts')
   requireFor('state machine', [
     /^protocols\//u,
-    /^packages\/authority\/src\/settlement\./u,
     /^packages\/materializer\/src\/(?:scoped-interpretation|std\/programs\/interpretation)\./u,
-    /^packages\/kernel\/src\/(?:domain-fold|consensus-state)/u,
-    /^packages\/materializer\/src\/(?:kernel(?:-seals)?\.|settlement-|partition-|replay-|interpretation-)/u,
-    /^packages\/materializer\/src\/std\/programs\/(?:admission|builders|groups|seals|branches)\./u,
-    /^packages\/peer-session\/src\/(?:consensus|datalog-authority|admission\.|key-groups\.|snapshot-fsm|settlement|log-session\.|control-plane)/u,
-    /^packages\/protocol\/src\/(?:partition|interpretation|seals-|builders-|authority-model)/u,
+    /^packages\/kernel\/src\/domain-fold/u,
+    /^packages\/materializer\/src\/(?:kernel(?:-seals)?\.|partition-|replay-|interpretation-)/u,
+    /^packages\/materializer\/src\/std\/programs\/(?:admission|builders|groups|branches)\./u,
+    /^packages\/peer-session\/src\/(?:datalog-authority|admission\.|key-groups\.|snapshot-fsm|log-session\.|control-plane)/u,
+    /^packages\/protocol\/src\/(?:partition|interpretation|builders-)/u,
   ], model, 'update the TLA+ model and its mutation checks')
   requireFor('symbolic protocol', [
     /^packages\/crypto\/src\//u,
@@ -50,11 +49,10 @@ export function requirements(changed, evidence) {
     /^packages\/protocol\/src\/(?:interpretation|partition)\./u,
     /^packages\/materializer\/src\/(?:interpretation-program|interpreter-strategy|partition-policy|replay-derivation|replay-sequence|sorted-inputs)\./u,
   ], laws, 'update ChronologCore.lean and regenerate the export')
-  requireFor('native consensus', [
+  requireFor('consensus engine', [
     /^protocols\//u,
-    /^packages\/peer-session\/src\/consensus(?:-driver|-config)?\.ts$/u,
-    /^packages\/materializer\/(?:wasm\/engine|src\/(?:native-protocol|protocol-(?:wasi|step|engine|delta)))/u,
-  ], native, 'exercise the native and WASI profiles in native-*.integration.ts')
+    /^packages\/materializer\/(?:wasm\/engine|src\/protocol-(?:wasi|step|engine|delta))/u,
+  ], engine, 'exercise the engine core in protocols/tests or the step journal in protocol-runtime-journal.test.ts')
   requireFor('Lean verifier', [/^specs\/lean\/wasi-checker\/src\//u, /^packages\/verify\/(?:src\/lean\.ts|wasm\/)/u],
     /^packages\/verify\/src\/lean-cert\.test\.ts$/u, 'update lean-cert.test.ts')
   requireFor('TLA verifier', [/^packages\/verify\/src\/tla\.ts$/u],
@@ -76,7 +74,7 @@ export function changedPaths(base, cwd = root) {
     .filter(row => /^[1-9]\d*\t/u.test(row))
     .map(row => row.slice(row.indexOf('\t', row.indexOf('\t') + 1) + 1))
   const evidence = [...modified, ...added].filter(path => {
-    if (![implementation, native, model, laws, symbolic, /\.test\.ts$/u].some(pattern => pattern.test(path))) return false
+    if (![implementation, engine, model, laws, symbolic, /\.test\.ts$/u].some(pattern => pattern.test(path))) return false
     const file = resolve(cwd, path)
     return lstatSync(file).isFile() && readFileSync(file, 'utf8').trim().length > 0
   })

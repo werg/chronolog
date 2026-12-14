@@ -1,6 +1,6 @@
 /** The Node reducer host (docs/KERNEL_WORKER.md): reducer workers on `worker_threads`. */
 import { Worker } from 'node:worker_threads'
-import { createWorkerReducerHost, type ReducerLane, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 
 export interface NodeReducerHostOptions {
   /** The reducer worker module (`@chronolog/peer-session/reducer-worker`), or with `eval`, script source starting it. */
@@ -45,8 +45,8 @@ export function nodeReducerEndpoint(worker: NodeReducerWorker): ReducerWorkerEnd
 
 export function createNodeReducerHostAt(options: NodeReducerHostOptions): WorkerReducerHost {
   return createWorkerReducerHost({
-    spawn: (lane: ReducerLane) => nodeReducerEndpoint(new Worker(options.workerUrl, {
-      name: `chronolog-reducer:${lane}`,
+    spawn: (index: number) => nodeReducerEndpoint(new Worker(options.workerUrl, {
+      name: `chronolog-reducer:${index}`,
       ...(options.eval === true ? { eval: true } : {}),
       ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
     })),

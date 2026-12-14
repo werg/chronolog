@@ -1,15 +1,14 @@
 # Independent owners and scoped interpretation
 
 A Chronolog log is one authenticated application owner. Reducer topics are components of that
-owner; one signed command can update them atomically through the existing `TopicKernel` unless
-separated into disjoint partition-scoped consensus domains. Distinct logs have distinct genesis
-identities, authority, command identities, keys and replay state.
+owner; one signed fact updates the topics of its domain atomically. Distinct logs have distinct
+genesis identities, authority, command identities, keys and replay state.
 
-Within one log, consensus can be scoped to `'public'`, `'log'`, an encrypted key group
-(`{ kind: 'group', group }`), or a public topic subset (`{ kind: 'topics', topics }`), so an
-application can keep collaborative topics open and eventually consistent while settling financial
-or governance partitions under one or more disjoint committees without splitting into multiple logs.
-See [partition consensus and independent owners](PARTITION_CONSENSUS.md).
+Within one page log, domains separate topics. Each domain has its own content label (public or one
+key group), folds in authored order and has its own finality policy. An application can therefore
+keep collaborative topics open and eventually consistent while a financial or governance domain
+becomes final, without splitting into several logs. A domain that needs an order agreed by a
+committee will use the `settled-sequence` lane ([sovereign domains](SOVEREIGN_DOMAINS.md)).
 
 ## Separate owners
 
@@ -57,20 +56,17 @@ their separate queues.
 
 ## Default-path cost
 
-Private custom derivation, partition-scoped consensus, witnesses and effect delivery
+Private custom derivation, witnesses and effect delivery
 are explicit capabilities. The scoped evaluator is loaded only for private custom interpretation.
-The ordinary chronological materializer performs no consensus witness collection, release-journal
-scan or quorum read. Correct query-cache separation can add legitimate local cache misses after
+The ordinary chronological materializer performs no consensus witness collection or release-journal
+scan. Correct query-cache separation can add legitimate local cache misses after
 history-retention changes; it adds no replay to a retained captured query. Performance qualification
 compares public/private replay, append, late-arrival and query work, including SQL. Benchmarks
 detect regressions and do not justify workload-specific production shortcuts.
 
 ## Verification
 
-`scoped-owner-interpretation.test.ts` checks private-fact permutation independence, blind-host parity,
-private dependency visibility, ambient-CAS isolation and nested public-query context.
-`partition-consensus-and-interpreters.test.ts` and `PartitionConsensusAndFastInterpreters.tla` verify
-partition-scoped consensus isolation, disjoint multi-committee scopes, private key-group scopes, and
-the `order-key` / `append-only` fast-path interpreters. The Lean model (`ChronologCore.lean`) proves
+`page-log-declared-content.property.test.ts` checks that a fold reads only the content a fact declares.
+The Lean model (`ChronologCore.lean`) proves
 abstract partition disjointness and prefix-stability properties over arbitrary traces. These models
 are selected abstractions; they are not a whole-stack refinement proof of a filesystem or VM.

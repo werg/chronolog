@@ -791,6 +791,14 @@ export class ReferenceResult {
     return this.relations.get(relation)?.sortedTuples() ?? []
   }
 
+  /**
+   * The tuples of `relation` with `arity` whose `columns` equal `values`, in canonical order. The
+   * index over those columns is built on first use and kept with this result.
+   */
+  lookup(relation: string, arity: number, columns: readonly number[], values: readonly DatalogValue[]): readonly DatalogTuple[] {
+    return this.relations.get(relation)?.lookup(arity, columns, values).map(e => e[1]) ?? []
+  }
+
   /** Returns true iff exact tuple is in `relation`. */
   contains(relation: string, tuple: DatalogTuple): boolean {
     return this.relations.get(relation)?.has(tuple) ?? false

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest, type LogGenesis, type OperationCore, type TopicUpdate } from '@chronolog/protocol'
+import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { TopicKernel } from '@chronolog/materializer'
+import { LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
 
 const source = `
 export const gate = {
@@ -21,41 +21,54 @@ export const apply = {
 };
 `
 
-describe('one immutable transaction context for application and control programs', () => {
+interface Update { readonly topic: string; readonly input: unknown }
+
+/** A fresh page log whose `gate` and `result` topics run the two exports of `source`. */
+async function openLog(): Promise<{ readonly session: LogSession; readonly sandbox: QuickJsSandbox }> {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['gate', 'result'] }] })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const sandbox = new QuickJsSandbox()
+  const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+  await session.bootFromHost()
+  const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
+  for (const [topic, exportName] of [['gate', 'gate'], ['result', 'apply']] as const) {
+    expect((await session.bindTopic({ domain: 'app', topic, module, exportName, initialState: null })).ok).toBe(true)
+  }
+  return { session, sandbox }
+}
+
+describe('one immutable transaction context for every part of a write', () => {
   it('coordinates components against signed update order and working state, with atomic rollback', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
-    const genesis: LogGenesis = {
-      version: 1, privateLog: false, salt: new Uint8Array(16).fill(23),
-      initialTopics: { $reducers: { runtime: { js: DEFAULT_RUNTIME_MANIFEST.js, builtins: {} }, imports: {},
-        topics: { gate: { module, export: 'gate' }, result: { module, export: 'apply' } } }, gate: null, result: null },
-      limits: { maxFuel: 100_000, maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 4 },
-    }
-    const kernel = new TopicKernel({ genesis, cas })
-    const approval: TopicUpdate = { topic: 'gate', input: { id: 'reviewed' } }
-    const action: TopicUpdate = { topic: 'result', input: { id: 'reviewed' } }
-    const cases: readonly { readonly updates: readonly TopicUpdate[]; readonly code: string | null }[] = [
+    const approval: Update = { topic: 'gate', input: { id: 'reviewed' } }
+    const action: Update = { topic: 'result', input: { id: 'reviewed' } }
+    const cases: readonly { readonly updates: readonly Update[]; readonly code: string | null }[] = [
       { updates: [approval, action], code: null },
       { updates: [action, approval], code: 'approval_required' },
       { updates: [action], code: 'approval_required' },
       { updates: [approval, { topic: 'result', input: { id: 'substituted' } }], code: 'approval_mismatch' },
       { updates: [approval, { topic: 'result', input: { id: 'reviewed', fail: true } }], code: 'business_rejection' },
     ]
-    try {
-      for (const [index, scenario] of cases.entries()) {
-        const core: OperationCore = { version: 1, logId: kernel.logId, author: new Uint8Array(1952).fill(4),
-          operationId: `scenario-${index}`, authorTimestampMs: BigInt(index + 1), nonce: new Uint8Array(16).fill(index),
-          visibility: 'public', updates: scenario.updates }
-        const result = await kernel.materialize([{ core, opId: operationIdDigest(core) }])
-        expect(result.outcomes[0], result.outcomes[0]?.rejectionDetail ?? undefined).toMatchObject({
-          outcome: scenario.code === null ? 'accepted' : 'rejected', rejectionCode: scenario.code,
+    for (const scenario of cases) {
+      const { session, sandbox } = await openLog()
+      try {
+        const [first, ...more] = scenario.updates
+        const res = await session.authorCommand({
+          domain: 'app', topic: first!.topic, command: 'run', input: first!.input, authorTimeMs: Date.now() + 1,
+          more: more.map(u => ({ topic: u.topic, command: 'run', input: u.input })),
         })
-        expect(kernel.topic('result')).toBe(scenario.code === null ? 'reviewed' : null)
-        if (scenario.code !== null) {
-          expect(kernel.topic('gate')).toBeNull()
-          expect(result.outcomes[0]!.events).toEqual([])
+        const engine = session.getEngine('app')
+        const outcomes = scenario.updates.map((_, i) => engine.getOutcome(res.factId, i))
+        if (scenario.code === null) expect(outcomes.map(o => o?.status)).toEqual(['accepted', 'accepted'])
+        else {
+          // The refusing part names its code; every part of the write is rejected with it
+          expect(outcomes.every(o => o?.status === 'rejected')).toBe(true)
+          expect(outcomes.map(o => o?.reason ?? '').join(' ')).toContain(scenario.code)
+          expect(engine.getTopicState('gate')).toBeNull()
         }
-      }
-    } finally { kernel.dispose() }
-  })
+        expect(engine.getTopicState('result')).toBe(scenario.code === null ? 'reviewed' : null)
+      } finally { sandbox.dispose() }
+    }
+  }, 120_000)
 })

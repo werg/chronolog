@@ -9,7 +9,7 @@ import {
   type DomainLogGenesis,
   createLog,
   LogService,
-  type AuthorityRole,
+  admitAs,
   type SignedFact,
 } from '@chronolog/peer-session'
 
@@ -28,9 +28,9 @@ function deviceHex(seed: number): string {
 }
 const DEVICES = Array.from({ length: 6 }, (_, i) => deviceHex(i))
 
-type Change = { readonly kind: 'admit'; readonly device: number; readonly role: AuthorityRole } | { readonly kind: 'revoke'; readonly device: number }
+type Change = { readonly kind: 'admit'; readonly device: number; readonly role: string } | { readonly kind: 'revoke'; readonly device: number }
 const arbChange: fc.Arbitrary<Change> = fc.oneof(
-  fc.record({ kind: fc.constant('admit' as const), device: fc.integer({ min: 0, max: DEVICES.length - 1 }), role: fc.constantFrom<AuthorityRole>('admin', 'writer', 'reader') }),
+  fc.record({ kind: fc.constant('admit' as const), device: fc.integer({ min: 0, max: DEVICES.length - 1 }), role: fc.constantFrom('admin', 'writer', 'reader') }),
   fc.record({ kind: fc.constant('revoke' as const), device: fc.integer({ min: 0, max: DEVICES.length - 1 }) }),
 )
 
@@ -39,10 +39,10 @@ function authoredFacts(changes: readonly Change[], gaps: readonly number[]): Sig
   let timeMs = 0
   return changes.map((change, i) => {
     timeMs += gaps[i % gaps.length] ?? 0
-    const assertion: AuthorityAssertion = change.kind === 'admit'
-      ? { relation: 'admit', principalHex: DEVICES[change.device]!, role: change.role }
-      : { relation: 'revoke_device', principalHex: DEVICES[change.device]! }
-    return createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions: [assertion] })
+    const assertions: AuthorityAssertion[] = change.kind === 'admit'
+      ? admitAs(DEVICES[change.device]!, change.role)
+      : [{ relation: 'revoke_device', principalHex: DEVICES[change.device]! }]
+    return createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions })
   })
 }
 
@@ -50,7 +50,8 @@ function answer(view: LogAuthorityView, timeMs: number) {
   const at = view.atTime(timeMs)
   return {
     timeMs: at.timeMs,
-    roles: [...at.registers.roles].sort(),
+    devices: [...at.registers.devices.keys()].sort(),
+    grantRows: [...at.registers.grants.keys()].sort(),
     revoked: [...at.registers.revoked].sort(),
     grants: view.grants(timeMs),
     can: DEVICES.map(d => view.can(d, 'write', genesis.logId, timeMs)),

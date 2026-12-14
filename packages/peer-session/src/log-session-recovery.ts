@@ -7,7 +7,7 @@ import { evaluateLogAuthority } from './log-entries.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
-import type { DomainSpec, DomainLogGenesis } from './log-session-types.js'
+import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import {signHostRequest} from './datalog-authority.js'
 import {RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
 import type {LogServiceApi} from './log-service-runtime.js'
@@ -23,7 +23,7 @@ export interface LogSessionRecoveryAccess {
   readonly genesis: DomainLogGenesis | null
   readonly host: LogSession['host']
   logGenesis(): Promise<DomainLogGenesis>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly logId: LogSession['logId']
   unrestorable(): string | null

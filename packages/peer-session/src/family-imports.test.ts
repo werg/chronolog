@@ -26,7 +26,7 @@ const BOARD = `export default {
   },
   query(state) { return Array.isArray(state) ? state : []; },
 };`
-const DOMAINS = [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }]
+const DOMAINS = [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }]
 const SLACK = 1_000
 
 /** A service that anchors only when told to, on a clock the test moves (docs/FINALITY.md). */
@@ -79,14 +79,14 @@ describe('fork families: following and merging with the original facts', () => {
     const { host, now, settlement, finalize } = anchoringHost()
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
     await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner, now)
     const root = await parent.session.familyRootLogId()
     expect(root).toBe(parentGenesis.logId)
 
     // The copy names its parent; its family is the parent's
-    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(parentGenesis) })
     const child = await bound(host, childGenesis, owner, now)
     expect(await child.session.familyRootLogId()).toBe(root)
 
@@ -136,13 +136,13 @@ describe('fork families: following and merging with the original facts', () => {
     expect(await board(parent.session)).toContain(`${owner.publicKeyHex.slice(0, 8)}:made on the copy`)
 
     // A copy of the copy is still in the family: it follows the root's facts too
-    const grandGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(childGenesis) })
+    const grandGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(childGenesis) })
     expect(grandGenesis.origin?.familyRootLogId).toBe(root)
     const grand = await bound(host, grandGenesis, owner, now)
     expect((await grand.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: true, known: false })
 
     // A log outside the family refuses the facts, in the session and at the service
-    const strangerGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    const strangerGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
     const stranger = await bound(host, strangerGenesis, owner, now)
     expect((await stranger.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: false, code: 'FAMILY_IMPORT_TARGET' })
     const [atService] = await host.submitEntries(strangerGenesis.logId, { domain: 'board', items: [{ publicFact: family[0]!.fact }] })
@@ -153,11 +153,11 @@ describe('fork families: following and merging with the original facts', () => {
     const { host, now, settlement, finalize } = anchoringHost()
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
     await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner, now)
     const root = await parent.session.familyRootLogId()
-    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(parentGenesis) })
     const child = await bound(host, childGenesis, owner, now)
     const w = await device(host, parentGenesis, writer, now)
     await post(w.session, 'first by the writer', root)
@@ -188,8 +188,8 @@ describe('fork families: following and merging with the original facts', () => {
   it('an application session writes to its family by default and imports another family log\'s facts', async () => {
     const { host, now, settlement, finalize } = anchoringHost()
     const owner = createLogIdentity()
-    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
-    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement })
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, finality: settlement, origin: copyOf(parentGenesis) })
     const open = async (genesis: DomainLogGenesis, writeTarget?: 'family') => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...(writeTarget ? { writeTarget } : {}) })
       await app.sync()

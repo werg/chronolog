@@ -6,7 +6,7 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
-import type { AuthorityRole, InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
+import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
 import type {
   LogApplicationSession,
@@ -321,10 +321,10 @@ export function serveLogApplication(
     'operation.finalized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).finalized(),
     members: () => session.members(),
     invites: () => session.invites(),
-    createInvite: (params: { role: AuthorityRole; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
+    createInvite: (params: { role: string; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
     revokeInvite: (inviteId: string) => session.revokeInvite(inviteId),
     join: (how: LogJoin) => session.join(how),
-    admitMember: (params: { principalHex: string; role: AuthorityRole; accountId?: string }) => session.admitMember(params),
+    admitMember: (params: { principalHex: string; role: string; accountId?: string }) => session.admitMember(params),
     removeMember: (principalHex: string) => session.removeMember(principalHex),
     setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
     bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
@@ -501,10 +501,10 @@ export interface RemoteLogApplication {
   publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
   unpublishRelease(branch: string): Promise<void>
   setRoute(key: string, branch: string | null): Promise<void>
-  createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
+  createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
   revokeInvite(inviteId: string): Promise<void>
   join(how: LogJoin): Promise<void>
-  admitMember(params: { readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string }): Promise<void>
+  admitMember(params: { readonly principalHex: string; readonly role: string; readonly accountId?: string }): Promise<void>
   removeMember(principalHex: string): Promise<void>
   /** Name this member for the others (`LogApplicationSession.setDisplayName`). */
   setDisplayName(displayName: string | null): Promise<void>
@@ -857,6 +857,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
               const stop = onChange(done)
               params.signal?.addEventListener('abort', done, { once: true })
               lifetime.signal.addEventListener('abort', done, { once: true })
+              // An abort during the read above has already fired: never wait for it
+              if (lifetime.signal.aborted || params.signal?.aborted === true) done()
             })
           }
         },

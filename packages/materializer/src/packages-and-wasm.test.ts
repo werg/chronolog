@@ -1,19 +1,6 @@
-import { generateSigningKeyPair, type SigningKeyPair } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
-import {
-  DEFAULT_GENESIS_LIMITS,
-  DEFAULT_RUNTIME_MANIFEST,
-  encodeLogGenesis,
-  genesisLogId,
-  operationIdDigest,
-  signClaim,
-  signOperationCore,
-  type JsonValue,
-  type LogGenesis,
-  type OperationCore,
-} from '@chronolog/protocol'
-
+import { utf8 } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   ContentAddressedStore,
@@ -25,8 +12,7 @@ import {
   createBytesStoreDerivationMemo,
   evaluateDerivation,
   QuickJsSandbox,
-  seedStandardModules,
-  TopicKernel,
+  CRYPTO_BUILTIN_ID, WASM_BUILTIN_ID, WasmSandbox,
   verifyDerivationOutput,
 } from './index.js'
 
@@ -122,34 +108,24 @@ function buildPureWasmReducerBytes(jsonResponse: string): Uint8Array {
   ])
 }
 
-async function makeOp(
-  logId: Uint8Array,
-  author: SigningKeyPair,
-  authorPub: Uint8Array,
-  operationId: string,
-  authorTimestampMs: bigint,
-  updates: OperationCore['updates'],
-  visibility: 'public' | 'encrypted' = 'public',
-) {
-  const core: OperationCore = {
-    version: 1,
-    logId,
-    author: authorPub,
-    operationId,
-    authorTimestampMs,
-    nonce: new Uint8Array(16).fill(Number(authorTimestampMs % 250n) + 1),
-    visibility,
-    ...(visibility === 'encrypted' ? { encryptionContext: { group: 'default', epoch: 0 } } : {}),
-    updates,
-  }
-  const signed = await signOperationCore(core, author.privateKey)
-  return { opId: operationIdDigest(signed.coreBytes), core }
+async function reduce(sandbox: QuickJsSandbox, cas: ContentAddressedStore, ref: string, payload: JsonValue,
+  state: JsonValue = null, maxFuel = 500_000): Promise<JsonValue> {
+  const result = await sandbox.invoke({
+    imports: { 'app/main': ref }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:wasm': WASM_BUILTIN_ID },
+    moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
+    tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'run', authorTimestampMs: 1 },
+    state, payload, topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null,
+    maxMemoryBytes: 32 * 1024 * 1024, maxFuel,
+  })
+  if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)
+  const outcome = result.value as { readonly ok: boolean; readonly state: JsonValue }
+  expect(outcome.ok).toBe(true)
+  return outcome.state
 }
 
 describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivations & historical GC', () => {
   it('resolves multi-file relative imports, isolates diamond dependencies, and enforces per-package capability attenuation', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const stdImports = await seedStandardModules(cas)
 
     // Diamond dependencies: two versions of "mathlib"
     const mathV1 = await putPackageDag(cas, {
@@ -233,109 +209,42 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       builtins: [], // Capability NOT declared!
     })
 
-    const kp = await generateSigningKeyPair()
-    const genesis: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      limits: DEFAULT_GENESIS_LIMITS,
-      salt: new Uint8Array(16).fill(1),
-      initialTopics: {
-        $reducers: {
-          runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
-          imports: { ...stdImports, '@app/main': appPkg.ref, '@app/rogue': roguePkg.ref },
-          topics: {
-            app: { module: '@app/main' },
-            rogue: { module: '@app/rogue' },
-          },
-        },
-      },
-    }
-    const logId = genesisLogId(encodeLogGenesis(genesis))
-    const kernel = new TopicKernel({ genesis, cas })
-
-    const opOk = await makeOp(logId, kp, kp.publicKeyBytes, 'op-1', 100n, [{ topic: 'app', input: { n: 3 } }])
-    const opRogue = await makeOp(logId, kp, kp.publicKeyBytes, 'op-2', 200n, [{ topic: 'rogue', input: {} }])
-    const res = await kernel.materialize([opOk, opRogue])
-
-    expect(res.outcomes[0]!.outcome).toBe('accepted')
-    expect(kernel.topic('app')).toEqual({
-      a: { val: 30, tag: 'from-a', hash: 'ca978112' },
-      b: 300,
-      total: 337,
-    })
-
-    // Rogue package is deterministically denied chronolog:crypto even though globally enabled!
-    expect(res.outcomes[1]!.outcome).toBe('rejected')
-    expect(res.outcomes[1]!.rejectionCode).toBe('vm:module_load_error')
-    expect(res.outcomes[1]!.rejectionDetail).toContain('BUILTIN_CAPABILITY_DENIED')
-    kernel.sandbox.dispose()
+    const sandbox = new QuickJsSandbox()
+    try {
+      expect(await reduce(sandbox, cas, appPkg.ref, { n: 3 })).toEqual({
+        a: { val: 30, tag: 'from-a', hash: 'ca978112' }, b: 300, total: 337,
+      })
+      await expect(reduce(sandbox, cas, roguePkg.ref, {})).rejects.toThrow(/vm:module_load_error.*BUILTIN_CAPABILITY_DENIED/u)
+    } finally { sandbox.dispose() }
   })
 
-  it('enforces deterministic fuel metering (vm:fuel_exhausted) and preserves historical $reducers across GC', async () => {
+  it('meters fuel and replays pinned reducer versions after CAS collection', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const stdImports = await seedStandardModules(cas)
-    const kp = await generateSigningKeyPair()
-    const pubHex = bytesToHex(kp.publicKeyBytes)
-
     const v1 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n }; } };' } })
     const v2 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n * 10 }; } };' } })
     const v3 = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + tx.payload.n * 100 }; } };' } })
     const spin = await putPackageDag(cas, { files: { 'index.js': 'export default { reduce() { let x = 0; while (true) { x++; } } };' } })
 
-    const genesis: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      limits: { ...DEFAULT_GENESIS_LIMITS, maxFuel: 40 },
-      salt: new Uint8Array(16).fill(2),
-      initialTopics: {
-        $admission: { members: { [pubHex]: { publicKey: pubHex, reader: true, writer: true, administrator: true, publisher: true } }, admission: null },
-        $reducers: {
-          runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
-          imports: { ...stdImports, '@app/calc': v1.ref, '@app/spin': spin.ref },
-          topics: {
-            $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-            $reducers: { module: 'chronolog/admission', export: 'adminOnlyReducers' },
-            calc: { module: '@app/calc' },
-            spin: { module: '@app/spin' },
-          },
-        },
-      },
-    }
-    const logId = genesisLogId(encodeLogGenesis(genesis))
-    const kernel = new TopicKernel({ genesis, cas, snapshotInterval: 16 })
-
-    // 1. Infinite loop deterministically hits vm:fuel_exhausted!
-    const spinOp = await makeOp(logId, kp, kp.publicKeyBytes, 'spin-1', 50n, [{ topic: 'spin', input: {} }])
-    // 2. Upgrade v1 -> v2 -> v3 within 4 ops (none of which hit snapshot interval 16!)
-    const opV1 = await makeOp(logId, kp, kp.publicKeyBytes, 'calc-1', 100n, [{ topic: 'calc', input: { n: 1 } }])
-    const upV2 = await makeOp(logId, kp, kp.publicKeyBytes, 'up-2', 200n, [{ topic: '$reducers', input: { imports: { '@app/calc': v2.ref } } }])
-    const opV2 = await makeOp(logId, kp, kp.publicKeyBytes, 'calc-2', 300n, [{ topic: 'calc', input: { n: 2 } }])
-    const upV3 = await makeOp(logId, kp, kp.publicKeyBytes, 'up-3', 400n, [{ topic: '$reducers', input: { imports: { '@app/calc': v3.ref } } }])
-    const opV3 = await makeOp(logId, kp, kp.publicKeyBytes, 'calc-3', 500n, [{ topic: 'calc', input: { n: 3 } }])
-
-    const res = await kernel.materialize([spinOp, opV1, upV2, opV2, upV3, opV3])
-    expect(res.outcomes[0]!.outcome).toBe('rejected')
-    expect(res.outcomes[0]!.rejectionCode).toBe('vm:fuel_exhausted')
-    expect(kernel.topic('calc')).toBe(1 + 20 + 300)
-
-    // Run GC! Intermediate v2 package MUST stay alive because #historicalReducerRoots pins it!
-    await cas.collectGarbage(kernel.gcRoots())
-    expect(await cas.get(v2.hash, 'public')).not.toBeNull()
-
-    // Time-travel & late-arriving op during v2 window MUST succeed cleanly after GC!
-    const atV2 = await kernel.materializeAt({ atTimestampMs: 300n })
-    expect(atV2.topics.calc).toBe(21)
-
-    const lateOp = await makeOp(logId, kp, kp.publicKeyBytes, 'calc-late', 250n, [{ topic: 'calc', input: { n: 5 } }])
-    await kernel.materialize([spinOp, opV1, upV2, opV2, upV3, opV3, lateOp])
-    expect(kernel.topic('calc')).toBe(1 + 50 + 20 + 300)
-    kernel.sandbox.dispose()
+    const sandbox = new QuickJsSandbox()
+    try {
+      await expect(reduce(sandbox, cas, spin.ref, {}, null, 40)).rejects.toThrow('vm:fuel_exhausted')
+      const first = await reduce(sandbox, cas, v1.ref, { n: 1 })
+      const second = await reduce(sandbox, cas, v2.ref, { n: 2 }, first)
+      expect(await reduce(sandbox, cas, v3.ref, { n: 3 }, second)).toBe(321)
+      // The caller pins all versions needed to reconstruct an earlier computation.
+      await cas.collectGarbage([v1.hash, v2.hash, v3.hash])
+      expect(await cas.get(spin.hash, 'public')).toBeNull()
+      const replay = new QuickJsSandbox()
+      try {
+        expect(await reduce(replay, cas, v2.ref, { n: 2 }, first)).toBe(21)
+        const late = await reduce(replay, cas, v2.ref, { n: 5 }, first)
+        expect(await reduce(replay, cas, v3.ref, { n: 3 }, await reduce(replay, cas, v2.ref, { n: 2 }, late))).toBe(371)
+      } finally { replay.dispose() }
+    } finally { sandbox.dispose() }
   })
 
   it('executes both chronolog:wasm libraries from JS and standalone pure-WASM topic reducers (cached once per hash)', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const stdImports = await seedStandardModules(cas)
-    const kp = await generateSigningKeyPair()
 
     const addWasmHash = await cas.put(WASM_ADD_BYTES, [], 'public')
     const hybridPkg = await putPackageDag(cas, {
@@ -364,37 +273,14 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       builtins: [],
     })
 
-    const genesis: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      limits: DEFAULT_GENESIS_LIMITS,
-      salt: new Uint8Array(16).fill(3),
-      initialTopics: {
-        $reducers: {
-          runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
-          imports: { ...stdImports, '@app/hybrid': hybridPkg.ref, '@app/purewasm': pureWasmPkg.ref },
-          topics: {
-            hybrid: { module: '@app/hybrid' },
-            purewasm: { module: '@app/purewasm' },
-          },
-        },
-      },
-    }
-    const logId = genesisLogId(encodeLogGenesis(genesis))
-    const kernel = new TopicKernel({ genesis, cas })
-
-    const ops = [
-      await makeOp(logId, kp, kp.publicKeyBytes, 'h-1', 100n, [{ topic: 'hybrid', input: { delta: 19 } }]),
-      await makeOp(logId, kp, kp.publicKeyBytes, 'h-2', 200n, [{ topic: 'hybrid', input: { delta: 23 } }]),
-      await makeOp(logId, kp, kp.publicKeyBytes, 'w-1', 300n, [{ topic: 'purewasm', input: {} }]),
-    ]
-    const res = await kernel.materialize(ops)
-    expect(res.outcomes.every(o => o.outcome === 'accepted')).toBe(true)
-    expect(kernel.topic('hybrid')).toBe(42)
-    expect(kernel.topic('purewasm')).toEqual({ fromWasm: 42 })
-    // Both WASM modules compiled once and cached by hash!
-    expect((kernel.sandbox as QuickJsSandbox).wasmSandbox.cachedModuleCount).toBe(2)
-    kernel.sandbox.dispose()
+    const sandbox = new QuickJsSandbox()
+    try {
+      expect(sandbox.wasmSandbox).toBeInstanceOf(WasmSandbox)
+      const first = await reduce(sandbox, cas, hybridPkg.ref, { delta: 19 })
+      expect(await reduce(sandbox, cas, hybridPkg.ref, { delta: 23 }, first)).toBe(42)
+      expect(await reduce(sandbox, cas, pureWasmPkg.ref, {})).toEqual({ fromWasm: 42 })
+      expect(sandbox.wasmSandbox.cachedModuleCount).toBe(2)
+    } finally { sandbox.dispose() }
   })
 
   it('evaluates quickjs-inline derivations deterministically with memoization and verifies M-of-N builder attestations', async () => {
@@ -448,82 +334,8 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       sandbox,
     })
     expect(verified.valid).toBe(true)
-
-    // Test M-of-N attestedReducers governance with 2 builders + 1 auditor (non-admin submits upgrade!)
-    const admin = await generateSigningKeyPair()
-    const nonAdmin = await generateSigningKeyPair()
-    const b1 = await generateSigningKeyPair()
-    const b2 = await generateSigningKeyPair()
-    const auditor = await generateSigningKeyPair()
-
-    const stdImports = await seedStandardModules(cas)
-    const genesis: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      limits: DEFAULT_GENESIS_LIMITS,
-      salt: new Uint8Array(16).fill(4),
-      initialTopics: {
-        $admission: {
-          members: {
-            [bytesToHex(admin.publicKeyBytes)]: { publicKey: bytesToHex(admin.publicKeyBytes), reader: true, writer: true, administrator: true, publisher: true },
-            [bytesToHex(nonAdmin.publicKeyBytes)]: { publicKey: bytesToHex(nonAdmin.publicKeyBytes), reader: true, writer: true, administrator: false, publisher: false },
-          },
-          admission: null,
-        },
-        $builders: {
-          builders: [bytesToHex(b1.publicKeyBytes), bytesToHex(b2.publicKeyBytes)].sort(),
-          auditors: [bytesToHex(auditor.publicKeyBytes)],
-          threshold: 2,
-          requireAudit: true,
-          requireMountApproval: null,
-        },
-        $reducers: {
-          runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
-          imports: { ...stdImports },
-          topics: {
-            $reducers: { module: 'chronolog/builders', export: 'attestedReducers' },
-            $builders: { module: 'chronolog/builders', export: 'attestedBuilders' },
-          },
-        },
-      },
-    }
-    const logId = genesisLogId(encodeLogGenesis(genesis))
-    const kernel = new TopicKernel({ genesis, cas })
-
-    const att1 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b1.publicKeyBytes), b1.privateKey)
-    const att2 = await signClaim({ kind: 'build', drvRef: drv.ref, outputRef: first.outputRef, runtime: 'quickjs-ng@0.32.0' }, bytesToHex(b2.publicKeyBytes), b2.privateKey)
-    const aud = await signClaim({ kind: 'audit', outputRef: first.outputRef, verdict: 'approved', notes: 'LGTM' }, bytesToHex(auditor.publicKeyBytes), auditor.privateKey)
-
-    // Only 1 attestation -> rejected!
-    const failOp = await makeOp(logId, nonAdmin, nonAdmin.publicKeyBytes, 'up-fail', 100n, [{
-      topic: '$reducers',
-      input: {
-        imports: { '@app/derived': first.outputRef },
-        topics: { derived: { module: '@app/derived' } },
-        attestations: [att1] as unknown as JsonValue,
-      },
-    }])
-    // 2 builder attestations + 1 audit attestation -> accepted even from non-admin!
-    const okOp = await makeOp(logId, nonAdmin, nonAdmin.publicKeyBytes, 'up-ok', 200n, [{
-      topic: '$reducers',
-      input: {
-        imports: { '@app/derived': first.outputRef },
-        topics: { derived: { module: '@app/derived' } },
-        attestations: [att1, att2, aud] as unknown as JsonValue,
-      },
-    }])
-    const useOp = await makeOp(logId, nonAdmin, nonAdmin.publicKeyBytes, 'use-1', 300n, [{
-      topic: 'derived',
-      input: { v: 21 },
-    }])
-
-    const res = await kernel.materialize([failOp, okOp, useOp])
-    expect(res.outcomes[0]!.outcome).toBe('rejected')
-    expect(res.outcomes[0]!.rejectionCode).toBe('build_attestation_threshold_unmet')
-    expect(res.outcomes[1]!.outcome).toBe('accepted')
-    expect(res.outcomes[2]!.outcome).toBe('accepted')
-    expect(kernel.topic('derived')).toBe(42)
-    kernel.sandbox.dispose()
-    sandbox.dispose()
+    try {
+      expect(await reduce(sandbox, cas, first.outputRef, { v: 21 })).toBe(42)
+    } finally { sandbox.dispose() }
   })
 })

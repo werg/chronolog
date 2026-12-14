@@ -53,9 +53,9 @@ export default {
 async function setupCounter(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { settlement: quickFinality(host),
+  const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const app = await LogApplicationSession.open({
     genesis,
@@ -134,9 +134,9 @@ describe('LogApplicationSession.branch', () => {
   it('runs real chronolog:derive on a local branch without leaking attestations onto the parent log', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc'] }],
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,

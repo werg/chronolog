@@ -1,11 +1,11 @@
 /**
  * Layer 3: CAS body compression is physical framing only. For random CAS DAGs and random
- * reducer histories, every node hash, root, stored node and replica state root is the same with
+ * page-log histories, every node hash, root, stored node and replica state root is the same with
  * compression on, off, and mixed between the writer, the transfer and the receiver.
  */
 import { expect, it } from 'vitest'
 import fc from 'fast-check'
-import { hexToBytes } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import {
   computeCasHash,
   ContentAddressedStore,
@@ -13,9 +13,7 @@ import {
   MemoryBytesStore,
   type CasCompression,
 } from '@chronolog/records'
-import { operationIdDigest, type OperationCore } from '@chronolog/protocol'
-import { TopicKernel } from '@chronolog/materializer'
-import { createLogGenesis, createSigningIdentity } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, createLog, createLogIdentity } from '@chronolog/peer-session'
 import { createCasAdapterMirrorStore, createCasMirrorClient, createCasMirrorHandler } from '@chronolog/peer-session/mirror'
 
 type Kind = 'zero' | 'text' | 'noise' | 'tiny'
@@ -113,39 +111,49 @@ export default {
 };`
 
 it('replica state roots are identical with compression on, off and mixed, also after a cold reopen', async () => {
-  const author = (await createSigningIdentity()).publicKey
-  const created = await createLogGenesis({ creator: { publicKey: author }, privateLog: false, imports: { 'app/text': MODULE }, topics: { value: { module: 'app/text', initialState: null } } })
   await fc.assert(fc.asyncProperty(
     fc.array(fc.string({ minLength: 1, maxLength: 24 }), { minLength: 1, maxLength: 6 }), compression,
     async (inputs, mixedWriter) => {
-      const ops = inputs.map((input, index) => {
-        const core: OperationCore = { version: 1, logId: new Uint8Array(0), author: hexToBytes(author), operationId: `op-${index}`, authorTimestampMs: BigInt(index + 1), nonce: new Uint8Array(16), visibility: 'public', updates: [{ topic: 'value', input }] }
-        return core
-      })
-      const roots: string[] = []
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      const identity = createLogIdentity()
+      const genesis = await createLog(host, { creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['value'] }] })
       const stores: MemoryBytesStore[] = []
-      for (const mode of ['deflate-raw', 'none', mixedWriter] as const) {
+      const open = async (mode: CasCompression) => {
         const store = new MemoryBytesStore()
         stores.push(store)
-        const cas = new ContentAddressedStore({ store, compression: mode })
-        await cas.putManyVerified(created.casNodes)
-        const kernel = new TopicKernel({ genesis: created.genesisBytes, cas })
-        try {
-          await kernel.materialize(ops.map(core => { const bound = { ...core, logId: kernel.logId }; return { core: bound, opId: operationIdDigest(bound) } }))
-          roots.push(kernel.snapshot().stateRoot)
-        } finally { kernel.dispose(); await kernel.retentionSettled }
+        return LogApplicationSession.open({ genesis, identity, host, store, cas: new ContentAddressedStore({ store, compression: mode }), syncIntervalMs: 0 })
       }
-      expect(new Set(roots).size).toBe(1)
-      // Not vacuous: the compressing replica holds compressed state nodes, the plain one none.
-      const encodings = async (store: MemoryBytesStore) => Promise.all((await store.keys('cas/pub/')).map(async key => isCompressedCasBody((await store.get(key))!)))
-      expect((await encodings(stores[0]!)).some(Boolean)).toBe(true)
-      expect((await encodings(stores[1]!)).some(Boolean)).toBe(false)
-      // The stores hold the same nodes: cold readers of each read identical plain bytes.
-      const [compressed, plain, mixed] = await Promise.all(stores.map(plainNodes))
-      for (const other of [compressed!, mixed!]) {
-        expect([...other.keys()].sort()).toEqual([...plain!.keys()].sort())
-        for (const [hash, bytes] of plain!) expect(Buffer.compare(other.get(hash)!, bytes)).toBe(0)
-      }
+      const writer = await open('deflate-raw')
+      const replicas = [writer, await open('none'), await open(mixedWriter)]
+      try {
+        await writer.sync()
+        const module = 'cas:sha256-' + await writer.cas.put(utf8(MODULE), [], 'public')
+        expect((await writer.session.bindTopic({ domain: 'app', topic: 'value', module, initialState: null })).ok).toBe(true)
+        // A long first value, so the compressing replica has state worth compressing
+        for (const input of ['compressible state text', ...inputs]) expect((await (await writer.write('value', 'set', input)).materialized()).outcome).toBe('accepted')
+        await writer.sync()
+        for (const replica of replicas) await replica.sync()
+        const roots = replicas.map(replica => replica.session.computeStateRoot())
+        expect(new Set(roots).size).toBe(1)
+        expect(replicas.map(replica => replica.topic('value'))).toEqual(replicas.map(() => writer.topic('value')))
+        // Not vacuous: the compressing replica holds compressed state nodes, the plain one none.
+        const encodings = async (store: MemoryBytesStore) => Promise.all((await store.keys('cas/pub/')).map(async key => isCompressedCasBody((await store.get(key))!)))
+        expect((await encodings(stores[0]!)).some(Boolean)).toBe(true)
+        expect((await encodings(stores[1]!)).some(Boolean)).toBe(false)
+        // Every node two replicas both hold reads back as identical plain bytes.
+        const [compressed, plain, mixed] = await Promise.all(stores.map(plainNodes))
+        for (const other of [compressed!, mixed!])
+          for (const [hash, bytes] of plain!) if (other.has(hash)) expect(Buffer.compare(other.get(hash)!, bytes)).toBe(0)
+      } finally { for (const replica of replicas) await replica.close() }
+      // A cold reopen over the plain replica's store folds to the same root
+      const reopened = await LogApplicationSession.open({ genesis, identity, host, store: stores[1]!, cas: new ContentAddressedStore({ store: stores[1]!, compression: 'deflate-raw' }), syncIntervalMs: 0 })
+      try {
+        await reopened.sync()
+        expect(reopened.session.computeStateRoot()).toBe((await (async () => {
+          const fresh = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+          try { await fresh.sync(); return fresh.session.computeStateRoot() } finally { await fresh.close() }
+        })()))
+      } finally { await reopened.close() }
     },
   ), { numRuns: 12 })
-})
+}, 240_000)

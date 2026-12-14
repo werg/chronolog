@@ -1,8 +1,8 @@
 import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, type JetRegistry, type SignedFact } from '@chronolog/kernel'
+import { FoldInterruptedError, type ExecutionProfileId, type JetRegistry, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, contentResourceHashes, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
@@ -11,10 +11,10 @@ import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type Derive
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  executeWasiProcV3, readWasiProcV3Descriptor, validateWasiProcV3Reads,
+  readWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-runner.js'
+import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
@@ -111,7 +111,14 @@ export interface DerivationAnswer {
 
 export interface DerivationTableOptions {
   readonly cas: ContentAddressedStore
-  readonly sandbox: { invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> }
+  /**
+   * Where machine hosts and log queries run; with `runJob` (a reducer host's sandbox) WASI runs go
+   * there too, else they run on this thread.
+   */
+  readonly sandbox: {
+    invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult>
+    runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
+  }
   /** Descriptors (`cas:sha256-`) the binding may ask for. */
   readonly allowed: ReadonlySet<string>
   /**
@@ -167,6 +174,20 @@ export interface DerivationTableOptions {
 
 export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
 
+/**
+ * Whether `registry` would answer `job` with a jet (`JetRegistry.resolve`'s rule: the exact profile
+ * entry, else the profile-free one, and none if that is quarantined), without counting a hit.
+ * Only `wasi-proc-v3` runs take jets; an audit-mode run never does.
+ */
+function jetted(job: DerivationJob, registry: JetRegistry | undefined): boolean {
+  if (registry === undefined || job.kind !== 'wasi-proc-v3' || job.auditMode === true) return false
+  const programHash = parseCasRef(job.descriptor.program)
+  const profileId = WASI_PROC_V3_PROFILE as ExecutionProfileId
+  const jets = registry.list().filter(j => j.programHash === programHash)
+  const jet = jets.find(j => j.profileId === profileId) ?? jets.find(j => j.profileId === undefined)
+  return jet !== undefined && !registry.isQuarantined(jet.jetId)
+}
+
 function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
 }
@@ -199,7 +220,6 @@ const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 3
 export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, DerivationDescriptor>()
-  #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
   readonly #answers = new Map<string, DerivationAnswer>()
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
@@ -735,6 +755,19 @@ export class DerivationTable implements DeriveHost {
   }
 
   /**
+   * A WASI run, where the sandbox's host runs reducer calls (`ReducerSandbox.runJob`: a reducer
+   * worker, so a long run never stalls this thread), else here. `runDerivationJob` runs it either way.
+   * A run this device's jet registry accelerates stays here: workers have no jets yet, and a worker
+   * running the canonical engine would make it many times slower.
+   */
+  async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn): Promise<DerivationJobResult> {
+    const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry }
+    const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }) }
+    if (sb.runJob !== undefined && !jetted(job, sb.jetRegistry)) return sb.runJob(job, env)
+    return runDerivationJob(job, { ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }) })
+  }
+
+  /**
    * Run it: the descriptor's host `derive`, which answers `{ output, reads }`. A run that fails in
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
@@ -758,33 +791,27 @@ export class DerivationTable implements DeriveHost {
       return { output, reads: { context: null } }
     }
     if (d.profile === WASI_PROC_V3_PROFILE) {
-      const sb = this.#options.sandbox as { readonly jetRegistry?: JetRegistry; readonly auditMode?: boolean }
+      const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel) : undefined
-      const res = await executeWasiProcV3({
-        cas: this.#options.cas,
+      const res = await this.#runJob({
+        kind: 'wasi-proc-v3',
         descriptor: d,
         inputs: request.inputs,
         context: request.context,
         partition: this.#options.partition ?? 'public',
-        ...(queryTopic !== undefined ? { queryTopic } : {}),
-        ...(sb.jetRegistry !== undefined ? { jetRegistry: sb.jetRegistry } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
         drvHash: keys.drvHash,
-      })
+      }, queryTopic)
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
-        ? { ...res.reads, mountedDrive: true }
-        : res.reads
-      return { output: res.output, reads: reads as unknown as JsonValue }
+        ? { ...(res.reads as Record<string, JsonValue>), mountedDrive: true }
+        : res.reads!
+      return { output: res.output, reads }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
-      if (this.#wasiProcessRunner === undefined) {
-        const { createWasiProcessDescriptorRunner } = await import('./wasi-process-derive-runner.js')
-        this.#wasiProcessRunner = createWasiProcessDescriptorRunner()
-      }
-      const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')
-      return { output, reads: { context: request.context } }
+      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' })
+      return { output: res.output, reads: { context: request.context } }
     }
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {

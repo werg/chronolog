@@ -12,7 +12,7 @@ const [session] = await openLocalLog({
 try {
   const operation = await session.submit({ updates: [{ topic: 'counter', input: 3 }] })
   assert.equal((await operation.materialized()).outcome, 'accepted')
-  const { value } = await session.query('counter', null)
+  const value = await session.query('counter', null)
   assert.equal(value, 3)
   console.log('Counter:', value)
 } finally {

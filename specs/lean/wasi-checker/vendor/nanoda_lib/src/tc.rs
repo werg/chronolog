@@ -791,6 +791,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         out
     }
 
+    /// Read checked terms, including temporary nodes returned by whnf.
+    pub fn context(&self) -> &TcCtx<'t, 'p> { self.ctx }
+
+    /// Return the arguments only for a fully applied constructor in this environment.
+    pub fn whnf_constructor(&mut self, e: ExprPtr<'t>) -> Option<(NamePtr<'t>, Vec<ExprPtr<'t>>)> {
+        let value = self.whnf(e);
+        let (_, name, _, args) = self.ctx.unfold_const_apps(value)?;
+        let ctor = self.env.get_constructor(&name)?;
+        let arity = usize::from(ctor.num_params) + usize::from(ctor.num_fields);
+        (args.len() == arity).then_some((name, args))
+    }
+
     pub fn whnf(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
         if matches!(self.ctx.read_expr(e), NatLit { .. } | StringLit { .. }) {
             return e

@@ -35,7 +35,7 @@ describe('Phase 4B: IncrementalDatalogViews wired into LogApplicationSession + Q
     const owner = createLogIdentity({ accountId: 'alice' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['reader'] }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'] }],
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

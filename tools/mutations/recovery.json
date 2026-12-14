@@ -32,27 +32,115 @@
     "test": "replays a splice with its exact prefix, replacement and suffix after reopening"
   },
   {
-    "id": "recovery-check-only-first-group",
-    "source": "packages/materializer/src/partition-policy.ts",
-    "find": "for (const u of updates) {\n        const bound = this.#groupOfTopic",
-    "replace": "for (const u of updates.slice(0, 1)) {\n        const bound = this.#groupOfTopic",
-    "suite": "packages/materializer/src/partition-policy.test.ts",
-    "test": "enforces private-log control vs key-group isolation and visibility"
-  },
-  {
-    "id": "recovery-allow-mixed-settled-writes",
-    "source": "packages/materializer/src/partition-policy.ts",
-    "find": "updates.some(u => !settledScope.topics.has(u.topic))",
-    "replace": "updates.every(u => !settledScope.topics.has(u.topic))",
-    "suite": "packages/materializer/src/partition-policy.test.ts",
-    "test": "enforces public-log settled topic-scope write and query isolation and updates across $admission transitions"
-  },
-  {
     "id": "recovery-drop-suspended-vfs-writes",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "      ...(commands.length > 0 ? { commands } : {}),",
     "replace": "      ...{},",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "flushes at sync during suspension and flushes open dirty descriptors on exit"
+  },
+  {
+    "id": "recovery-restage-sent-restore-page",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (await this.#stored(logId,page.domain,entry.factId)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "resumes a restore that stopped part way"
+  },
+  {
+    "id": "recovery-abort-keeps-staged-records",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        this.#del(e.key)\n        if (++removed >= 5_000) return { done: false }",
+    "replace": "        if (++removed >= 5_000) return { done: false }",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "an incomplete restore, and drops it on abort"
+  },
+  {
+    "id": "recovery-closed-session-answers",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (this.#closing !== null) throw sessionClosed()",
+    "replace": "if (this.#closing === undefined) throw sessionClosed()",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-closed-session-runs-promises",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return this.#closing !== null ? Promise.reject(sessionClosed()) : run()",
+    "replace": "return run()",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-close-drops-running-writes",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await Promise.all([...this.#domainLocks.values()])\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-close-keeps-branches",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "for (const branch of [...this.#openBranches]) branch.close()",
+    "replace": "void this.#openBranches",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-crash-keeps-session-open",
+    "source": "packages/verify/src/dst.ts",
+    "find": "    this.#closing.set(peerId, peer.session.close().catch(() => undefined))\n",
+    "replace": "",
+    "suite": "packages/verify/src/dst-byzantine.test.ts",
+    "test": "closes a crashed peer's session, reopens it from its store with the same state, and converges"
+  },
+  {
+    "id": "recovery-page-close-keeps-log-session",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    await this.session.close()\n    await this.#contentStore.close()",
+    "replace": "    await this.session.flush()\n    await this.#contentStore.close()",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-unsubscribe-keeps-subscription",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      log.subscriptions.delete(subscriptionId)\n      this.#del(LogStoreKeys.subscription(request.logId, subscriptionId))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-unsubscribe-anyones",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')\n      log.subscriptions.delete(subscriptionId)",
+    "replace": "      log.subscriptions.delete(subscriptionId)",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-close-keeps-foreign-subscriptions",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.#online && this.#foreignSubscriptions.size > 0) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-notice-reopen-adds-subscription",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        : deviceSubscriptionId(checked.signerHex, request.logId, request.body.group, device)\n",
+    "replace": "        : `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`\n",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
+  },
+  {
+    "id": "recovery-notice-key-ignores-device",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "`device-subscription:${subscriberHex}:${logId}:${group}:${device}`",
+    "replace": "`device-subscription:${subscriberHex}:${logId}:${group}`",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
   }
 ]

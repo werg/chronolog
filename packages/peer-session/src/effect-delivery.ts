@@ -6,7 +6,6 @@ import {
   type EffectOwner, type EffectReleaseRecord,
 } from '../../protocol/src/effect-values.js'
 import { createSessionEffects, isVerifiedEffectRelease, type LogSessionEffects, type VerifiedEffectRelease } from './effect-release.js'
-import type { ApplicationSession } from './session.js'
 import type { LogApplicationSession } from './log-application.js'
 import { awaitOwnedTask } from './lifetime.js'
 
@@ -257,16 +256,14 @@ export function createEffectDeliverySupervisor(options: {
  */
 export function createTransactionalEffectSink(options: {
   readonly store: BytesStore
-  readonly session: ApplicationSession | LogApplicationSession
+  readonly session: LogApplicationSession
   readonly topic?: string
   readonly destination: string
   readonly initialState: JsonValue
   readonly transition: (state: JsonValue, payload: JsonValue) => { readonly state: JsonValue; readonly result: JsonValue }
 }): EffectSink & { readState(): Promise<JsonValue> } {
   const topic = options.topic ?? 'effects'
-  const source = 'domains' in options.session.genesis
-    ? createSessionEffects(options.session as LogApplicationSession, { topic })
-    : createSessionEffects(options.session as ApplicationSession, { topic })
+  const source = createSessionEffects(options.session, { topic })
   const store = options.store
   if (store.conditionalBatch === undefined) throw new EffectReleaseError('EFFECT_ATOMIC_STORE_REQUIRED')
   if (typeof options.destination !== 'string' || options.destination.length < 1 || options.destination.length > 256) throw new EffectReleaseError('EFFECT_DESTINATION_INVALID')

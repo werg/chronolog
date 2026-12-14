@@ -66,10 +66,10 @@
   {
     "id": "guests-decider-bypass-ban",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "const key = signerHex.toLowerCase()\n  if (regs.banned?.has(key)) return false",
-    "replace": "const key = signerHex.toLowerCase()\n  if (false && regs.banned?.has(key)) return false",
+    "find": "      return hex !== undefined && regs.banned.has(hex)\n",
+    "replace": "      return false\n",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
-    "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
+    "test": "blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans"
   },
   {
     "id": "guests-decider-ignore-policy",
@@ -77,7 +77,7 @@
     "find": "claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),",
     "replace": "claims: drvHash => claims.claims(drvHash),",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
-    "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
+    "test": "blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans"
   },
   {
     "id": "guests-decider-ingress-unfiltered",
@@ -85,7 +85,7 @@
     "find": "if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {",
     "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
-    "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
+    "test": "blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans"
   },
   {
     "id": "guests-deny-native-vfs",
@@ -98,10 +98,10 @@
   {
     "id": "guests-decider-ignore-account-ban",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "if (regs.banned?.has(accountBanSubject(c.accountId))) return false",
-    "replace": "if (false && regs.banned?.has(accountBanSubject(c.accountId))) return false",
+    "find": "      if (subject.startsWith('acct:')) return regs.banned.has(accountBanSubject(subject.slice(5)))\n",
+    "replace": "      if (subject.startsWith('acct:')) return false\n",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
-    "test": "preserves derivation_deciders across checkpoints and cold reopen, and supports signed-in account allowlist and public demo opt-in"
+    "test": "preserves who decides across checkpoints and cold reopen, for a signed-in account granted decide and a public demo"
   },
   {
     "id": "guests-decider-reuse-revoked-quorum",

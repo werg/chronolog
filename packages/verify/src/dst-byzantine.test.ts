@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
-import { createLogGenesis } from '@chronolog/peer-session'
-import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from '../../peer-session/src/snapshot-codec.js'
-import { createDstDevice, DstCluster } from './dst.js'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { MemoryBytesStore } from '@chronolog/records'
+import { ProgramRejectedError, type DomainProgram } from '@chronolog/kernel'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from '@chronolog/peer-session'
+import { DstCluster } from './dst.js'
 import { runTlaTraceValidation } from './tla.js'
 
 const clusters: DstCluster[] = []
@@ -12,17 +13,18 @@ afterEach(async () => {
   }
 })
 
-const COUNTER_SRC = `
-export default {
-  reduce(state, tx) {
-    const cur = typeof state === 'number' ? state : 0;
-    const d = tx.payload && typeof tx.payload.delta === 'number' ? Math.trunc(tx.payload.delta) : 0;
-    if (cur + d < 0) return { ok: false, code: 'negative' };
-    return { ok: true, state: cur + d };
+/** A counter that refuses to go below zero, so authored order decides which writes take effect. */
+const COUNTER: DomainProgram = {
+  hash: bytesToHex(sha256Sync(utf8('dst/counter/v1'))),
+  reduce(state, command, input) {
+    const cur = typeof state === 'number' ? state : 0
+    const delta = (input as { readonly delta?: unknown } | null)?.delta
+    const d = typeof delta === 'number' ? Math.trunc(delta) : 0
+    if (command !== 'add') throw new ProgramRejectedError('UNKNOWN_COMMAND')
+    if (cur + d < 0) throw new ProgramRejectedError('negative')
+    return { state: cur + d }
   },
-  query(state) { return typeof state === 'number' ? state : 0; }
-};
-`
+}
 
 const MINI_DST_TRACE_SPEC = `---- MODULE DstSessionTrace ----
 EXTENDS Naturals
@@ -36,96 +38,72 @@ Next == Partition \\/ Crash \\/ Restart \\/ HealAndConverge
 ====
 `
 
-describe('Phase 2 — Multi-Replica Byzantine DST & Closed-Loop TLA+ Trace Validation', () => {
+describe('multi-replica DST over page logs and closed-loop TLA+ trace validation', () => {
   it.each([101, 2026])(
-    'converges bit-for-bit across partitions, drops, crashes/reopens, blind-host parity, and validates DST trace against TLA+ (seed=%i)',
+    'converges bit-for-bit across partitions, drops, duplicates, skewed clocks, a crash and cold reopen, with a peer blind to the private domain (seed=%i)',
     async seed => {
-      const cluster = new DstCluster(seed, {
-        network: { dropRate: 0.15, duplicateRate: 0.2, maxDelayTicks: 2 },
-      })
+      const cluster = new DstCluster(seed, { network: { dropRate: 0.15, duplicateRate: 0.2, maxDelayTicks: 2 } })
       clusters.push(cluster)
-
-      const devAdmin = await createDstDevice()
-      const devB = await createDstDevice()
-      const devC = await createDstDevice()
-      const devBlind = await createDstDevice()
-
-      const created = await createLogGenesis({
-        creator: {
-          publicKey: devAdmin.identity.publicKey,
-          wrapKey: devAdmin.wrapKey.publicKey,
-          reader: true,
-          writer: true,
-          administrator: true,
-          publisher: true,
-        },
-        members: [
-          { publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true },
-          { publicKey: devC.identity.publicKey, wrapKey: devC.wrapKey.publicKey, reader: true, writer: true },
-        ],
-        privateLog: true,
-        imports: { 'app/counter': COUNTER_SRC },
-        topics: {
-          counter: { module: 'app/counter', initialState: 10 },
-        },
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
+      const [admin, peerB, peerC, blind] = ['admin', 'b', 'c', 'blind'].map(name => createLogIdentity({ accountId: `acct:dst-${name}` }))
+      const group = 'ab'.repeat(32), key = generateEpochKey()
+      const genesis = await createLog(host, {
+        creator: admin!,
+        initialGroups: [groupEpoch(group, key)],
+        domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],
       })
-      const epoch0 = created.epoch0Key!
-
-      await cluster.addPeer({ id: 'admin', device: devAdmin, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]), clockSkewMs: -250 })
-      await cluster.addPeer({ id: 'peerB', device: devB, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]), clockSkewMs: 0 })
-      await cluster.addPeer({ id: 'peerC', device: devC, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]), clockSkewMs: 350 })
-      await cluster.addPeer({ id: 'blind', device: devBlind, genesisBytes: created.genesisBytes, casNodes: created.casNodes, blindHostMode: true })
+      for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.publicKeyHex, role: 'writer' })
+      const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
+      const keys = [[group, 1, key]] as const
+      await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: -250 })
+      await cluster.addPeer({ ...base, id: 'peerB', identity: peerB!, groupKeys: keys, clockSkewMs: 0 })
+      await cluster.addPeer({ ...base, id: 'peerC', identity: peerC!, groupKeys: keys, clockSkewMs: 350 })
+      await cluster.addPeer({ ...base, id: 'blind', identity: blind!, clockSkewMs: 0 })
+      // Every peer learns the authority (admissions) from the service once, then works offline
+      for (const peer of cluster.peers.values()) await peer.session.syncWithHost()
+      cluster.setOnline(false)
 
       const trace = cluster.createTrace('DstSessionTrace/v1', { partitioned: false, crashed: false, converged: true })
-
-      // 1. Partition admin + blind from peerB + peerC
       cluster.network.partition('admin', 'peerB')
       cluster.network.partition('admin', 'peerC')
       cluster.network.partition('blind', 'peerB')
       trace.record('Partition', { cut: 'admin-vs-B,C' }, { partitioned: true, crashed: false, converged: false })
 
-      // 2. Concurrent encrypted writes under skew & partition
+      const write = async (peerId: string, delta: number, skewMs = 0) => {
+        await cluster.peers.get(peerId)!.session.authorCommand({ domain: 'app', topic: 'counter', command: 'add', input: { delta }, authorTimeMs: cluster.peerTime(peerId) + skewMs })
+      }
       for (let i = 0; i < 6; i++) {
         const peerId = cluster.rng.pick(['admin', 'peerB', 'peerC'] as const)
-        const peer = cluster.peers.get(peerId)!
-        const delta = cluster.rng.int(-3, 8)
         cluster.advanceTime(100)
-        await peer.session.submit({
-          updates: [{ topic: 'counter', input: { delta } }],
-          visibility: 'encrypted',
-          authorTimestampMs: BigInt(cluster.peerTime(peerId)),
-          awaitMaterialized: true,
-        })
+        await write(peerId, cluster.rng.int(-3, 8))
         await cluster.gossip(peerId, cluster.rng.pick(['admin', 'peerB', 'peerC', 'blind'] as const))
         await cluster.stepNetwork()
       }
 
-      // 3. Sudden crash of peerC, more writes, then cold reopen from its durable BytesStore!
-      await cluster.crashPeer('peerC')
+      // peerC flushes what it has, crashes, and reopens cold from its store while the admin writes on
+      await cluster.peers.get('peerC')!.session.flush()
+      cluster.crashPeer('peerC')
       trace.record('Crash', { peer: 'peerC' }, { partitioned: true, crashed: true, converged: false })
-
-      await cluster.peers.get('admin')!.session.submit({
-        updates: [{ topic: 'counter', input: { delta: 5 } }],
-        visibility: 'encrypted',
-        authorTimestampMs: BigInt(cluster.peerTime('admin') + 500),
-        awaitMaterialized: true,
-      })
+      cluster.advanceTime(100)
+      await write('admin', 5, 500)
       await cluster.restartPeer('peerC')
       trace.record('Restart', { peer: 'peerC' }, { partitioned: true, crashed: false, converged: false })
 
-      // 4. Heal network and converge all 4 replicas (including blind host!)
       await cluster.healAndConverge(4)
       cluster.assertPartitionParity()
       trace.record('HealAndConverge', {}, { partitioned: false, crashed: false, converged: true })
 
-      const valAdmin = await (await cluster.peers.get('admin')!.session.readView()).query('counter')
-      const valB = await (await cluster.peers.get('peerB')!.session.readView()).query('counter')
-      const valC = await (await cluster.peers.get('peerC')!.session.readView()).query('counter')
-      expect(valAdmin).toBe(valB)
-      expect(valB).toBe(valC)
-      expect(typeof valAdmin === 'number' && valAdmin >= 0).toBe(true)
+      const values = ['admin', 'peerB', 'peerC'].map(id => cluster.peers.get(id)!.session.getEngine('app').getTopicState('counter'))
+      expect(new Set(values).size).toBe(1)
+      expect(typeof values[0] === 'number' && values[0] >= 0).toBe(true)
+      // Peers send a private domain only to readers: the blind peer holds the authority, and nothing of the app
+      const held = (await cluster.factsOf('peerB')).find(d => d.domain === 'app')!
+      expect(held.facts.length + held.envelopes.length).toBeGreaterThan(0)
+      const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+      expect((blindHeld?.facts.length ?? 0) + (blindHeld?.envelopes.length ?? 0)).toBe(0)
+      const authority = (await cluster.factsOf('blind')).find(d => d.domain === 'authority')!
+      expect(authority.facts.length).toBe((await cluster.factsOf('admin')).find(d => d.domain === 'authority')!.facts.length)
 
-      // 5. Closed-loop TLA+ trace validation of the actual DST execution!
       const validated = await runTlaTraceValidation({
         specModuleName: 'DstSessionTrace',
         specSource: MINI_DST_TRACE_SPEC,
@@ -134,121 +112,69 @@ describe('Phase 2 — Multi-Replica Byzantine DST & Closed-Loop TLA+ Trace Valid
       })
       expect(validated.verdict).toBe('proved')
     },
+    120_000,
   )
 
-  it('Byzantine removed admin forged snapshot under snapshotTrust: administrators is downgraded/rejected and replicas converge', async () => {
-    const cluster = new DstCluster(777, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 1 } })
+  it('closes a crashed peer\'s session, reopens it from its store with the same state, and converges', async () => {
+    const cluster = new DstCluster(11, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 0 } })
     clusters.push(cluster)
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
+    const [a, b] = [createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.publicKeyHex, role: 'writer' })
+    const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 0 }] }
+    await cluster.addPeer({ ...base, id: 'a', identity: a })
+    await cluster.addPeer({ ...base, id: 'b', identity: b })
+    for (const peer of cluster.peers.values()) await peer.session.syncWithHost()
+    cluster.setOnline(false)
+    const add = (id: string, delta: number) => cluster.peers.get(id)!.session.authorCommand({ domain: 'app', topic: 'counter', command: 'add', input: { delta }, authorTimeMs: cluster.peerTime(id) })
+    await add('a', 3)
+    cluster.advanceTime(100)
+    await add('b', 4)
+    await cluster.healAndConverge(1)
+    const old = cluster.peers.get('b')!.session
+    const root = old.getEngine('app').computeStateRoot()
+    expect(old.getEngine('app').getTopicState('counter')).toBe(7)
 
-    const devA = await createDstDevice()
-    const devB = await createDstDevice()
-    const devVictim = await createDstDevice()
-
-    const created = await createLogGenesis({
-      creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
-      members: [
-        { publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true, administrator: true },
-        { publicKey: devVictim.identity.publicKey, wrapKey: devVictim.wrapKey.publicKey, reader: true, writer: false },
-      ],
-      privateLog: false,
-      imports: { 'app/counter': COUNTER_SRC },
-      topics: { counter: { module: 'app/counter', initialState: 10 } },
-    })
-
-    await cluster.addPeer({ id: 'adminA', device: devA, genesisBytes: created.genesisBytes, casNodes: created.casNodes })
-    await cluster.addPeer({ id: 'adminB', device: devB, genesisBytes: created.genesisBytes, casNodes: created.casNodes })
-    await cluster.addPeer({ id: 'victim', device: devVictim, genesisBytes: created.genesisBytes, casNodes: created.casNodes })
-
-    const peerA = cluster.peers.get('adminA')!
-    const peerB = cluster.peers.get('adminB')!
-    const victim = cluster.peers.get('victim')!
-
-    // Partition adminB while adminA writes honest history AND removes adminB!
-    cluster.network.partition('adminB', 'adminA')
-    cluster.network.partition('adminB', 'victim')
-    for (let i = 0; i < 4; i++) {
-      await (await peerA.session.submit({ updates: [{ topic: 'counter', input: { delta: 2 } }], authorTimestampMs: BigInt(1000 + i), awaitMaterialized: true })).materialized()
-    }
-    const removeOp = await peerA.session.removeMember(devB.identity.publicKey, {
-      authorTimestampMs: 2000n,
-    })
-    expect((await removeOp.materialized())?.outcome).toBe('accepted')
-
-    // Meanwhile Byzantine adminB writes divergent values and forges a snapshot claiming to cover adminA's frontier!
-    for (let i = 0; i < 5; i++) {
-      await (await peerB.session.submit({ updates: [{ topic: 'counter', input: { delta: 500 } }], authorTimestampMs: BigInt(3000 + i), awaitMaterialized: true })).materialized()
-    }
-    const honestFacts = await peerA.session.exportFacts()
-    const opIdOf = (raw: Uint8Array): string => Buffer.from(operationIdDigest(decodeSignedOperation(raw).coreBytes)).toString('hex')
-    const openedB = (await openSnapshotBundle((await peerB.session.exportMaterializedSnapshot())!, peerB.session.logId, false, () => undefined))!
-    const forgedFromB = await encodeSnapshotBundle({
-      logId: peerA.session.logId,
-      cache: { ...openedB.cache, frontierOpIds: honestFacts.publicOps.map(opIdOf), frontierMaxTimestampMs: 2000n },
-      casNodes: openedB.casNodes,
-      partitions: openedB.header.partitions,
-      envelopes: snapshotCoverage([]),
-      evidence: [],
-      sealer: devB.identity,
-    })
-
-    // Victim receives the forged bundle BEFORE learning B was removed, then receives honest facts (including B's removal!)
-    expect(await victim.session.importMaterializedSnapshot(forgedFromB)).toBe(true)
-    expect(victim.session.status.snapshot).toBe('pending-verification')
-    expect(await (await victim.session.readView()).query('counter')).toBe(10)
-    await victim.session.mergeFacts({ ...honestFacts, casNodes: [], retentions: [] })
-    // Removal of adminB downgrades/audits B's bundle and catches the forgery!
-    await victim.session.settleProvisionalSnapshot()
-    expect(victim.session.revision().stateRoot).toBe(peerA.session.revision().stateRoot)
-    expect(await (await victim.session.readView()).query('counter')).toBe(18)
+    cluster.crashPeer('b')
+    expect(old.closed).toBe(true)
+    // The crashed session takes nothing more: not a peer's facts, not a write
+    expect(() => old.getEngine('app')).toThrow('SESSION_CLOSED')
+    await expect(old.ingestPeerFacts('app', [])).rejects.toThrow('SESSION_CLOSED')
+    cluster.advanceTime(100)
+    await add('a', 5)
+    const restarted = await cluster.restartPeer('b')
+    expect(restarted.session).not.toBe(old)
+    expect(restarted.session.getEngine('app').computeStateRoot()).toBe(root)
+    await cluster.healAndConverge(1)
+    cluster.assertPartitionParity()
+    expect(restarted.session.getEngine('app').getTopicState('counter')).toBe(12)
+    // A restart without a crash closes the running session too
+    const live = cluster.peers.get('a')!.session
+    await cluster.restartPeer('a')
+    expect(live.closed).toBe(true)
+    expect(cluster.peers.get('a')!.session.getEngine('app').getTopicState('counter')).toBe(12)
   })
 
-  it('mid-replay CAS GC with late backdated op & offline epoch rotation + reconnect rewrap converge bit-for-bit', async () => {
-    const cluster = new DstCluster(888, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 1 } })
+  it('detects divergence: a peer cut off for good keeps a different root and parity fails', async () => {
+    const cluster = new DstCluster(7, { network: { dropRate: 0, duplicateRate: 0, maxDelayTicks: 0 } })
     clusters.push(cluster)
-
-    const devA = await createDstDevice()
-    const devB = await createDstDevice()
-    const devBlind = await createDstDevice()
-
-    const created = await createLogGenesis({
-      creator: { publicKey: devA.identity.publicKey, wrapKey: devA.wrapKey.publicKey, reader: true, writer: true, administrator: true },
-      members: [{ publicKey: devB.identity.publicKey, wrapKey: devB.wrapKey.publicKey, reader: true, writer: true }],
-      privateLog: true,
-      imports: { 'app/counter': COUNTER_SRC },
-      topics: { counter: { module: 'app/counter', initialState: 10 } },
-    })
-    const epoch0 = created.epoch0Key!
-
-    await cluster.addPeer({ id: 'admin', device: devA, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]) })
-    await cluster.addPeer({ id: 'peerB', device: devB, genesisBytes: created.genesisBytes, casNodes: created.casNodes, epochKeys: new Map([[0, epoch0]]) })
-    await cluster.addPeer({ id: 'blind', device: devBlind, genesisBytes: created.genesisBytes, casNodes: created.casNodes, blindHostMode: true })
-
-    const admin = cluster.peers.get('admin')!
-    const peerB = cluster.peers.get('peerB')!
-
-    // 1. Partition peerB offline
-    cluster.network.partition('peerB', 'admin')
-    cluster.network.partition('peerB', 'blind')
-
-    // 2. Admin writes at t=2000, rotates the log key epoch (0 -> 1), and writes at t=3000 under epoch 1
-    await (await admin.session.submit({ updates: [{ topic: 'counter', input: { delta: 5 } }], visibility: 'encrypted', authorTimestampMs: 2000n, awaitMaterialized: true })).materialized()
-    await admin.session.rotateEpoch({})
-    await (await admin.session.submit({ updates: [{ topic: 'counter', input: { delta: 7 } }], visibility: 'encrypted', authorTimestampMs: 3000n, awaitMaterialized: true })).materialized()
-
-    // Run full mark-and-sweep CAS GC on admin mid-flight BEFORE late backdated op arrives!
-    const gcRes = await admin.session.collectGarbage()
-    expect(gcRes.kept).toBeGreaterThan(0)
-
-    // 3. Offline peerB authors a BACKDATED encrypted op at t=1500 under old epoch 0!
-    await (await peerB.session.submit({ updates: [{ topic: 'counter', input: { delta: 3 } }], visibility: 'encrypted', authorTimestampMs: 1500n, awaitMaterialized: true })).materialized()
-
-    // 4. Heal network, sync, and converge all 3 replicas (admin, peerB, and blind host!)
-    await cluster.healAndConverge(4)
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
+    const [a, b] = [createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: b.publicKeyHex, role: 'writer' })
+    const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 0 }] }
+    await cluster.addPeer({ ...base, id: 'a', identity: a })
+    await cluster.addPeer({ ...base, id: 'b', identity: b })
+    for (const peer of cluster.peers.values()) await peer.session.syncWithHost()
+    cluster.setOnline(false)
+    await cluster.peers.get('a')!.session.authorCommand({ domain: 'app', topic: 'counter', command: 'add', input: { delta: 3 }, authorTimeMs: cluster.peerTime('a') })
+    cluster.network.partition('a', 'b')
+    await cluster.gossip('a', 'b')
+    await cluster.stepNetwork()
+    expect(() => cluster.assertPartitionParity()).toThrow('DST_DOMAIN_DIVERGENCE:app')
+    await cluster.healAndConverge(1)
     cluster.assertPartitionParity()
-
-    const valA = await (await admin.session.readView()).query('counter')
-    const valB = await (await peerB.session.readView()).query('counter')
-    expect(valA).toBe(25)
-    expect(valB).toBe(25)
+    expect(cluster.peers.get('b')!.session.getEngine('app').getTopicState('counter')).toBe(3)
   })
 })

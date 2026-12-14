@@ -330,8 +330,7 @@ per key, as the cached verifier does today).
   context, hedged signing (32 fresh random bytes from `crypto.getRandomValues` per signature,
   written into the module before each call). Verification is deterministic and fully specified by
   FIPS 204, but implementations can still differ on malformed inputs, so acceptance must be one
-  implementation everywhere: the WASM module is the acceptance rule, its hash is pinned like
-  `authority-jet.wasm`, and the existing differential tests (`mldsa65-differential.test.ts` against
+  implementation everywhere: the WASM module is the acceptance rule, its hash is pinned, and the existing differential tests (`mldsa65-differential.test.ts` against
   OpenSSL, `mldsa65-verify.test.ts` against noble on altered and malformed inputs) run against it,
   plus the Wycheproof ML-DSA vectors the crate already passes. Native `node:crypto` and WebCrypto
   are not acceptance paths (WebCrypto is async and missing in Firefox and Safari; a second

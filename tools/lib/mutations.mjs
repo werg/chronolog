@@ -3,7 +3,12 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { ecosystem: 13, finality: 11, guests: 14, lean: 5, peers: 7, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, wasm: 8 }
+const minimum = { checkpoint: 3, ecosystem: 13, engines: 1, finality: 11, guests: 14, hosts: 14, lean: 5, peers: 7, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, verifiers: 11, wasm: 8 }
+const rustSource = /^protocols\/(?:src|abi\/src)\/(?:[\w-]+\/)*[\w-]+\.rs$/u
+const rustSuite = /^protocols\/tests\/\w+\.rs$/u
+
+/** A case whose suite is a Rust integration test file runs through cargo, its test name the filter. */
+export const isCargoCase = c => typeof c.suite === 'string' && c.suite.endsWith('.rs')
 
 export function applyMutation(code, { id, find, replace }) {
   const start = code.indexOf(find)
@@ -29,6 +34,7 @@ export function inventory(directory = join(root, 'tools/mutations')) {
       const proof = group === 'proofs'
       const validTarget = proof
         ? /^specs\/lean\/\w+\.lean$/u.test(source) && typeof c.diagnostic === 'string' && c.diagnostic.trim()
+        : isCargoCase(c) ? rustSource.test(source) && rustSuite.test(suite)
         : (/^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) ||
             source === 'packages/materializer/src/std-programs.generated.ts') &&
           /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)
@@ -76,6 +82,51 @@ export function evaluateTests(run, suite, mutation, baseline) {
   if (run.tests.filter(t => t.title === mutation.test).length !== 1) throw new Error('Missing or ambiguous witness: ' + mutation.test)
   if (!failures.length) return 'survived'
   if (!failures.includes(mutation.test)) throw new Error('Only unrelated assertions failed: ' + failures.join(', '))
+  return 'killed'
+}
+
+// libtest's stable text output: one line per test, one summary line, and the first
+// line of each failed test's panic message.
+export function parseCargoTests(output) {
+  const states = { ok: 'passed', FAILED: 'failed', ignored: 'skipped' }
+  const panics = new Map()
+  for (const m of output.matchAll(/^thread '([^']+)'(?: \(\d+\))? panicked at [^\n]*:\n([^\n]*)/gmu)) {
+    if (!panics.has(m[1])) panics.set(m[1], m[2])
+  }
+  const tests = [...output.matchAll(/^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b/gmu)]
+    .map(m => ({ name: m[1], state: states[m[2]], message: panics.get(m[1]) ?? null }))
+  const summaries = [...output.matchAll(/^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/gmu)]
+    .map(m => ({ ok: m[1] === 'ok', passed: +m[2], failed: +m[3], ignored: +m[4], measured: +m[5], filtered: +m[6] }))
+  return { tests, summaries }
+}
+
+// The cargo counterpart of evaluateTests: one test binary, the baseline's inventory, no
+// ignored or filtered test, and only an assertion panic (`assert!`, `assert_eq!` or
+// `assert_ne!` without a custom message) counts as a failure. A compile error is invalid.
+export function evaluateCargo(run, suite, mutation, baseline) {
+  const { tests, summaries } = parseCargoTests(run.stdout)
+  const failed = tests.filter(t => t.state === 'failed')
+  const [summary] = summaries
+  if (run.applied !== (mutation ? 1 : 0) || summaries.length !== 1 || !tests.length ||
+      summary.passed + summary.failed !== tests.length || summary.ignored || summary.measured || summary.filtered ||
+      summary.failed !== failed.length || summary.ok !== !failed.length || run.exit !== (failed.length ? 101 : 0)) {
+    throw new Error('Invalid cargo test run: ' + suite)
+  }
+  const names = tests.map(t => t.name).sort()
+  if (new Set(names).size !== names.length || (mutation && JSON.stringify(names) !== JSON.stringify(baseline))) {
+    throw new Error('Test inventory changed or duplicated')
+  }
+  if (tests.some(t => t.state === 'skipped')) throw new Error('Skipped test in ' + suite)
+  for (const test of failed) {
+    if (!/^assertion(?: `[^`]+`)? failed/u.test(test.message ?? '')) throw new Error('Non-assertion failure: ' + test.name)
+  }
+  if (!mutation) {
+    if (failed.length) throw new Error('Unmodified suite failed: ' + failed.map(t => t.name).join(', '))
+    return names
+  }
+  if (tests.filter(t => t.name === mutation.test).length !== 1) throw new Error('Missing or ambiguous witness: ' + mutation.test)
+  if (!failed.length) return 'survived'
+  if (!failed.some(t => t.name === mutation.test)) throw new Error('Only unrelated assertions failed: ' + failed.map(t => t.name).join(', '))
   return 'killed'
 }
 

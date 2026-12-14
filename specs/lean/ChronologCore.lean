@@ -532,31 +532,12 @@ theorem public_execution_independent_of_private_input {Public Private Plan State
     execute (derivePublic derive (ScopedInterpretationInput.mk publicInput left)) =
       execute (derivePublic derive (ScopedInterpretationInput.mk publicInput right)) := rfl
 
-/-! ## 10. Monotonic post-genesis consensus activation, epoch handover, and closed-prefix stability
+/-! ## 10. Epoch handover and closed-prefix stability
 
-Activating on-log consensus post-genesis is write-once: once active, a second activation
-cannot replace or downgrade the active epoch-0 contract. Epoch handovers strictly advance
-the active epoch so retired signers cannot extend the frontier. Any closed settled prefix
-excludes late backdated operations absent from the settled cut, leaving the prefix invariant.
+Epoch handovers strictly advance the active epoch so retired signers cannot extend the
+frontier. Any closed settled prefix excludes late backdated operations absent from the
+settled cut, leaving the prefix invariant.
 -/
-
-structure ActivationState (Contract : Type) where
-  active : Option Contract
-
-def activateConsensus {Contract : Type} (s : ActivationState Contract) (c : Contract) :
-    ActivationState Contract :=
-  match s.active with
-  | none => { active := some c }
-  | some existing => { active := some existing }
-
-theorem consensus_activation_write_once {Contract : Type} (existing replacement : Contract) :
-    activateConsensus { active := some existing } replacement = { active := some existing } := rfl
-
-theorem consensus_activation_monotone_trace {Contract : Type} (existing : Contract) :
-    ∀ (attempts : List Contract),
-      (attempts.foldl activateConsensus { active := some existing }).active = some existing
-  | [] => rfl
-  | _ :: rest => consensus_activation_monotone_trace existing rest
 
 theorem epoch_handover_excludes_retired (retired active : Nat) (h : retired < active) :
     retired ≠ active := Nat.ne_of_lt h

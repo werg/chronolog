@@ -51,6 +51,7 @@ export class LogSessionStore {
    * Every later `flush()` rejects with that first failure: the session reopens from the store.
    */
   #write(op: () => Promise<void>): void {
+    if (this.#closed) return
     this.#chain = this.#chain.then(async () => {
       if (this.#failure !== null) return
       try {
@@ -79,6 +80,38 @@ export class LogSessionStore {
       const err = this.#failure
       throw err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
     }
+  }
+
+  #closed = false
+
+  /**
+   * Take no more writes (later ones are dropped, as a stopped process's would be), then resolve once
+   * the writes taken before are durable (`flush`). The bytes store itself stays open: it is the
+   * caller's, and `LogSession.open` reads it again.
+   */
+  async close(): Promise<void> {
+    this.#closed = true
+    await this.flush()
+  }
+
+  #deviceId: Promise<string> | null = null
+
+  /**
+   * This device's own id for the log: 128 random bits made on first use and kept in the store, so
+   * every reopen of the store answers the same, another store (another device or browser profile)
+   * its own, and two logs on one device ids no service can link.
+   */
+  deviceId(): Promise<string> {
+    return this.#deviceId ??= (async () => {
+      await this.flush()
+      const held = await this.#store.get(this.#prefix + 'd')
+      const id = held === null ? null : decodeKernelCbor(held)
+      if (typeof id === 'string' && /^[0-9a-f]{32}$/u.test(id)) return id
+      const made = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+      this.#put('d', made)
+      await this.flush()
+      return made
+    })()
   }
 
   putGenesis(genesis: unknown): void {

@@ -51,8 +51,8 @@ describe('page-log content reads: declared, held before settlement, never waited
     // are final SLACK_MS after their author time
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }] })
+    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }] })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => app.close())
@@ -93,7 +93,7 @@ describe('page-log content reads: declared, held before settlement, never waited
         const key = generateEpochKey()
         const genesis = await createLog(host, {
           creator: owner,
-          domains: [{ domain: 'app', label: visibility === 'public' ? 'public' : group, isDefaultDomain: true, topics: ['doc'] }],
+          domains: [{ domain: 'app', ...(visibility === 'public' ? {} : { privacy: { content: { group } } }), isDefaultDomain: true, topics: ['doc'] }],
           ...(visibility === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

@@ -1,3 +1,4 @@
+import { domainLabel } from './domain-records.js'
 import { entryFactId } from './log-entries.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { StoredLogEntry } from './log-session-types.js'
@@ -5,7 +6,7 @@ import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { encodeLogWire } from './log-wire.js'
-import type { BootResponse, DomainSpec, SubmitEntryResult, SessionSyncResult, PendingOutboxItem } from './log-session-types.js'
+import type { BootResponse, DomainRecord, SubmitEntryResult, SessionSyncResult, PendingOutboxItem } from './log-session-types.js'
 import { SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
 
@@ -28,7 +29,7 @@ export interface LogSessionSyncAccess {
   readonly pendingAnchors: AnchorStatement[]
   readonly logId: LogSession['logId']
   readonly host: LogSession['host']
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly online: boolean
   readonly pendingOutbox: PendingOutboxItem[]
   readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string }>
@@ -99,20 +100,20 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
             const size = encodeLogWire(item.fact).length
             if (chunk.length > 0 && bytes + size > LOG_BATCH_BYTES) break
             bytes += size
-            if (spec.label === 'public') {
+            if (domainLabel(spec) === 'public') {
               chunk.push({ item, publicFact: item.fact })
               continue
             }
             // The newest key held that is at least the authored epoch: an offline write made before a
             // rotation this device already knows of goes out under the new key at once
-            const newest = session.getGroupKey(spec.label)
+            const newest = session.getGroupKey(domainLabel(spec))
             const epoch = Math.max(item.authoredEpoch ?? 1, newest?.epoch ?? 1)
-            const key = session.getGroupKey(spec.label, epoch)?.key
+            const key = session.getGroupKey(domainLabel(spec), epoch)?.key
             if (!key) {
-              rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${spec.label}@${epoch}` })
+              rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}@${epoch}` })
               continue
             }
-            chunk.push({ item, encryptedEnvelope: await session.wrapFactForEpoch(item, spec.label, epoch, key) })
+            chunk.push({ item, encryptedEnvelope: await session.wrapFactForEpoch(item, domainLabel(spec), epoch, key) })
           }
           if (chunk.length === 0) continue
           await session.publishDeclaredContent(chunk.map(c => c.item.fact))
@@ -127,7 +128,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
             const item = chunk[i]!.item
             if (res.ok) {
               await settle(domain, item, res, chunk[i]!.encryptedEnvelope)
-            } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && spec.label !== 'public') {
+            } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
               const list = rewrap.get(res.minWriteEpoch) ?? []
               list.push(item)
               rewrap.set(res.minWriteEpoch, list)
@@ -136,7 +137,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
             }
           }
           for (const [epoch, list] of rewrap) {
-            const newKey = await session.obtainGroupKey(spec.label, epoch)
+            const newKey = await session.obtainGroupKey(domainLabel(spec), epoch)
             if (newKey === null) {
               // Only a principal the log no longer lets write has lost these writes; anyone else
               // waits for a member to seal the new key to it. Decide on the log's current authority
@@ -148,12 +149,12 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
               if (session.authorityView !== null && !session.authorityAllowsMe('write')) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
-                for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${spec.label}@${epoch}` })
+                for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })
               }
               continue
             }
             const envelopes: EncryptedFactEnvelope[] = []
-            for (const item of list) envelopes.push(await session.wrapFactForEpoch(item, spec.label, epoch, newKey))
+            for (const item of list) envelopes.push(await session.wrapFactForEpoch(item, domainLabel(spec), epoch, newKey))
             const retried = await session.host.submitEntries(session.logId, { domain, items: envelopes.map(e => ({ encryptedEnvelope: e })) })
             for (const [i, res] of retried.entries()) {
               const item = list[i]!
@@ -192,7 +193,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
     // A key-group domain is a read of the log's readers: a device the authority names no reader
     // (a visitor, a device still joining) would only be refused it, on every sync.
     const reader = session.authorityView === null || session.authorityAllowsMe('read')
-    const readable = [...session.domainSpecs].filter(([, spec]) => reader || spec.label === 'public').map(([domain]) => domain)
+    const readable = [...session.domainSpecs].filter(([, spec]) => reader || domainLabel(spec) === 'public').map(([domain]) => domain)
     await Promise.all(readable.map(async domain => {
       try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
         if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err

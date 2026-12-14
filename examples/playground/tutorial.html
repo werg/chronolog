@@ -7,13 +7,13 @@
 <pre><code>mkdir chronolog-score
 cd chronolog-score
 npm init -y
-npm install @chronolog/peer-session@0.1.0-gfc33752e
+npm install @chronolog/peer-session
 curl -fsSLo score.mjs https://werg.github.io/chronolog/starter.mjs
 node score.mjs</code></pre>
-<p>You can also <a href="starter.mjs" download="score.mjs">download score.mjs</a> in your browser. Open it in your editor. The reducer starts with zero. Alice submits 2 and Bob submits 3. The two in-memory devices exchange their signed facts, and the program checks that their partition roots match.</p>
+<p>You can also <a href="starter.mjs" download="score.mjs">download score.mjs</a> in your browser. Open it in your editor. The reducer starts with zero. Alice submits 2 and Bob submits 3. The two in-memory devices exchange their signed facts, and the program checks that their state roots match.</p>
 <pre><code>Offline scores [ 2, 3 ]
 After exchange [ 5, 5 ]</code></pre>
 <h2>Make the rule yours</h2>
-<p>In <code>score.mjs</code>, replace <code>total + tx.payload</code> with <code>Math.max(total, tx.payload)</code>. Save it and run <code>node score.mjs</code> again. Both offline scores are still 2 and 3. Once the peers exchange requests both show 3, the highest submitted score. Each invocation creates a fresh genesis that pins the reducer you chose.</p>
+<p>In <code>score.mjs</code>, replace <code>total + tx.payload</code> with <code>Math.max(total, tx.payload)</code>. Save it and run <code>node score.mjs</code> again. Both offline scores are still 2 and 3. Once the peers exchange requests both show 3, the highest submitted score. Each run creates a fresh log and binds your reducer to the score topic.</p>
 <details><summary>Read the complete program</summary><pre><code><!-- STARTER --></code></pre></details>
 <footer><a href="./">Try the SQLite experiment</a></footer></main></body></html>

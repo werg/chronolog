@@ -1,4 +1,4 @@
-Two disconnected devices. One seat. Each runs its own SQLite replica.
+Two offline devices share one seat. Each runs its own SQLite replica.
 
 Alice signs her reservation at time 10. Her local transaction succeeds.
 
@@ -10,7 +10,7 @@ Now deliver Alice’s request. Bob replays both. His receipt changes to already_
 
 Both hold the same state root, although each saw its own request arrive first.
 
-Switch the SQL policy. Replay the very same signed requests in the waitlist run.
+Switch the SQL policy. The waitlist uses the same signed requests.
 
 Alice holds the seat. Bob is on the waitlist. Both requests are accepted.
 

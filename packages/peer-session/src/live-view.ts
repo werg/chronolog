@@ -1,24 +1,19 @@
-import type { ApplicationReadView, MaterializedRevision, SessionStatus } from './session-types.js'
+import type { LogApplicationStatus, LogReadView, LogRevision } from './log-application.js'
 import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './browser-profile.js'
-/**
- * What a live view reads of a revision: its identity (`digest`, and `eventsFrom` where events
- * replay), and whether the state it names is provisional (never persisted). A v2
- * `MaterializedRevision` and a page log's `LogRevision` are both one.
- */
+
 export interface ReactiveRevision {
   readonly digest: string
   readonly eventsFrom?: number
   readonly basis?: { readonly state: string; readonly control?: unknown }
 }
-/** What a live view reads of a session status (`SessionStatus`, `LogApplicationStatus`). */
 export interface ReactiveStatus { readonly phase: string; readonly database?: string; readonly presentation?: unknown }
 /** What a live view reads of a change notice (`ApplicationChange`, `LogChange`). */
 export interface ReactiveChange { readonly kind: string; readonly changedTopics?: readonly string[]; readonly changedTables?: readonly string[] }
-export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = MaterializedRevision> { readonly revision: Revision; readonly value: Value; readonly stale?: boolean }
-export interface LiveView<Value, Revision extends ReactiveRevision = MaterializedRevision, Status extends ReactiveStatus = SessionStatus> { readonly snapshot: LiveViewSnapshot<Value, Revision> | null; readonly status: Status | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value, Revision>>; refresh(): Promise<LiveViewSnapshot<Value, Revision>>; subscribe(listener: (value: LiveViewSnapshot<Value, Revision>) => void): () => void; close(): void }
+export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = LogRevision> { readonly revision: Revision; readonly value: Value; readonly stale?: boolean }
+export interface LiveView<Value, Revision extends ReactiveRevision = LogRevision, Status extends ReactiveStatus = LogApplicationStatus> { readonly snapshot: LiveViewSnapshot<Value, Revision> | null; readonly status: Status | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value, Revision>>; refresh(): Promise<LiveViewSnapshot<Value, Revision>>; subscribe(listener: (value: LiveViewSnapshot<Value, Revision>) => void): () => void; close(): void }
 export interface ReactiveReadView<Revision extends ReactiveRevision = ReactiveRevision> { readonly revision: Revision; release(): void | Promise<void> }
-/** A session a live view follows: a v2 `ApplicationSession`, a page log's `LogApplicationSession`, or a client of either. */
-export interface ReactiveSession<View extends ReactiveReadView = ApplicationReadView, Status extends ReactiveStatus = SessionStatus> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
+/** A session a live view follows: a page log's `LogApplicationSession` or a client of one. */
+export interface ReactiveSession<View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
 export type { LiveViewSnapshotStorage } from './browser-profile.js'
 
 /** Serialized snapshots above this size are not persisted. */
@@ -48,7 +43,7 @@ function serializeSnapshot<Value, Revision extends ReactiveRevision>(snap: LiveV
  * snapshot is stored and painted (marked `stale: true`) before the first real read finishes:
  * the stored read starts at creation and is emitted only if no derivation has landed yet.
  */
-export function createLiveView<Value, View extends ReactiveReadView = ApplicationReadView, Status extends ReactiveStatus = SessionStatus>(
+export function createLiveView<Value, View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus>(
   session: ReactiveSession<View, Status>,
   derive: (view: View) => Value | Promise<Value>,
   options: {
@@ -101,16 +96,14 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
         dirty = false
         let view: View | undefined
         try {
-          view = await session.readView({ provisional: true }); const value = await derive(view)
+          view = await session.readView(); const value = await derive(view)
           if (closed) return
           // Publish every completed derive even when newer facts arrived meanwhile: it is coherent
           // at its own revision, and dropping it would starve first paint under a steady fact
           // stream. Derives run one at a time, so a later publish is always of a newer read; the
           // loop then derives the newer state.
           // A rederive of the revision already delivered changes nothing for observers.
-          // Same digest is not enough: a frontier's history replaying to the same state fills in
-          // events a derive may read (`eventsFrom`), and a settled snapshot can change membership
-          // and keys (`basis`), so either is a new readable revision.
+          // Event coverage and evidence can advance independently of the state root.
           const prev = snapshot?.revision, next = view.revision
           const repeat = snapshot !== null && snapshot.stale !== true && prev !== undefined && prev.digest === next.digest &&
             prev.eventsFrom === next.eventsFrom && prev.basis?.state === next.basis?.state && prev.basis?.control === next.basis?.control

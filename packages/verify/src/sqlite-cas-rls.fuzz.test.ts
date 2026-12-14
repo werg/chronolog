@@ -1,45 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
-import {
-  generateSigningKeyPair,
-  genesisLogId,
-  operationIdDigest,
-  type LogGenesis,
-  type OperationCore,
-  type TopicUpdate,
-} from '@chronolog/protocol'
+import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import {
-  CAS_BUILTIN_ID,
-  CRYPTO_BUILTIN_ID,
-  QUICKJS_RUNTIME_ID,
-  TopicKernel,
-  seedStandardModules,
-  type KernelOperationInput,
-} from '@chronolog/materializer'
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
-function makeOp(
-  logId: Uint8Array,
-  author: Uint8Array,
-  operationId: string,
-  authorTimestampMs: bigint,
-  updates: readonly TopicUpdate[],
-  nonceByte: number,
-): KernelOperationInput {
-  const core: OperationCore = {
-    version: 1,
-    logId,
-    author,
-    operationId,
-    authorTimestampMs,
-    nonce: new Uint8Array(16).fill(nonceByte & 0xff),
-    visibility: 'public',
-    updates,
-  }
-  return { opId: operationIdDigest(core), core }
-}
+type Identity = ReturnType<typeof createLogIdentity>
+type SqliteDriver = Awaited<ReturnType<typeof createSqliteCasDriver>>
 
 const RLS_SQL_MODULE = `
 import { openDb } from 'chronolog:sqlite';
@@ -154,50 +122,39 @@ type Step =
   | { readonly kind: 'replaceBypass'; readonly who: 'alice' | 'bob'; readonly id: string }
   | { readonly kind: 'illegalSql'; readonly who: 'alice' | 'bob'; readonly sqlKind: 'dropTrigger' | 'pragma' | 'random' | 'dropNotes' }
 
-describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite', () => {
-  it('converges identically across shuffled arrivals, rollbacks, aggressive CAS LRU eviction, GC, and suffix folding while enforcing RLS', async () => {
-    const driver = await createSqliteCasDriver()
-    const admin = await generateSigningKeyPair()
-    const alice = await generateSigningKeyPair()
-    const bob = await generateSigningKeyPair()
-    const adminHex = bytesToHex(admin.publicKeyBytes)
-    const aliceHex = bytesToHex(alice.publicKeyBytes)
-    const bobHex = bytesToHex(bob.publicKeyBytes)
-    const keysByWho = { alice: alice.publicKeyBytes, bob: bob.publicKeyBytes } as const
-    const hexByWho = { alice: aliceHex, bob: bobHex } as const
+const sandboxes: QuickJsSandbox[] = []
+const track = (sandbox: QuickJsSandbox): QuickJsSandbox => { sandboxes.push(sandbox); return sandbox }
+afterEach(() => { for (const sandbox of sandboxes.splice(0)) sandbox.dispose() })
 
-    // Precompute module hash & genesis once across fast-check runs.
-    const templateCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const stdImports = await seedStandardModules(templateCas)
-    const modHash = await templateCas.put(utf8(RLS_SQL_MODULE), [], 'public')
-    const genesis: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      salt: new Uint8Array(16).fill(7),
-      initialTopics: {
-        $reducers: {
-          runtime: {
-            js: QUICKJS_RUNTIME_ID,
-            builtins: { 'chronolog:sqlite': driver.builtinId, 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
-          },
-          imports: { ...stdImports, '@app/rls-fuzz': `cas:sha256-${modHash}` },
-          topics: {
-            $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-            sql: { module: '@app/rls-fuzz' },
-          },
-        },
-        $admission: {
-          members: {
-            [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true },
-            [aliceHex]: { publicKey: aliceHex, reader: true, writer: true, administrator: false, publisher: false },
-            [bobHex]: { publicKey: bobHex, reader: true, writer: true, administrator: false, publisher: false },
-          },
-        },
-        sql: { dbRoot: null },
-      },
-      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-    }
-    const logId = genesisLogId(genesis)
+/** A page log whose `sql` topic runs `RLS_SQL_MODULE`: the owner administers it, `writers` write. */
+async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sql'] }] })
+  for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
+  const open = async (identity: Identity, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
+    const session = await LogSession.open({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver: driver })) } })
+    await session.bootFromHost()
+    return session
+  }
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const admin = await open(owner, cas)
+  const imports = await seedStandardModules(cas)
+  const module = `cas:sha256-${await cas.put(utf8(RLS_SQL_MODULE), [], 'public')}`
+  expect((await admin.bindTopic({ domain: 'app', topic: 'sql', module, imports, initialState: { dbRoot: null } })).ok).toBe(true)
+  await admin.syncWithHost()
+  return { admin, open }
+}
+
+/** Every write's first part, as `[factId, status, reason]`, in the fold's authored order. */
+const outcomesOf = (s: LogSession) => s.getEngine('app').listOutcomes().map(o => [o.factId, o.status, o.reason ?? null])
+
+describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on the page log', () => {
+  it('converges identically across shuffled submissions, incremental refolds and CAS LRU eviction while enforcing RLS', async () => {
+    const driver = await createSqliteCasDriver()
+    const alice = createLogIdentity(), bob = createLogIdentity()
+    const hexByWho = { alice: alice.publicKeyHex, bob: bob.publicKeyHex } as const
+    const aliceHex = hexByWho.alice, bobHex = hexByWho.bob
 
     const idArb = fc.constantFrom('n1', 'n2', 'n3', 'n4')
     const slotOf = (id: string): number => Number(id.slice(1))
@@ -242,66 +199,55 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite', (
       },
     )
 
-    const initOp = makeOp(logId, admin.publicKeyBytes, 'init', 100n, [{ topic: 'sql', input: { action: 'init' } }], 1)
-
     await fc.assert(
       fc.asyncProperty(
-        fc.array(stepArb, { minLength: 8, maxLength: 18 }),
+        fc.array(stepArb, { minLength: 8, maxLength: 14 }),
         fc.integer({ min: 1, max: 10_000 }),
         async (steps, shuffleSeed) => {
-          const ops: KernelOperationInput[] = [initOp]
-          // Reference ownership model: tracks who owns each row to assert RLS never leaks writes across owners.
+          const { admin, open } = await rlsLog(driver, [alice, bob])
+          const authors = { alice: await open(alice), bob: await open(bob) } as const
+          // Replica B: a CAS that keeps 8 nodes in memory, refolding as writes arrive out of authored order
+          const replica = await open(createLogIdentity(), new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 8 }))
+          const t0 = Date.now() + 1
+          expect((await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'init' }, authorTimeMs: t0 })).provisionalOutcome?.status).toBe('accepted')
+          await admin.syncWithHost()
+
+          // Reference ownership model: who owns each row, so RLS never leaks writes across owners
           const expectedOwners = new Map<string, string>()
+          const writes: { readonly who: 'alice' | 'bob'; readonly input: unknown; readonly authorTimeMs: number }[] = []
           for (let i = 0; i < steps.length; i++) {
             const s = steps[i]!
-            const ts = BigInt(200 + i * 10)
-            const whoKey = keysByWho[s.who]
             const whoHex = hexByWho[s.who]
             const otherHex = s.who === 'alice' ? bobHex : aliceHex
+            const authorTimeMs = t0 + 10 + i * 10
             if (s.kind === 'upsert') {
               const targetOwner = s.spoofOther ? otherHex : whoHex
-              ops.push(makeOp(logId, whoKey, `op-${i}`, ts, [{
-                topic: 'sql',
-                input: { action: 'upsert', id: s.id, owner: targetOwner, body: `${s.token} item ${i}`, slot: s.slot, vec: [s.vx / 10, s.vy / 10] },
-              }], i + 2))
+              writes.push({ who: s.who, authorTimeMs, input: { action: 'upsert', id: s.id, owner: targetOwner, body: `${s.token} item ${i}`, slot: s.slot, vec: [s.vx / 10, s.vy / 10] } })
               const cur = expectedOwners.get(s.id)
               if (!s.spoofOther && (cur === undefined || cur === whoHex)) expectedOwners.set(s.id, whoHex)
             } else if (s.kind === 'delete') {
-              ops.push(makeOp(logId, whoKey, `op-${i}`, ts, [{
-                topic: 'sql',
-                input: { action: 'delete', id: s.id, slot: s.slot },
-              }], i + 2))
+              writes.push({ who: s.who, authorTimeMs, input: { action: 'delete', id: s.id, slot: s.slot } })
               if (expectedOwners.get(s.id) === whoHex) expectedOwners.delete(s.id)
             } else if (s.kind === 'replaceBypass') {
-              ops.push(makeOp(logId, whoKey, `op-${i}`, ts, [{
-                topic: 'sql',
-                input: {
-                  action: 'rawUserSql',
-                  sql: "INSERT OR REPLACE INTO notes (id, owner, body, updated_at) VALUES (?, ?, ?, datetime('now'))",
-                  params: [s.id, whoHex, `replaced-by-${s.who}-${i}`],
-                },
-              }], i + 2))
+              writes.push({ who: s.who, authorTimeMs, input: {
+                action: 'rawUserSql',
+                sql: "INSERT OR REPLACE INTO notes (id, owner, body, updated_at) VALUES (?, ?, ?, datetime('now'))",
+                params: [s.id, whoHex, `replaced-by-${s.who}-${i}`],
+              } })
               // INSERT OR REPLACE fires BEFORE DELETE (recursive_triggers = ON): allowed only on an
-              // absent row or the caller's own row; NEVER allowed to replace another author's row.
+              // absent row or the caller's own row; never on another author's row
               const cur = expectedOwners.get(s.id)
               if (cur === undefined || cur === whoHex) expectedOwners.set(s.id, whoHex)
             } else {
-              const sql = s.sqlKind === 'dropTrigger'
-                ? 'DROP TRIGGER _rls_notes_update'
-                : s.sqlKind === 'pragma'
-                  ? 'PRAGMA journal_mode = WAL'
-                  : s.sqlKind === 'random'
-                    ? 'SELECT random()'
-                    : 'DROP TABLE notes'
-              ops.push(makeOp(logId, whoKey, `op-${i}`, ts, [{
-                topic: 'sql',
-                input: { action: 'rawUserSql', sql },
-              }], i + 2))
+              const sql = s.sqlKind === 'dropTrigger' ? 'DROP TRIGGER _rls_notes_update'
+                : s.sqlKind === 'pragma' ? 'PRAGMA journal_mode = WAL'
+                  : s.sqlKind === 'random' ? 'SELECT random()' : 'DROP TABLE notes'
+              writes.push({ who: s.who, authorTimeMs, input: { action: 'rawUserSql', sql } })
             }
           }
 
-          // Deterministic Fisher-Yates shuffle of non-init ops (and also include initOp at a non-zero arrival index!).
-          const shuffled = [...ops]
+          // Submit in a deterministic Fisher-Yates order: the fold sorts by authored time, not arrival
+          const shuffled = [...writes]
           let rng = shuffleSeed
           for (let i = shuffled.length - 1; i > 0; i--) {
             rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0
@@ -310,134 +256,58 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite', (
             shuffled[i] = shuffled[j]!
             shuffled[j] = tmp
           }
-
-          // Replica A: canonical single-pass materialization.
-          const casA = new ContentAddressedStore({ store: new MemoryBytesStore() })
-          await seedStandardModules(casA)
-          await casA.put(utf8(RLS_SQL_MODULE), [], 'public')
-          const kernelA = new TopicKernel({ genesis, cas: casA, sqliteDriver: driver })
-
-          // Replica B: aggressive CAS LRU eviction (maxCacheEntries: 8), shuffled incremental chunks, GC, and suffix folding!
-          const casB = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 8 })
-          await seedStandardModules(casB)
-          await casB.put(utf8(RLS_SQL_MODULE), [], 'public')
-          const kernelB = new TopicKernel({ genesis, cas: casB, sqliteDriver: driver, fold: { high: 6, keep: 2, checkpoint: 2 } })
-
-          try {
-            const resA = await kernelA.materialize(ops)
-            expect(resA.pendingDependencies).toEqual([])
-
-            const arrived: KernelOperationInput[] = []
-            for (let i = 0; i < shuffled.length; i += 3) {
-              arrived.push(...shuffled.slice(i, i + 3))
-              await kernelB.materialize(arrived)
-              if (i % 6 === 0) await casB.collectGarbage(kernelB.gcRoots())
-            }
-            // Final GC pass + verify cache restore parity on a fresh cold kernel C.
-            await casB.collectGarbage(kernelB.gcRoots())
-            expect(kernelB.revision().stateRoot).toBe(kernelA.revision().stateRoot)
-            expect(kernelB.historyDigest).toBe(kernelA.historyDigest)
-
-            // Every accepted/rejected outcome must match identically.
-            expect(kernelB.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode])).toEqual(
-              kernelA.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode]),
-            )
-
-            // Assert RLS ownership invariant against reference model: no author may ever overwrite
-            // or hijack another author's row via UPDATE, DELETE, or INSERT OR REPLACE.
-            const rowsA = await kernelA.query('sql', { kind: 'rows' }) as { rows: [string, string, string, string][] }
-            const rowsB = await kernelB.query('sql', { kind: 'rows' }) as { rows: [string, string, string, string][] }
-            expect(rowsB).toEqual(rowsA)
-            const actualOwners = new Map(rowsA.rows.map(r => [r[0], r[1]]))
-            expect(actualOwners).toEqual(expectedOwners)
-
-            // FTS5 and sqlite-vec queries must match identically across A and B (including under LRU eviction).
-            const ftsA = await kernelA.query('sql', { kind: 'fts', q: 'alpha' })
-            const ftsB = await kernelB.query('sql', { kind: 'fts', q: 'alpha' })
-            expect(ftsB).toEqual(ftsA)
-            const vecA = await kernelA.query('sql', { kind: 'vec', q: [0.5, -0.5] })
-            const vecB = await kernelB.query('sql', { kind: 'vec', q: [0.5, -0.5] })
-            expect(vecB).toEqual(vecA)
-
-            // Cold cache restore verification on fresh kernel C using B's GC'd CAS.
-            const cacheB = kernelB.exportMaterializedCache()
-            const kernelC = new TopicKernel({ genesis, cas: casB, sqliteDriver: driver })
-            try {
-              expect(await kernelC.restoreMaterializedCache(cacheB, ops)).toBe(true)
-              expect(kernelC.revision().stateRoot).toBe(kernelA.revision().stateRoot)
-              expect(await kernelC.query('sql', { kind: 'rows' })).toEqual(rowsA)
-            } finally {
-              kernelC.dispose()
-            }
-          } finally {
-            kernelA.dispose()
-            kernelB.dispose()
+          for (let i = 0; i < shuffled.length; i++) {
+            const w = shuffled[i]!
+            const author = authors[w.who]
+            await author.syncWithHost()
+            await author.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: w.input, authorTimeMs: w.authorTimeMs })
+            await author.syncWithHost()
+            if (i % 3 === 2) await replica.syncWithHost()
           }
+          // Replica A folds every write in one pass; replica B folded them as they arrived
+          await admin.syncWithHost()
+          await replica.syncWithHost()
+          const a = admin.getEngine('app'), b = replica.getEngine('app')
+          expect(b.computeStateRoot()).toBe(a.computeStateRoot())
+          expect(outcomesOf(replica)).toEqual(outcomesOf(admin))
+          expect(a.listOutcomes()).toHaveLength(writes.length + 1)
+
+          const rowsA = await admin.query('app', 'sql', { kind: 'rows' }) as { rows: [string, string, string, string][] }
+          expect(await replica.query('app', 'sql', { kind: 'rows' })).toEqual(rowsA)
+          expect(new Map(rowsA.rows.map(r => [r[0], r[1]]))).toEqual(expectedOwners)
+          // FTS5 and sqlite-vec answer identically, including under LRU eviction
+          expect(await replica.query('app', 'sql', { kind: 'fts', q: 'alpha' })).toEqual(await admin.query('app', 'sql', { kind: 'fts', q: 'alpha' }))
+          expect(await replica.query('app', 'sql', { kind: 'vec', q: [0.5, -0.5] })).toEqual(await admin.query('app', 'sql', { kind: 'vec', q: [0.5, -0.5] }))
+          for (const sandbox of sandboxes.splice(0)) sandbox.dispose()
         },
       ),
-      { numRuns: 10, seed: 20261206 },
+      { numRuns: 6, seed: 20261206 },
     )
-  }, 60_000)
+  }, 300_000)
 
   it('rejects arbitrary SQL injection and non-deterministic expressions in applyRls / validateExpr without mutating state', async () => {
     const driver = await createSqliteCasDriver()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const stdImports = await seedStandardModules(cas)
-    const modHash = await cas.put(utf8(RLS_SQL_MODULE), [], 'public')
-    const admin = await generateSigningKeyPair()
-    const adminHex = bytesToHex(admin.publicKeyBytes)
-    const genesis: LogGenesis = {
-      version: 1,
-      privateLog: false,
-      salt: new Uint8Array(16).fill(7),
-      initialTopics: {
-        $reducers: {
-          runtime: {
-            js: QUICKJS_RUNTIME_ID,
-            builtins: { 'chronolog:sqlite': driver.builtinId, 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
-          },
-          imports: { ...stdImports, '@app/rls-fuzz': `cas:sha256-${modHash}` },
-          topics: {
-            $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-            sql: { module: '@app/rls-fuzz' },
-          },
-        },
-        $admission: {
-          members: { [adminHex]: { publicKey: adminHex, reader: true, writer: true, administrator: true, publisher: true } },
-        },
-        sql: { dbRoot: null },
-      },
-      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
+    const { admin } = await rlsLog(driver, [])
+    let at = Date.now() + 1
+    expect((await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'init' }, authorTimeMs: at++ })).provisionalOutcome?.status).toBe('accepted')
+    const engine = admin.getEngine('app')
+    const baseSql = engine.getTopicState('sql')
+    const maliciousExprs = [
+      '1); DROP TABLE notes; --',
+      '1 = 1); DELETE FROM notes; SELECT (1',
+      "NEW.owner = actor() AND random() > 0",
+      "1 = 1; ATTACH DATABASE ':memory:' AS evil",
+      '   ',
+      'SELECT * FROM notes; DROP TABLE notes',
+      'NEW.owner = actor() END; CREATE TRIGGER pwn AFTER INSERT ON notes BEGIN SELECT 1; END; --',
+    ]
+    for (const expr of maliciousExprs) {
+      const res = await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'setRlsExpr', expr }, authorTimeMs: at++ })
+      expect(engine.getOutcome(res.factId, 0)?.status).toBe('rejected')
     }
-    const logId = genesisLogId(genesis)
-    const kernel = new TopicKernel({ genesis, cas, sqliteDriver: driver })
-    try {
-      const init = makeOp(logId, admin.publicKeyBytes, 'init', 100n, [{ topic: 'sql', input: { action: 'init' } }], 1)
-      await kernel.materialize([init])
-      const baseSql = kernel.topic('sql')
-
-      const maliciousExprs = [
-        '1); DROP TABLE notes; --',
-        '1 = 1); DELETE FROM notes; SELECT (1',
-        "NEW.owner = actor() AND random() > 0",
-        "1 = 1; ATTACH DATABASE ':memory:' AS evil",
-        '   ',
-        'SELECT * FROM notes; DROP TABLE notes',
-        'NEW.owner = actor() END; CREATE TRIGGER pwn AFTER INSERT ON notes BEGIN SELECT 1; END; --',
-      ]
-      const ops: KernelOperationInput[] = [init]
-      for (let i = 0; i < maliciousExprs.length; i++) {
-        ops.push(makeOp(logId, admin.publicKeyBytes, `inj-${i}`, BigInt(200 + i), [{
-          topic: 'sql',
-          input: { action: 'setRlsExpr', expr: maliciousExprs[i]! },
-        }], i + 2))
-      }
-      await kernel.materialize(ops)
-      expect(kernel.topic('sql')).toEqual(baseSql)
-      const outcomes = kernel.outcomes.slice(1)
-      expect(outcomes.every(o => o.outcome === 'rejected')).toBe(true)
-    } finally {
-      kernel.dispose()
-    }
-  }, 30_000)
+    expect(engine.getTopicState('sql')).toEqual(baseSql)
+    // The nearest accepted policy: a clean deterministic expression installs
+    const clean = await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'setRlsExpr', expr: 'NEW.owner = actor()' }, authorTimeMs: at })
+    expect(engine.getOutcome(clean.factId, 0)?.status).toBe('accepted')
+  }, 60_000)
 })

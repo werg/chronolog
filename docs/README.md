@@ -10,10 +10,10 @@
 
 ## Guides
 
-- [Lifecycle of an operation](authored-operation-set.md): what happens to a write, from authoring offline to replication, replay after a late arrival, key rotation, snapshots and checkpoints.
-- [Log templates](TEMPLATES.md): creating many logs of one kind from one set of reducers, and upgrading them later.
-- [Forking and merging](FORKS.md): forking a log, deciding whether the fork keeps accepting parent operations, and cherry-picking or merging operations back.
-- [Verified sharing between logs](SHARING.md): letting one log use a result from another without trusting whoever relays it.
+- [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
+- [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
+- [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
+- [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over them, with the source log's signed consent and no trusted notary.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
 - [Order and finality without a trusted clock](FINALITY.md): authored order, anchor statements from the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
@@ -37,14 +37,13 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
-- [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over its signed facts (the page-fact guests), with the source log's signed consent and no trusted notary.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
-- [Partition consensus](PARTITION_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
+- [Consensus engines](CONSENSUS_ENGINES.md) (kept, not yet wired): the Raft and Malachite cores, their durable step journal and lazily loaded WASI reactor, as future producers for `settled-sequence` domains.
 
 ## Package guides
 
 - [`@chronolog/prolly`](../packages/prolly/src/index.ts): history-independent prolly trees, O(Δ) diffs and `hash-keyed` / `order-keyed` inclusion and absence proofs.
-- [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, prolly-tree commitment proofs and `authority-jet.wasm`.
+- [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, and prolly-tree commitment proofs.
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): ML-DSA-65 signed derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`ApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.
@@ -55,7 +54,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
 - [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
 - [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.
-- [`@chronolog/signals`](../packages/signals/README.md): signed ephemeral live messages.
 - [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md): WebRTC data-channel and media transport.
 - [`@chronolog/pack`](../packages/pack/README.md): deterministic reducer packing, the determinism linter, npm/JSR ingestion and the registry client.
 - [`@chronolog/verify`](../packages/verify/README.md): the shared verification engines used by Chronolog's own test suite.

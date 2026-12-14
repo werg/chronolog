@@ -1,5 +1,9 @@
 // One identical, untimed setup and correctness assertion for every storage backend.
-import { createApplicationSession, createLogGenesis, openApplicationDevice, MemoryBytesStore } from '@chronolog/peer-session'
+// A page log's domain folds in authored order: a fact authored before facts this device already
+// folded makes it refold from that place. The workload measures how long an observer takes, from
+// receiving one such fact, to answer a query that includes it, and what it writes to its store.
+import { admitAs, createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 function countWrites(store) {
   const size = value => value?.byteLength ?? 0
@@ -32,62 +36,79 @@ function countWrites(store) {
   return { wrapper, written: () => bytes }
 }
 
+const COUNT = { query: 'sql', arguments: { sql: 'SELECT count(*) AS n FROM journal', format: 'objects' } }
+const INSERT = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
+
+/** `runtime`: extra `LogApplicationSession.open` options (a browser passes its sandbox and builtins). */
 export async function replayWorkload({ length, repeats, runtime = {}, makeStore, begin, end }) {
   const results = []
-  const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-  const log = await createLogGenesis({ privateLog: false, creator: { publicKey: device.identity.publicKey,
-    wrapKey: device.wrapKey.publicKey, administrator: true, reader: true, writer: true }, topics: { journal: { module: 'chronolog/sql' } } })
-  const options = { ...runtime, genesis: log.genesisBytes, casNodes: log.casNodes }
-  const base = await createApplicationSession({ ...options, device })
-  const sql = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
-  async function write(session, time, input) {
-    const op = await session.submit({ authorTimestampMs: BigInt(time), updates: [{ topic: 'journal', input }] })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const distances = [0, Math.ceil(length / 2), length]
+  const owner = createLogIdentity(), authors = distances.map(() => createLogIdentity())
+  // Nothing is ever final ('none'), so a fact authored in the past is never refused as late
+  const genesis = await createLog(host, {
+    creator: owner, finality: 'none',
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
+    initialAuthority: authors.flatMap(a => admitAs(a.publicKeyHex, 'writer')),
+  })
+  const open = (identity, store) => LogApplicationSession.open({ ...runtime, host, genesis, identity, store, syncIntervalMs: 0 })
+  // Author times count from just after the binding: an insert at slot i is authored at t0 + i
+  let t0 = 0
+  async function write(app, time, command, input) {
+    const op = await app.write('journal', command, input, { authorTimeMs: t0 + time })
     if ((await op.materialized()).outcome !== 'accepted') throw Error('SQL fixture rejected')
     return op.id
   }
+  const base = await open(owner, new MemoryBytesStore())
   try {
-    await write(base, 1, { command: 'migrate', arguments: { statements: ['CREATE TABLE journal(value INTEGER)'] } })
-    const schema = await base.exportFacts()
-    for (let i = 0; i < length; i++) await write(base, 4 + 2 * i, sql)
-    const history = await base.exportFacts()
-    const distances = [0, Math.ceil(length / 2), length]
+    await base.sync()
+    const imports = await seedStandardModules(base.cas)
+    const bound = await base.session.bindTopic({ domain: 'app', topic: 'journal', module: imports['chronolog/sql'], imports })
+    if (!bound.ok) throw Error('bind failed: ' + bound.code)
+    t0 = Date.now() + 1
+    await write(base, 1, 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE journal(value INTEGER)'] } })
+    await base.sync()
+    // Each late fact is written by an offline author: the service never sees it
     const incoming = new Map()
-    for (const distance of distances) {
-      const signer = await openApplicationDevice({ create: true, store: new MemoryBytesStore(),
-        managedSigner: device.identity, managedWrapKey: device.wrapKey })
-      const author = await createApplicationSession({ ...options, device: signer })
+    for (const [index, distance] of distances.entries()) {
+      const author = await open(authors[index], new MemoryBytesStore())
       try {
-        await author.mergeFacts(schema)
-        const id = await write(author, 3 + 2 * (length - distance), sql)
-        incoming.set(distance, { id, facts: await author.exportFactsById('public', [id]) })
-      } finally { await author.close(); await signer.close() }
+        await author.sync()
+        // Fold the table once while online, so the program and its content are on the device
+        if ((await author.query('journal', COUNT)).rows[0].n !== 0) throw Error('Wrong author state')
+        author.setOnline(false)
+        const id = await write(author, 3 + 2 * (length - distance), 'exec', INSERT)
+        incoming.set(distance, { id, facts: (await author.session.peerFacts('app', [id])).facts })
+      } finally { await author.close() }
     }
+    for (let i = 0; i < length; i++) await write(base, 4 + 2 * i, 'exec', INSERT)
+    await base.sync()
     for (let run = 0; run < repeats; run++) {
       for (let slot = 0; slot < distances.length; slot++) {
         const distance = distances[(slot + run) % distances.length]
         const { store, close } = await makeStore()
         const meter = countWrites(store)
-        const observer = await openApplicationDevice({ create: true, store: meter.wrapper })
-        const session = await createApplicationSession({ ...options, device: observer })
+        const observer = await open(createLogIdentity(), meter.wrapper)
         try {
-          await session.mergeFacts(history)
+          await observer.sync()
+          observer.setOnline(false)
           const { id, facts } = incoming.get(distance)
           const before = meter.written()
           await begin()
           let elapsed, memory
           try {
             const start = performance.now()
-            await session.mergeFacts(facts)
-            await session.waitOperation(id, 'materialized')
-            const { value } = await session.query('journal.sql', { sql: 'SELECT count(*) FROM journal' })
+            const { accepted } = await observer.session.ingestPeerFacts('app', facts)
+            if (!accepted.includes(id)) throw Error('Late fact not accepted')
+            const rows = (await observer.query('journal', COUNT)).rows
             elapsed = performance.now() - start
-            if (value.rows[0][0] !== length + 1) throw Error('Wrong query result')
+            if (rows[0].n !== length + 1) throw Error('Wrong query result')
           } finally { memory = await end() }
           results.push({ run, length, replayDistance: distance, queryReadyMs: elapsed,
             logicalBytesWritten: meter.written() - before, ...memory })
-        } finally { await session.close(); await observer.close(); await close() }
+        } finally { await observer.close(); await close() }
       }
     }
     return results
-  } finally { await base.close(); await device.close() }
+  } finally { await base.close() }
 }

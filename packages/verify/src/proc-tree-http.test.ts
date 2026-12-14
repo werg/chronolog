@@ -10,7 +10,8 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
-/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine.
+ * Every step acts on the provisional state: nothing here waits for it to pass (no finality waits). */
 const SLACK_MS = 2_500
 
 interface ProcessRow {
@@ -38,8 +39,8 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -63,10 +64,11 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
     ...(authorTimeMs !== undefined ? { authorTimeMs } : {}),
   })
   const sync = () => app.sync()
+  /** Submit a command and return its outcome as folded here: the next command acts on that provisional state. */
   async function send(command: string, args: Record<string, JsonValue> = {}, authorTimeMs?: number) {
     const op = await submitOnly(command, args, authorTimeMs)
     await app.sync()
-    return op.finalized()
+    return op.materialized()
   }
   type Signer = { readonly publicKeyHex: string }
   /** The delivering fact signs the receipt, which names that device as `signer`. */
@@ -95,7 +97,7 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
     async function submit(command: string, args: Record<string, JsonValue> = {}) {
       const op = await replica.submit({ updates: [{ topic: 'procs', input: { command, arguments: { pid: 'a', ...args } } }] })
       await replica.sync()
-      return op.finalized()
+      return op.materialized()
     }
     return { who, replica, submit }
   }
@@ -129,9 +131,9 @@ function httpGuest(json: string) {
     ' (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))))'
 }
 
-describe('settled proc-tree observations', () => {
+describe('proc-tree observations', () => {
   it('fences HTTP deliveries across a fork, preserves queued inputs and resumes with only the recorded bytes', async context => {
-    const { app, send, get, witness } = await fixture(context, httpGuest(JSON.stringify(request)))
+    const { app, send, submitOnly, sync, get, witness } = await fixture(context, httpGuest(JSON.stringify(request)))
     const receipt = witness(request)
     expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
     const waiting = await get()
@@ -156,7 +158,12 @@ describe('settled proc-tree observations', () => {
     const queued = await app.query<ProcessRow[]>('procs', { query: 'tree', arguments: {} })
     expect(queued[0]).toMatchObject({ inboxLen: 1, waitReason: 'http:weather' })
     expect(queued[0]).not.toHaveProperty('inbox')
-    expect(await send('deliver', deliver)).toMatchObject({ outcome: 'accepted' })
+    // The delivery acts on the provisional state: its outcome and the exited row are visible before it is final
+    const delivered = await submitOnly('deliver', deliver)
+    await sync()
+    const provisional = await delivered.materialized()
+    expect(provisional).toMatchObject({ outcome: 'accepted' })
+    expect((await delivered.inspect()).finalized).toBe(false)
     const done = await get()
     expect(done).toMatchObject({ status: 'exited', httpRequest: null, openFds: [] })
     expect(JSON.parse(done.stdout)).toEqual(receipt)
@@ -166,6 +173,11 @@ describe('settled proc-tree observations', () => {
     expect(await get('b')).toMatchObject({ status: 'waiting', waitReason: 'http:weather', tty: { cols: 90, rows: 40 } })
     expect(await send('deliver', { ...deliver, pid: 'b', fence: fence(clone) })).toMatchObject({ outcome: 'accepted' })
     expect((await get('b')).stdout).toBe(done.stdout)
+    // Once final, the outcome and the state are the provisional ones
+    expect(await delivered.finalized()).toMatchObject({ outcome: provisional.outcome, rejectionCode: provisional.rejectionCode })
+    const provisionalTree = await app.query('procs', { query: 'tree', arguments: {} })
+    await app.whenFinal('os')
+    expect(await app.query('procs', { query: 'tree', arguments: {} })).toEqual(provisionalTree)
   })
 
   it('accepts an HTTP observation only from a device of the owning account, never from an administrator', async context => {
@@ -238,8 +250,7 @@ describe('settled proc-tree observations', () => {
     expect(JSON.parse((await get('b')).stdout)).toEqual(failed)
     const cold = await reopen('execute')
     expect(await cold.query('procs', { query: 'list', arguments: {} })).toEqual(await app.query('procs', { query: 'list', arguments: {} }))
-    // About twenty writes, each waiting SLACK_MS for its window to close
-  }, 240_000)
+  })
 
   it('rejects oversized requests in the guest without creating a wait', async context => {
     const { send, get } = await fixture(context, httpGuest(' '.repeat(8193)))
@@ -257,15 +268,13 @@ describe('settled proc-tree observations', () => {
     expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
     const row = await get(), deadlineMs = row.nextDeadlineMs
     const args = { deadlineMs, fence: fence(row) }
-    // All three are written before any is final: waiting for one to be final would close the window
-    // behind the next (dated at the same deadline), and that one would be refused as late
     const early = await submitOnly('step', args, deadlineMs - 1)
     const unfenced = await submitOnly('step', { deadlineMs }, deadlineMs)
     const due = await submitOnly('step', args, deadlineMs + 1)
     await sync()
-    expect(await early.finalized()).toMatchObject({ outcome: 'rejected' })
-    expect(await unfenced.finalized()).toMatchObject({ outcome: 'rejected' })
-    expect(await due.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await early.materialized()).toMatchObject({ outcome: 'rejected' })
+    expect(await unfenced.materialized()).toMatchObject({ outcome: 'rejected' })
+    expect(await due.materialized()).toMatchObject({ outcome: 'accepted' })
     expect(await get()).toMatchObject({ status: 'exited', nextDeadlineMs: null })
   })
 })
@@ -343,7 +352,7 @@ describe('process capability attenuation', () => {
         { topic, input: { command: 'applyFrom', arguments: { topic: 'procs' } } },
       ] })
       await app.sync()
-      return op.finalized()
+      return op.materialized()
     }
     expect(await write('other')).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('vfs:topic_denied') })
     expect(await get()).toBeNull()

@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { createApplicationSession, createLogGenesis, openApplicationDevice } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService } from '@chronolog/peer-session'
+import { evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode, putPackageDag } from '@chronolog/records'
 import {
   createDeterministicTar,
@@ -72,7 +73,7 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
     expect(packed.drvRef).toBeDefined()
   })
 
-  it('packs real TypeScript reducers importing a CommonJS npm package (with dead node:fs branch) and runs them in a live ApplicationSession', async () => {
+  it('packs real TypeScript reducers importing a CommonJS npm package (with dead node:fs branch) and runs them in a private log', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-test-'))
     try {
       // Simulate a real npm ESM package in node_modules with a dead dev-only Date.now() branch (tree-shaken away!)
@@ -134,25 +135,22 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
       const lockText = formatLockfile(packed.lockfile)
       expect(parseLockfile(lockText)).toEqual(packed.lockfile)
 
-      // Execute packed TypeScript + npm reducer directly inside a real ApplicationSession!
-      const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-      const created = await createLogGenesis({
-        creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey },
-        bundle: packed,
-        topics: { tasks: { module: '@app/tasks', initialState: [] } },
+      const host = new LogService()
+      const identity = createLogIdentity()
+      const group = 'a'.repeat(64)
+      const key = generateEpochKey()
+      const genesis = await createLog(host, {
+        creator: identity, initialGroups: [groupEpoch(group, key)],
+        domains: [{ domain: 'tasks', privacy: { content: { group } }, isDefaultDomain: true, topics: ['tasks'] }],
       })
-      const session = await createApplicationSession({
-        device: dev,
-        genesis: created.genesisBytes,
-        casNodes: created.casNodes,
-        epochKeys: new Map([[0, created.epoch0Key!]]),
-      })
+      const session = await LogApplicationSession.open({ host, identity, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       try {
-        await session.submit({
-          visibility: 'encrypted',
-          awaitMaterialized: true,
-          updates: [{ topic: 'tasks', input: { title: '  Ship Chronolog v3!  ' } }],
-        })
+        session.session.setGroupKey(group, 1, key)
+        await session.sync()
+        await session.cas.putManyVerified(packed.casNodes)
+        await session.bindTopic({ topic: 'tasks', module: packed.imports['@app/tasks']!, initialState: [] })
+        const operation = await session.write('tasks', 'add', { title: '  Ship Chronolog v3!  ' })
+        expect((await operation.materialized()).outcome).toBe('accepted')
         const tasks = session.topic('tasks') as readonly { slug: string; title: string }[]
         expect(tasks).toHaveLength(1)
         expect(tasks[0]!.title).toBe('Ship Chronolog v3!')
@@ -173,10 +171,15 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
           params: {},
           limits: { maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 100_000 }, verifiable: true,
         })
-        const derived = await session.evaluateDerivation(drv.ref)
-        expect(derived.fromCache).toBe(false)
-        const derivedBytes = await session.readCasPayload(derived.outputHash, 'public')
-        expect(new TextDecoder().decode(derivedBytes!.payload)).toContain('export function add(a, b) { return a + b; }')
+        const sandbox = new QuickJsSandbox()
+        try {
+          const derived = await evaluateDerivation({ cas: session.cas, sandbox, drvRefOrHash: drv.ref })
+          expect(derived.fromCache).toBe(false)
+          const output = await session.cas.get(derived.outputHash, 'public')
+          expect(new TextDecoder().decode(output!.bytes)).toContain('export function add(a, b) { return a + b; }')
+        } finally {
+          sandbox.dispose()
+        }
       } finally {
         await session.close()
       }

@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { createApplicationSession, createLogGenesis } from '@chronolog/peer-session'
-import { openNativeDevice } from '@chronolog/peer-session/native'
-import { createReducerTest } from '@chronolog/peer-session/testing'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { NativeBytesStore } from '@chronolog/peer-session/native'
+import { seedStandardModules } from '@chronolog/materializer'
 import {
   createDeterministicTar,
   deserializePackedBundle,
@@ -15,6 +15,24 @@ import {
   runCli,
   serializePackedBundle,
 } from './index.js'
+
+async function openBundle(bundle: ReturnType<typeof deserializePackedBundle>, store: MemoryBytesStore | NativeBytesStore = new MemoryBytesStore()) {
+  const identity = createLogIdentity()
+  const host = new LogService()
+  const genesis = await createLog(host, { creator: identity })
+  const app = await LogApplicationSession.open({ identity, host, genesis, store, syncIntervalMs: 0 })
+  try {
+    await app.sync()
+    await app.cas.putManyVerified(bundle.casNodes)
+    const imports = { ...await seedStandardModules(app.cas), ...bundle.imports }
+    await app.bindTopic({ topic: 'app', module: Object.values(bundle.imports)[0]!, imports })
+    app.setOnline(false)
+    return app
+  } catch (error) {
+    await app.close()
+    throw error
+  }
+}
 
 function captureCli(cwd: string, argv: readonly string[], signal?: AbortSignal) {
   let stdout = ''
@@ -53,12 +71,12 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       await writeFile(esmPath, esm, 'utf8')
       const mod = (await import(pathToFileURL(esmPath).href)) as { bundle: typeof restored }
 
-      const harness = await createReducerTest<number>({ bundle: mod.bundle, initialState: 0 })
+      const app = await openBundle(mod.bundle)
       try {
-        await harness.expectAccepted(7, { timestampMs: 10 })
-        expect(await harness.query()).toBe(7)
+        expect((await (await app.write('app', 'add', 7)).materialized()).outcome).toBe('accepted')
+        expect(await app.query('app', null)).toBe(7)
       } finally {
-        await harness.close()
+        await app.close()
       }
     } finally {
       await rm(dir, { recursive: true, force: true })
@@ -72,6 +90,10 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       expect(initRes.code, initRes.stderr).toBe(0)
       const appDir = join(dir, 'my-app')
 
+      const entry = await readFile(join(appDir, 'src/app.mjs'), 'utf8')
+      expect(entry).toContain('LogApplicationSession.open(')
+      expect(entry).toContain('defineApplication(')
+      expect(entry).toContain('bindApplicationSession(session, definition)')
       const checkRes = await captureCli(appDir, ['check', '--no-verify', '--json'])
       expect(checkRes.code, checkRes.stderr).toBe(0)
       const checkJson = JSON.parse(checkRes.stdout) as { mode: string; imports: Record<string, string> }
@@ -93,15 +115,16 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       expect(verifyJson.entries['app/main']?.verified).toBe(true)
       expect(verifyJson.lockfileVerified).toContain('chronolog.lock.json')
 
-      // Plan upgrade against an older $reducers state
+      // Plan a change to an older module pin
       await writeFile(
         join(appDir, 'current-reducers.json'),
-        JSON.stringify({ imports: { 'app/main': 'cas:sha256-0000000000000000000000000000000000000000000000000000000000000000' }, topics: {} }),
+        JSON.stringify([{ topic: 'app', module: 'cas:sha256-' + '0'.repeat(64), imports: { 'app/main': 'cas:sha256-' + '0'.repeat(64) } }]),
         'utf8',
       )
       const planRes = await captureCli(appDir, ['plan-upgrade', '--current', 'current-reducers.json', '--json'])
       expect(planRes.code, planRes.stderr).toBe(0)
-      const planJson = JSON.parse(planRes.stdout) as { upToDate: boolean; changedImports: string[] }
+      const planJson = JSON.parse(planRes.stdout) as { upToDate: boolean; changedImports: string[]; changedTopics: string[] }
+      expect(planJson.changedTopics).toEqual(['app'])
       expect(planJson.upToDate).toBe(false)
       expect(planJson.changedImports).toEqual(['app/main'])
 
@@ -118,18 +141,19 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       expect(watchRes.code, watchRes.stderr).toBe(0)
       expect(watchRes.stdout).toContain('Watching')
 
-      // Execute the emitted bundle directly in the consumer reducer test harness
       const bundlePath = join(appDir, 'src/generated/reducers.bundle.mjs')
-      const loaded = (await import(pathToFileURL(bundlePath).href)) as { bundle: { imports: Record<string, string>; casNodes: readonly { hash: string; partition: 'public' | 'private'; bytes: Uint8Array }[] } }
-      const t = await createReducerTest<{ count: number }>({ bundle: loaded.bundle, peers: ['alice', 'bob'] })
+      const loaded = await import(pathToFileURL(bundlePath).href) as { bundle: ReturnType<typeof deserializePackedBundle> }
+      const app = await openBundle(loaded.bundle)
       try {
-        await t.command('increment', { delta: 10 }, { as: 'alice', timestampMs: 10 })
-        await t.command('decrement', { delta: 3 }, { as: 'bob', timestampMs: 20 })
-        await t.syncAll()
-        const converged = await t.assertConverged({ query: 'summary', arguments: {} })
-        expect((converged.value as { count: number }).count).toBe(7)
+        const change = async (command: string, delta: number) =>
+          (await app.write('app', command, { command, arguments: { delta } })).materialized()
+        expect((await change('increment', 10)).outcome).toBe('accepted')
+        expect((await change('decrement', 3)).outcome).toBe('accepted')
+        // The refusal names its code first, then the program's detail
+        expect((await change('decrement', 8)).rejectionCode).toMatch(/^underflow: /)
+        expect(await app.query('app', { query: 'summary', arguments: {} })).toMatchObject({ count: 7 })
       } finally {
-        await t.close()
+        await app.close()
       }
     } finally {
       await rm(dir, { recursive: true, force: true })
@@ -171,36 +195,33 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
 
       // Create a local SQLite device, write an op, close it, and inspect via `chronolog inspect`
       const dbPath = join(dir, 'device.sqlite')
-      const device = await openNativeDevice({ path: dbPath, create: true })
+      const store = await NativeBytesStore.open(dbPath)
       let logId = ''
       let opId = ''
       try {
-        const created = await createLogGenesis({
-          creator: { publicKey: device.identity.publicKey, administrator: true, writer: true, reader: true, publisher: true },
-          privateLog: false,
-          imports: { 'app/c': 'export default { reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } }, query(s) { return s ?? 0 } }' },
-          topics: { c: { module: 'app/c', initialState: 0 } },
-        })
-        logId = created.logId
-        const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
+        const bundle = await packReducers({ cwd: dir, verify: false, entries: {
+          counter: { source: 'export default { reduce(s, tx) { return { ok: true, state: tx.payload } } }' },
+        } })
+        const app = await openBundle(bundle, store)
         try {
-          const op = await session.submit({ updates: [{ topic: 'c', input: 42 }] })
-          await op.materialized()
+          logId = app.logId
+          const op = await app.write('app', 'set', 42)
+          expect((await op.materialized()).outcome).toBe('accepted')
           opId = op.id
         } finally {
-          await session.close()
+          await app.close()
         }
       } finally {
-        await device.close()
+        await store.close()
       }
 
       const inspected = await captureCli(dir, ['inspect', 'device.sqlite', '--log-id', logId, '--op', opId, '--json'])
       expect(inspected.code, inspected.stderr).toBe(0)
-      const info = JSON.parse(inspected.stdout) as { kind: string; logId: string; operation: { opId: string; materialized: { outcome: string } } }
+      const info = JSON.parse(inspected.stdout) as { kind: string; logId: string; operation: { opId: string; pending: boolean } }
       expect(info.kind).toBe('device')
       expect(info.logId).toBe(logId)
       expect(info.operation.opId).toBe(opId)
-      expect(info.operation.materialized.outcome).toBe('accepted')
+      expect(info.operation.pending).toBe(true)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

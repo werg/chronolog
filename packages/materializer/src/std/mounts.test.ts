@@ -13,13 +13,12 @@ async function harness() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const imports = await seedStandardModules(cas)
   const sandbox = new QuickJsSandbox()
-  const admission = { members: { [OWNER]: { publicKey: OWNER, administrator: true }, [MEMBER]: { publicKey: MEMBER, writer: true } } }
+  const authorityGrants = { [OWNER]: ['administrator', 'publisher', 'writer', 'reader', 'member'], [MEMBER]: ['writer', 'reader', 'member'] }
   return async (state: JsonValue, payload: JsonValue, author = OWNER) => {
     const result = await sandbox.invoke({
       imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID },
-      topicBindings: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' } },
       moduleSpecifier: 'chronolog/mounts', exportName: 'verifiedMounts', method: 'reduce', logId: LOG,
-      state, payload, topics: { $admission: admission }, executionState: null, publicOnly: true,
+      state, payload, topics: {}, authorityGrants, executionState: null, publicOnly: true,
       tx: { author, opId: '7'.repeat(64), operationId: 'mount', authorTimestampMs: 10 },
       cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000,
     })

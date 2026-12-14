@@ -148,17 +148,15 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/peer-session` | Yes (subpaths split Node vs Browser/Workers) | Full session runtime, key groups, HTTP/WebRTC sync, browser tab owners, blind-host kernel (`./kernel`), CAS mirror (`./mirror`), consumer test harness (`./testing`), reducer types (`./reducer-types`, `./reducer-env`). |
 | `@chronolog/pack` | Node >= 22.15 | `chronolog` CLI, deterministic `esbuild-wasm` reducer packer, determinism linter, npm/JSR tarball ingester, bundle emitters, ambient reducer TS types (`./reducer-env`). |
 | `@chronolog/authority` | Yes | Signed records, application descriptions, admission-evidence verification, Datalog authority, Prolly trees, and kernel codecs without QuickJS or SQLite. |
-| `@chronolog/signals` | Yes | Standalone signed, expiring live messages with zero database or finality coupling. |
 | `@chronolog/protocol` | Yes | Deterministic CBOR, ML-DSA-65 signing/verification, wire codecs for genesis, operations, encrypted envelopes, and claims. |
-| `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, Key-Tagged TreeKEM, Shamir secret sharing, and outbox sealing. |
+| `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, Key-Tagged TreeKEM, and Shamir secret sharing. |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
 | `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
-| `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, all 7 presets, and zero-import `authority-jet.wasm`. |
+| `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, and all 7 presets. |
 | `@chronolog/kernel` | Yes | Height-stratified settlement clocks, sovereign 3-layer fuel, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
-| `@chronolog/materializer` | Yes | Standalone `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, standard modules, and derivation evaluator for custom runtimes. |
+| `@chronolog/materializer` | Yes | Standalone `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
 | `@chronolog/derivations` | Yes | Verifiable derivation claims, challenges, sanctions, and clean-fork SQLite-CAS reconstruction. |
-| `@chronolog/consensus-engines` | WASM (WASI) | Optional pinned Rust Raft (`raft-rs`) and BFT (`Malachite`) step-engine WebAssembly binaries and manifests. |
 
 ---
 
@@ -166,6 +164,6 @@ Every package below is built as a standalone, zero-native-build ESM package with
 
 - **Custom storage:** Implement `BytesStore` (`@chronolog/records`) and pass it into `openApplicationDevice({ store })` or `new ContentAddressedStore({ store })`.
 - **Custom transport:** Implement `FramedPeerConnection` or exchange facts directly with `session.exportFacts()` / `session.mergeFacts()`, or back an HTTP sync server with `createHttpSyncHandler({ store })` over any `BlindSyncStore`.
-- **Custom governance & admission:** Standard control modules (`chronolog/admission`, `chronolog/seals`, `chronolog/groups`, `chronolog/builders`) are pinned on-log modules, not hardcoded rules. Override them at genesis, seal selected rules permanently with `$seals`, or plug in custom `order-key` / `append-only` / `derive` interpretation programs.
+- **Custom governance:** a page log's permissions are a Datalog rule set (`authority_rules`) it may replace, and standard programs (`chronolog/builders`, `chronolog/publications`, ...) are pinned on-log modules, not hardcoded rules. Bind your own, and freeze selected rules permanently with `seal` facts ([templates](TEMPLATES.md#freeze-a-binding)).
 - **Zero-key blind hosting & mirrors:** Use `@chronolog/peer-session/kernel` (`openBlindHostControl`) and `@chronolog/peer-session/mirror` (`createCasMirrorHandler`) on Cloudflare Workers, Deno, Bun, or Node without ever touching application decryption keys.
 - **Custom runtime without `ApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `TopicKernel` or `LogService`.
