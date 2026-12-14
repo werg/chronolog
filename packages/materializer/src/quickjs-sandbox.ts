@@ -79,7 +79,6 @@ import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
-import type { ReducerHost } from './reducer-host.js'
 import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
@@ -200,6 +199,8 @@ export { WASM_BUILTIN_ID }
 const MAX_REPEAT_FAULTS = 256
 /** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
 const MAX_DERIVATIONS_PER_INVOCATION = 64
+/** Host reads one invocation may wait on (`HostReadPendingError`: each fetched once, then answered from the worker). */
+const MAX_HOST_READS_PER_INVOCATION = 1024
 
 /**
  * Deterministic QuickJS stack budget (bytes) of a top-level invocation, and of each nested
@@ -346,11 +347,6 @@ export interface SqliteBuiltinDriver {
 export interface QuickJsSandboxOptions {
   /** Optional verifier profile: reject a larger/unmetered resolved invocation without executing it. */
   readonly verificationMaxFuel?: number
-  /**
-   * Where kernels run reducer calls (`reducer-host.ts`): default in process; a worker host keeps
-   * long calls off the session thread. Kernels and replays built from these options inherit it.
-   */
-  readonly reducerHost?: ReducerHost
   /** Optional static pre-compiled WebAssembly.Module (required on Cloudflare Workers). */
   readonly wasmModule?: WebAssembly.Module
   /** A loaded SQLite-CAS driver (eager). Without one, `builtins` can provide it when a program first needs it. */
@@ -389,6 +385,27 @@ export const OP_OUTCOME_UNAVAILABLE = 'op_outcome:unavailable: a page-log progra
 
 /** A history lookup a page-log fold cannot answer: the program gets it as an ordinary error. */
 class FoldHistoryUnavailableError extends Error {}
+
+const HOST_READ_PENDING_BRAND = Symbol.for('chronolog.host-read-pending')
+
+/**
+ * A synchronous read the invocation's host answers asynchronously is not held yet (on a reducer
+ * worker: `ctx.importLocalView`, answered by the session, see `HOST_READS` in `reducer-host.ts`).
+ * Like a pending derivation it is uncatchable: the attempt ends, `load()` fetches what it needs,
+ * and the invocation runs again from the start. Only the final attempt's meter and result are
+ * reported, so outcome and fuel are those of a host that answered at once.
+ */
+export class HostReadPendingError extends Error {
+  readonly code = 'HOST_READ_PENDING' as const
+  readonly [HOST_READ_PENDING_BRAND] = true
+  constructor(readonly what: string, readonly load: () => Promise<void>) {
+    super(`HOST_READ_PENDING:${what}`)
+    this.name = 'HostReadPendingError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (HOST_READ_PENDING_BRAND in value || Object.prototype.isPrototypeOf.call(HostReadPendingError.prototype, value))
+  }
+}
 
 function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
   return `fold_heads:unknown: this fold keeps no history, so it does not know the last write of ${kind} ${key.slice(0, 16)}`
@@ -1180,6 +1197,7 @@ export class QuickJsSandbox {
     // working set exceeds the LRU cache.
     const faulted = new Set<string>()
     let derivations = 0
+    let hostReads = 0
     let provisions = 0
     // One count per call, however many attempts it took
     perfCount(`vm.${input.method}`)
@@ -1268,6 +1286,13 @@ export class QuickJsSandbox {
             if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
             await input.derive.resolve(err.request, deriveView(input))
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
+            continue
+          }
+          if (err instanceof HostReadPendingError) {
+            // A read its host answers asynchronously (a reducer worker asking the session): fetch it
+            // and run again, as for a pending derivation
+            if (++hostReads > MAX_HOST_READS_PER_INVOCATION) throw new Error('HOST_READ_LIMIT', { cause: err })
+            await err.load()
             continue
           }
           throw err
@@ -1473,7 +1498,7 @@ export class QuickJsSandbox {
     let openPageFiles: Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null = null
     let nextPageFileId = 1
     let openMachines: Map<number, MachineInstance> | null = null
-    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | MachineReplayDivergedError | null = null
+    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | HostReadPendingError | MachineReplayDivergedError | null = null
     /**
      * Every host bridge (`callHost`, `callMember`, `callView`, nested queries, the module loader and
      * normalizer, SQL's host functions) passes what it caught through here: a missing node, an
@@ -1482,7 +1507,7 @@ export class QuickJsSandbox {
      * cannot catch it.
      */
     const latchInterruption = (error: unknown): void => {
-      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError) interruption ??= error
+      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError) interruption ??= error
       else {
         const fault = hostFaultOf(error)
         if (fault !== null) stack.hostFault ??= fault

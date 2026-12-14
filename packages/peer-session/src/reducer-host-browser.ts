@@ -4,9 +4,9 @@
  * notices the name (`isReducerWorkerScope`) and serves the reducer protocol instead of an owner
  * (`serveTabWorkerOwner` does this itself), so no extra asset or bundle entry is needed.
  */
-import { createWorkerReducerHost, type ReducerLane, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 
-/** Name prefix of a reducer worker (`<prefix><lane>`). */
+/** Name prefix of a reducer worker (`<prefix><pool index>`). */
 export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'
 
 /** True inside a reducer worker started by `createBrowserReducerHost`. */
@@ -40,7 +40,7 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
   const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
   if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
   return createWorkerReducerHost({
-    spawn: (lane: ReducerLane) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${lane}` })),
+    spawn: (index: number) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${index}` })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
   })

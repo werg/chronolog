@@ -1,0 +1,612 @@
+/**
+ * Reducer host parity on page logs (docs/KERNEL_WORKER.md).
+ *
+ * 1. Cross-host determinism: a page-log program run in process (a bare `QuickJsSandbox`), on a
+ *    reducer worker, and on a spill worker (the pool's first worker busy, so the call goes to a
+ *    second) folds to the same outcome, state and fuel for a plain write, a derive-enabled binding
+ *    (`chronolog:derive` resolved through the session, its run on another worker), an ephemeral
+ *    local-view read (`ctx.importLocalView` answered through the host-read channel), and the
+ *    nearest refusals: a durable `importLocalView`, and a derivation the session cannot run.
+ * 2. End to end: the same through `LogSession` folds (the kernel's own refusal of a durable local
+ *    view read crosses the worker boundary as the same refusal).
+ * 3. Branch read ACL: the TypeScript `evaluateBranchRead` / `resolveBranchForPrincipal` and the
+ *    `chronolog/publications` program's `canRead` / `resolveBranch` queries answer alike, in the
+ *    exact invocation shape of a page-log fold and end to end on a page log.
+ * 4. Closed imports: a worker-hosted fold and an in-process fold of the same facts agree on every
+ *    outcome, refusal and state, including an import outside the closed set and nested `ctx.query`.
+ */
+import { readFileSync } from 'node:fs'
+import { afterAll, describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { utf8 } from '@chronolog/canonical'
+import {
+  branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal,
+  type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike, type JsonValue,
+} from '@chronolog/protocol'
+import {
+  CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
+  putMachineDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type ReducerSandbox,
+} from '@chronolog/materializer'
+import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { DerivationTable } from '@chronolog/materializer/derivation-table'
+import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, ProgramRejectedError, SovereignFuelMeter } from '@chronolog/kernel'
+import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
+import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
+import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
+
+const LOG_ID = 'ab'.repeat(32)
+const EMULATOR = new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url)))
+
+const hosts: WorkerReducerHost[] = []
+const sandboxes: ReducerSandbox[] = []
+afterAll(async () => {
+  for (const s of sandboxes.splice(0)) s.dispose()
+  for (const h of hosts.splice(0)) await h.close()
+})
+
+/** A Node worker host whose first worker runs (a host still starting runs calls in process, which would prove nothing). */
+async function readyWorkerHost(): Promise<WorkerReducerHost> {
+  const host = createSourceReducerHost()
+  hosts.push(host)
+  sandboxes.push(host.sandbox({}))
+  for (let i = 0; i < 3_000 && !host.workersReady && !host.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  expect([host.workersReady, host.degraded]).toEqual([true, false])
+  return host
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Cross-host determinism of page-log programs
+// ---------------------------------------------------------------------------------------------
+
+/** A counter; a local-view reader (the guest's catch never sees a pending host read); a deriving reducer. */
+const COUNTER = `export default {
+  reduce(state, tx) { return { ok: true, state: { n: ((state && state.n) || 0) + Number(tx.payload.by) } }; },
+  query(state) { return state; },
+};`
+const VIEWER = `export default {
+  reduce(state, tx, ctx) {
+    let entry, caught = null;
+    try { entry = ctx.importLocalView('vfs', 'dentry', String(tx.payload.path)); } catch (e) { caught = String(e && e.message); }
+    if (caught !== null && tx.payload.strict) throw new Error(caught);
+    return { ok: true, state: { seen: [...((state && state.seen) || []), { path: tx.payload.path, entry: entry === undefined ? null : entry, caught }] } };
+  },
+  query(state) { return state; },
+};`
+const DERIVER = `import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { a: tx.payload.a, spin: tx.payload.spin || 0 }, context: ctx.topic('kv') });
+    return { ok: true, state: { out, k: ((state && state.k) || 0) + 1 } };
+  },
+  query(state) { return state; },
+};`
+/** The descriptor's host: adds its input to what `kv` holds, after `spin` rounds of work. */
+const HOST = `export default {
+  derive({ inputs, context }) {
+    const b = context && typeof context.b === 'number' ? context.b : 0;
+    let x = 0;
+    for (let i = 0; i < inputs.spin; i++) x = (x * 31 + i) % 1000003;
+    return { output: { sum: inputs.a + b, x }, reads: { b } };
+  },
+  query(context, q) { const b = context && typeof context.b === 'number' ? context.b : 0; return q.query === 'valid' && q.reads.b === b; },
+};`
+/** Holds its worker until the gate opens: a host read the session answers late. */
+const GATE = `export default { reduce(state, tx, ctx) { ctx.importLocalView('gate', 'gate', 'open'); return { ok: true, state: 1 }; } };`
+
+async function programSetup() {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
+    (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
+  const emulator = await cas.put(EMULATOR, [], 'public')
+  const descriptor = await putMachineDescriptor(cas, {
+    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
+    host: { module: await pkg('test/host', HOST, ['chronolog:machine']), imports: {} }, maxRamBytes: 1 << 20, maxFuel: 50_000_000,
+  })
+  const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
+    const b = { topic, domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, ...(config === undefined ? {} : { config }) }
+    return { ...b, programHash: bindingProgramHash(b) }
+  }
+  return {
+    cas, descriptor,
+    counter: bind('counter', await pkg('test/counter', COUNTER, [])),
+    viewer: bind('viewer', await pkg('test/viewer', VIEWER, [])),
+    deriver: bind('calc', await pkg('test/calc', DERIVER, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }),
+    gate: bind('gate', await pkg('test/gate', GATE, [])),
+  }
+}
+
+type Setup = Awaited<ReturnType<typeof programSetup>>
+type FoldContext = Parameters<ModuleProgram['reduce']>[3]
+
+interface FoldCase {
+  readonly binding: (s: Setup) => BindRegister
+  readonly payload: JsonValue
+  readonly state?: unknown
+  readonly topics?: Record<string, unknown>
+  readonly localView?: (domain: string, view: string, key: string) => unknown
+  readonly derive?: (s: Setup, sandbox: ReducerSandbox) => DeriveHost
+}
+
+/** Fold one fact's command through a program on `sandbox`, as `log-programs.ts` does: outcome, meter and usage. */
+async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
+  const derive = c.derive?.(s, sandbox)
+  const programs = new ModulePrograms({ logId: LOG_ID, cas: s.cas, sandbox, ...(derive === undefined ? {} : { deriveHost: () => derive }) })
+  const program = programs.forBinding(c.binding(s))
+  const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
+  const ctx = {
+    label: 'public', domain: 'app', topic: c.binding(s).topic, settled: true, meter,
+    readableTopics: () => c.topics ?? {},
+    topicPrograms: () => new Map<string, string>(),
+    authorityGrants: () => undefined,
+    foldHeads: () => undefined,
+    importLocalView: c.localView ?? (() => undefined),
+    intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: 'stable-op',
+    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topic, command: 'do', input: c.payload }], updateIndex: 0, content: [],
+  } as unknown as FoldContext
+  let outcome: unknown
+  try {
+    outcome = { state: (await program.reduce(c.state ?? null, 'do', c.payload, ctx)).state }
+  } catch (err) {
+    outcome = { error: err instanceof ProgramRejectedError ? 'rejected' : err instanceof FoldInterruptedError ? 'interrupted' : 'thrown', name: (err as Error).name, message: (err as Error).message }
+  }
+  return { outcome, totalFuel: meter.totalFuel, usage: meter.snapshotUsage(), exhausted: meter.exhausted }
+}
+
+const VFS: Record<string, JsonValue> = { '/etc/motd': [['/etc/motd', 'ino-7', 'sha256-abc']] }
+
+const CASES: Readonly<Record<string, FoldCase>> = {
+  'plain write': { binding: s => s.counter, payload: { by: 5 }, state: { n: 2 } },
+  'derive-enabled binding': {
+    binding: s => s.deriver, payload: { a: 2, spin: 1_000 }, topics: { kv: { b: 40 } },
+    derive: (s, sandbox) => new DerivationTable({ cas: s.cas, sandbox, allowed: new Set([s.descriptor]), policy: { mode: 'execute' }, logId: LOG_ID }),
+  },
+  'ephemeral local-view read': {
+    binding: s => s.viewer, payload: { path: '/etc/motd' },
+    localView: (domain, view, key) => domain === 'vfs' && view === 'dentry' ? VFS[key] : undefined,
+  },
+  'ephemeral local-view miss': {
+    binding: s => s.viewer, payload: { path: '/nope' },
+    localView: (domain, view, key) => domain === 'vfs' && view === 'dentry' ? VFS[key] : undefined,
+  },
+  'refused: durable importLocalView': {
+    binding: s => s.viewer, payload: { path: '/etc/motd', strict: true },
+    localView: () => { throw new ProgramRejectedError('LOCAL_VIEW_IN_DURABLE_REDUCE', 'ctx.importLocalView is for ephemeral topics only') },
+  },
+  'refused: a derivation this device cannot run': {
+    binding: s => s.deriver, payload: { a: 1 }, topics: { kv: { b: 1 } },
+    derive: () => ({
+      answer: () => undefined,
+      resolve: async () => { throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DERIVATION_RUN_FAILED:test' }) },
+    }),
+  },
+}
+
+describe('page-log programs fold alike in process, on a reducer worker and on a spill worker', () => {
+  it('outcome, state and fuel agree for writes, derivations, local-view reads and their refusals', async () => {
+    const s = await programSetup()
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    const host = await readyWorkerHost()
+    const onWorker = host.sandbox({})
+    sandboxes.push(onWorker)
+
+    const results: Record<string, unknown> = {}
+    for (const [name, c] of Object.entries(CASES)) {
+      const reference = await foldOn(s, inProcess, c)
+      const worker = await foldOn(s, onWorker, c)
+      expect([name, worker]).toEqual([name, reference])
+      results[name] = reference
+    }
+    // The calls crossed: a reducer worker ran them, not the in-process endpoint
+    expect(host.poolStats()).toMatchObject({ inProcessCalls: 0 })
+    expect(host.poolStats().workerCalls).toBeGreaterThanOrEqual(Object.keys(CASES).length)
+
+    // A spill worker: the first worker held by a call waiting on the session, so every case runs on another
+    let open!: () => void
+    const gate = new Promise<void>(resolve => { open = resolve })
+    const held = foldOn(s, onWorker, { binding: x => x.gate, payload: null, localView: () => gate.then(() => true) })
+    for (const [name, c] of Object.entries(CASES)) {
+      expect([name, await foldOn(s, onWorker, c)]).toEqual([name, results[name]])
+    }
+    const stats = host.poolStats()
+    expect(stats.spawned).toBeGreaterThanOrEqual(2)
+    expect(stats.waited).toBeGreaterThanOrEqual(1)
+    expect(stats.inProcessCalls).toBe(0)
+    open()
+    expect((await held).outcome).toEqual({ state: 1 })
+
+    // What each case decided (the in-process reference)
+    expect(results['plain write']).toMatchObject({ outcome: { state: { n: 7 } } })
+    expect(results['derive-enabled binding']).toMatchObject({ outcome: { state: { out: { sum: 42 }, k: 1 } } })
+    expect(results['ephemeral local-view read']).toMatchObject({ outcome: { state: { seen: [{ path: '/etc/motd', entry: VFS['/etc/motd'], caught: null }] } } })
+    expect(results['ephemeral local-view miss']).toMatchObject({ outcome: { state: { seen: [{ path: '/nope', entry: null, caught: null }] } } })
+    expect(results['refused: durable importLocalView']).toMatchObject({ outcome: { error: 'rejected', message: expect.stringContaining('LOCAL_VIEW_IN_DURABLE_REDUCE') } })
+    expect(results['refused: a derivation this device cannot run']).toMatchObject({ outcome: { error: 'interrupted', name: 'FoldInterruptedError' } })
+    for (const name of ['plain write', 'derive-enabled binding', 'ephemeral local-view read']) {
+      expect((results[name] as { totalFuel: number }).totalFuel, name).toBeGreaterThan(0)
+    }
+  }, 180_000)
+
+  it('the in-process endpoint (a host without workers) folds alike too', async () => {
+    const s = await programSetup()
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    const { createWorkerReducerHost } = await import('@chronolog/materializer/reducer-host')
+    const host = createWorkerReducerHost()
+    hosts.push(host)
+    const sandbox = host.sandbox({})
+    sandboxes.push(sandbox)
+    for (const [name, c] of Object.entries(CASES)) {
+      expect([name, await foldOn(s, sandbox, c)]).toEqual([name, await foldOn(s, inProcess, c)])
+    }
+    expect(host.poolStats()).toMatchObject({ spawned: 0, workerCalls: 0 })
+    expect(host.poolStats().inProcessCalls).toBeGreaterThanOrEqual(Object.keys(CASES).length)
+  }, 120_000)
+})
+
+// ---------------------------------------------------------------------------------------------
+// 2. End to end through LogSession folds
+// ---------------------------------------------------------------------------------------------
+
+describe('LogSession folds on a worker host agree with in-process folds', () => {
+  it('a write, a derivation and a durable local-view read refused alike, to the same state root', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv', 'calc', 'viewer'] }] })
+    const s = await programSetup()
+    const KV = `export default { reduce(state, tx) { return { ok: true, state: { b: tx.payload.b } }; }, query(state) { return state; } };`
+    const kv = (await putPackageDag(s.cas, { name: 'test/kv', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': KV }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
+    const writerSandbox = new QuickJsSandbox()
+    sandboxes.push(writerSandbox)
+    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+    await writer.bootFromHost()
+    for (const [topic, module, config] of [['kv', kv, {}], ['calc', s.deriver.module, { derive: { descriptors: [s.descriptor] } }], ['viewer', s.viewer.module, {}]] as const) {
+      expect((await writer.bindTopic({ domain: 'app', topic, module, imports: {}, config })).ok, topic).toBe(true)
+    }
+    const ids: string[] = []
+    const base = Date.now()
+    ids.push((await writer.authorCommand({ domain: 'app', topic: 'kv', command: 'set', input: { b: 10 }, authorTimeMs: base + 1 })).factId)
+    ids.push((await writer.authorCommand({ domain: 'app', topic: 'calc', command: 'calc', input: { a: 5, spin: 10 }, authorTimeMs: base + 2 })).factId)
+    ids.push((await writer.authorCommand({ domain: 'app', topic: 'viewer', command: 'read', input: { path: '/etc/motd' }, authorTimeMs: base + 3 })).factId)
+    await writer.syncWithHost()
+    const engine = writer.getEngine('app')
+    expect(engine.getTopicState('calc')).toMatchObject({ out: { sum: 15 } })
+    // The kernel refuses a durable local-view read; the reader catches nothing and records the error it saw
+    expect(engine.getTopicState('viewer')).toMatchObject({ seen: [{ path: '/etc/motd', entry: null, caught: expect.stringContaining('LOCAL_VIEW_IN_DURABLE_REDUCE') }] })
+
+    const host = await readyWorkerHost()
+    const sandbox = host.sandbox({})
+    sandboxes.push(sandbox)
+    const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host: service, domains: genesis.domains,
+      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+    await reader.bootFromHost()
+    await reader.syncWithHost()
+    const onWorker = reader.getEngine('app')
+    for (const id of ids) expect(onWorker.getOutcome(id, 0)).toEqual(engine.getOutcome(id, 0))
+    for (const topic of ['kv', 'calc', 'viewer']) expect([topic, onWorker.getTopicState(topic)]).toEqual([topic, engine.getTopicState(topic)])
+    expect(onWorker.computeStateRoot()).toBe(engine.computeStateRoot())
+    expect(host.poolStats().inProcessCalls).toBe(0)
+  }, 180_000)
+})
+
+// ---------------------------------------------------------------------------------------------
+// 3. Branch read ACL (in process)
+// ---------------------------------------------------------------------------------------------
+
+const ADMIN_GRANTS = ['administrator', 'publisher', 'writer', 'reader', 'member']
+const MEMBER_GRANTS = ['writer', 'reader', 'member']
+const pks = ['aa', 'bb', 'cc', 'dd'].map(b => b.repeat(1952))
+const accounts = ['acc-1', 'acc-2', 'acc-3']
+const groups = ['eng', 'Ops', 'design', 'VIP']
+const links = ['lnk-1', 'lnk-2']
+const invites = ['11111111111111111111111111111111', '22222222222222222222222222222222']
+const branchNames = ['main', 'preview', 'alice', 'team', 'hidden-x']
+
+const policyArb: fc.Arbitrary<BranchPolicyLike> = fc.record({
+  kind: fc.constantFrom<'shared' | 'personal'>('shared', 'personal'),
+  owner: fc.option(fc.record({
+    accountId: fc.option(fc.constantFrom(...accounts), { nil: undefined }),
+    publicKey: fc.option(fc.constantFrom(...pks), { nil: undefined }),
+  }), { nil: undefined }),
+  read: fc.record({
+    mode: fc.constantFrom<'all' | 'members' | 'restricted'>('all', 'members', 'restricted'),
+    keys: fc.subarray(pks),
+    accounts: fc.subarray(accounts),
+    links: fc.subarray([...links, ...invites.map(i => `invite:${i}`)]),
+    groups: fc.subarray(groups),
+    hidden: fc.boolean(),
+  }),
+}).map(r => ({
+  kind: r.kind,
+  ...(r.owner === undefined ? {} : { owner: {
+    ...(r.owner.accountId === undefined ? {} : { accountId: r.owner.accountId }),
+    ...(r.owner.publicKey === undefined ? {} : { publicKey: r.owner.publicKey }),
+  } }),
+  read: r.read,
+}))
+
+const memberArb: fc.Arbitrary<BranchAdmissionMemberLike> = fc.record({
+  publicKey: fc.constantFrom(...pks),
+  administrator: fc.boolean(),
+  attested: fc.option(fc.record({
+    accountId: fc.option(fc.constantFrom(...accounts), { nil: undefined }),
+    groups: fc.subarray(groups),
+  }), { nil: undefined }),
+}).map(m => ({
+  publicKey: m.publicKey,
+  administrator: m.administrator,
+  ...(m.attested === undefined ? {} : { attested: {
+    ...(m.attested.accountId === undefined ? {} : { accountId: m.attested.accountId }),
+    attestation: { payload: { publicKey: m.publicKey, groups: m.attested.groups } },
+  } }),
+}))
+
+const principalArb: fc.Arbitrary<BranchReadPrincipal> = fc.record({
+  accountId: fc.option(fc.constantFrom(...accounts), { nil: null }),
+  keys: fc.subarray(pks),
+  linkId: fc.option(fc.constantFrom(...links), { nil: null }),
+  inviteIds: fc.subarray(invites),
+  isOwner: fc.boolean(),
+  isAnonymous: fc.boolean(),
+})
+
+const routeTargets = [...accounts.map(a => `account:${a}`), ...pks.map(k => `pk:${k}`), ...invites.map(i => `invite:${i}`), ...links.map(l => `link:${l}`)]
+
+const caseArb = fc.record({
+  bucketedMembers: fc.boolean(),
+  members: fc.array(memberArb, { minLength: 0, maxLength: 4 }),
+  defaultBranch: fc.constantFrom('main', 'preview'),
+  branches: fc.array(fc.tuple(fc.constantFrom(...branchNames), policyArb), { minLength: 1, maxLength: 5 }),
+  routes: fc.array(fc.tuple(fc.constantFrom(...routeTargets), fc.constantFrom(...branchNames, 'nonexistent')), { minLength: 0, maxLength: 6 }),
+  principal: principalArb,
+  queryBranch: fc.constantFrom(...branchNames, 'missing-branch', 'toString'),
+  availableBranches: fc.option(fc.subarray(branchNames), { nil: undefined }),
+})
+
+/** The `$publications` state and the TS view of the same branches and routes. */
+function publicationsState(defaultBranch: string, branches: readonly (readonly [string, BranchPolicyLike])[], routes: readonly (readonly [string, string])[]) {
+  const stored: Record<string, JsonValue> = {}
+  const ts: Record<string, { readonly policy?: BranchPolicyLike }> = {}
+  for (const [name, policy] of branches) {
+    stored[name] = { name, revision: 0, current: null, history: [], policy: policy as unknown as JsonValue }
+    ts[name] = { policy }
+  }
+  const routeMap: Record<string, string> = {}
+  for (const [target, branch] of routes) routeMap[target] = branch
+  const state = { format: 'chronolog-publications/v2', defaultBranch, branches: stored, routes: routeMap } as unknown as JsonValue
+  return { state, ts: { defaultBranch, branches: ts, routes: routeMap } satisfies BranchStateLike }
+}
+
+/** `$admission.members` as a page-log program would read it through `ctx.topic`, flat or bucketed. */
+function membersTopic(members: readonly BranchAdmissionMemberLike[], bucketed: boolean): Record<string, JsonValue> {
+  const out: Record<string, Record<string, JsonValue> | JsonValue> = {}
+  for (const m of members) {
+    const record = { publicKey: m.publicKey, reader: true, writer: true, administrator: m.administrator === true,
+      ...(m.attested === undefined ? {} : { attested: m.attested as unknown as JsonValue }) }
+    if (!bucketed) { out[m.publicKey] = record; continue }
+    const bucket = m.publicKey.slice(0, 2)
+    out[bucket] = { ...(out[bucket] as Record<string, JsonValue> | undefined ?? {}), [m.publicKey]: record }
+  }
+  return out
+}
+
+describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answer alike on page logs', () => {
+  /** A query of the publications program in the invocation shape of a page-log fold (`log-programs.ts`). */
+  async function publications() {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const imports = await seedStandardModules(cas)
+    const sandbox = new QuickJsSandbox()
+    sandboxes.push(sandbox)
+    return async (state: JsonValue, payload: JsonValue, opts: { grants: Record<string, readonly string[]>; topics?: Record<string, JsonValue> }) => {
+      const res = await sandbox.invoke({
+        imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
+        moduleSpecifier: 'chronolog/publications', exportName: 'signedReleases', method: 'query', logId: LOG_ID,
+        state, payload, topics: opts.topics ?? {}, authorityGrants: opts.grants,
+        cas, casPartition: 'public', readOnly: true, publicOnly: false, executionState: null,
+        maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
+      })
+      if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)
+      return res.value
+    }
+  }
+
+  it('hides prototype-property branch names in both, and never routes to one', async () => {
+    const query = await publications()
+    const { state, ts } = publicationsState('main', [['main', { kind: 'shared', read: { mode: 'all' } }]], [['account:evil', 'toString']])
+    const admission = branchAdmissionFromMembers([])
+    for (const bad of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+      expect(evaluateBranchRead(ts, bad, {}, admission)).toEqual({ allowed: false, hidden: true })
+      expect(await query(state, { kind: 'canRead', branch: bad, principal: {} }, { grants: {} })).toEqual({ allowed: false, hidden: true })
+      expect(await query(state, { branch: bad }, { grants: {} })).toMatchObject({ revision: 0, current: null })
+    }
+    // The nearest accepted read: the existing branch is readable to anyone in both
+    expect(evaluateBranchRead(ts, 'main', {}, admission)).toEqual({ allowed: true, hidden: false })
+    expect(await query(state, { kind: 'canRead', branch: 'main', principal: {} }, { grants: {} })).toEqual({ allowed: true, hidden: false })
+    const evil = { accountId: 'evil' }
+    expect(resolveBranchForPrincipal(ts, evil, admission).branch).toBe('main')
+    expect(await query(state, { kind: 'resolveBranch', principal: evil }, { grants: {} })).toEqual(resolveBranchForPrincipal(ts, evil, admission))
+  })
+
+  it('fast-check: canRead and resolveBranch match 1-to-1 across random policies, flat and bucketed members, grants and principals', async () => {
+    const query = await publications()
+    await fc.assert(fc.asyncProperty(caseArb, async scenario => {
+      const byKey = new Map<string, BranchAdmissionMemberLike>()
+      for (const m of scenario.members) byKey.set(m.publicKey, m)
+      const members = [...byKey.values()]
+      const { state, ts } = publicationsState(scenario.defaultBranch, scenario.branches, scenario.routes)
+      // The authority answers ctx.can: an administrator holds `administrator`, as a page log grants it
+      const grants = Object.fromEntries(members.map(m => [m.publicKey, m.administrator === true ? ADMIN_GRANTS : MEMBER_GRANTS]))
+      const admission = branchAdmissionFromMembers(members)
+      const topics = { $admission: { members: membersTopic(members, scenario.bucketedMembers) } }
+      const principal = scenario.principal as unknown as JsonValue
+      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { grants, topics }))
+        .toEqual(evaluateBranchRead(ts, scenario.queryBranch, scenario.principal, admission))
+      expect(await query(state, {
+        kind: 'resolveBranch', principal, ...(scenario.availableBranches === undefined ? {} : { availableBranches: scenario.availableBranches }),
+      }, { grants, topics })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
+    }), { numRuns: 40, seed: 20261130 })
+  }, 120_000)
+
+  it('end to end on a page log: the bound program answers as TypeScript over the log\'s own authority', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), writer = createLogIdentity(), outsider = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['releases'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sandbox = new QuickJsSandbox()
+    sandboxes.push(sandbox)
+    const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+    await session.bootFromHost()
+    const imports = await seedStandardModules(cas)
+    const { state, ts } = publicationsState('main', [
+      ['main', { kind: 'shared', read: { mode: 'restricted', keys: [writer.publicKeyHex] } }],
+      ['team', { kind: 'shared', read: { mode: 'members', hidden: true } }],
+      ['alice', { kind: 'personal', owner: { accountId: 'acc-1' }, read: { mode: 'restricted', groups: ['eng'] } }],
+    ], [['account:acc-1', 'alice'], [`pk:${outsider.publicKeyHex}`, 'team']])
+    expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports, initialState: state })).ok).toBe(true)
+    await session.syncWithHost()
+    // The page log grants the creator administration; no `$admission` members exist on a page log
+    const admission = branchAdmissionFromMembers([{ publicKey: owner.publicKeyHex, administrator: true }])
+    const principals: BranchReadPrincipal[] = [
+      { keys: [owner.publicKeyHex] }, { keys: [writer.publicKeyHex] }, { keys: [outsider.publicKeyHex] },
+      { accountId: 'acc-1', keys: [] }, { keys: [], isAnonymous: true }, {},
+    ]
+    const answers: unknown[] = []
+    for (const principal of principals) {
+      for (const branch of ['main', 'team', 'alice', 'toString']) {
+        const got = await session.query('app', 'releases', { kind: 'canRead', branch, principal })
+        expect(got).toEqual(evaluateBranchRead(ts, branch, principal, admission))
+        answers.push(got)
+      }
+      expect(await session.query('app', 'releases', { kind: 'resolveBranch', principal })).toEqual(resolveBranchForPrincipal(ts, principal, admission))
+    }
+    // The nearest refusals hold on the log: an outsider key is refused the restricted branch the
+    // owner reads. A page log gives programs no `$admission` members, so a `groups` read policy
+    // grants nobody (no attested groups to match) while its owner account still reads it
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [outsider.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [owner.publicKeyHex] } })).toEqual({ allowed: true, hidden: false })
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { keys: [writer.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { accountId: 'acc-1', keys: [] } })).toEqual({ allowed: true, hidden: false })
+    expect(answers).toContainEqual({ allowed: false, hidden: true })
+  }, 120_000)
+})
+
+// ---------------------------------------------------------------------------------------------
+// 4. Closed imports across a worker host and the in-process sandbox
+// ---------------------------------------------------------------------------------------------
+
+describe('closed imports: a worker-hosted fold and an in-process fold of the same facts agree', () => {
+  it('direct, transitive package dependencies and nested ctx.query; an import outside the closed set is refused alike', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [
+      { domain: 'app', isDefaultDomain: true, topics: ['openLeak', 'closedLeak', 'closedOk', 'caller'] },
+    ] })
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const std = await seedStandardModules(cas)
+    const ambient = 'cas:sha256-' + await cas.put(utf8('export const secret = "AMBIENT_OK";'), [], 'public')
+    const leaker = await putPackageDag(cas, {
+      name: 'ambient-leaker',
+      files: { 'index.js': `import { secret } from '@app/ambient';
+        export default {
+          reduce(state, tx) { return { ok: true, state: { v: secret + ':' + String(tx.payload) } }; },
+          query(state) { return { secret, state }; },
+        };` },
+      exports: { '.': 'index.js' },
+    })
+    const helper = await putPackageDag(cas, {
+      name: 'closed-helper',
+      files: { 'index.js': `import { validate } from 'chronolog/schema';
+        export function checkDelta(input) {
+          return validate({ type: 'object', properties: { delta: { type: 'number' } }, required: ['delta'] }, input);
+        }` },
+      exports: { '.': 'index.js' },
+      dependencies: { 'chronolog/schema': std['chronolog/schema']! },
+    })
+    const closed = await putPackageDag(cas, {
+      name: 'closed-self-contained-pinned',
+      files: { 'index.js': `import { checkDelta } from 'closed-helper';
+        export default {
+          reduce(state, tx) {
+            const cur = state || { count: 0, log: [] };
+            const v = checkDelta(tx.payload);
+            if (!v.ok) return v;
+            const n = Number(tx.payload.delta);
+            return { ok: true, state: { count: cur.count + n, log: cur.log.concat([n]) } };
+          },
+          query(state, input) { const cur = state || { count: 0, log: [] }; return input && input.kind === 'sum' ? cur.count : cur; },
+        };` },
+      exports: { '.': 'index.js' },
+      dependencies: { 'closed-helper': helper.ref },
+    })
+    const caller = 'cas:sha256-' + await cas.put(utf8(`export default {
+      reduce(state, tx, ctx) {
+        if (tx.payload === 'call-closed-leaker') return { ok: true, state: { res: ctx.query('closedLeak', null) } };
+        if (tx.payload === 'call-closed-ok') return { ok: true, state: { res: ctx.query('closedOk', { kind: 'sum' }) } };
+        return { ok: true, state: { res: ctx.query('openLeak', null) } };
+      },
+      query(state) { return state; },
+    };`), [], 'public')
+
+    const writerSandbox = new QuickJsSandbox()
+    sandboxes.push(writerSandbox)
+    const writer = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: writerSandbox } })
+    await writer.bootFromHost()
+    // The binding's import map is the whole world of its program: the open binding names
+    // `@app/ambient`, the closed one does not; the closed package brings its own dependencies
+    for (const [topic, module, imports] of [
+      ['openLeak', leaker.ref, { '@app/ambient': ambient }],
+      ['closedLeak', leaker.ref, {}],
+      ['closedOk', closed.ref, {}],
+      ['caller', caller, {}],
+    ] as const) {
+      expect((await writer.bindTopic({ domain: 'app', topic, module, imports, initialState: topic === 'closedOk' ? { count: 0, log: [] } : null })).ok, topic).toBe(true)
+    }
+    const base = Date.now()
+    const steps = [
+      { topic: 'openLeak', input: 'hi', rejected: false },
+      { topic: 'closedLeak', input: 'hi', rejected: true },
+      { topic: 'closedOk', input: { delta: 7 }, rejected: false },
+      { topic: 'closedOk', input: { nope: 1 }, rejected: true },
+      { topic: 'caller', input: 'call-open', rejected: false },
+      { topic: 'caller', input: 'call-closed-ok', rejected: false },
+      { topic: 'caller', input: 'call-closed-leaker', rejected: true },
+    ]
+    const ids: string[] = []
+    for (const [i, step] of steps.entries()) {
+      const res = await writer.authorCommand({ domain: 'app', topic: step.topic, command: 'do', input: step.input, authorTimeMs: base + i })
+      ids.push(res.factId)
+    }
+    await writer.syncWithHost()
+
+    const workerHost = await readyWorkerHost()
+    const workerSandbox = workerHost.sandbox({})
+    sandboxes.push(workerSandbox)
+    const onWorker = await LogSession.open({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+      modules: { cas: new ContentAddressedStore({ store }), sandbox: workerSandbox } })
+    await onWorker.bootFromHost()
+    await onWorker.syncWithHost()
+
+    const engines = [writer.getEngine('app'), onWorker.getEngine('app')]
+    for (const [i, step] of steps.entries()) {
+      const [inProc, worker] = engines.map(e => e.getOutcome(ids[i]!, 0))
+      expect(worker, `${step.topic} ${JSON.stringify(step.input)}`).toEqual(inProc)
+      expect(inProc?.status, `${step.topic} ${JSON.stringify(step.input)}: ${inProc?.reason ?? ''}`).toBe(step.rejected ? 'rejected' : 'accepted')
+    }
+    // An import outside the closed set fails to load; the nested query of it fails the caller alike
+    expect(engines[0]!.getOutcome(ids[1]!, 0)?.reason).toMatch(/^vm:module_load_error/u)
+    expect(engines[0]!.getOutcome(ids[3]!, 0)?.reason).toMatch(/^schema:required/u)
+    expect(engines[0]!.getOutcome(ids[6]!, 0)?.reason).toMatch(/TOPIC_QUERY_FAILED:vm:module_load_error/u)
+    for (const topic of ['openLeak', 'closedLeak', 'closedOk', 'caller']) {
+      expect([topic, engines[1]!.getTopicState(topic)]).toEqual([topic, engines[0]!.getTopicState(topic)])
+    }
+    expect(engines[0]!.getTopicState('openLeak')).toEqual({ v: 'AMBIENT_OK:hi' })
+    expect(engines[0]!.getTopicState('caller')).toEqual({ res: 7 })
+    expect(await onWorker.query('app', 'closedOk', { kind: 'sum' })).toBe(7)
+    expect(engines[1]!.computeStateRoot()).toBe(engines[0]!.computeStateRoot())
+    expect([workerHost.workersReady, workerHost.degraded, workerHost.poolStats().inProcessCalls]).toEqual([true, false, 0])
+  }, 120_000)
+})

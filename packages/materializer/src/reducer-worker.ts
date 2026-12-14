@@ -2,13 +2,19 @@
  * The reducer worker's side of the `WorkerReducerHost` protocol (reducer-host.ts,
  * docs/KERNEL_WORKER.md). It holds caches only: one `QuickJsSandbox` per session kernel, a CAS per
  * session CAS that reads through to the session, and the topic states each sandbox was last sent.
- * Invocations run one at a time in arrival order; CAS replies are handled as they arrive.
+ * Invocations run one at a time in arrival order; CAS and host-read replies are handled as they
+ * arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
-import { QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
-import { toWireError, type FromWorker, type ToWorker, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics } from './reducer-host.js'
+import { BuiltinRuntime } from './builtin-runtime.js'
+import type { DeriveHost } from './derive-bridge.js'
+import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
+import {
+  fromWireError, toWireError,
+  type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
+} from './reducer-host.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
 export interface ReducerWorkerPort {
@@ -21,7 +27,70 @@ export interface ServeReducerWorkerOptions {
   readonly loadSqliteDriver?: (module: WebAssembly.Module | null) => Promise<SqliteBuiltinDriver>
   /** Byte bound of each worker CAS cache (default 48 MiB). */
   readonly cacheBytes?: number
+  /**
+   * Serve the host's in-process endpoint (`inProcessReducerEndpoint`): messages are not cloned,
+   * sandboxes open with the session's own options (`open.loopback`) and use the session's CAS
+   * (`invoke.loopback`), calls run concurrently as on a bare sandbox (a worker thread runs one at a
+   * time), and perf counters are the session's own (never reset or reported).
+   */
+  readonly loopback?: boolean
 }
+
+/**
+ * One call's host reads (`HOST_READS` in reducer-host.ts): what the session answered, kept for the
+ * call's later attempts (each attempt asks the same questions until one it has no answer for).
+ */
+export class HostReads {
+  readonly #ask: (read: HostRead) => Promise<HostReadReply>
+  readonly #answers = new Map<string, HostReadReply>()
+
+  constructor(ask: (read: HostRead) => Promise<HostReadReply>) { this.#ask = ask }
+
+  static key(read: HostRead): string { return JSON.stringify([read.kind, read.payload]) }
+
+  /** The session's answer to `read`, if it was asked already. */
+  peek(read: HostRead): HostReadReply | undefined { return this.#answers.get(HostReads.key(read)) }
+
+  /** Ask the session and keep its answer. */
+  async load(read: HostRead): Promise<HostReadReply> {
+    const reply = await this.#ask(read)
+    this.#answers.set(HostReads.key(read), reply)
+    return reply
+  }
+
+  /**
+   * A synchronous read: the value the session answered, the error its callback threw (thrown here,
+   * where the callback would have thrown in process), or, not asked yet, `HostReadPendingError`:
+   * the attempt ends, `load` runs, and the call runs again.
+   */
+  read(read: HostRead): unknown {
+    const reply = this.peek(read)
+    if (reply === undefined) throw new HostReadPendingError(read.kind, async () => { await this.load(read) })
+    if ('error' in reply) throw fromWireError(reply.error)
+    return reply.value
+  }
+}
+
+/** The sandbox-side proxy of each host-read kind: the invocation field it stands in for. */
+export const HOST_READ_PROXIES: { readonly [K in HostReadKind]: (reads: HostReads) => Partial<ReducerInvocationInput> } = Object.freeze({
+  derive: (reads: HostReads): Partial<ReducerInvocationInput> => {
+    const derive: DeriveHost = {
+      // Known once the session resolved it; until then the sandbox ends the attempt and resolves
+      answer: request => {
+        const reply = reads.peek({ kind: 'derive', payload: { request } })
+        return reply !== undefined && 'value' in reply ? reply.value as ReturnType<DeriveHost['answer']> : undefined
+      },
+      resolve: async request => {
+        const reply = await reads.load({ kind: 'derive', payload: { request } })
+        if ('error' in reply) throw fromWireError(reply.error)
+      },
+    }
+    return { derive }
+  },
+  localView: (reads: HostReads): Partial<ReducerInvocationInput> => ({
+    localViewReader: (domain: string, view: string, key: string) => reads.read({ kind: 'localView', payload: { domain, view, key } }) as JsonValue | undefined,
+  }),
+})
 
 /** Keeps at most this many session CAS caches (a session uses one or two; scratch replays add more). */
 const MAX_CAS = 4
@@ -72,6 +141,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   const dispose = (sid: number): void => { const old = sandboxes.get(sid)?.sandbox; if (old instanceof QuickJsSandbox) old.dispose() }
   const stores = new Map<number, WorkerCas>()
   const gets = new Map<number, (values: readonly (Uint8Array | null)[]) => void>()
+  const asks = new Map<number, (reply: HostReadReply) => void>()
+  const loopback = options.loopback === true
   let nextRid = 0
   let current = 0
   let quickjs: WebAssembly.Module | undefined
@@ -104,16 +175,37 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     return loading
   }
 
+  /** Heavy builtins this worker loads on demand, as the session's sandbox would (`chronolog:sqlite`). */
+  let builtins: BuiltinRuntime | undefined
+  const workerBuiltins = (): BuiltinRuntime => builtins ??= new BuiltinRuntime({
+    prefetch: false,
+    providers: options.loadSqliteDriver === undefined ? [] : [{
+      builtin: 'chronolog:sqlite',
+      id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!,
+      label: 'SQLite',
+      load: () => driver(),
+    }],
+  })
+
   const sandboxOptions = async (wire: WireSandboxOptions): Promise<QuickJsSandboxOptions> => ({
     ...(quickjs === undefined ? {} : { wasmModule: quickjs }),
     ...(wire.sqlite ? { sqliteDriver: await driver() } : {}),
+    ...(wire.builtins === true ? { builtins: workerBuiltins() } : {}),
+    ...(wire.auditMode === undefined ? {} : { auditMode: wire.auditMode }),
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
     ...(wire.vmImages === undefined ? {} : { vmImages: wire.vmImages }),
     ...(wire.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: wire.nestedQueryMemo }),
   })
 
-  const decode = (wire: WireInvocation, mirror: Mirror, cas: WorkerCas, reads: Set<string>): ReducerInvocationInput => {
+  /** Ask the session a host read of call `id`. */
+  const ask = (id: number) => (read: HostRead): Promise<HostReadReply> => new Promise(resolve => {
+    const rid = ++nextRid
+    asks.set(rid, resolve)
+    post({ t: 'read', rid, id, read })
+  })
+
+  const decode = (id: number, wire: WireInvocation, mirror: Mirror, cas: ContentAddressedStore, reads: Set<string>): ReducerInvocationInput => {
     if (wire.imports !== undefined) mirror.imports = wire.imports
     if (wire.builtins !== undefined) mirror.builtins = wire.builtins
     if (wire.topicBindings !== undefined) mirror.topicBindings = wire.topicBindings ?? undefined
@@ -126,8 +218,15 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       capabilityView = { ...wire.capabilityView, topics: cap.record }
     }
     const state = 'topic' in wire.state ? topics.record[wire.state.topic]! : wire.state.value
+    // Proxies for the session callbacks the invocation offers; their answers last the whole call
+    let hosted: Partial<ReducerInvocationInput> = {}
+    if (wire.hostReads.length > 0) {
+      const hostReads = new HostReads(ask(id))
+      for (const kind of wire.hostReads) hosted = { ...hosted, ...HOST_READ_PROXIES[kind](hostReads) }
+    }
     return {
       ...wire.rest,
+      ...hosted,
       imports: mirror.imports,
       builtins: mirror.builtins,
       ...(mirror.topicBindings === undefined ? {} : { topicBindings: mirror.topicBindings }),
@@ -137,6 +236,14 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
     }
+  }
+
+  /** In process: run one call on the session's CAS; reply with value or error and reads (writes are already there). */
+  const runLoopback = async (id: number, call: (reads: Set<string>) => Promise<unknown>): Promise<void> => {
+    const reads = new Set<string>()
+    let value: unknown, error: ReturnType<typeof toWireError> | undefined
+    try { value = await call(reads) } catch (cause) { error = toWireError(cause) }
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], perf: {} })
   }
 
   /** Run one call with `cas` recording its writes; reply with value or error, writes, reads, perf. */
@@ -172,7 +279,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], capTopics: new Map<string, JsonValue>(), capKeys: [], imports: {}, builtins: {}, topicBindings: undefined }
         let sandbox: QuickJsSandbox | Error
         try {
-          sandbox = new QuickJsSandbox(await sandboxOptions(message.options))
+          // In process the session's own options open it, synchronously (so it is there for the next message)
+          sandbox = new QuickJsSandbox(message.loopback ?? await sandboxOptions(message.options))
         } catch (error) {
           // Its invocations report the failure (a SQLite driver that did not load).
           sandbox = error instanceof Error ? error : new Error(String(error))
@@ -186,13 +294,15 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         sandboxes.delete(message.sid)
         return
       case 'invoke': {
-        const cas = casFor(message.cid)
-        await run(message.id, cas, async reads => {
+        const call = (cas: ContentAddressedStore) => async (reads: Set<string>) => {
           const entry = sandboxes.get(message.sid)
           if (entry === undefined) throw new Error('SANDBOX_DISPOSED')
           if (entry.sandbox instanceof Error) throw entry.sandbox
-          return entry.sandbox.invoke(decode(message.input, entry.mirror, cas, reads))
-        })
+          return entry.sandbox.invoke(decode(message.id, message.input, entry.mirror, cas, reads))
+        }
+        if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas)); return }
+        const cas = casFor(message.cid)
+        await run(message.id, cas, call(cas))
         return
       }
     }
@@ -206,8 +316,37 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       resolve?.(message.values)
       return
     }
+    if (message.t === 'read') {
+      const resolve = asks.get(message.rid)
+      asks.delete(message.rid)
+      resolve?.(message.reply)
+      return
+    }
+    // In process, calls run concurrently, as on a bare sandbox; messages are still taken in order
+    if (loopback) { void handle(message).catch(() => undefined); return }
     tail = tail.then(() => handle(message)).catch(() => undefined)
   })
   // Announce this worker: until then the host treats a failure as workers being unavailable here.
   post({ t: 'ready' })
+}
+
+/**
+ * The in-process endpoint of a `WorkerReducerHost` (registered by `reducer-host-local.ts`): the
+ * worker protocol served on the calling thread, so a host without threads runs the same code path
+ * (messages, host reads, proxies, errors) with the session's own sandbox options and CAS.
+ */
+export function inProcessReducerEndpoint(): ReducerWorkerEndpoint {
+  let toHost: ((message: unknown) => void) | undefined
+  let toWorker: ((message: unknown) => void) | undefined
+  let closed = false
+  serveReducerWorker({
+    postMessage: message => { queueMicrotask(() => { if (!closed) toHost?.(message) }) },
+    onMessage: listener => { toWorker = listener },
+  }, { loopback: true })
+  return {
+    postMessage: message => { queueMicrotask(() => { if (!closed) toWorker?.(message) }) },
+    onMessage: listener => { toHost = listener },
+    onError: () => undefined,
+    terminate: () => { closed = true },
+  }
 }
