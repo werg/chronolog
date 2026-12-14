@@ -65,8 +65,14 @@ export const NANODA_VERIFIER_DESCRIPTOR = utf8(canonicalJson({
 }))
 export const NANODA_VERIFIER_REF = casRef(computeCasHash(NANODA_VERIFIER_DESCRIPTOR, []))
 
-/** Default fuel budget for checking full Lean 4 exports (417+ declarations) in `nanoda-lean4.wasm`. */
-export const DEFAULT_NANODA_MAX_FUEL = 2_000_000_000
+/**
+ * Default fuel budget for checking full Lean 4 exports in `nanoda-lean4.wasm`. Fuel here counts
+ * the kernel's instrumented Wasm instructions alone, so it grows with the export: about 790 per
+ * byte of `chronolog-core.export`. With 1101 declarations (2.54 MB, after the dev-line merge)
+ * checking it takes 2,004,136,407 fuel, the same under the instrumentation of 9b4f8452. The
+ * budget leaves about twice that for the proofs still to come.
+ */
+export const DEFAULT_NANODA_MAX_FUEL = 4_000_000_000
 /** Default memory budget (64 MiB) for `nanoda-lean4.wasm`. */
 export const DEFAULT_NANODA_MAX_MEMORY_BYTES = 64 * 1024 * 1024
 
