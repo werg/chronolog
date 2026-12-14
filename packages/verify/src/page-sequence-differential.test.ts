@@ -82,7 +82,7 @@ interface Action {
 }
 type Fault = 'none' | 'signature' | 'source' | 'family' | 'label' | 'duplicate' | 'inner' | 'own' | 'target' | 'early' | 'home'
 /** `batched`: each author's own commands (`own`), or the commands imported (`inner`), signed as one batch (`signFactBatch`). */
-interface Case { actions: Action[]; program: number; fault: Fault; page: Page; genesis: boolean; batched?: 'own' | 'inner' }
+interface Case { actions: Action[]; program: number; fault: Fault; page: Page; genesis: boolean; batched?: 'own' | 'inner' | undefined }
 const IMPORT_FAULTS: readonly Fault[] = ['inner', 'own', 'target', 'early']
 
 function commandOf(a: Action): { kind: 'command'; topic: string; command: string; input: unknown } {
