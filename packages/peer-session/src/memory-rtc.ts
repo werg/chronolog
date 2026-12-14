@@ -5,7 +5,9 @@
  * `LogApplicationSession`'s `peers` option.
  *
  * A network can block pairs (their connections never reach `connected`, as with an unreachable
- * peer) and cut live links (both ends close, as when a route drops).
+ * peer), cut live links (both ends close, as when a route drops) and hold what an owner sends
+ * (`delay`). As in a browser, closing a data channel still sends what it holds, and closing its
+ * connection drops it.
  */
 import type { RtcDataChannel, RtcDataChannelOptions, RtcPeerConnection } from '@chronolog/transport-webrtc'
 
@@ -16,6 +18,11 @@ export interface MemoryRtcNetwork {
   block(a: string, b: string, blocked?: boolean): void
   /** Close every live connection between `a` and `b`, as a dropped route would. */
   cut(a: string, b: string): number
+  /**
+   * What `owner`'s channels send from now on leaves after `ms` (0: on the next task), counted in
+   * their `bufferedAmount` until then (a slow or stuck link).
+   */
+  delay(owner: string, ms: number): void
   /** Live connected pairs, as `owner|owner` with the lower owner first. */
   links(): readonly string[]
   /** Configurations each owner's connections were created with. */
@@ -31,7 +38,11 @@ class MemoryChannel extends EventTarget implements RtcDataChannel {
   readonly maxPacketLifeTime: number | null
   readonly maxRetransmits: number | null
   readonly ordered: boolean
-  constructor(readonly label: string, options: RtcDataChannelOptions) {
+  /** Sends the owner's delay holds (`MemoryRtcNetwork.delay`). */
+  readonly #held = new Set<ReturnType<typeof setTimeout>>()
+  /** Closed with sends still held: the remote end closes after the last of them. */
+  #closingRemote: MemoryChannel | null = null
+  constructor(readonly label: string, options: RtcDataChannelOptions, readonly delayMs: () => number = () => 0) {
     super()
     this.ordered = options.ordered
     this.maxRetransmits = options.maxRetransmits ?? null
@@ -48,19 +59,48 @@ class MemoryChannel extends EventTarget implements RtcDataChannel {
     if (this.readyState !== 'open') throw new Error('MEMORY_RTC_CHANNEL_NOT_OPEN')
     const remote = this.remote
     const copy = data.slice(0)
+    const delay = this.delayMs()
     // Delivered on a later task, in order, like an SCTP stream
-    setTimeout(() => {
+    if (delay <= 0) {
+      setTimeout(() => {
+        if (remote?.readyState === 'open') remote.dispatchEvent(new MessageEvent('message', { data: copy }))
+      }, 0)
+      return
+    }
+    this.bufferedAmount += copy.byteLength
+    const timer = setTimeout(() => {
+      this.#held.delete(timer)
+      this.bufferedAmount -= copy.byteLength
       if (remote?.readyState === 'open') remote.dispatchEvent(new MessageEvent('message', { data: copy }))
-    }, 0)
+      if (this.#held.size === 0 && this.#closingRemote !== null) {
+        const closing = this.#closingRemote
+        this.#closingRemote = null
+        setTimeout(() => closing.close(), 0)
+      }
+    }, delay)
+    this.#held.add(timer)
   }
 
+  /** Close the channel: what it still holds goes first, then the remote end closes (as delayed as a send). */
   close(): void {
     if (this.readyState === 'closed') return
     this.readyState = 'closed'
     this.dispatchEvent(new Event('close'))
     const remote = this.remote
     this.remote = null
+    if (remote === null) return
+    if (this.#held.size > 0) this.#closingRemote = remote
+    else setTimeout(() => remote.close(), Math.max(0, this.delayMs()))
+  }
+
+  /** The connection closed or failed: what the channel still holds is lost. */
+  abort(): void {
+    for (const timer of this.#held) clearTimeout(timer)
+    this.#held.clear()
+    const remote = this.#closingRemote
+    this.#closingRemote = null
     if (remote !== null) setTimeout(() => remote.close(), 0)
+    this.close()
   }
 }
 
@@ -77,7 +117,7 @@ class MemoryPeerConnection extends EventTarget implements RtcPeerConnection {
 
   createDataChannel(label: string, options: RtcDataChannelOptions): RtcDataChannel {
     if (options.negotiated !== true || options.id === undefined) throw new Error('MEMORY_RTC_NEGOTIATED_ONLY')
-    const channel = new MemoryChannel(label, options)
+    const channel = new MemoryChannel(label, options, () => this.network.delays.get(this.owner) ?? 0)
     this.channels.set(options.id, channel)
     return channel
   }
@@ -120,12 +160,12 @@ class MemoryPeerConnection extends EventTarget implements RtcPeerConnection {
 
   fail(): void {
     this.#setState('failed')
-    for (const channel of this.channels.values()) channel.close()
+    for (const channel of this.channels.values()) channel.abort()
   }
 
   close(): void {
     if (this.connectionState === 'closed') return
-    for (const channel of this.channels.values()) channel.close()
+    for (const channel of this.channels.values()) channel.abort()
     this.connectionState = 'closed'
     this.signalingState = 'closed'
     this.network.connections.delete(this.id)
@@ -138,6 +178,7 @@ class MemoryPeerConnection extends EventTarget implements RtcPeerConnection {
 class Network implements MemoryRtcNetwork {
   readonly connections = new Map<string, MemoryPeerConnection>()
   readonly #blocked = new Set<string>()
+  readonly delays = new Map<string, number>()
   readonly configurations = new Map<string, RTCConfiguration[]>()
 
   static #key(a: string, b: string): string { return a < b ? `${a}|${b}` : `${b}|${a}` }
@@ -184,6 +225,11 @@ class Network implements MemoryRtcNetwork {
       cut += 1
     }
     return cut
+  }
+
+  delay(owner: string, ms: number): void {
+    if (ms > 0) this.delays.set(owner, ms)
+    else this.delays.delete(owner)
   }
 
   links(): readonly string[] {

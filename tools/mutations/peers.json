@@ -558,5 +558,29 @@
     "replace": "const kept = held.filter(h => h.untilMs > now)",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a member whose link to the author just closed hears its presence from the others, though its presence still declares that link"
+  },
+  {
+    "id": "peers-close-drops-held-frames",
+    "source": "packages/transport-webrtc/src/negotiation.ts",
+    "find": "    closing = flushed(connection, fixedChannels, WEBRTC_CLOSE_FLUSH_MS).then(() => connection.close())\n",
+    "replace": "    closing = Promise.resolve().then(() => connection.close())\n",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a closing session's offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after"
+  },
+  {
+    "id": "peers-close-flush-uncapped",
+    "source": "packages/transport-webrtc/src/negotiation.ts",
+    "find": "connection.connectionState !== 'connected' || Date.now() >= deadline ||",
+    "replace": "connection.connectionState !== 'connected' ||",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a closing session waits a bounded while for a stuck link to send its offline presence"
+  },
+  {
+    "id": "peers-mesh-close-does-not-wait-for-links",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "    const links = [...this.#links]\n    this.#stop.abort(new Error('LOG_PEERS_CLOSED'))\n",
+    "replace": "    this.#stop.abort(new Error('LOG_PEERS_CLOSED'))\n    const links = [...this.#links]\n",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a closing session's offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after"
   }
 ]

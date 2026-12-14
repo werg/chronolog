@@ -465,4 +465,41 @@ describe('signals on the mesh and the relay', () => {
     expect(declared(1, 3)).toEqual([1, 2])
     expect(forwarded() - before).toBeGreaterThan(0)
   }, 120_000)
+
+  it('a closing session\'s offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after', async () => {
+    const members = [0, 1, 2]
+    const page = await meshPage(3, { presenceTtlMs: 60_000 })
+    const keys = page.identities.map(id => id.publicKeyHex)
+    const online = (by: number, of: number) => page.apps[by]!.presence.get(keys[of]!)?.online === true
+    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(expectedLinks(page, members)) &&
+      members.every(by => members.every(of => by === of || online(by, of))), 60_000)
+    expect(page.network.links()).toEqual(expectedLinks(page, members))
+    // Links only from now on, and what 1 sends leaves its links 100 ms later: a connection closed
+    // sooner drops it (as closing an RTCPeerConnection drops what SCTP has not sent)
+    for (const gate of page.gates) gate.muted = true
+    page.network.delay('1', 100)
+    await page.apps[1]!.close()
+    // Its process exits once the close resolves: whatever a connection of it still holds is lost
+    page.network.cut('1', '0')
+    page.network.cut('1', '2')
+    // Well before its presence (60 s) expires
+    await until(() => !online(0, 1) && !online(2, 1), 1_000)
+    expect([page.apps[0]!.presence.get(keys[1]!)?.online, page.apps[2]!.presence.get(keys[1]!)?.online]).toEqual([false, false])
+  }, 120_000)
+
+  it('a closing session waits a bounded while for a stuck link to send its offline presence', async () => {
+    const page = await meshPage(2, { presenceTtlMs: 60_000 })
+    const keys = page.identities.map(id => id.publicKeyHex)
+    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(expectedLinks(page, [0, 1])) && page.apps[0]!.presence.get(keys[1]!)?.online === true, 60_000)
+    expect(page.network.links()).toEqual(expectedLinks(page, [0, 1]))
+    // 1's link holds what it sends for 10 s: the close gives up on it (250 ms) and does not wait
+    page.network.delay('1', 10_000)
+    const started = Date.now()
+    const outcome = await Promise.race([
+      page.apps[1]!.close().then(() => 'closed'),
+      new Promise(resolve => setTimeout(() => resolve('still closing'), 3_000)),
+    ])
+    expect(outcome).toBe('closed')
+    expect(Date.now() - started).toBeLessThan(3_000)
+  }, 120_000)
 })
