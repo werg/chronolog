@@ -59,8 +59,8 @@
     "id": "proofs-rebind-ignores-revision",
     "source": "specs/lean/ChronologCore.lean",
     "find": "else if b.program = fromProgram \u2227 b.rev = fromRev then some",
-    "replace": "else if b.program = fromProgram then some",
+    "replace": "else if b.program = fromProgram \u2227 fromRev = fromRev then some",
     "test": "ratchetStep_stale_rebind",
-    "diagnostic": "tactic 'rewrite' failed, did not find instance of the pattern in the target expression"
+    "diagnostic": "Tactic `rewrite` failed: Did not find an occurrence of the pattern"
   }
 ]
