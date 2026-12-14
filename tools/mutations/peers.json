@@ -1102,5 +1102,37 @@
     "replace": "    this.session.setOnline(online)\n",
     "suite": "packages/peer-session/src/log-network-pause.test.ts",
     "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-app-stream-message-unsplit",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "      const count = Math.max(1, Math.ceil(bytes.byteLength / PACKET_PAYLOAD))\n      for (let index = 0; index < count; index++) {\n        const part = bytes.subarray(index * PACKET_PAYLOAD, Math.min(bytes.byteLength, (index + 1) * PACKET_PAYLOAD))\n",
+    "replace": "      const count = 1\n      for (let index = 0; index < count; index++) {\n        const part = bytes\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "sends a message up to the stream limit in packets the peer takes, and receives it whole"
+  },
+  {
+    "id": "peers-app-stream-parts-in-arrival-order",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "    entry.parts[index] = part\n",
+    "replace": "    entry.parts[entry.have] = part\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "puts interleaved and reordered packets of an unordered stream together, and drops a message missing one"
+  },
+  {
+    "id": "peers-app-stream-incomplete-delivered",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "      if (partial.size > MAX_PARTIAL_MESSAGES) partial.delete(partial.keys().next().value!)\n",
+    "replace": "      if (partial.size > MAX_PARTIAL_MESSAGES) { const oldest = partial.keys().next().value!; const stale = partial.get(oldest)!; partial.delete(oldest); assemble(stale.flags, stale.parts.filter(p => p !== undefined)) }\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "puts interleaved and reordered packets of an unordered stream together, and drops a message missing one"
+  },
+  {
+    "id": "peers-app-stream-text-as-bytes",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "      const flags = typeof data === 'string' ? PACKET_TEXT : 0\n",
+    "replace": "      const flags = 0\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "sends a message up to the stream limit in packets the peer takes, and receives it whole"
   }
 ]

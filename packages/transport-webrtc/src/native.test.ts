@@ -114,6 +114,17 @@ describe('native WebRTC interoperability', () => {
       const reader = inbound.messages()[Symbol.asyncIterator]()
       outbound.send(new Uint8Array([10, 20, 30, 40]))
       expect((await reader.next()).value).toEqual(new Uint8Array([10, 20, 30, 40]))
+      // A message of the stream limit crosses real SCTP in packets, on an ordered stream
+      const incomingBulk = new Promise<ReturnType<typeof left.session.streams.open>>(resolve => { right.session.streams.onStream(resolve) })
+      const bulkOut = left.session.streams.open('bulk')
+      const bulkIn = await incomingBulk
+      await vi.waitFor(() => expect(bulkOut.readyState).toBe('open'))
+      const bulkReader = bulkIn.messages()[Symbol.asyncIterator]()
+      const big = new Uint8Array(1024 * 1024)
+      for (let i = 0; i < big.length; i++) big[i] = (i * 13) & 255
+      bulkOut.send(big)
+      const bulk = (await bulkReader.next()).value as Uint8Array
+      expect(Buffer.compare(bulk, big)).toBe(0)
 
       // 2. Dynamic audio RTP track added mid-session via in-band Perfect Negotiation.
       const receivedTrack = new Promise<MediaStreamTrack>(resolve => {
