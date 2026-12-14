@@ -658,6 +658,9 @@ describe('who decides derivations: the decide capability', () => {
       submitError = err
     }
     expect(submitError).toBeNull()
+    // The companion claim is queued with the command, not left to the fold's later publication:
+    // a sync pushes both at once, so no reader sees the command without its claim
+    expect(familyApp.session.pendingCount).toBe(2)
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })

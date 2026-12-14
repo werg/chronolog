@@ -221,7 +221,10 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   let fact = decodeSignedFact(encodeSignedFact(signFact(candidate, session.identity.signingSeed)))
   const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
     let separateClaims: FactPart[] | null = null
-    if (options.attest === true && session.canIAttest(fact, options.nowMs)) {
+    // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
+    // command): whether this device may decide is asked of that target, never the command's own
+    const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
+    if (options.attest === true && session.canIAttest(claimSource, options.nowMs)) {
       const executions = await session.attestDerivations(domain, fact, options.nowMs)
       if (executions.size > 0) {
         const intentId = computeIntentId(fact)
