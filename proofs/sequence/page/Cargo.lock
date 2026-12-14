@@ -491,23 +491,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "chronolog-sequence-core"
+name = "chronolog-mldsa-plan"
 version = "0.1.0"
-dependencies = [
- "hex",
- "ml-dsa",
- "serde",
- "serde_bytes",
- "serde_cbor",
- "serde_json",
- "sha2",
-]
 
 [[package]]
 name = "chronolog-sequence-page-core"
 version = "0.1.0"
 dependencies = [
- "chronolog-sequence-core",
+ "chronolog-mldsa-plan",
  "hex",
  "ml-dsa",
  "serde",
@@ -515,6 +506,7 @@ dependencies = [
  "serde_cbor",
  "serde_json",
  "sha2",
+ "shake",
 ]
 
 [[package]]

@@ -55,5 +55,10 @@ export { createSequenceRecordsGenesis } from './std/sequence-records.js'
 
 export * from './sequence-proof-cas.js'
 export * from './page-sequence-proof.js'
+export * from './page-signature-rows.js'
+export * from './page-sequence-replay.js'
+export * from './page-replay-artifact.js'
+export * from './attest-quorum.js'
+export * from './attest-quorum-artifact.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 

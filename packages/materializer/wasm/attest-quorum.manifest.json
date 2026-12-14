@@ -1,0 +1,16 @@
+{
+  "format": "chronolog-attest-quorum-wasm/v1",
+  "verifier": "chronolog/attest/quorum",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "maxMemoryBytes": 67108864,
+  "sources": [
+    "rust-toolchain.toml",
+    "rust/proof-verifiers/Cargo.lock",
+    "rust/proof-verifiers/Cargo.toml",
+    "rust/proof-verifiers/src/lib.rs"
+  ],
+  "sourceSha256": "6f3b5d3f246cbc2de21220437f3f32b4eacfbf99fb8f4c3007ee7c3dc99adb82",
+  "wasmSha256": "1ac05ea6f764d7c98bdc7dab487cdb73d75c614728b8364b0497cd392c6e0b79",
+  "casRef": "cas:sha256-10a0b42476fd695974b1b4eb1c20ddd66d94b948771497687d33a2543d7dbe4c"
+}

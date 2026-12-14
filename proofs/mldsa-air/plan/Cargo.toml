@@ -1,0 +1,9 @@
+[package]
+name = "chronolog-mldsa-plan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Canonical chunking of ML-DSA-65 checks into chronolog-mldsa-air batch proofs (no dependencies)"
+
+[dependencies]

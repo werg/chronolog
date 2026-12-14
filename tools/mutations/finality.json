@@ -192,6 +192,30 @@
     "test": "a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write"
   },
   {
+    "id": "finality-certificate-quota-commitment-unchecked",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "    if (finalityExclusionCommitment(excluded) !== c.quota.excluded) fail('quota-mismatch')",
+    "replace": "    if (finalityExclusionCommitment(excluded) !== c.quota.excluded) void 0",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-certificate-quota-facts-partial",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "    if (facts.length !== held.size || facts.some(",
+    "replace": "    if (facts.some(",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-certificate-quota-optional",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "  if (quotaApplies(base) !== (c.quota !== null)) fail('quota')",
+    "replace": "  if (c.quota !== null && !quotaApplies(base)) fail('quota')",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
     "id": "finality-peer-body-not-kept",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "    if (cas !== undefined) await putBlobDag(cas, bytes, 'public')\n",

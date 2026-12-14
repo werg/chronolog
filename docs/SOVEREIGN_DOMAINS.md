@@ -432,6 +432,17 @@ application domain's signer sets come from the authority domain's final cut:
     certificates chain;
   - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
     inclusion or absence is provable on its own.
+  - `quota`: `null`, or, for a public domain of a log that takes guest writes (now or ever, as
+    the session decides it), `{ facts: [factRef], excluded }`. `facts` are every held fact itself, at the time the
+    held map shows, and `excluded` is SHA-256 of `u32le n ‖ the sorted 32-byte ids` of the facts
+    the guest limits exclude. The verifier counts the limits again (log-guest-quota.ts, as the
+    session does) and refuses any other commitment. Excluded facts leave every proposal, their
+    aliases are `decidedElsewhere` (their listings block nothing), and they are refused. A log
+    with more than one public domain counts guests across domains, which one certificate cannot
+    show yet (`FINALITY_CERTIFICATE_UNSUPPORTED:quota-domains`).
+
+  Facts authored before the genesis (`t < createdAtMs`) are refused as `before_genesis`, as on
+  every replica.
 
   Carol replays the authority facts, checks each binding, runs the pinned verifiers from `start`, and
   requires a cut at least `cut` with the same accepted and refused sets. One codec and

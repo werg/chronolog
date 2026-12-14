@@ -1,0 +1,21 @@
+[package]
+name = "chronolog-page-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "The replay form of the page-fact sequence statement: proofs/sequence/page/core as a zero-import wasm32 module"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chronolog-sequence-page-core = { path = "../../proofs/sequence/page/core" }
+serde_cbor = "=0.11.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

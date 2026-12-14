@@ -145,11 +145,15 @@ image by the journal's format.
 | Domain | none | the label every fact carries (`public`, `default` or a key group) |
 | Coverage id | `hash("chronolog/op/v1", core)` | `computeFactId(fact)`: SHA-256 of payload and signature |
 | Order | `(time, author, id)` | `(authorTime, factId)`, the authored order |
-| Journals | `chronolog-sequence-auth/v1`, `-projection/v1` | `chronolog-page-auth/v1`, `chronolog-page-projection/v1` (with `label`) |
+| Journals | `chronolog-sequence-auth/v1`, `-projection/v1` | `chronolog-page-auth/v2`, `chronolog-page-projection/v2` (with `label` and the batches' signature statements) |
 
 The **authentication** guest checks every signature of one batch (up to 256 facts) and commits to
-the batch: `{ source, label, commitment, coverage }`, the commitment hashing the source, label, a
-private 32-byte salt and the ordered fact ids. The **projection** guest takes the same bytes without
+the batch: `{ source, label, commitment, coverage, signatures }`, the commitment hashing the
+source, label, a private 32-byte salt and the ordered fact ids. `signatures` states the batch's
+ML-DSA checks: the entries `tr ‖ µ ‖ SHAKE256(sig)`, sorted and cut by the circuit's canonical
+plan under the batch's caps (`zk` by default), one digest per chunk, each the input of one proof of
+the ML-DSA circuit (docs/VERIFIABLE_SHARING.md, Tier Z). The projection guest states the same
+digests, so the two receipts agree on exactly which checks were made. The **projection** guest takes the same bytes without
 checking signatures, recomputes the same ids and commitment (so it links only to that authentication
 receipt), orders the facts as authored and evaluates the program. A projection receipt is never
 accepted without every authentication receipt it names.
@@ -194,17 +198,21 @@ the statement's coverage commitment and count and its output must equal the cert
 
 **Proving is optional and owner-run.** Replay stays the default evidence for public domains. A
 device that holds the facts (decrypted) proves, natively. The cost is the authentication guest's
-ML-DSA-65 verification, about 2.8M cycles per signed fact: the checked-in fixture's two ballots are
-5.6M cycles, 29 segments at `CHRONOLOG_SEGMENT_PO2=18`, at about five minutes per segment with
-lift and join on a loaded 4-thread CPU prover. Cost is linear in facts: the 256-fact limit
-(`PAGE_PROOF_MAX_FACTS`) is about 720M cycles, days of such a CPU, so tallies beyond a few dozen
+ML-DSA-65 verification: about 1.4M cycles per signed fact, 1.0M for an author's later facts in a
+batch. The checked-in fixture's two ballots are 2.3M cycles, 3 segments at
+`CHRONOLOG_SEGMENT_PO2=20`, at about five minutes per po2-18 segment with lift and join on a loaded
+4-thread CPU prover. Cost is linear in facts: the 256-fact limit
+(`PAGE_PROOF_MAX_FACTS`) is about 360M cycles, days of such a CPU, so tallies beyond a few dozen
 ballots need a GPU prover. Steps:
 
 1. `observations.defineExport({ name, domain, projection: { kind: 'page-sequence', program } })`;
 2. `observations.proofWitnesses(name)` returns the two witnesses (every held fact of the domain, a
    fresh salt). They contain the facts: they stay on the proving device;
-3. `node tools/prove-page-observation.mjs witnesses.json bundle.json` proves both receipts one
-   bounded job at a time (`tools/prove-sequence.mjs`, `CHRONOLOG_SEGMENT_PO2` 16 to 20);
+3. `node tools/prove-page-observation.mjs witnesses.json bundle.json` proves the receipts one
+   bounded job at a time (`tools/prove-sequence.mjs`, `CHRONOLOG_SEGMENT_PO2` 16 to 20). Facts go
+   in authentication batches of 26, and each batch's receipt is cached by its fact ids
+   (`CHRONOLOG_PAGE_PROOF_CACHE`), so a later proof re-proves only the batch with the new facts,
+   and the projection;
 4. `observations.attachProof(name, { bundle: decodePageProofBundle(json) })` verifies the proof with
    the pinned verifier and keeps the receipts; `share(name)` and `outbox.send(name, target)` then
    carry a fresh proof certificate (with the current consent).

@@ -16,8 +16,8 @@ fn expected_image(journal: &[u8]) -> Option<[u32;8]> {
     else if journal.starts_with(b"{\"format\":\"chronolog-sequence-projection/v1\",") { Some(IMAGE_ID) }
     else if journal.starts_with(b"{\"format\":\"chronolog-sequence-external-auth/v1\",") { Some(EXTERNAL_AUTH_IMAGE_ID) }
     // Page-fact guests (proofs/sequence/page): v3 `SignedFact`s in authored order
-    else if journal.starts_with(b"{\"format\":\"chronolog-page-auth/v1\",") { Some(PAGE_AUTH_IMAGE_ID) }
-    else if journal.starts_with(b"{\"format\":\"chronolog-page-projection/v1\",") { Some(PAGE_IMAGE_ID) }
+    else if journal.starts_with(b"{\"format\":\"chronolog-page-auth/v2\",") { Some(PAGE_AUTH_IMAGE_ID) }
+    else if journal.starts_with(b"{\"format\":\"chronolog-page-projection/v2\",") { Some(PAGE_IMAGE_ID) }
     // WASI process runs (proofs/wasi): the reference interpreter image
     else if journal.starts_with(WASI_JOURNAL_PREFIX) { Some(wasi::IMAGE_ID) }
     else { None }
@@ -67,7 +67,7 @@ pub unsafe extern "C" fn chronolog_zk_verify_image(receipt: *const u8, receipt_l
 mod unified_tests {
     #[test]
     fn explicit_images_verify_only_wasi_process_journals() {
-        assert!(!super::verify_image(&[1, 0, 0, 0], b"{\"format\":\"chronolog-page-auth/v1\",}", super::PAGE_AUTH_IMAGE_ID));
+        assert!(!super::verify_image(&[1, 0, 0, 0], b"{\"format\":\"chronolog-page-auth/v2\",}", super::PAGE_AUTH_IMAGE_ID));
         assert!(!super::verify_image(&[1, 0, 0, 0], b"{\"format\":\"chronolog-wasi-process-run/v2\",}", [0; 8]));
         assert_eq!(super::expected_image(b"{\"format\":\"chronolog-wasi-process-run/v2\",}"), Some(super::wasi::IMAGE_ID));
     }

@@ -2,8 +2,8 @@
   {
     "id": "proofs-drop-blocked-fact",
     "source": "specs/lean/ChronologCore.lean",
-    "find": "else ⟨state, fact :: tail⟩",
-    "replace": "else ⟨state, tail⟩",
+    "find": "else \u27e8state, fact :: tail\u27e9",
+    "replace": "else \u27e8state, tail\u27e9",
     "test": "page_fold_decided_prefix",
     "diagnostic": "unsolved goals"
   },
@@ -58,9 +58,41 @@
   {
     "id": "proofs-rebind-ignores-revision",
     "source": "specs/lean/ChronologCore.lean",
-    "find": "else if b.program = fromProgram ∧ b.rev = fromRev then some",
+    "find": "else if b.program = fromProgram \u2227 b.rev = fromRev then some",
     "replace": "else if b.program = fromProgram then some",
     "test": "ratchetStep_stale_rebind",
     "diagnostic": "tactic 'rewrite' failed, did not find instance of the pattern in the target expression"
+  },
+  {
+    "id": "proofs-page-auth-receipt-unverified",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "    const a = owned(proof)\n    verifier.verify(a, limits)\n",
+    "replace": "    const a = owned(proof)\n",
+    "suite": "packages/verify/src/page-sequence-proof.test.ts",
+    "test": "refuses a conditional receipt, an unrelated or misplaced authentication, another statement, altered bytes and another verifier"
+  },
+  {
+    "id": "proofs-page-auth-unrelated-accepted",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "  if (p.authentication.some(a => !supplied.has(canonicalJson(a as unknown as JsonValue)))) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/verify/src/page-sequence-proof.test.ts",
+    "test": "refuses a conditional receipt, an unrelated or misplaced authentication, another statement, altered bytes and another verifier"
+  },
+  {
+    "id": "proofs-page-grammar-any-profile",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "  } else invalid()\n  if (p.authors !== undefined) {",
+    "replace": "  } else keys(profile, ['kind'])\n  if (p.authors !== undefined) {",
+    "suite": "packages/verify/src/page-sequence-proof.test.ts",
+    "test": "takes only the signed-updates and records profiles"
+  },
+  {
+    "id": "proofs-page-grammar-authority-profile",
+    "source": "packages/materializer/src/page-sequence-proof.ts",
+    "find": "  } else invalid()\n  if (p.authors !== undefined) {",
+    "replace": "  } else if (profile.kind !== 'authority') invalid()\n  if (p.authors !== undefined) {",
+    "suite": "packages/verify/src/proof-authority-qualification.test.ts",
+    "test": "rejects historical native authority proof statements in every projection form before they can influence target policy"
   }
 ]
