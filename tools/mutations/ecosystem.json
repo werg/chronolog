@@ -118,5 +118,13 @@
     "replace": "",
     "suite": "packages/materializer/src/vfs-prolly.test.ts",
     "test": "refuses a change to a file whose blob is another size, unreadable or missing, leaving it as it was"
+  },
+  {
+    "id": "ecosystem-proc-step-drops-packages",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(proc.packages ? { packages: proc.packages } : {}),",
+    "replace": "",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "gives a process its spawn packages as step inputs and keeps them in its identity and its forks"
   }
 ]

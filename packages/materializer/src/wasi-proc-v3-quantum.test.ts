@@ -2,9 +2,9 @@ import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToBase64, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -250,4 +250,135 @@ it('pins only the selected account and restores the user lookup output buffer ac
   })
   expect(second.output).toMatchObject({ status: 'exited', stdout: JSON.stringify({ ok: true, value: alice }) })
   expect(second.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+})
+
+// A resident process mounts the same read-only, content-addressed `/pkg` view as a one-shot run.
+async function guest(cas: ContentAddressedStore, body: string, data: string) {
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_readdir" (func $dir (param i32 i32 i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+    (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") 1)
+    ${data}
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func $is (param $ok i32) (if (i32.eqz (local.get $ok)) (then (unreachable))))
+    (func $now (param $id i32) (result i64)
+      (call $ok (call $clock (local.get $id) (i64.const 0) (i32.const 40)))
+      (i64.load (i32.const 40)))
+    (func $print (param $ptr i32) (param $len i32)
+      (i32.store (i32.const 8) (local.get $ptr)) (i32.store (i32.const 12) (local.get $len))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))))
+    (func (export "_start") (local $r i64) (local $c i64) (local $m i64) (local $end i64) ${body})
+  )`)
+  const bytes = wasm.emitBinary()
+  wasm.dispose()
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+    allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 } as const
+}
+
+const openAt = (path: number, length: number, oflags: number, out: number) =>
+  `(call $open (i32.const 3) (i32.const 0) (i32.const ${path}) (i32.const ${length}) (i32.const ${oflags}) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const ${out}))`
+const pkgReader = `
+  ;; Read "hello" from the package file, then try to write, create and truncate in /pkg.
+  (call $ok ${openAt(100, 22, 0, 0)})
+  (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 5))
+  (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+  (call $print (i32.const 512) (i32.load (i32.const 16)))
+  (call $is (i32.eq ${openAt(100, 22, 9, 4)} (i32.const 69)))
+  (call $is (i32.eq ${openAt(140, 20, 0, 4)} (i32.const 44)))
+  (call $is (i32.eq ${openAt(140, 20, 1, 4)} (i32.const 69)))
+  (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 1))
+  (call $is (i32.eq (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)) (i32.const 8)))
+  ;; Its size, and the package directory's first entry.
+  (call $ok (call $stat (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 22) (i32.const 256)))
+  (call $is (i64.eq (i64.load (i32.const 288)) (i64.const 9)))
+  (call $ok ${openAt(180, 8, 2, 4)})
+  (call $ok (call $dir (i32.load (i32.const 4)) (i32.const 320) (i32.const 64) (i64.const 0) (i32.const 20)))
+  (call $is (i32.eq (i32.load (i32.const 336)) (i32.const 3)))
+  (call $is (i32.eq (i32.load8_u (i32.const 344)) (i32.const 108)))
+  ;; Suspend with the file open, then read the rest from where it stopped.
+  (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+  (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 64))
+  (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+  (call $print (i32.const 512) (i32.load (i32.const 16)))`
+const pkgPaths = `(data (i32.const 100) "pkg/data/lib/hello.txt") (data (i32.const 140) "pkg/data/lib/missing") (data (i32.const 180) "pkg/data")`
+
+it('mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint', async () => {
+  const { cas, drive } = await fixture('')
+  const descriptor = await guest(cas, pkgReader, pkgPaths)
+  const content = utf8('hello pkg')
+  const packages = { data: (await putTreeDag(cas, { 'lib/hello.txt': content }, 'public')).ref }
+  const run = (quantum: Record<string, unknown>, inputPackages: Record<string, string> = packages) => executeWasiProcV3({
+    cas, descriptor, partition: 'public', context: { drive: drive('A') },
+    inputs: { packages: inputPackages, quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/allowed'], ...quantum } },
+  })
+  const first = await run({})
+  // A drive narrowed to /mnt/allowed still sees /pkg, and reading it is no drive read.
+  expect(first.output).toMatchObject({ status: 'suspended', stdout: 'hello' })
+  expect(first.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  const checkpointRoot = (first.output as { checkpointRoot: string }).checkpointRoot
+  // The open package file is reopened from the package on resume, never copied into the checkpoint.
+  const stored = decodeUtf8((await cas.get(checkpointRoot.slice('cas:sha256-'.length), 'public'))!.bytes)
+  expect(stored).toContain('"/pkg/data/lib/hello.txt"')
+  expect(stored).not.toContain(bytesToBase64(content))
+  expect((await run({})).output).toEqual(first.output)
+  const second = await run({ checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
+  expect(second.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'hello pkg', commands: [] })
+  expect(second.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  // Nearest refusal: without the package the open fails and the guest traps.
+  expect((await run({}, {})).output).toEqual({ rejected: 'wasi:wasm_continuation_guest_trap' })
+})
+
+// CLOCK_REALTIME (0) is the operation's time, the CPU clock (2) the fuel used, one microsecond a
+// unit, and CLOCK_MONOTONIC (1) the later of this and every earlier operation time the clock was
+// read at, plus the CPU clock.
+const clockSpin = `
+  (local.set $r (call $now (i32.const 0)))
+  (local.set $c (call $now (i32.const 2)))
+  (local.set $m (call $now (i32.const 1)))
+  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
+  (call $is (i64.lt_u (i64.sub (i64.sub (local.get $m) (local.get $c)) (local.get $r)) (i64.const 1000000)))
+  ;; Wait 5 ms by spinning on the monotonic clock: it advances with the work done.
+  (local.set $end (i64.add (local.get $m) (i64.const 5000000)))
+  (loop $spin (br_if $spin (i64.lt_u (call $now (i32.const 1)) (local.get $end))))
+  (call $print (i32.const 600) (i32.const 5))
+  (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+  ;; Resumed, at any operation time: the clock never runs back.
+  (local.set $c (call $now (i32.const 2)))
+  (local.set $m (call $now (i32.const 1)))
+  (call $is (i64.ge_u (local.get $m) (local.get $end)))
+  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
+  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (call $now (i32.const 0))))
+  (call $print (i32.const 606) (i32.const 3))`
+
+it('advances the monotonic clock with fuel across steps and forks, identically on replay', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const descriptor = await guest(cas, clockSpin, '(data (i32.const 600) "spun\\n") (data (i32.const 606) "ok\\n")')
+  const step = async (timeMs: number, quantum: Record<string, unknown>) => (await executeWasiProcV3({
+    cas, descriptor, partition: 'public', context: {},
+    inputs: { timeMs, intentId: 'a'.repeat(64), quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+  })).output as { status: string; stdout?: string; checkpointRoot: string; cumulativeFuelUsed: string; rejected?: string }
+  const T = 1_700_000_000_000
+  const first = await step(T, {})
+  expect(first).toMatchObject({ status: 'suspended', stdout: 'spun\n' })
+  // The spin's 5 ms are 5,000 units of fuel.
+  expect(Number(first.cumulativeFuelUsed)).toBeGreaterThan(5_000)
+  expect(await step(T, {})).toEqual(first)
+  const resume = (timeMs: number) => step(timeMs, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
+  // Forks of one checkpoint resumed by an earlier and a later operation both continue its clock.
+  for (const at of [T - 60_000, T + 60_000]) expect(await resume(at)).toMatchObject({ status: 'exited', stdout: 'spun\nok\n' })
+  // Retained and restored: a spin interrupted every 1,000 units of fuel reaches the same end.
+  let cut = await step(T, { quantumFuel: 1_000 })
+  for (let i = 0; cut.status === 'suspended' && cut.stdout === '' && i < 64; i++) {
+    cut = await step(T, { quantumFuel: 1_000, checkpointRoot: cut.checkpointRoot })
+  }
+  expect(cut).toMatchObject({ status: 'suspended', stdout: 'spun\n', cumulativeFuelUsed: first.cumulativeFuelUsed })
+  // Nearest refusal: a 5 ms wait cannot fit in less fuel than it takes.
+  expect(await step(T, { maxFuel: 4_000, quantumFuel: 4_000 })).toEqual({ rejected: 'wasi:wasm_continuation_fuel_exhausted' })
 })

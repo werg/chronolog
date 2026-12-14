@@ -25,12 +25,13 @@ import {
   putBlobDag,
   readBlobDag,
   sha1Hex,
+  type BlobDagReader,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest,
-  wasiDriveRoot, type VfsEntry,
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, PackageMounts, readCommittedVfsFile,
+  vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {
@@ -137,6 +138,12 @@ interface StoredWasiHostState {
   /** O_NONBLOCK set on standard input: an empty read answers EAGAIN instead of waiting. */
   readonly stdinNonblock?: true
   readonly frame?: JsonValue | null
+  /**
+   * The operation time (ms) the monotonic clock last counted from, kept once the guest has read
+   * that clock: a later step counts from the later of it and its own operation time, so the
+   * clock never runs back, whatever time a later operation carries.
+   */
+  readonly clockMs?: number
 }
 
 interface StoredTerminal {
@@ -381,6 +388,8 @@ interface QuantumFd {
   readonly kind: BuiltinFd | 'dir' | 'file'
   readonly path: string
   data: Uint8Array
+  /** A read-only `/pkg` file, read in place: its bytes are never copied into `data` or a checkpoint. */
+  readonly reader?: BlobDagReader
   offset: number
   readonly writable: boolean
   readonly append: boolean
@@ -389,6 +398,7 @@ interface QuantumFd {
 }
 
 const isStdio = (entry?: QuantumFd) => entry?.kind === 'stdin' || entry?.kind === 'stdout' || entry?.kind === 'stderr'
+const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.data.byteLength
 
 const ERRNO_NOTCAPABLE = 76
 
@@ -406,7 +416,16 @@ function buildQuantumWasiHost(init: {
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
   readonly topicWrites: readonly string[]
+  /** The read-only `/pkg` view, fixed by the run's descriptor and input packages. */
+  readonly packages: PackageMounts
   readonly timeMs: number
+  /** How the continuation meters fuel, for the clocks that count it. */
+  readonly fuel: {
+    readonly policy: 'lifetime' | 'per-transition'
+    readonly maxFuel: number
+    /** Fuel the process used before this quantum (its checkpoint's `cumulativeFuelUsed`). */
+    readonly used: bigint
+  }
   readonly intentId: string
 }): {
   readonly imports: WebAssembly.Imports
@@ -595,6 +614,11 @@ function buildQuantumWasiHost(init: {
     return signo
   }
 
+  // `/pkg` exists when the run mounts packages. It is outside the drive: `vfsAllow` never narrows it.
+  const pkgMounted = init.packages.names().length > 0
+  const pkgSub = (path: string): string | null => !pkgMounted ? null
+    : path === '/pkg' ? '/' : path.startsWith('/pkg/') ? path.slice(4) : null
+
   let extUsed = init.state.ext !== undefined
   let fds = new Map<number, QuantumFd>([
     [0, { kind: 'stdin', path: '/dev/stdin', data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false }],
@@ -607,12 +631,17 @@ function buildQuantumWasiHost(init: {
   let nextFd = 4
   if (init.state.openFds !== undefined) {
     for (const saved of init.state.openFds) {
-      if (saved.builtin || allowed(saved.path)) {
+      const pkg = saved.builtin ? null : pkgSub(saved.path)
+      // A package file is reopened from the same content, which the checkpoint does not copy.
+      const node = pkg === null || saved.directory ? null : init.packages.stat(pkg)
+      if (pkg !== null && !saved.directory && node?.kind !== 'file') continue
+      if (saved.builtin || pkg !== null || allowed(saved.path)) {
         const target = saved.fd < 0 ? mappedFiles : fds
         target.set(saved.fd, {
           kind: saved.builtin ?? (saved.directory ? 'dir' : 'file'),
           path: saved.path,
           data: base64ToBytes(saved.dataBase64),
+          ...(node?.kind === 'file' ? { reader: node.reader } : {}),
           offset: saved.offset,
           writable: saved.writable,
           append: saved.append,
@@ -686,6 +715,25 @@ function buildQuantumWasiHost(init: {
     extUsed = true
     fuel.value = (fuel.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
     if ((fuel.value as bigint) < 0n) throw new Error('WASM_CONTINUATION_FUEL_EXHAUSTED')
+  }
+  // cposix/v1 clocks, as in a one-shot run: CLOCK_REALTIME (0) is the operation's time. The CPU
+  // clocks (2, 3) count the fuel the process has used, one microsecond a unit, across all its
+  // steps. CLOCK_MONOTONIC (1) adds that to the operation time: a busy loop sees it advance with
+  // the work it does, a wait sees it advance by the time between the operations that resume it,
+  // and a fork continues from its parent's checkpoint. Each value is a function of the operation,
+  // the checkpoint and the fuel used so far, so a replay reads the same.
+  const startFuel = init.fuel.policy === 'per-transition' ? BigInt(init.fuel.maxFuel) : BigInt(init.fuel.maxFuel) - init.fuel.used
+  const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
+  let clockRead = init.state.clockMs !== undefined
+  const cpuNs = (): bigint => {
+    const left = fuel.value as bigint
+    return (init.fuel.used + startFuel - (left < 0n ? 0n : left)) * 1_000n
+  }
+  const clockNs = (id: number): bigint => {
+    if (id === 0) return BigInt(init.timeMs) * 1_000_000n
+    if (id !== 1) return cpuNs()
+    clockRead = true
+    return BigInt(clockMs) * 1_000_000n + cpuNs()
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     return new WasiExt(table, {
@@ -781,8 +829,8 @@ function buildQuantumWasiHost(init: {
       dv().setBigUint64(outPtr >>> 0, 1_000_000n, true)
       return 0
     },
-    clock_time_get: (_id: number, _prec: bigint, outPtr: number) => {
-      dv().setBigUint64(outPtr >>> 0, BigInt(init.timeMs) * 1_000_000n, true)
+    clock_time_get: (id: number, _prec: bigint, outPtr: number) => {
+      dv().setBigUint64(outPtr >>> 0, clockNs(id >>> 0), true)
       return 0
     },
     random_get: (bufPtr: number, bufLen: number) => {
@@ -887,10 +935,11 @@ function buildQuantumWasiHost(init: {
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        const avail = Math.max(0, entry.data.byteLength - entry.offset)
+        const avail = Math.max(0, fdSize(entry) - entry.offset)
         const take = Math.min(len, avail)
         if (take > 0) {
-          mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
+          if (entry.reader !== undefined) entry.reader.readInto(entry.offset, mem.subarray(base, base + take))
+          else mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
           entry.offset += take
           total += take
         }
@@ -944,7 +993,7 @@ function buildQuantumWasiHost(init: {
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return 8
       const d = Number(delta)
-      const next = whence === 0 ? d : whence === 1 ? entry.offset + d : entry.data.byteLength + d
+      const next = whence === 0 ? d : whence === 1 ? entry.offset + d : fdSize(entry) + d
       if (next < 0) return 28
       entry.offset = next
       dv().setBigUint64(outPtr >>> 0, BigInt(next), true)
@@ -963,8 +1012,11 @@ function buildQuantumWasiHost(init: {
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        const take = Math.min(len, Math.max(0, entry.data.byteLength - at))
-        if (take > 0) mem.set(entry.data.subarray(at, at + take), base)
+        const take = Math.min(len, Math.max(0, fdSize(entry) - at))
+        if (take > 0) {
+          if (entry.reader !== undefined) entry.reader.readInto(at, mem.subarray(base, base + take))
+          else mem.set(entry.data.subarray(at, at + take), base)
+        }
         at += take
         total += take
       }
@@ -990,10 +1042,13 @@ function buildQuantumWasiHost(init: {
       }
       const entry = fds.get(fd)
       if (entry === undefined) return 8
+      const pkg = pkgSub(entry.path)
+      const node = pkg === null ? null : init.packages.stat(pkg)
       writeFilestat(outPtr, {
         kind: entry.kind === 'file' ? 'file' : 'dir',
         path: entry.path,
-        size: entry.data.byteLength,
+        size: fdSize(entry),
+        ...(node !== null ? { ino: node.ino } : {}),
       })
       return 0
     },
@@ -1010,16 +1065,35 @@ function buildQuantumWasiHost(init: {
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
-      if (!allowed(full)) return ERRNO_NOTCAPABLE
-      const sub = stripMnt(full)
-      if (sub === null) return 69
-      const fd = ext.table.openSlot(nextFd)
-      if (fd < 0) return 33
       const creat = (oflags & 1) !== 0
       const directory = (oflags & 2) !== 0
       const exclusive = (oflags & 4) !== 0
       const trunc = (oflags & 8) !== 0
       const append = (fdflags & 1) !== 0
+      const pkg = pkgSub(full)
+      if (pkg !== null) {
+        // Packages are read-only: a file opens for reading, nothing is created or truncated.
+        const node = init.packages.stat(pkg)
+        if (node === null) return creat ? 69 : 44
+        if (creat && exclusive) return 20
+        if (directory && node.kind !== 'dir') return 54
+        if (node.kind === 'dir' && (creat || trunc)) return 31
+        if (trunc) return 69
+        const fd = ext.table.openSlot(nextFd)
+        if (fd < 0) return 33
+        nextFd = fd + 1
+        fds.set(fd, {
+          kind: node.kind, path: full, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false,
+          ...(node.kind === 'file' ? { reader: node.reader } : {}),
+        })
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return 0
+      }
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      const fd = ext.table.openSlot(nextFd)
+      if (fd < 0) return 33
       const existing = stat(sub)
       if (existing === null && (!creat || directory)) return 44 // ENOENT
       if (existing !== null && creat && exclusive) return 20 // EEXIST
@@ -1046,6 +1120,13 @@ function buildQuantumWasiHost(init: {
     path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
+      const pkg = pkgSub(full)
+      if (pkg !== null) {
+        const node = init.packages.stat(pkg)
+        if (node === null) return 44
+        writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
+        return 0
+      }
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
@@ -1057,6 +1138,8 @@ function buildQuantumWasiHost(init: {
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
+      const pkg = pkgSub(full)
+      if (pkg !== null) return init.packages.stat(pkg) === null ? 44 : 28 // packages hold no links
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
@@ -1110,13 +1193,19 @@ function buildQuantumWasiHost(init: {
     fd_readdir: (fd: number, bufPtr: number, bufLen: number, cookie: bigint, outUsedPtr: number) => {
       const entry = fds.get(fd)
       if (entry === undefined) return 8
-      if (!allowed(entry.path)) return ERRNO_NOTCAPABLE
+      const pkg = pkgSub(entry.path)
+      if (pkg === null && !allowed(entry.path)) return ERRNO_NOTCAPABLE
       if (entry.kind !== 'dir' && entry.kind !== 'preopen') return 54
       if (cookie < 0n) return 28
       const sub = stripMnt(entry.path)
       const items = new Map<string, VfsEntry>()
-      if (sub === null) {
+      if (pkg !== null) {
+        const listed = init.packages.readdir(pkg)
+        if (listed === null) return 44
+        for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
+      } else if (sub === null) {
         items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
+        if (pkgMounted) items.set('pkg', { kind: 'dir', path: '/', ino: 3 })
       } else {
         if (stat(sub)?.kind !== 'dir') return 44
         const names = new Set<string>()
@@ -1169,13 +1258,13 @@ function buildQuantumWasiHost(init: {
       const ready = (fd: number, write: boolean) => {
         const entry = fds.get(fd)
         if (entry === undefined) return 8
-        if (write || entry.kind !== 'stdin') return { nbytes: Math.max(0, entry.data.byteLength - entry.offset) }
+        if (write || entry.kind !== 'stdin') return { nbytes: Math.max(0, fdSize(entry) - entry.offset) }
         if (tty === undefined) return { nbytes: stdinBuf.byteLength - stdinOff }
         const state = terminalReadable()
         return state.eof || state.count || tty.blockingStdin === false || !(termios.lflag & ICANON || termios.cc[VMIN] !== 0)
           ? { nbytes: state.count } : null
       }
-      const result = ext.poll(inPtr, outPtr, count, neventsPtr, ready, () => BigInt(init.timeMs) * 1_000_000n)
+      const result = ext.poll(inPtr, outPtr, count, neventsPtr, ready, clockNs)
       if (result.block === undefined) return result.rc
       const terminalWait = tty !== undefined && Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
         .some(at => dv().getUint8(at + 8) === 1 && fds.get(dv().getInt32(at + 16, true))?.kind === 'stdin')
@@ -1359,6 +1448,7 @@ function buildQuantumWasiHost(init: {
         } } : {}),
         ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
+        ...(clockRead ? { clockMs } : {}),
       }
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
@@ -1387,6 +1477,8 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly programRef: string
   readonly descriptorMaxFuel: number
   readonly quantum: Record<string, unknown>
+  /** Packages mounted read-only at `/pkg/<name>`: the descriptor's, with the run's input packages over them. */
+  readonly packages?: Readonly<Record<string, string>>
   readonly context?: JsonValue
   readonly timeMs?: number
   readonly intentId?: string
@@ -1442,6 +1534,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   let prevMemoryRoot: string | null = null
   let prevMemoryBytes: Uint8Array | null = null
   let prevStepIndex = 0
+  let prevFuelUsed = 0n
   let prevWasiState: StoredWasiHostState | undefined
 
   if (typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)) {
@@ -1458,6 +1551,10 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     const stackNode = await cas.get(stackHash, partition)
     if (stackNode === null) throw new MissingDependencyError(stackHash, 'cas')
     prevStepIndex = Number(BigInt(ckpt.index ?? '0'))
+    if (typeof ckpt.cumulativeFuelUsed !== 'string' || !/^[0-9]{1,20}$/u.test(ckpt.cumulativeFuelUsed)) {
+      return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+    }
+    prevFuelUsed = BigInt(ckpt.cumulativeFuelUsed)
     prevWasiState = ckpt.wasiState
     const row: readonly CborValue[] = [
       WASM_CONTINUATION_CHECKPOINT,
@@ -1530,7 +1627,9 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
         ...(nextTty !== undefined ? { tty: nextTty } : {}),
       },
       input: concatBytes(...extraStdin),
+      packages: new PackageMounts({ cas, partition, packages: options.packages ?? {}, pathInodes: true }),
       timeMs,
+      fuel: { policy: fuelPolicy, maxFuel, used: prevFuelUsed },
       intentId,
     })
   }

@@ -16,6 +16,9 @@ import { componentProgram } from 'chronolog/reducer';
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
  *   `ramRoot` + `checkpointRoot` + optional atomic `vfs.applyFrom` (`driveOutput`).
  * - O(1) CoW `fork` cloning a child PID sharing `checkpointRoot` & `ramRoot` with zero bytes copied.
+ * - Optional `spawn` `packages` (name -> content ref): mounted read-only at `/pkg/<name>` over the
+ *   descriptor's own, as for a one-shot run. They are part of the process (`stateRoot`) and of
+ *   every step's inputs, and a fork keeps them.
  */
 
 export const PROC_TREE_FORMAT = 'chronolog-proc-tree/v1';
@@ -164,6 +167,23 @@ function attenuate(ceiling, request) {
   return result;
 }
 
+// Read-only `/pkg/<name>` mounts, as a one-shot run's input packages: name -> content ref.
+const PKG_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u;
+const MAX_PACKAGES = 256;
+
+function parsePackages(raw) {
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const names = Object.keys(raw).sort();
+  if (names.length > MAX_PACKAGES) return undefined;
+  const out = {};
+  for (const name of names) {
+    if (!PKG_NAME_RE.test(name) || typeof raw[name] !== 'string' || !CHECKPOINT_REF.test(raw[name])) return undefined;
+    out[name] = raw[name];
+  }
+  return names.length > 0 ? out : null;
+}
+
 const STEP_HISTORY_LIMIT = 64;
 const STEP_STDOUT_LIMIT = 8192;
 const CHECKPOINT_REF = /^cas:sha256-[a-f0-9]{64}$/;
@@ -213,6 +233,7 @@ function computeProcRoot(p) {
     waitReason: p.waitReason,
     httpRequest: p.httpRequest ?? null,
     capabilities: p.capabilities ?? {},
+    ...(p.packages ? { packages: p.packages } : {}),
   }));
 }
 
@@ -302,6 +323,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
         ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),
         ...(deliveries.length > 0 ? { deliveries } : {}),
       },
+      // The packages are inputs: a replay or a fork reads the same `/pkg` bytes.
+      ...(proc.packages ? { packages: proc.packages } : {}),
       timeMs: nowMs,
       intentId: tx.opId,
     },
@@ -449,6 +472,8 @@ export const procTreeComponent = {
       if (input.initialStdout !== undefined && (typeof input.initialStdout !== 'string' || input.initialStdout.length > STEP_STDOUT_LIMIT)) {
         return { ok: false, code: 'proc:invalid_initial_stdout' };
       }
+      const packages = parsePackages(input.packages);
+      if (packages === undefined) return { ok: false, code: 'proc:invalid_packages' };
       const entry = typeof input.entry === 'string' && input.entry.length > 0 ? input.entry : '_start';
       const wasi = input.wasi === true || entry === '_start';
       let proc = {
@@ -463,6 +488,7 @@ export const procTreeComponent = {
         lifecycle,
         halt,
         capabilities,
+        ...(packages !== null ? { packages } : {}),
         permissions,
         entry,
         wasi,

@@ -122,7 +122,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 67 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 72 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
@@ -131,11 +131,11 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | [recovery](../tools/mutations/recovery.json) | 7 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
 | [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
 | [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |
-| [wasm](../tools/mutations/wasm.json) | 8 | Duplicate WASI child reaping, exception landing depth, `inflate_raw` bounds/backend, ignored user-read changes, and undeclared or unmetered `topic_write` |
+| [wasm](../tools/mutations/wasm.json) | 12 | Duplicate WASI child reaping, exception landing depth, `inflate_raw` bounds/backend, ignored user-read changes, undeclared or unmetered `topic_write`, a resident process's `/pkg` file lost on resume or truncated, and a monotonic clock that runs back or restarts each step |
 | [guests](../tools/mutations/guests.json) | 28 | Guest budget accounting, guest limits decided in the fold (counting order, service check and restore, signer listings, the cut, checkpoint carry, re-authoring), admission to native commands, decider policy/bans, and stale warm claim reuse |
 | [peers](../tools/mutations/peers.json) | 7 | Unchecked peer fact signatures, a private domain sent to a non-reader, ignored signal signatures, group frames sent to non-members and links kept to removed members, and frames relayed for outsiders or handed to another recipient than they name |
 | [finality](../tools/mutations/finality.json) | 16 | A listing counted after its deadline, refusal without a veto quorum, a final cut past an undecided fact, statements taken without a valid signature, a `late` fact folded, a signer back from offline vetoing what reached it meanwhile, a write dated ahead of the service dropped instead of kept queued, a restored service signer restarting its chain, a device not handing a restored service its chain head, a device signing before it read its own statements back, a family import admitting a refused author after its facts, a refused fact's late listing or a hidden listing holding the cut, a refusal quorum that ignores tolerated equivocators, and a fact dated before the genesis voted on or stored |
-| [ecosystem](../tools/mutations/ecosystem.json) | 13 | VFS path/size bypasses, unchecked process paths, HTTP observations from non-owners, missing or unbounded historical snapshots, replenished fork fuel, parent CAS pollution and lost simulate-to-submit identity |
+| [ecosystem](../tools/mutations/ecosystem.json) | 14 | VFS path/size bypasses, unchecked process paths, HTTP observations from non-owners, missing or unbounded historical snapshots, replenished fork fuel, a process step without its packages, parent CAS pollution and lost simulate-to-submit identity |
 
 For a focused run, use `pnpm test:mutations --group recovery`. The selected group can pass but its JSON has `complete: false`. Only the `proofs` group needs the pinned native Lean compiler. The `lean` group exercises the host certificate verifier and the bundled WASI checker.
 

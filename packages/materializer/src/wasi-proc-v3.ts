@@ -7,11 +7,9 @@ import {
   contentResourceHashes,
   putBlobDag,
   tryDecodePackageNode,
-  decodeTreeNode,
   deflateRawDeterministic,
   inflateRawBounded,
   type MerklePageFile,
-  openBlobDagSync,
   type BlobDagReader,
   parseCasRef,
   readBlobDagSync,
@@ -22,7 +20,10 @@ import {
 } from '@chronolog/records'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
-import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry } from './wasi-proc-v3-vfs.js'
+import {
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, missingPackageIndex, openCommittedVfsFile, PackageMounts,
+  readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
+} from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
@@ -315,15 +316,6 @@ function compileV3Module(
   return mod
 }
 
-function isWasmMagic(bytes: Uint8Array): boolean {
-  return bytes.byteLength >= 4 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d
-}
-
-// A package index can link an entire language distribution. Hydrate only the index on a fault.
-function missingPackageIndex(hash: string): never {
-  throw new MissingDependencyError(hash, 'cas', undefined, 'wasi-package-index')
-}
-
 export function resolveExecutableWasm(
   cas: ContentAddressedStore,
   refOrHash: string,
@@ -390,27 +382,11 @@ function parentOf(p: string): string {
   return idx <= 0 ? '/' : p.slice(0, idx)
 }
 
-interface PkgFileIndex {
-  readonly files: Map<string, string>
-  readonly dirs: Set<string>
-  libRoot?: string
-}
-
-function indexFiles(idx: PkgFileIndex, entries: Readonly<Record<string, string>>, prefix = ''): void {
-  for (const [path, ref] of Object.entries(entries)) {
-    // Decoded package and tree keys are normalized relative POSIX paths.
-    const full = prefix + '/' + path
-    idx.files.set(full, parseCasRef(ref))
-    for (let dir = parentOf(full); !idx.dirs.has(dir); dir = parentOf(dir)) idx.dirs.add(dir)
-  }
-}
-
 class DemandVfs {
   readonly #cas: ContentAddressedStore
   readonly #partition: CasPartition | 'any'
   readonly #treeRoot: string | null
-  readonly #packages: Readonly<Record<string, string>>
-  readonly #pathInodes: boolean
+  readonly #pkg: PackageMounts
   readonly #onMissing: (hash: string) => never
   readonly #timeMs: number
 
@@ -419,7 +395,6 @@ class DemandVfs {
   readonly tmpNodes = new Map<string, OverlayNode>()
   readonly readEntries = new Map<string, string | null>()
   readonly readDirs = new Map<string, string>()
-  readonly #pkgIndexCache = new Map<string, PkgFileIndex>()
   readonly #committed = new Map<string, VfsEntry | null>()
   #nextIno = 1_000_000
 
@@ -435,18 +410,10 @@ class DemandVfs {
     this.#cas = options.cas
     this.#partition = options.partition
     this.#treeRoot = options.treeRoot
-    this.#packages = options.packages
-    this.#pathInodes = options.pathInodes
+    this.#pkg = new PackageMounts(options)
     this.#timeMs = options.timeMs
     this.#onMissing = options.onMissing
     this.tmpNodes.set('/', { kind: 'dir', ino: 2, mode: 0o777, bytes: new Uint8Array(0), updatedAtMs: options.timeMs })
-  }
-
-  // Header-search tools identify files by (device, inode). Keep file stat
-  // and readdir in sync, independent of access order and graph pagination.
-  // Requests predating this opt-in keep their original observable values.
-  #packageInode(path: string, legacy: number): number {
-    return this.#pathInodes ? 2 ** 48 + Number.parseInt(digestStr('/pkg' + path).slice(0, 12), 16) : legacy
   }
 
   #prollyGet(vfsPath: string): VfsEntry | null {
@@ -476,42 +443,6 @@ class DemandVfs {
     if (path?.ns !== 'mnt' || this.mntOverlay.has(path.sub) || this.#mntDeletedAnc(path.sub)) return undefined
     const entry = this.#recordMntRead(path.sub)
     return openCommittedVfsFile(this.#cas, entry, this.#partition, this.#onMissing)
-  }
-
-  #pkgIndex(name: string, rel: string): PkgFileIndex | null {
-    let idx = this.#pkgIndexCache.get(name)
-    if (idx === undefined) {
-      if (!Object.hasOwn(this.#packages, name)) return null
-      const hash = parseCasRef(this.#packages[name]!)
-      const node = this.#cas.getSyncView(hash, this.#partition)
-      if (node === null) return missingPackageIndex(hash)
-      idx = { files: new Map(), dirs: new Set(['/']) }
-      const pkg = tryDecodePackageNode(node.bytes)
-      if (pkg !== null) {
-        indexFiles(idx, pkg.files)
-        if (pkg.tool?.libRoot !== undefined) {
-          idx.dirs.add('/lib')
-          idx.libRoot = parseCasRef(pkg.tool.libRoot)
-        }
-      } else if (isWasmMagic(node.bytes)) {
-        idx.files.set('/' + name + '.wasm', hash)
-      } else {
-        try {
-          indexFiles(idx, decodeTreeNode(node.bytes).entries)
-        } catch {
-          // Chunked executable. Validate the blob structure at first file access.
-          idx.files.set('/' + name + '.wasm', hash)
-        }
-      }
-      this.#pkgIndexCache.set(name, idx)
-    }
-    if (idx.libRoot !== undefined && (rel === '/lib' || rel.startsWith('/lib/'))) {
-      const lib = this.#cas.getSyncView(idx.libRoot, this.#partition)
-      if (lib === null) return missingPackageIndex(idx.libRoot)
-      indexFiles(idx, decodeTreeNode(lib.bytes).entries, '/lib')
-      delete idx.libRoot
-    }
-    return idx
   }
 
   #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev'; readonly sub: string } | null {
@@ -552,17 +483,11 @@ class DemandVfs {
       return { kind: n.kind, ino: n.ino, size: n.bytes.byteLength, mode: n.mode, updatedAtMs: n.updatedAtMs, ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
     }
     if (s.ns === 'pkg') {
-      if (s.sub === '/') return { kind: 'dir', ino: 3, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-      const parts = s.sub.slice(1).split('/')
-      const pkgName = parts[0]!
-      const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
-      const idx = this.#pkgIndex(pkgName, rel)
-      if (idx === null) return null
-      if (idx.dirs.has(rel)) return { kind: 'dir', ino: this.#packageInode(s.sub, 4), size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-      const fHash = idx.files.get(rel)
-      if (fHash === undefined) return null
-      const reader = openBlobDagSync(this.#cas, fHash, this.#partition, missingPackageIndex)
-      return { kind: 'file', ino: this.#packageInode(s.sub, 5), reader, size: reader.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
+      const node = this.#pkg.stat(s.sub)
+      if (node === null) return null
+      return node.kind === 'dir'
+        ? { kind: 'dir', ino: node.ino, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+        : { kind: 'file', ino: node.ino, reader: node.reader, size: node.reader.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
@@ -606,26 +531,7 @@ class DemandVfs {
       }
       return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     }
-    if (s.ns === 'pkg') {
-      if (s.sub === '/') {
-        return Object.keys(this.#packages).sort().map((name, i) => ({ name, kind: 'dir' as const, ino: this.#packageInode('/' + name, 100 + i) }))
-      }
-      const parts = s.sub.slice(1).split('/')
-      const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
-      const idx = this.#pkgIndex(parts[0]!, rel)
-      if (idx === null) return null
-      if (!idx.dirs.has(rel)) return null
-      const prefix = rel === '/' ? '/' : `${rel}/`
-      const seen = new Map<string, 'file' | 'dir'>()
-      for (const d of idx.dirs) {
-        if (d !== rel && d.startsWith(prefix) && !d.slice(prefix.length).includes('/')) seen.set(d.slice(prefix.length), 'dir')
-      }
-      for (const f of idx.files.keys()) {
-        if (f.startsWith(prefix) && !f.slice(prefix.length).includes('/')) seen.set(f.slice(prefix.length), 'file')
-      }
-      return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([name, kind], i) => ({ name, kind, ino: this.#packageInode(s.sub + '/' + name, 200 + i) }))
-    }
+    if (s.ns === 'pkg') return this.#pkg.readdir(s.sub)
     // /mnt
     const st = this.stat(rawPath)
     if (st === null || st.kind !== 'dir') return null
@@ -1879,6 +1785,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {} }
       },
       quantum: inputs.quantum,
+      packages: effectivePackages,
       context,
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),

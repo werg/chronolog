@@ -18,6 +18,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   let commands: JsonValue = []
   let fuel: { readonly cumulative: number; readonly quantum: number } | undefined
   let stdoutFn: ((stepTime: number) => string) | undefined
+  let request: { readonly inputs: Record<string, JsonValue> } | undefined
   const run = async (command: string, args: Record<string, JsonValue>, author = 'b'.repeat(64)) => {
     time++
     const opId = time.toString(16).padStart(64, '0')
@@ -29,8 +30,9 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
       authorityGrants: { ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
-        answer() {
+        answer(asked: { readonly inputs: Record<string, JsonValue> }) {
           invocations++
+          request = asked
           return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
             commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time },
             ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum' } }
@@ -44,7 +46,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     return result
   }
   const proc = (pid: string) => (state as unknown as { procs: Record<string, { step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
-  return { run, proc, executions: () => invocations, commands(next: JsonValue) { commands = next },
+  return { run, proc, executions: () => invocations, request: () => request, commands(next: JsonValue) { commands = next },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
     stdout(fn: (stepTime: number) => string) { stdoutFn = fn },
   }
@@ -67,6 +69,32 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(await run('fork', { pid: 'parent', childPid: 'bad-selector', fromStep: -1 })).toMatchObject({ code: 'proc:invalid_checkpoint_selector' })
     expect(executions()).toBe(2)
     expect(proc('parent').step).toBe(2)
+  })
+
+  it('gives a process its spawn packages as step inputs and keeps them in its identity and its forks', async context => {
+    const { run, proc, request } = await harness(context)
+    const packages = { python3: ROOT(7), lua: ROOT(8) }
+    expect(await run('spawn', { pid: 'py', packages })).toMatchObject({ ok: true })
+    const spawned = proc('py') as unknown as { packages: JsonValue; stateRoot: string }
+    expect(spawned.packages).toEqual(packages)
+    expect(request()!.inputs.packages).toEqual(packages)
+    expect(await run('fork', { pid: 'py', childPid: 'py-fork' })).toMatchObject({ ok: true })
+    expect((proc('py-fork') as unknown as { packages: JsonValue }).packages).toEqual(packages)
+    expect(await run('step', { pid: 'py-fork' })).toMatchObject({ ok: true })
+    expect(request()!.inputs.packages).toEqual(packages)
+    // The package set is part of the process's state root: the same spawn in the same operation
+    // with other packages, or none, has another root.
+    const roots = [spawned.stateRoot]
+    for (const other of [undefined, { python3: ROOT(9), lua: ROOT(8) }]) {
+      const replica = await harness(context)
+      expect(await replica.run('spawn', { pid: 'py', ...(other !== undefined ? { packages: other } : {}) })).toMatchObject({ ok: true })
+      expect(replica.request()!.inputs.packages).toEqual(other)
+      roots.push((replica.proc('py') as unknown as { stateRoot: string }).stateRoot)
+    }
+    expect(new Set(roots).size).toBe(3)
+    for (const invalid of [{ 'no/slash': ROOT(7) }, { python3: 'python3' }, [ROOT(7)], 'python3']) {
+      expect(await run('spawn', { pid: 'bad', packages: invalid as JsonValue })).toMatchObject({ code: 'proc:invalid_packages' })
+    }
   })
 
   it('evicts old step history while retaining exactly the most recent 64 snapshots', async context => {

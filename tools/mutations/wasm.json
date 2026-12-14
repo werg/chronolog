@@ -246,5 +246,37 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
     "test": "is not provable under posix/v1 when stdout goes by reference"
+  },
+  {
+    "id": "wasm-quantum-pkg-fd-narrowed-away",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (saved.builtin || pkg !== null || allowed(saved.path)) {",
+    "replace": "      if (saved.builtin || allowed(saved.path)) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint"
+  },
+  {
+    "id": "wasm-quantum-pkg-truncate-allowed",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (trunc) return 69\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint"
+  },
+  {
+    "id": "wasm-quantum-monotonic-clock-runs-back",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs",
+    "replace": "const clockMs = init.timeMs",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
+  },
+  {
+    "id": "wasm-quantum-cpu-clock-restarts-each-step",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    return (init.fuel.used + startFuel - (left < 0n ? 0n : left)) * 1_000n",
+    "replace": "    return (startFuel - (left < 0n ? 0n : left)) * 1_000n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   }
 ]
