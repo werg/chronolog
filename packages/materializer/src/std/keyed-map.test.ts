@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import { canonicalJson as canonicalJsonProtocol, generateSigningKeyPair, type JsonValue } from '@chronolog/protocol'
 import { standardSandbox } from './standard-sandbox.fixture.js'
-import { admissionActorIsTimeIndependent } from '../std-modules.js'
 import { keyedMapDelete, keyedMapFrom, keyedMapGet, keyedMapKeys, keyedMapPut } from '@chronolog/protocol'
 
 // These are topic states with hundreds of full public keys, not 16 KiB event payloads.
@@ -129,15 +128,6 @@ describe('bucketed keyed maps (std keyed-map)', () => {
       expect(step).toBeGreaterThan(64)
       for (const [first, second] of pool) for (const pk of [first, second]) expect(km.kmGet(map, pk)).toBe(ref.get(pk))
     }
-  })
-
-  it('let the nested-query memo see an expiring member record in every form', () => {
-    const pk = 'ab'.repeat(1952)
-    const rec = { publicKey: pk, reader: true, expiresAtMs: 5 }
-    for (const members of [{ [pk]: rec }, { ab: { [pk]: rec } }, { a: { b: { [pk]: rec } } }, [rec]]) {
-      expect(admissionActorIsTimeIndependent({ members }, pk)).toBe(false)
-    }
-    expect(admissionActorIsTimeIndependent({ members: { a: { b: { [pk]: { publicKey: pk } } } } }, pk)).toBe(true)
   })
 
   it('read the two-level form, and a map mixing every form', () => {

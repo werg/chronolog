@@ -14,7 +14,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { clearMLDSA65Memo, HOST_PASS_SATISFIES, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
+import { clearMLDSA65Memo, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
   applicationEffectId,
   commandRequestKey,
@@ -76,7 +76,6 @@ import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHI
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
-import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
 import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
@@ -428,8 +427,8 @@ export interface ReducerInvocationInput {
   readonly effectIdentity?: InvocationEffectIdentity | undefined
   /**
    * The log's authority as data: each principal's capabilities at the command's authority height.
-   * When given, `ctx.can(capability, actor)` answers from it (a log with a Datalog authority);
-   * otherwise it asks the `$admission` topic.
+   * `ctx.can(capability, actor)` and SQL `chronolog_can()` answer from it; without it no principal
+   * holds any capability.
    */
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
   /**
@@ -1383,20 +1382,8 @@ export class QuickJsSandbox {
       ...(local ? { local } : {}),
     }
     // A nested query that read nothing beyond its own arguments is a pure function of them:
-    // replay its recorded result and fuel instead of compiling and running the module again
-    // (e.g. `ctx.can()` asking `$admission` once per op). For standard `$admission` `can` queries
-    // without an attestation or member `expiresAtMs`, `atMs` is never compared against anything, so
-    // normalize its value (preserving digit length for exact metered JSON-transfer fuel) across ops.
-    let memoInputJson = inputJson
-    if (this.#nestedMemo && topicName === '$admission' && rawQueryInput !== null && typeof rawQueryInput === 'object' && !Array.isArray(rawQueryInput)) {
-      const q = rawQueryInput as Readonly<Record<string, unknown>>
-      if (q.kind === 'can' && q.attestation === undefined && typeof q.actor === 'string' && typeof q.atMs === 'number' &&
-          isStandardAdmissionModule(nestedInput.imports, nestedInput.moduleSpecifier, nestedInput.exportName, nestedInput.closedImports) &&
-          admissionActorIsTimeIndependent(topicState, q.actor)) {
-        memoInputJson = JSON.stringify({ ...q, atMs: `len:${String(q.atMs).length}` })
-      }
-    }
-    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, memoInputJson, stack.stackBytes)
+    // replay its recorded result and fuel instead of compiling and running the module again.
+    const memoKey = nestedQueryMemoKey(nestedInput, depth + 1, inputJson, stack.stackBytes)
     const memo = this.#nestedMemo ? this.#nestedQueryMemo.get(memoKey) : undefined
     if (memo !== undefined) {
       perfCount('vm.query.memo')
@@ -2333,22 +2320,10 @@ export class QuickJsSandbox {
                 }
               },
               can: (capability: string, actor: string) => {
-                // A log with a Datalog authority: SQL's chronolog_can() reads the same grants as ctx.can
-                if (input.authorityGrants !== undefined) {
-                  if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new Error(unknownCapability(capability))
-                  return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability)
-                }
-                try {
-                  const qInput: Record<string, JsonValue> = {
-                    kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
-                    ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
-                  }
-                  return queryTopic('$admission', JSON.stringify(qInput)) === true
-                } catch (err) {
-                  latchInterruption(err)
-                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
-                  return false
-                }
+                // SQL's chronolog_can() reads the same grants as ctx.can
+                if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new Error(unknownCapability(capability))
+                const grants = input.authorityGrants
+                return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability)
               },
               get topics() {
                 if (cachedTopicsList === undefined) {
@@ -3059,25 +3034,10 @@ export class QuickJsSandbox {
               const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
                 ? (input.tx?.author ?? '')
                 : vmString(actorH)
-              if (input.authorityGrants !== undefined) {
-                if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new VmThrow(ctx.newError(unknownCapability(capability)))
-                fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
-                return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability) ? ctx.true : ctx.false
-              }
-              const qInput: Record<string, JsonValue> = {
-                kind: 'can',
-                capability,
-                actor,
-                atMs: input.tx?.authorTimestampMs ?? 0,
-                ...(input.tx?.attestation !== undefined && actor === input.tx.author && HOST_PASS_SATISFIES.includes(capability) ? { attestation: input.tx.attestation } : {}),
-              }
-              try {
-                return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
-              } catch (err) {
-                latchInterruption(err)
-                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
-                return ctx.false
-              }
+              if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new VmThrow(ctx.newError(unknownCapability(capability)))
+              fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
+              const grants = input.authorityGrants
+              return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability) ? ctx.true : ctx.false
             }
             case 'mount': {
               const mountsH = readTopicCached('$mounts')
