@@ -6,9 +6,11 @@
  * Signers are named by 64-hex ids here (the runtime uses the SHA-256 of a signer's public key).
  */
 import { ByteReader, ByteWriter } from './finality-call.js'
-import { AnchorChains, type AnchorCover, type AnchorEvidence, type SettlementQuorum, type SignerSegment } from './log-anchors.js'
+import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
+import { verifierJet, type VerifierJet, type VerifierProgram } from './finality-runtime.js'
+import { AnchorChains, decideDomain, type AnchorCover, type AnchorEvidence, type SettlementQuorum, type SignerSegment } from './log-anchors.js'
 
-export { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
+export { ANCHOR_QUORUM_PROGRAM_REF }
 
 function writeCovers(w: ByteWriter, covers: readonly AnchorCover[]): void {
   w.u32(covers.length)
@@ -122,3 +124,62 @@ export function decodeWaitingOn(bytes: Uint8Array): string[] {
   r.done()
   return out
 }
+
+function fromBase64(text: string): Uint8Array {
+  const binary = atob(text)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  return out
+}
+
+/** `chronolog/finality/anchor-quorum`: the program the runtime binds for every anchor policy. */
+export const ANCHOR_QUORUM_PROGRAM: VerifierProgram<AnchorChains, AnchorEvidence, AnchorQuorumCallContext> = Object.freeze({
+  name: 'chronolog/finality/anchor-quorum',
+  ref: ANCHOR_QUORUM_PROGRAM_REF,
+  newState: () => new AnchorChains(),
+  encodeState: encodeAnchorQuorumState,
+  decodeState: decodeAnchorQuorumState,
+  encodeEvidence: encodeAnchorEvidence,
+  encodeContext: encodeAnchorContext,
+  load: async () => fromBase64((await import('./finality-verifiers-wasm.generated.js')).ANCHOR_QUORUM_WASM_BASE64),
+})
+
+/**
+ * `decideDomain` as the anchor-quorum program's jet (abi `host-js`): absorbs the evidence into the
+ * state in place and decides the proposal, answering what the program answers.
+ */
+export function anchorQuorumJetCall(call: Parameters<VerifierJet<AnchorChains, AnchorEvidence, AnchorQuorumCallContext>['invoke']>[0]) {
+  const state = call.state
+  const undos: (() => void)[] = []
+  if (call.evidence !== null) {
+    const undo = state.absorb(call.evidence)
+    if (undo !== null) undos.push(undo)
+  }
+  const undo = () => { for (const u of undos.splice(0).reverse()) u() }
+  if (!call.decide) return { state, decision: null, undo }
+  const ctx = call.context
+  const r = decideDomain({
+    chains: state, policy: { quorum: ctx.quorum, slackMs: ctx.slackMs }, segments: ctx.segments, signersKnownThrough: ctx.signersKnownThrough,
+    selfDetermined: ctx.selfDetermined, ceiling: call.ceiling,
+    ...(ctx.floor !== undefined ? { floor: ctx.floor } : {}), ...(ctx.rangeFrom !== undefined ? { rangeFrom: ctx.rangeFrom } : {}),
+    held: call.held, proposal: new Set(call.proposal),
+  })
+  const before = state.cut
+  state.cut = r.finalThroughMs
+  undos.push(() => { state.cut = before })
+  const accepted: string[] = [], refused: string[] = []
+  for (const [id, d] of r.decisions) {
+    if (d === 'accepted') accepted.push(id)
+    else if (d === 'refused') refused.push(id)
+  }
+  return {
+    state,
+    decision: { finalThroughMs: r.finalThroughMs, accepted: accepted.sort(), refused: refused.sort(), quietAboveMs: r.quietAboveMs, extra: encodeWaitingOn(r.waitingOn) },
+    undo,
+  }
+}
+
+export const ANCHOR_QUORUM_JET = verifierJet(ANCHOR_QUORUM_PROGRAM, 'chronolog/finality/anchor-quorum:decideDomain', anchorQuorumJetCall)
+
+/** The jets the standard verifier programs bring (registered into a session's registry). */
+export const STANDARD_FINALITY_JETS: readonly VerifierJet[] = Object.freeze([ANCHOR_QUORUM_JET as unknown as VerifierJet])

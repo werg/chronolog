@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, AnchorChains, anchorStatementHash, decideDomain as decideChains, quorumOf, refuseAtOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorStatementHash, decideDomain as decideChains, quorumOf, refuseAtOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorEvidence, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -185,10 +185,10 @@ describe('decisions and the final cut', () => {
   })
 
   it('the cut ratchets: a fork that shortens a sealing chain does not move it back', () => {
-    const evidence = [
+    const evidence: AnchorEvidence[] = [
       { kind: 'statement', signer: 'a', seq: 0, atMs: 50, covers: [[id(1), 10]] },
       { kind: 'statement', signer: 'a', seq: 1, atMs: 500, covers: [] },
-    ] as const
+    ]
     const chains = AnchorChains.of(evidence)
     const base = { policy: policy(1), segments: one(['a']), signersKnownThrough: Number.POSITIVE_INFINITY, held: [fact(1, 10)] }
     chains.cut = decideChains({ ...base, chains }).finalThroughMs
@@ -204,10 +204,10 @@ describe('decisions and the final cut', () => {
 
   it('regression: one equivocating signer of four cannot have a fact accepted on one replica and refused on another', () => {
     const t = 10
-    const signer = (s: string, listed: boolean) => [
+    const signer = (s: string, listed: boolean): AnchorEvidence[] => [
       { kind: 'statement', signer: s, seq: 0, atMs: 50, covers: listed ? [[id(1), t]] : [] },
       { kind: 'statement', signer: s, seq: 1, atMs: 200, covers: [] },
-    ] as const
+    ]
     const base = { policy: policy('majority'), held: [fact(1, t)], segments: one(['a', 'b', 'c', 'd']), signersKnownThrough: Number.POSITIVE_INFINITY }
     // d signed two statements at seq 0: replica x holds the one listing the fact, replica y the other
     const x = AnchorChains.of([...signer('a', true), ...signer('b', true), ...signer('c', false), ...signer('d', true)])

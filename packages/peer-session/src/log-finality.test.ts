@@ -9,6 +9,7 @@ import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, 
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
 import { admitAs } from './datalog-authority.js'
+import { anchorBinding } from './domain-records.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -299,8 +300,8 @@ describe('finality with no service', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const { genesis, facts } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, domains: [DOMAIN],
-      finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }),
+      creator: owner, createdAtMs: clock.t, finality: POLICY,
+      domains: [{ ...DOMAIN, finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }) }],
     })
     const a = open(genesis, owner, clock)
     const s1 = open(genesis, k[0]!, clock)
@@ -310,8 +311,13 @@ describe('finality with no service', () => {
     clock.t += 10
     const id = await write(a, 'c')
     await gossip(a, s1, s2)
-    // Two members list it in its window (the third never shows up): accepted, a quorum of two
+    // Two members list it in its window (the third never shows up): a quorum of two, but the
+    // domain's binding is known only through the authority domain's final cut (a rotation could
+    // still apply there), so the fact is decided once the owner's statements make that cut pass it
     await settle(clock, 0, s1, s2)
+    await gossip(a, s1, s2)
+    expect(a.factStatus('notes', id)).toBe('provisional')
+    await settle(clock, SLACK + 10, a)
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('accepted')
     // One closes its window: refusing would take two, so the cut waits for a second
@@ -322,6 +328,43 @@ describe('finality with no service', () => {
     await settle(clock, 0, s2)
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('final')
+  }, 120_000)
+  it('a verifier rotation applies only once the authority domain is final behind it; earlier facts keep their binding', async () => {
+    const clock = { t: 150_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const notary = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, domains: [DOMAIN], finality: POLICY })
+    const a = open(genesis, owner, clock)
+    const n = open(genesis, notary, clock)
+    await a.ingestPeerFacts('authority', facts)
+    clock.t += 10
+    const before = await write(a, 'before')
+    await settle(clock, SLACK + 10, a)
+    await settle(clock, SLACK + 10, a)
+    expect(a.factStatus('notes', before)).toBe('final')
+    // The owner rotates notes to a notary; the rotation starts a segment after its author time
+    clock.t += 10
+    await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: anchorBinding(notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })) }])
+    clock.t += 10
+    const after = await write(a, 'after')
+    await gossip(a, n)
+    // Not yet final behind the rotation: notes is judged by its genesis binding only
+    expect(a.finalityRecord('notes').segments).toHaveLength(1)
+    await settle(clock, SLACK + 10, a)
+    await settle(clock, SLACK + 10, a)
+    // Final behind it: two segments. The owner's statements no longer decide the later write
+    const record = a.finalityRecord('notes')
+    expect(record.segments.map(s => s.program)).toEqual([record.segments[0]!.program, record.segments[0]!.program])
+    expect(record.segments[1]!.bindingRef).not.toBe(record.segments[0]!.bindingRef)
+    expect(a.factStatus('notes', before)).toBe('final')
+    expect(a.factStatus('notes', after)).toBe('provisional')
+    expect(a.finality('notes').waitingOn).toEqual([notary.publicKeyHex])
+    // The notary's statements do
+    await settle(clock, 0, n)
+    await settle(clock, SLACK + 10, n)
+    await gossip(a, n)
+    expect(a.factStatus('notes', after)).toBe('final')
+    expect(record.segments[0]!.accepted.has(before)).toBe(true)
   }, 120_000)
 })
 

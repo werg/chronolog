@@ -27,6 +27,7 @@
  * - `memory`: the host refused to grow memory below the module's maximum. That is a host fault, not
  *   the program's answer: a caller must not decide anything from it.
  */
+import { perfCount } from '@chronolog/canonical'
 import {
   instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
@@ -119,6 +120,7 @@ export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: Pinne
     if (exported.get(name) !== 'function') throw new PinnedWasmRejectedError(ref, `missing function export ${name}`)
   }
   pinnedWasmCounters.loads++
+  perfCount('programs.loads')
   const program: PinnedWasm = { ref, module, exports: [...options.exports] }
   if (COMPILED.size >= MAX_COMPILED) COMPILED.delete(COMPILED.keys().next().value!)
   COMPILED.set(key, program)

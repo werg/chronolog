@@ -3,8 +3,10 @@ import type { ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
-import { AnchorBook, AnchorChains, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
-import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
+import { SessionFinality } from './log-session-finality.js'
+import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
@@ -2238,17 +2240,36 @@ export class LogSession {
 
   #anchorBook(domain: string): AnchorBook {
     let book = this.#anchors.get(domain)
-    if (book === undefined) this.#anchors.set(domain, book = new AnchorBook(this.logId, domain, e => this.#anchorChains(domain).absorb(e)))
+    if (book === undefined) this.#anchors.set(domain, book = new AnchorBook(this.logId, domain, e => this.#verifiers.evidence(domain, e)))
     return book
   }
 
-  /** Per domain, the anchor-quorum verifier's state: the evidence its book linked. */
-  readonly #chains = new Map<string, AnchorChains>()
+  /** The finality verifier runtime: per domain and binding segment, the verifier state and decision record. */
+  #verifierRuntime: SessionFinality | null = null
 
-  #anchorChains(domain: string): AnchorChains {
-    let chains = this.#chains.get(domain)
-    if (chains === undefined) this.#chains.set(domain, chains = new AnchorChains())
-    return chains
+  get #verifiers(): SessionFinality {
+    return this.#verifierRuntime ??= new SessionFinality({
+      // A program the sandbox needed has loaded: decide its domain again (nothing waited for it)
+      onProgramReady: domain => { if (this.#closing === null) void this.#refold([domain]).catch(() => undefined) },
+    })
+  }
+
+  /** The binding segments of `domain` (`domain_finality`; the genesis seeds the first). */
+  #finalityBindings(domain: string): readonly { readonly from: number; readonly verifier: VerifierBinding }[] {
+    const genesis = this.#genesis
+    if (genesis === null) return []
+    if (domain !== AUTHORITY_DOMAIN) {
+      const segments = this.#authorityView?.latest().registers.domainFinality?.get(domain)
+      if (segments !== undefined && segments.length > 0) return segments
+    }
+    const binding = genesisRecordOf(genesis, domain)?.finality
+    return binding === undefined ? [] : [{ from: Number.NEGATIVE_INFINITY, verifier: binding }]
+  }
+
+  /** The decision record of `domain`: per binding segment its cut, decided ids and binding, and the verifier state roots. */
+  finalityRecord(domain: string): DomainDecisionRecord & { readonly stateRoots: readonly (string | null)[] } {
+    const record = this.#verifiers.record(domain)
+    return { ...record, stateRoots: record.segments.map((_, i) => this.#verifiers.runtime.verifierState(domain, i)?.root ?? null) }
   }
 
   /**
@@ -2548,10 +2569,9 @@ export class LogSession {
   #decide(domain: string): DomainDecisions | null {
     const authority = this.#decideAuthority()
     if (domain === AUTHORITY_DOMAIN) return authority
-    const policy = this.#settlement(domain)
-    if (policy === null) return null
+    const bindings = this.#finalityBindings(domain)
+    if (bindings.length === 0) return null
     const view = this.#authorityView
-    const segments = view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }]
     const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY
     const facts: HeldFact[] = []
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
@@ -2560,15 +2580,12 @@ export class LogSession {
       if (base && t <= base.throughMs) continue
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
-    this.#anchorBook(domain)
-    const chains = this.#anchorChains(domain)
-    const result = decideDomain({
-      chains, policy, held: facts, segments,
-      signersKnownThrough: policy.roles.length > 0 ? authorityFinal : Number.POSITIVE_INFINITY,
-      ceiling: authorityFinal,
+    const book = this.#anchorBook(domain)
+    const result = this.#verifiers.decide(domain, {
+      bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
+      segmentsOf: policy => view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }],
       ...(this.#checkpointBases.get(domain) ? { floor: this.#checkpointBases.get(domain)!.throughMs } : {}),
     })
-    chains.cut = result.finalThroughMs
     const base = this.#checkpointBases.get(domain)
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
     const out = { ...result, finalThroughMs }
@@ -2577,28 +2594,26 @@ export class LogSession {
   }
 
   #decideAuthority(): DomainDecisions | null {
-    const policy = this.#settlement(AUTHORITY_DOMAIN)
     const view = this.#authorityView
-    if (policy === null || view === null) return null
-    this.#anchorBook(AUTHORITY_DOMAIN)
-    const chains = this.#anchorChains(AUTHORITY_DOMAIN)
-    let result: DomainDecisions | undefined
-    // Each round decides afresh from the cut before it: a refused fact leaving the fold changes the signer sets after it
-    const ratchet = chains.cut
+    const bindings = this.#finalityBindings(AUTHORITY_DOMAIN)
+    if (view === null || bindings.length === 0) return null
+    const book = this.#anchorBook(AUTHORITY_DOMAIN)
+    let facts: HeldFact[] = []
+    // Each round is a trial: a refused fact leaving the fold changes the signer sets after it, so
+    // only the last round's decisions are applied
     for (let round = 0; round < 8; round++) {
-      const facts: HeldFact[] = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
-      chains.cut = ratchet
-      result = decideDomain({
-        chains, policy, held: facts, segments: view.signerSegments(policy.roles, policy.keys),
-        signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: policy.roles.length > 0,
+      facts = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
+      const trial = this.#verifiers.decide(AUTHORITY_DOMAIN, {
+        bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
+        segmentsOf: policy => view.signerSegments(policy.roles, policy.keys), commit: false,
       })
-      chains.cut = result.finalThroughMs
-      this.#decisions.set(AUTHORITY_DOMAIN, result)
-      const refused = new Set([...result.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
+      const refused = new Set([...trial.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
       if (!view.exclude(refused)) break
       this.#settledEngines.clear()
     }
-    return result ?? null
+    const result = this.#verifiers.commit(AUTHORITY_DOMAIN, facts)
+    this.#decisions.set(AUTHORITY_DOMAIN, result)
+    return result
   }
 
   /** A fact's standing here: final, accepted (inclusion certain), provisional, refused (late) or unknown. */
@@ -2766,6 +2781,23 @@ export class LogSession {
     return false
   }
 
+  /**
+   * The policy this device signs `domain`'s statements under: the latest binding's, or an earlier
+   * binding segment's it signed for whose end its chain has not closed yet (a rotated verifier's
+   * signers seal the segment they judge; `until` is that segment's end, +Infinity for the latest).
+   */
+  #signingPolicy(domain: string, tipAtMs: number | undefined): { readonly policy: ResolvedSettlement; readonly until: number } | null {
+    const latest = this.#settlement(domain)
+    if (latest !== null && this.#signsFor(domain, latest)) return { policy: latest, until: Number.POSITIVE_INFINITY }
+    const bindings = this.#finalityBindings(domain)
+    for (let i = bindings.length - 2; i >= 0; i--) {
+      const policy = resolveSettlement(bindings[i]!.verifier.policy)
+      const until = bindings[i + 1]!.from - 1
+      if (policy !== null && this.#signsFor(domain, policy) && (tipAtMs === undefined || tipAtMs < until + policy.slackMs)) return { policy, until }
+    }
+    return null
+  }
+
   /** Whether this device signs statements for `domain` now (a listed key, or a signer role in the latest authority). */
   #signsFor(domain: string, policy: ResolvedSettlement): boolean {
     const me = this.identity.publicKeyHex
@@ -2804,11 +2836,12 @@ export class LogSession {
       for (const f of facts) { const t = f.authorTime ?? 0; if (t + slack <= nowMs && t > closeThrough) closeThrough = t }
     }
     for (const domain of domains) {
-      const policy = this.#settlement(domain)
-      if (policy === null || !this.#signsFor(domain, policy)) continue
       const book = this.#anchorBook(domain)
       const me = this.identity.publicKeyHex
       const tip = book.tip(me)
+      const signing = this.#signingPolicy(domain, tip?.atMs)
+      if (signing === null) continue
+      const { policy } = signing
       const now = this.#now()
       const atMs = Math.max(now, tip?.atMs ?? 0)
       if (tip !== undefined && now < tip.atMs + policy.intervalMs) continue
@@ -2833,6 +2866,8 @@ export class LogSession {
         }
       }
       if (Number.isFinite(closeThrough) && closeThrough + policy.slackMs <= now && (tip === undefined || tip.atMs < closeThrough + policy.slackMs)) needsClose = true
+      // A signer rotated away closes the segment it signed for, once its window ended
+      if (signing.until + policy.slackMs <= now) needsClose = true
       if (held.length === 0 && !needsClose) continue
       // Facts whose deadline this statement is go first: a later chunk would list them past it
       const due = (h: { t: number | null }) => h.t !== null && h.t + policy.slackMs <= atMs ? 0 : 1
@@ -3610,6 +3645,9 @@ export class LogSession {
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
       notifyAuthored: (domain, factId) => {
+        // A write dated above every quiet bound needs no verifier call (no statement can list it yet)
+        const t = this.#knownFacts.get(domain)?.get(factId)?.authorTime
+        if (t !== undefined && t !== null) this.#verifiers.noteAuthored(domain, factId, t)
         // A write dated behind a closed window is refused at once (it never folds), as every replica will
         if (this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)
         this.#emitPeerFacts({ domain, factIds: [factId], source: 'author' })
