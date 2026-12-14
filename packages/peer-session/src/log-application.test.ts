@@ -748,6 +748,82 @@ describe('keys of earlier epochs', () => {
   }, 60_000)
 })
 
+describe('missing keys', () => {
+  it('names the keys a device lacks: the current epoch of a group it is entitled to, and the epoch its own queued writes wait for', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    // Bob's lockboxes of epoch 2 do not reach him while `withhold` (sealed, not yet delivered)
+    let withhold = false
+    const bobHost = new Proxy(host, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown
+        if (typeof value !== 'function') return value
+        const fn = (value as (...args: unknown[]) => unknown).bind(target)
+        if (key === 'fetchLockbox') return async (...args: unknown[]) => withhold && args[2] === 2 ? null : fn(...args)
+        if (key === 'listLockboxes') return async (...args: unknown[]) => (await fn(...args) as { epoch: number }[]).filter(lb => !withhold || lb.epoch !== 2)
+        if (key === 'boot') {
+          return async (...args: unknown[]) => {
+            const res = await fn(...args) as { lockboxes: readonly { epoch: number }[] }
+            return withhold ? { ...res, lockboxes: res.lockboxes.filter(lb => lb.epoch !== 2) } : res
+          }
+        }
+        return fn
+      },
+    }) as unknown as LogServiceApi
+    const owner = createLogIdentity(), bob = createLogIdentity(), carol = createLogIdentity()
+    const group = 'e'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner, via: LogServiceApi = host) => LogApplicationSession.open({ genesis, identity, host: via, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    expect(a.status).toMatchObject({ missingKeys: [], awaitingKeys: false })
+    await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    const b = await open(bob, bobHost)
+    await b.sync() // publishes Bob's wrap key
+    expect(b.holdsGroup(group)).toBe(true)
+    expect(b.status.missingKeys).toEqual([{ group, epoch: 1 }])
+    await keysOut(a)
+    await b.sync()
+    expect(b.status).toMatchObject({ missingKeys: [], awaitingKeys: false })
+
+    // Removing Carol starts epoch 2, sealed to Bob; its lockbox has not reached him yet
+    withhold = true
+    await a.removeMember(carol.publicKeyHex)
+    await b.sync()
+    expect(b.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(b.session.getGroupKey(group, 2)).toBeNull()
+    // No fact stopped his reading (nothing is written under epoch 2), yet he is entitled to it and lacks it
+    expect(b.session.awaitingKeys.size).toBe(0)
+    expect(b.status.missingKeys).toEqual([{ group, epoch: 2 }])
+    expect(b.status.awaitingKeys).toBe(true)
+    // His write is queued until he holds that key: the service wants epoch 2, named once
+    await b.write('notes', 'add', { text: 'from bob' })
+    await b.sync()
+    expect(b.status.syncError ?? '').toMatch(/AWAITING_GROUP_KEY/)
+    expect(b.status.pendingOperations).toBe(1)
+    expect(b.session.writesAwaitingKeys).toEqual([{ group, epoch: 2 }])
+    expect(b.status.missingKeys).toEqual([{ group, epoch: 2 }])
+
+    // The lockbox reaches him: nothing is missing and the write goes out
+    withhold = false
+    await expect.poll(async () => { await b.sync(); return b.status.pendingOperations }, { timeout: 10_000 }).toBe(0)
+    expect(b.session.writesAwaitingKeys).toEqual([])
+    expect(b.status).toMatchObject({ missingKeys: [], awaitingKeys: false, syncError: null })
+    await expect.poll(async () => { await a.sync(); return a.topic('notes') }, { timeout: 10_000 }).toEqual([{ text: 'from bob' }])
+    for (const s of [a, b]) await s.close()
+  }, 60_000)
+})
+
 describe('keyrings', () => {
   it('a keyring enrolled by an admin opens every epoch for a later device with no member online', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
@@ -2308,6 +2384,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // Not entitled is not waiting: the agent and the guest are not stuck on the personal group
     expect(ag.status.awaitingKeys).toBe(false)
     expect(gu.status.awaitingKeys).toBe(false)
+    expect(ag.status.missingKeys).toEqual([])
+    expect(gu.status.missingKeys).toEqual([])
     await expect(gu.write('diary', 'add', { text: 'intrude' })).rejects.toMatchObject({ code: 'GROUP_NOT_HELD' })
     // An agent (an admin, not governing) may not key the personal group
     const rotated = await ag.session.submitAuthority([{ relation: 'group_epoch', ...(await import('./log-session.js')).groupEpoch(personal, new Uint8Array(32), 2) }])

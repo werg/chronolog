@@ -602,12 +602,20 @@ export interface LogApplicationStatus {
   readonly syncError: string | null
   readonly canAuthor: boolean
   /**
-   * This device stopped reading at a fact it holds no key for yet (`LogSession.awaitingKeys`), or
-   * holds nothing yet of a domain it may read but has no key for (the domain waits for the key to
-   * start from its checkpoint): a member that holds the key seals it to this device. Until then the
-   * state shows what came before.
+   * This device waits for a group key (`missingKeys` is not empty): it stopped reading at a fact it
+   * holds no key for (`LogSession.awaitingKeys`), holds nothing yet of a domain it may read but has
+   * no key for (the domain waits for the key to start from its checkpoint), lacks the current
+   * epoch's key of a group it is entitled to (`holdsGroup`), or holds writes of its own that cannot
+   * go out until a key comes (`LogSession.writesAwaitingKeys`). A member that holds the key seals
+   * it to this device. Until then the state shows what came before, and those writes stay queued.
    */
   readonly awaitingKeys: boolean
+  /**
+   * The group keys this device waits for, each group and epoch once, sorted by group then epoch:
+   * of facts it stopped reading at, of the current epoch of each group it is entitled to, and of
+   * its own unsettled writes. Empty while it holds every key it needs.
+   */
+  readonly missingKeys: readonly { readonly group: string; readonly epoch: number }[]
   /**
    * Domains whose fold stopped before a fact on a fault of this device (`LogSession.interruptedFolds`):
    * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), or
@@ -2938,6 +2946,7 @@ export class LogApplicationSession {
   // --- sync and status ---
 
   get status(): LogApplicationStatus {
+    const missingKeys = this.#missingKeys()
     return {
       phase: this.#closed ? 'closed' : 'ready',
       database: 'ready',
@@ -2946,7 +2955,8 @@ export class LogApplicationSession {
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       canAuthor: this.session.authority === null || this.isWriter(),
-      awaitingKeys: this.#awaitingKeys(),
+      awaitingKeys: missingKeys.length > 0,
+      missingKeys,
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
@@ -3169,17 +3179,26 @@ export class LogApplicationSession {
 
   /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content. */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#awaitingKeys() || this.session.interruptedFolds.size > 0
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.interruptedFolds.size > 0
   }
 
-  /** Whether this device stopped at a fact of a group it is entitled to and has no key for yet. */
-  #awaitingKeys(): boolean {
-    for (const { group } of this.session.awaitingKeys.values()) if (this.session.authority === null || this.holdsGroup(group)) return true
-    // An empty domain held for its checkpoint is not read until its key comes
-    for (const spec of this.session.peerDomains()) {
-      if (domainLabel(spec) !== 'public' && this.session.heldForCheckpoint(spec.domain) && this.session.getGroupKey(domainLabel(spec)) === null && this.holdsGroup(domainLabel(spec))) return true
+  /** The group keys this device waits for (`LogApplicationStatus.missingKeys`). */
+  #missingKeys(): { readonly group: string; readonly epoch: number }[] {
+    const out = new Map<string, { readonly group: string; readonly epoch: number }>()
+    const add = (group: string, epoch: number) => { out.set(`${group}@${epoch}`, { group, epoch }) }
+    // A fact of a group it is entitled to that it stopped reading at
+    for (const { group, epoch } of this.session.awaitingKeys.values()) if (this.session.authority === null || this.holdsGroup(group)) add(group, epoch)
+    const registers = this.session.authority?.latest().registers
+    // The current epoch of every group it is entitled to: what it reads and writes next is under
+    // that key (an empty domain held for its checkpoint is not read until it comes)
+    if (registers !== undefined) {
+      for (const [group, g] of registers.groups) {
+        if (g.currentEpoch >= 1 && this.session.getGroupKey(group, g.currentEpoch) === null && this.holdsGroup(group)) add(group, g.currentEpoch)
+      }
     }
-    return false
+    // Its own writes, queued until it holds the key they go out under
+    for (const { group, epoch } of this.session.writesAwaitingKeys) add(group, epoch)
+    return [...out.values()].sort((x, y) => x.group < y.group ? -1 : x.group > y.group ? 1 : x.epoch - y.epoch)
   }
 
   /** Consecutive waiting syncs while pushed: the timer backs off (to a minute) until nothing waits. */

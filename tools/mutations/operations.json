@@ -62,5 +62,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/operation-observer.test.ts",
     "test": "observes settled operations locally and over a port and cancels idle reads"
+  },
+  {
+    "id": "operations-entitled-group-key-not-missing",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        if (g.currentEpoch >= 1 && this.session.getGroupKey(group, g.currentEpoch) === null && this.holdsGroup(group)) add(group, g.currentEpoch)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "names the keys a device lacks: the current epoch of a group it is entitled to, and the epoch its own queued writes wait for"
   }
 ]

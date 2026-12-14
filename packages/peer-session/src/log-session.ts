@@ -583,6 +583,25 @@ export class LogSession {
   }
 
   /**
+   * The group keys this device's own unsettled writes wait for, each group and epoch once. A write
+   * to a private domain goes out under the newest key held, at least its authored epoch
+   * (`syncWithHostOnce`), and the service takes it only at the group's lowest write epoch or later
+   * (`EPOCH_ROTATION_REQUIRED`); while this device holds no key for that epoch the write stays
+   * queued (`MISSING_GROUP_KEY`, `AWAITING_GROUP_KEY`) until a member seals the key to it.
+   */
+  get writesAwaitingKeys(): readonly { readonly group: string; readonly epoch: number }[] {
+    const out = new Map<string, { readonly group: string; readonly epoch: number }>()
+    for (const item of this.#pendingOutbox) {
+      const group = domainLabel(this.#domainSpecs.get(item.domain))
+      if (group === undefined || group === 'public') continue
+      const minWrite = this.#authorityView?.latest().registers.groups.get(group)?.minWriteEpoch ?? 1
+      const epoch = Math.max(item.authoredEpoch ?? 1, this.getGroupKey(group)?.epoch ?? 1, minWrite)
+      if (this.getGroupKey(group, epoch) === null) out.set(`${group}@${epoch}`, { group, epoch })
+    }
+    return [...out.values()]
+  }
+
+  /**
    * A domain's final commands in authored order, after `after` (an `(authorTimeMs, factId)` place),
    * at most `limit`: who wrote each, when, its command parts (decrypted, for a private domain this
    * session holds the key of) and each part's outcome in the final fold (absent until folded).
