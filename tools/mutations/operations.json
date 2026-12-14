@@ -80,11 +80,19 @@
     "test": "an observer subscribed during a rotation this device starts never sees it wait for the new key, and a reopen holds it"
   },
   {
-    "id": "operations-own-epoch-key-kept-when-displaced",
+    "id": "operations-own-epoch-key-kept-when-refused",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "      if (groups.get(s.group)?.commitments.get(s.epoch) === s.commitment) continue\n",
-    "replace": "      if (groups.get(s.group) !== undefined) continue\n",
+    "find": "if (held !== undefined && this.#commitmentOf(held) === s.commitment) this.#dropGroupKey(s.group, s.epoch)",
+    "replace": "if (held === undefined) this.#dropGroupKey(s.group, s.epoch)",
     "suite": "packages/peer-session/src/log-application.test.ts",
-    "test": "a concurrent rotation by another device whose epoch comes first leaves its key, not this device's"
+    "test": "a rotation the log refuses leaves no key for its epoch: refused by the service, or refused in the fold after it"
+  },
+  {
+    "id": "operations-stale-group-key-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (named === undefined || named === this.#commitmentOf(key)) continue\n",
+    "replace": "        if (named !== null) continue\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a key this device started for an epoch another device took first is gone after a reopen, and the winner's key replaces it"
   }
 ]
