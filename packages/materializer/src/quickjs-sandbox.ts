@@ -576,6 +576,11 @@ export interface ReducerInvocationInput {
    * key, memo or result.
    */
   readonly priority?: ComputePriority
+  /**
+   * The call that made this one waits on it (a log query a derivation run asks while its reducer
+   * call waits): a pooled host never queues it behind other work. Scheduling only, as `priority`.
+   */
+  readonly nested?: boolean
 }
 
 export type ReducerInvocationResult =
@@ -1306,7 +1311,7 @@ export class QuickJsSandbox {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
             // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
             if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
-            await input.derive.resolve(err.request, deriveView(input))
+            await input.derive.resolve(err.request, deriveView(input), { priority: input.priority ?? (input.local === true ? 'own' : 'ingest'), nested: true })
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
@@ -2795,12 +2800,11 @@ export class QuickJsSandbox {
               const id = logged('open', optsJson, (list) => {
                 const useJet = this.#jetRegistry !== undefined && !this.#auditMode &&
                   this.#jetRegistry.resolve(emulator, { profileId: 'riscv-linux-v1' }) !== null
-                let module: WebAssembly.Module | undefined
-                if (useJet) {
-                  if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')
-                } else {
-                  module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
-                }
+                // Either engine needs the emulator here, checked the same way, so a call reads the same
+                // and trips on the same missing node whichever runs (a module this thread compiled
+                // before is no reason to skip it). Loading it charges nothing: no meter runs yet.
+                if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')
+                const module = useJet ? undefined : machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
                 const meter = nodesOf(charging(list))
                 const m = metered.run(meter, () => new MachineInstance({
                   cas: metered.cas,

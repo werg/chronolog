@@ -11,10 +11,19 @@ const now: () => number = typeof globalThis.performance?.now === 'function'
   ? () => globalThis.performance.now()
   : () => Date.now()
 
-/** Increment `name` by `n` (default 1). */
 /** The clock the timers use (milliseconds, monotonic where available). */
 export function perfNow(): number { return now() }
 
+let fine = false
+/**
+ * Time per-call hot paths too (CBOR encode/decode, SHA-256): off by default, since each timed call
+ * costs two clock reads. A benchmark turns it on to see where a phase's time goes.
+ */
+export function setFinePerfTimers(on: boolean): void { fine = on }
+/** Whether per-call hot paths are timed (`setFinePerfTimers`). */
+export function finePerfTimers(): boolean { return fine }
+
+/** Increment `name` by `n` (default 1). */
 export function perfCount(name: string, n = 1): void {
   counts.set(name, (counts.get(name) ?? 0) + n)
 }

@@ -1000,7 +1000,8 @@ module), and `team` (the private group, a ring module). The bench counts the fac
 notes 960, chat 840, team 600. A measured member opens each phase in a fresh process
 (`bench/page-load-device.ts`, `NativeBytesStore`) and syncs until it holds every final fact.
 Phase timers come from `perfCounters` (`*.ms`). Async timers overlap concurrent work, so they
-overstate CPU time. CPU time comes from the `--profile` CPU profiles, one category per sample by
+overstate CPU time. Per-call hot paths (CBOR encode and decode, SHA-256) are counted only, unless
+the bench runs with `--fine-timers` (`setFinePerfTimers`): timing them costs two clock reads per call. CPU time comes from the `--profile` CPU profiles, one category per sample by
 the nearest named frame (tendriller-perf `scripts/bench/profile-breakdown.mjs`).
 
 ### In-process phases (Node 24, one process per open)

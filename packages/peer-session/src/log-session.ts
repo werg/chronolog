@@ -426,6 +426,8 @@ export class LogSession {
       logId: options.logId,
       cas: modules.cas,
       sandbox: modules.sandbox,
+      // This device's writes fold as `own` work on a pooled host
+      localAuthor: this.identity.publicKeyHex,
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
       deriveHost: binding => {
         const descriptors = bindingDerivations(binding)

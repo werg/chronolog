@@ -1,6 +1,6 @@
 import { bytesToHex, concatBytes, utf8 } from './bytes.js'
 import { sha256TwoSync } from './sync-hash.js'
-import { perfCount, perfNow } from './perf.js'
+import { finePerfTimers, perfCount, perfNow } from './perf.js'
 
 export const HASH_DOMAINS = Object.freeze({
   transaction: 'chronolog/transaction',
@@ -58,9 +58,9 @@ export function domainSeparatedBytes(domain: HashDomainKey, payload: Uint8Array)
 export async function sha256(payload: Uint8Array): Promise<Uint8Array> {
   perfCount('sha256Async')
   perfCount('sha256Async.bytes', payload.length)
-  const start = perfNow()
+  const start = finePerfTimers() ? perfNow() : -1
   try { return new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bufferSource(payload))) }
-  finally { perfCount('sha256Async.ms', perfNow() - start) }
+  finally { if (start >= 0) perfCount('sha256Async.ms', perfNow() - start) }
 }
 
 export async function hashDomain(domain: HashDomainKey, payload: Uint8Array): Promise<Uint8Array> {

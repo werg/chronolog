@@ -341,6 +341,9 @@ export function detectHostJetAbi(): JetAbi | null {
   return 'wasm-aot-v1'
 }
 
+/** Divergence records a `JetRegistry` keeps (`divergences()`), the latest. */
+export const MAX_DIVERGENCE_RECORDS = 256
+
 export class JetRegistry {
   readonly #byKey = new Map<string, ChronologJet>()
   readonly #quarantined = new Map<string, QuarantinedJetInfo>()
@@ -401,6 +404,8 @@ export class JetRegistry {
       detectedAtMs: nowMs,
     }
     this.#divergences.push(record)
+    // The latest ones only: a long-lived registry (a pool worker's) never grows without bound
+    if (this.#divergences.length > MAX_DIVERGENCE_RECORDS) this.#divergences.shift()
     this.#onDivergence?.(record)
     return record
   }

@@ -1,7 +1,7 @@
 import { JSON_VALUE_LIMITS } from './json-limits.js'
 import { bytesToHex, compareBytes, decodeUtf8, equalBytes, hexToBytes, utf8 } from './bytes.js'
 import { CanonicalError, canonicalInvariant } from './errors.js'
-import { perfCount, perfTime } from './perf.js'
+import { finePerfTimers, perfCount, perfTime } from './perf.js'
 
 export type CborMapKey = bigint | string | Uint8Array
 export type CborValue = null | boolean | bigint | string | Uint8Array | readonly CborValue[] | ReadonlyMap<CborMapKey, CborValue>
@@ -221,12 +221,16 @@ class CborWriter {
   }
 }
 
+function encodeCbor(value: CborValue): Uint8Array {
+  const writer = new CborWriter(256)
+  writer.writeValue(value, 0)
+  return writer.finish()
+}
+
 export function encodeCanonicalCbor(value: CborValue): Uint8Array {
-  return perfTime('cbor.encode', () => {
-    const writer = new CborWriter(256)
-    writer.writeValue(value, 0)
-    return writer.finish()
-  })
+  if (finePerfTimers()) return perfTime('cbor.encode', () => encodeCbor(value))
+  perfCount('cbor.encode')
+  return encodeCbor(value)
 }
 
 class Decoder {
@@ -309,7 +313,12 @@ class Decoder {
   }
 }
 
-export function decodeCanonicalCbor(input: Uint8Array, limits: DecodeLimits): CborValue { perfCount('cbor.decode.bytes', input.length); return perfTime('cbor.decode', () => new Decoder(input, limits).decode()) }
+export function decodeCanonicalCbor(input: Uint8Array, limits: DecodeLimits): CborValue {
+  perfCount('cbor.decode.bytes', input.length)
+  if (finePerfTimers()) return perfTime('cbor.decode', () => new Decoder(input, limits).decode())
+  perfCount('cbor.decode')
+  return new Decoder(input, limits).decode()
+}
 export function assertCanonicalCbor(input: Uint8Array, limits: DecodeLimits): CborValue {
   const value = decodeCanonicalCbor(input, limits)
   canonicalInvariant(equalBytes(encodeCanonicalCbor(value), input), 'CBOR_NON_CANONICAL', 'CBOR bytes are not canonical')

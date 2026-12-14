@@ -5,7 +5,7 @@
  * session thread); a sandbox without `runJob` runs them in process. Either way `runDerivationJob`
  * is the only executor, so output, reads, fuel and the content written are the same.
  */
-import type { JetRegistry } from '@chronolog/kernel'
+import type { ComputePriority, JetRegistry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
@@ -39,6 +39,10 @@ export interface DerivationJobEnv {
   readonly queryTopic?: ProcTopicQueryFn
   /** Local accelerators: the session's in process; on a reducer worker, the live worker-safe ones it was sent (`worker-jets.ts`). */
   readonly jetRegistry?: JetRegistry
+  /** The asking call's priority on a pooled host (default `long`), as `DeriveScheduling`. Scheduling only. */
+  readonly priority?: ComputePriority
+  /** The asking call waits on this run: a pooled host never queues it (`DeriveScheduling.nested`). */
+  readonly nested?: boolean
 }
 
 /** A run's answer: its output, and for `wasi-proc-v3` what it read (`reads`, a plain record). */

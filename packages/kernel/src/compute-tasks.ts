@@ -11,7 +11,7 @@
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts, MLDSA65_VERIFY_MEMO_ENTRIES, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { perfCount } from '@chronolog/canonical'
 import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from './codec.js'
-import type { ComputePriority, ComputeRunner, ComputeTask } from './compute-pool.js'
+import { ComputeSkippedError, type ComputePriority, type ComputeRunner, type ComputeTask } from './compute-pool.js'
 
 /** One signature to check: a fact's (with its outer notice), an envelope's outer one, or a bare ML-DSA-65 one. */
 export type SignatureCheck =
@@ -36,21 +36,38 @@ export const signatureReceiptsTask: ComputeTask<readonly SignatureCheck[], reado
 /** Every task the kernel defines (what a compute worker serves). */
 export const kernelComputeTasks: readonly ComputeTask[] = [signatureReceiptsTask as ComputeTask]
 
+/** Fewer checks than this are not prewarmed: the caller checks them about as fast as a worker round trip. */
+export const PREWARM_MIN_CHECKS = 8
+
 /**
  * Check `checks` on the pool and take the receipts, so the caller's own checks that follow find
- * them in the memo. A pool with workers that do not listen yet is skipped (the calling thread would
- * only do the same work earlier, while the caller waits); a pool without workers (`cap` 0) runs the
- * same path on its in-process endpoint. At most half the memo's size, so receipts are not forgotten
- * before they are used. Returns how many receipts were taken.
+ * them in the memo. Opportunistic: each part (one per worker) runs only on a worker free now, never
+ * queued behind other work and never on the calling thread, which would only do the same work
+ * earlier while the caller waits; a part that finds none is skipped and checked by the caller as
+ * usual. One part per worker free when it starts. Skipped too: a pool whose workers do not listen yet, and fewer than `PREWARM_MIN_CHECKS`
+ * checks. A pool without workers (`cap` 0) runs the same path on its in-process endpoint. At most
+ * half the memo's size, so receipts are not forgotten before they are used. Returns how many
+ * receipts were taken.
  */
 export async function prewarmSignatures(pool: ComputeRunner | null | undefined, checks: readonly SignatureCheck[], priority: ComputePriority = 'ingest'): Promise<number> {
-  if (pool === null || pool === undefined || checks.length === 0) return 0
+  if (pool === null || pool === undefined || checks.length < PREWARM_MIN_CHECKS) return 0
   if (pool.cap > 0 && !pool.parallel) { pool.start(); return 0 }
   const taken = checks.length > MLDSA65_VERIFY_MEMO_ENTRIES / 2 ? checks.slice(0, MLDSA65_VERIFY_MEMO_ENTRIES / 2) : checks
-  perfCount('pool.signatures.sent', taken.length)
-  const answers = await pool.runBatch<SignatureCheck, readonly string[]>(SIGNATURE_RECEIPTS_TASK, taken, { priority })
+  // One part per worker free now (one in process): a part more would only be skipped
+  const size = Math.ceil(taken.length / Math.max(1, Math.min(pool.cap, pool.idle)))
+  const parts: (readonly SignatureCheck[])[] = []
+  for (let i = 0; i < taken.length; i += size) parts.push(taken.slice(i, i + size))
+  const answers = await Promise.allSettled(parts.map(part =>
+    pool.runTask<readonly (readonly string[])[]>(SIGNATURE_RECEIPTS_TASK, part, { priority, opportunistic: true })))
   let accepted = 0
-  for (const receipts of answers) accepted += acceptMLDSA65Receipts(receipts)
+  answers.forEach((answer, i) => {
+    if (answer.status === 'fulfilled') {
+      perfCount('pool.signatures.sent', parts[i]!.length)
+      for (const receipts of answer.value) accepted += acceptMLDSA65Receipts(receipts)
+    } else if (answer.reason instanceof ComputeSkippedError) {
+      perfCount('pool.signatures.skipped', parts[i]!.length)
+    }
+  })
   perfCount('pool.signatures.receipts', accepted)
   return accepted
 }

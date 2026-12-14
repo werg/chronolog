@@ -3,7 +3,7 @@
  * Tendriller page, broken down by kind of work (ML-DSA verification, the authority fold, the app
  * domains' folds, hashing, decryption, checkpoint restore, waits on the service).
  *
- *   pnpm tsx bench/page-load.bench.ts [--facts 2400] [--gap 300] [--delay-ms 0] [--json out.json] [--profile dir] [--pool N]
+ *   pnpm tsx bench/page-load.bench.ts [--facts 2400] [--gap 300] [--delay-ms 0] [--json out.json] [--profile dir] [--pool N] [--fine-timers]
  *
  * The page: 4 members (owner and 3 writers), a public `notes` domain (the `chronolog/sql` module, a
  * table of notes), a public `chat` domain and a private `team` domain (QuickJS modules), `--facts`
@@ -66,7 +66,7 @@ async function startHost(): Promise<{ child: ChildProcess; base: string; control
 
 function device(pagePath: string, storePath: string, phase: string, trust: 'admins' | 'none'): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const args = ['bench/page-load-device.ts', pagePath, storePath, phase, '--trust', trust, ...(PROFILE ? ['--profile', PROFILE] : []), ...(arg('limit-ms') ? ['--limit-ms', arg('limit-ms')!] : []), ...(arg('pool') !== undefined ? ['--pool', arg('pool')!] : [])]
+    const args = ['bench/page-load-device.ts', pagePath, storePath, phase, '--trust', trust, ...(PROFILE ? ['--profile', PROFILE] : []), ...(arg('limit-ms') ? ['--limit-ms', arg('limit-ms')!] : []), ...(arg('pool') !== undefined ? ['--pool', arg('pool')!] : []), ...(process.argv.includes('--fine-timers') ? ['--fine-timers'] : [])]
     const child = spawn(TSX, args, { stdio: ['ignore', 'pipe', 'inherit'] })
     let out = ''
     child.stdout!.on('data', (d: Buffer) => { out += d.toString() })

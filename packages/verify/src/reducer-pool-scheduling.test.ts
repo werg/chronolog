@@ -4,9 +4,12 @@
  *
  * 1. Scheduling, with scripted worker endpoints (no QuickJS): priority order (own > ingest > verify
  *    > long), the cap of active workers, compute chains, input-order batches, the "every worker is
- *    long" fallback for own and ingest work (its nearest refusal: verify work waits), and the nested
- *    ceiling: a chain of calls each waiting on a nested run reaches the ceiling on workers, and one
- *    level past it runs in process with the same answer.
+ *    long" fallback for own and ingest work, arriving or already queued (its nearest refusal: verify
+ *    work waits), the nested ceiling (a chain of calls each waiting on a nested run reaches the
+ *    ceiling on workers, and one level past it runs in process with the same answer), a nested run
+ *    served before queued work, calls left waiting when the last worker failed, a worker still
+ *    running an aborted call, compute tasks whose jets workers cannot run, and this device's writes
+ *    folded as own work ahead of a peer's.
  * 2. Compute tasks on real worker threads: signature receipts equal in process, on one worker and
  *    on two; a worker that ran only tasks never loads QuickJS or SQLite; and a session's peer ingest
  *    comes out identical without a pool, in process, on one worker and on two, with only the
@@ -16,15 +19,18 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import type { DeriveScheduling } from '@chronolog/materializer'
 import {
-  computePoolCap, kernelComputeTasks, runComputeTask, sameComputeValue, SIGNATURE_RECEIPTS_TASK,
-  type ComputePriority, type DomainProgram, type SignatureCheck, type SignedFact,
+  ComputeSkippedError, computePoolCap, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, SIGNATURE_RECEIPTS_TASK,
+  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type SignedFact, type WireJetReport,
 } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { AnchorStatement, SettlementPolicy } from '../../peer-session/src/log-anchors.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
 import type { DomainLogGenesis, DomainSpec } from '../../peer-session/src/log-session-types.js'
+import { ModulePrograms } from '../../peer-session/src/log-programs.js'
+import { bindingProgramHash } from '../../peer-session/src/datalog-authority.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
 const TASKS = new Map(kernelComputeTasks.map(task => [task.kind, task]))
@@ -43,16 +49,28 @@ const settles = <T>(promise: Promise<T>, ms = 2_000): Promise<T | typeof STUCK> 
 
 /**
  * A worker the test drives. Compute tasks it answers as the real worker does (`echo` returns its
- * input); an invocation that offers `derive` asks it (one nested run) and answers with the reply.
+ * input); an invocation that offers `derive` asks it (one nested run) and answers with the reply;
+ * one labelled `hold` waits for `answerHeld`.
  */
 class ScriptedWorker {
   readonly started: unknown[] = []
   readonly held: Extract<ToWorker, { t: 'compute' }>[] = []
   readonly invokes: Extract<ToWorker, { t: 'invoke' }>[] = []
+  readonly heldInvokes: Extract<ToWorker, { t: 'invoke' }>[] = []
   #toHost: ((message: unknown) => void) | null = null
+  #onError: ((error: Error) => void) | null = null
   #rid = 0
   readonly #asks = new Map<number, (value: unknown) => void>()
   constructor(readonly hold: boolean) {}
+
+  /** The thread dies (its calls in flight fail). */
+  crash(): void { this.#onError?.(new Error('scripted crash')) }
+
+  /** Answer the oldest held invocation, with what its jets did. */
+  answerHeld(jets?: WireJetReport): void {
+    const message = this.heldInvokes.shift()!
+    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
+  }
 
   readonly endpoint: ReducerWorkerEndpoint = {
     postMessage: raw => {
@@ -64,7 +82,11 @@ class ScriptedWorker {
       } else if (message.t === 'invoke') {
         this.started.push(message.input.rest.perfLabel)
         this.invokes.push(message)
-        void this.#invoke(message)
+        if (message.input.rest.perfLabel === 'hold') this.heldInvokes.push(message)
+        else void this.#invoke(message)
+      } else if (message.t === 'job') {
+        this.started.push(`job:${message.job.kind}`)
+        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], perf: {} }) })
       } else if (message.t === 'read') {
         const resolve = this.#asks.get(message.rid)
         this.#asks.delete(message.rid)
@@ -72,7 +94,7 @@ class ScriptedWorker {
       }
     },
     onMessage: listener => { this.#toHost = listener; queueMicrotask(() => { listener({ t: 'ready' }) }) },
-    onError: () => undefined,
+    onError: listener => { this.#onError = listener },
     terminate: () => undefined,
   }
 
@@ -96,13 +118,26 @@ class ScriptedWorker {
   }
 }
 
-function scriptedHost(options: { maxWorkers: number; nestedWorkers?: number; spareAfterMs?: number; hold?: boolean }): { host: WorkerReducerHost; workers: ScriptedWorker[] } {
+/** A worker that fails before it listens (a spawn that cannot load). */
+const failingEndpoint = (): ReducerWorkerEndpoint => ({
+  postMessage: () => undefined,
+  onMessage: () => undefined,
+  onError: listener => { queueMicrotask(() => { listener(new Error('scripted spawn failure')) }) },
+  terminate: () => undefined,
+})
+
+function scriptedHost(options: { maxWorkers: number; nestedWorkers?: number; spareAfterMs?: number; hold?: boolean; failFrom?: number }): { host: WorkerReducerHost; workers: ScriptedWorker[] } {
   const workers: ScriptedWorker[] = []
   const host = createWorkerReducerHost({
     maxWorkers: options.maxWorkers,
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
     spareAfterMs: options.spareAfterMs ?? 60_000,
-    spawn: () => { const w = new ScriptedWorker(options.hold ?? true); workers.push(w); return w.endpoint },
+    spawn: index => {
+      if (options.failFrom !== undefined && index >= options.failFrom) return failingEndpoint()
+      const w = new ScriptedWorker(options.hold ?? true)
+      workers.push(w)
+      return w.endpoint
+    },
   })
   hosts.push(host)
   return { host, workers }
@@ -200,10 +235,11 @@ describe('one pool: scheduling', () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1, nestedWorkers: 2, hold: false })
     const sandbox = await opened(host)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const call = (level: number): Promise<unknown> => sandbox.invoke({
-      cas, topics: {}, state: null, perfLabel: `level-${level}`,
+    // A nested call takes what the session's derive read gives it (`DeriveScheduling`), as a derivation table's runs do
+    const call = (level: number, run?: DeriveScheduling): Promise<unknown> => sandbox.invoke({
+      cas, topics: {}, state: null, perfLabel: `level-${level}`, ...run,
       derive: {
-        resolve: async () => { answers.set(level, level + 1 < depth ? await call(level + 1) : await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })) },
+        resolve: async (_request: unknown, _view: unknown, nested?: DeriveScheduling) => { answers.set(level, level + 1 < depth ? await call(level + 1, nested) : await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })) },
         answer: () => answers.get(level),
       },
     } as never)
@@ -222,6 +258,190 @@ describe('one pool: scheduling', () => {
     expect(sameComputeValue(atLimit.result, { ok: true, value: { ok: true, value: [] } })).toBe(true)
   })
 
+  it('serves a run its parent waits on before queued own work: on a worker started for it, never behind the queue', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1, nestedWorkers: 1 })
+    const sandbox = await opened(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    let parentAsked!: () => void
+    const asked = new Promise<void>(resolve => { parentAsked = resolve })
+    let childResult: unknown
+    let scheduling: DeriveScheduling | undefined
+    const parent = sandbox.invoke({
+      cas, topics: {}, state: null, perfLabel: 'parent',
+      derive: {
+        resolve: async (_request: unknown, _view: unknown, run?: DeriveScheduling) => {
+          scheduling = run
+          parentAsked()
+          childResult = await sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'child', ...run } as never)
+        },
+        answer: () => childResult,
+      },
+    } as never)
+    // Own work queued while the parent holds the only worker the cap allows
+    const own = host.runTask('echo', 'own-1', { priority: 'own' })
+    await asked
+    // The session's derive read schedules what it runs as the asking call: its priority, waited on
+    expect(scheduling).toEqual({ priority: 'ingest', nested: true })
+    // The parent is suspended on its child: one more worker starts; the child takes it first
+    for (let i = 0; i < 20 && workers.length < 2; i++) await tick()
+    expect(await settles(parent)).toEqual({ ok: true, value: { ok: true, value: 'child' } })
+    expect(workers[1]!.started).toEqual(['child', 'own-1'])
+    workers[1]!.release()
+    expect(await own).toBe('own-1')
+    expect(host.poolStats()).toMatchObject({ nestedInProcess: 0, spawned: 2 })
+  })
+
+  it('runs a derivation job its caller waits on at the caller\'s priority, in process beside long work; one nobody waits on queues as long work', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1 })
+    const sandbox = await opened(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    await tick()
+    // An input the run refuses at once: in process it answers without a descriptor or a program
+    const job = { kind: 'wasi-proc-v3', descriptor: {}, inputs: 5, context: null, partition: 'public' } as never
+    const waitedOn = await settles(sandbox.runJob!(job, { cas, priority: 'own', nested: true }))
+    expect(waitedOn).toMatchObject({ output: { rejected: 'wasi:invalid_input' } })
+    expect(host.poolStats()).toMatchObject({ nestedInProcess: 1, inProcessCalls: 1, waited: 0, byPriority: { own: 1 } })
+    // Nobody waits on this one: long work, behind the long call
+    const background = sandbox.runJob!(job, { cas })
+    await tick()
+    expect(host.poolStats()).toMatchObject({ waited: 1, byPriority: { own: 1 } })
+    workers[0]!.release()
+    expect(await long).toBe('linux-boot')
+    expect(await background).toEqual({ output: 'scripted job' })
+    expect(workers[0]!.started).toEqual(['linux-boot', 'job:wasi-proc-v3'])
+    expect(host.poolStats().byPriority).toMatchObject({ long: 2 })
+  })
+
+  it('runs queued own and ingest work in process once every worker the cap allows turns long; queued backlog work keeps waiting', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1, spareAfterMs: 50 })
+    await opened(host)
+    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    await tick()
+    // The worker has been busy for less than spareAfterMs: these queue
+    const own = host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })
+    const backlog = host.runTask('echo', 'backlog', { priority: 'verify' })
+    await tick()
+    expect(host.poolStats()).toMatchObject({ waited: 2, longInProcess: 0 })
+    // Once the long call passes spareAfterMs, the own call runs in process; the backlog keeps waiting
+    expect(await settles(own)).toEqual([])
+    expect(host.poolStats()).toMatchObject({ longInProcess: 1, inProcessCalls: 1, spawned: 1 })
+    expect(workers[0]!.started).toEqual(['linux-boot'])
+    workers[0]!.release()
+    await tick()
+    workers[0]!.release()
+    expect(await Promise.all([long, backlog])).toEqual(['linux-boot', 'backlog'])
+    expect(workers[0]!.started).toEqual(['linux-boot', 'backlog'])
+  })
+
+  it('runs calls left waiting in process when the last worker fails and no other can start', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1, failFrom: 1 })
+    await opened(host)
+    const first = host.runTask('echo', 'first', { priority: 'verify' })
+    const waiting = host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'verify' })
+    await tick()
+    expect(host.poolStats()).toMatchObject({ waited: 1, strandedInProcess: 0 })
+    // The worker dies; its replacement fails before it listens
+    workers[0]!.crash()
+    await expect(first).rejects.toThrow('REDUCER_WORKER_FAILED')
+    expect(await settles(waiting)).toEqual([])
+    expect(host.poolStats()).toMatchObject({ spawned: 2, strandedInProcess: 1, inProcessCalls: 1, workers: 0 })
+    // Not degraded: workers ran here, so the next call may start one again
+    expect(host.degraded).toBe(false)
+  })
+
+  it('keeps a worker still running an aborted call busy until its reply; that late reply\'s divergence report applies', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1 })
+    const divergences: unknown[] = []
+    const registry = new JetRegistry({ onDivergence: d => { divergences.push(d) } })
+    const jet = { jetId: 'safe', version: '1', programHash: 'b'.repeat(64), profileId: 'wasm-pure', worker: { module: 'unused', workerSafe: true }, invoke: () => ({ value: null, usage: { fuel: 0 }, maxCallDepth: 0 }) } as unknown as ChronologJet
+    registry.register(jet)
+    const sandbox = host.sandbox({ jetRegistry: registry })
+    sandboxes.push(sandbox)
+    for (let i = 0; i < 20 && !host.workersReady; i++) await tick()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const aborted = sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'hold' } as never)
+    await tick()
+    sandbox.abort()
+    await expect(aborted).rejects.toThrow('REDUCER_CALLS_ABORTED')
+    // The worker still runs it: the next call waits instead of being posted there
+    const next = host.runTask('echo', 'next', { priority: 'own' })
+    await tick()
+    expect(workers[0]!.started).toEqual(['hold'])
+    expect(host.poolStats()).toMatchObject({ waited: 1 })
+    workers[0]!.answerHeld({ hits: 1, audits: 1, quarantined: [{ jetId: 'safe', reason: 'audit-mismatch', divergence: { programHash: jet.programHash, profileId: 'wasm-pure' } }], unavailable: [] })
+    await tick()
+    expect(registry.isQuarantined('safe')).toBe(true)
+    expect(divergences).toHaveLength(1)
+    expect(workers[0]!.started).toEqual(['hold', 'next'])
+    workers[0]!.release()
+    expect(await next).toBe('next')
+  })
+
+  it('runs a compute task in process when its jets hold a live one workers cannot run; with a worker-safe one, on a worker', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1, hold: false })
+    await opened(host)
+    const jetOf = (jetId: string, workerSafe: boolean) => ({ jetId, version: '1', programHash: 'c'.repeat(64), worker: { module: 'unused', workerSafe }, invoke: () => ({ value: null, usage: { fuel: 0 }, maxCallDepth: 0 }) }) as unknown as ChronologJet
+    const here = new JetRegistry()
+    here.register(jetOf('session-only', false))
+    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { jets: here })).toEqual([])
+    expect([host.poolStats().inProcessCalls, workers[0]!.started]).toEqual([1, []])
+    // Quarantined, or worker-safe: the task goes to the worker
+    here.quarantine('session-only', 'test')
+    const safe = new JetRegistry()
+    safe.register(jetOf('everywhere', true))
+    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { jets: here })).toEqual([])
+    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { jets: safe })).toEqual([])
+    expect([host.poolStats().inProcessCalls, workers[0]!.started]).toEqual([1, [[], []]])
+  })
+
+  it('folds this device\'s write as own work: it overtakes a peer\'s fact queued before it', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1 })
+    const sandbox = await opened(host)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const me = 'd'.repeat(64)
+    const peer = 'e'.repeat(64)
+    const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
+    const spec = { domain: 'app', topic: 'list', module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null }
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec) })
+    const fold = (authorHex: string) => program.reduce(null, 'add', authorHex, {
+      label: 'public', meter: { remaining: 1_000 }, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, foldHeads: () => undefined,
+      importLocalView: () => undefined, intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
+      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, content: [],
+    } as unknown as DomainFoldContext).catch(() => undefined)
+    // Long work holds the only worker; the peer's fact queues first, then this device's write
+    const long = host.runTask('echo', 'linux-boot', { priority: 'long' })
+    await tick()
+    const folds = [fold(peer), fold(me)]
+    await tick()
+    workers[0]!.release()
+    await Promise.all(folds)
+    expect(await long).toBe('linux-boot')
+    expect(workers[0]!.invokes.map(m => (m.input.rest.tx as { author: string }).author)).toEqual([me, peer])
+    expect(host.poolStats().byPriority).toMatchObject({ own: 1, ingest: 1, long: 1 })
+  })
+
+  it('runs an opportunistic task only on a free worker: busy, it is skipped, never queued; a signature prewarm skips small batches', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1, hold: false })
+    await opened(host)
+    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { opportunistic: true })).toEqual([])
+    const blocker = scriptedHost({ maxWorkers: 1 })
+    await opened(blocker.host)
+    const long = blocker.host.runTask('echo', 'linux-boot', { priority: 'long' })
+    await tick()
+    expect(await settles(blocker.host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own', opportunistic: true }).catch((error: unknown) => error))).toBeInstanceOf(ComputeSkippedError)
+    expect(blocker.host.poolStats()).toMatchObject({ waited: 0, inProcessCalls: 0, longInProcess: 0 })
+    blocker.workers[0]!.release()
+    expect(await long).toBe('linux-boot')
+    // Fewer checks than PREWARM_MIN_CHECKS: not sent at all
+    const check = { mldsa: { publicKey: new Uint8Array(1), message: new Uint8Array(0), signature: new Uint8Array(1) } }
+    const before = workers[0]!.started.length
+    expect(await prewarmSignatures(host, Array.from({ length: PREWARM_MIN_CHECKS - 1 }, () => check))).toBe(0)
+    expect(workers[0]!.started.length).toBe(before)
+    expect(await prewarmSignatures(host, Array.from({ length: PREWARM_MIN_CHECKS }, () => check))).toBe(0)
+    expect(workers[0]!.started.length).toBe(before + 1)
+  })
+
   it('never posts a call\'s priority: the message a worker gets and the answer are the same under every priority', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1 })
     const sandbox = await opened(host)
@@ -234,7 +454,7 @@ describe('one pool: scheduling', () => {
     expect(posted).toHaveLength(5)
     // (The first message also carries what the worker's mirror of this sandbox did not hold yet)
     expect(new Set(posted.slice(1)).size).toBe(1)
-    for (const message of posted) expect(message).not.toContain('priority')
+    for (const message of posted) expect(message).not.toMatch(/priority|nested/u)
     expect(new Set(answers.map(a => JSON.stringify(a))).size).toBe(1)
   })
 })
@@ -336,6 +556,9 @@ describe('one pool: compute tasks on worker threads', () => {
     ]
     const outcomes: unknown[] = []
     const verifies: Record<string, number> = {}
+    // A batch of fewer than PREWARM_MIN_CHECKS checks is not prewarmed: the session checks it itself
+    const prewarmed = (valid: number, batch: number): number => batch >= PREWARM_MIN_CHECKS ? valid : 0
+    const warmed = prewarmed(authorityFacts.length, authorityFacts.length) + prewarmed(NOTES, NOTES + 1) + prewarmed(anchors.length, anchors.length + 1)
     for (const [name, make] of configs) {
       const pool = await make()
       clearMLDSA65Memo()
@@ -353,17 +576,20 @@ describe('one pool: compute tasks on worker threads', () => {
       const counters = perfCounters()
       verifies[name] = counters['mldsa65.verify'] ?? 0
       if (pool !== undefined && pool.cap > 0) {
-        expect(counters['pool.signatures.receipts']).toBe(authorityFacts.length + NOTES + anchors.length)
-        expect(counters['pool.worker:mldsa65.verify']).toBeGreaterThanOrEqual(authorityFacts.length + NOTES + anchors.length)
+        expect(counters['pool.signatures.receipts']).toBe(warmed)
+        expect(counters['pool.worker:mldsa65.verify']).toBeGreaterThanOrEqual(warmed)
       }
     }
     for (const outcome of outcomes.slice(1)) expect(outcome).toEqual(outcomes[0])
     expect(outcomes[0]).toMatchObject({ facts: { rejected: 1 }, anchored: { rejected: 1 } })
     expect((outcomes[0] as { state: unknown[] }).state).toHaveLength(NOTES)
-    // Without workers every signature is checked once on the session thread; with them, only the two forgeries
-    expect(verifies['none']).toBe(authorityFacts.length + NOTES + anchors.length + 2)
+    // Without workers every signature is checked once on the session thread; with them, only the two
+    // forgeries and the batches too small to prewarm
+    const all = authorityFacts.length + NOTES + anchors.length
+    expect(warmed).toBeGreaterThanOrEqual(NOTES)
+    expect(verifies['none']).toBe(all + 2)
     expect(verifies['in-process']).toBe(verifies['none'])
-    expect(verifies['1 worker']).toBe(2)
-    expect(verifies['2 workers']).toBe(2)
+    expect(verifies['1 worker']).toBe(all - warmed + 2)
+    expect(verifies['2 workers']).toBe(all - warmed + 2)
   })
 })

@@ -56,11 +56,18 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
 
 ### Scheduling: priority, cap and ceiling
 
-- **Priority** (`ComputePriority`): `own` (this device's writes and queries: `input.local`) >
-  `ingest` (others' facts, the default) > `verify` (backlog) > `long` (derivation jobs). A freed
+- **Priority** (`ComputePriority`): `own` (this device's writes and queries) > `ingest` (others'
+  facts, the default) > `verify` (backlog) > `long` (derivation jobs nobody waits on). A freed
   worker takes the most urgent waiting call, first come first served within one priority. A caller
-  may set `ReducerInvocationInput.priority`. It is scheduling only: stripped before posting, never
-  part of a memo key, the VM image key, a result or anything hashed.
+  may set `ReducerInvocationInput.priority`; a local query (`input.local`) is `own`, and folding a
+  fact this device signed is `own` (`ModuleProgramOptions.localAuthor`: the authored write, its
+  preflight and its derivations). It is scheduling only: stripped before posting, never part of a
+  memo key, the VM image key, a result or anything hashed.
+- **Nested runs never queue**: a run its caller is suspended on (a `derive` host read's derivation
+  run or machine run, a job's `topicQuery`) carries the caller's priority and `nested`
+  (`DeriveScheduling`, through `DeriveHost.resolve`, `DerivationJobEnv` and
+  `ReducerInvocationInput.nested`). It takes a free worker, else a worker started for it (served
+  before any queued call), else the in-process endpoint; never a place behind other work.
 - **Cap**: at most `maxWorkers` (default `computePoolCap()`: `hardwareConcurrency − 1`, at least 1,
   1 on a phone) workers count as active. A worker suspended on a nested run (a `derive` or
   `topicQuery` host read) does not count, so the run it waits for gets a worker.
@@ -69,12 +76,24 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
   in-process endpoint instead of queueing: it may be the very run a suspended worker waits for.
 - **Long work never blocks own work**: when every worker the cap counts runs long work (a job, or a
   call busy for `spareAfterMs`) and no worker may start, an `own` or `ingest` call runs on the
-  in-process endpoint (on a phone: the one worker boots Linux, the user's write still folds).
-  `verify` and `long` calls wait.
+  in-process endpoint (on a phone: the one worker boots Linux, the user's write still folds). One
+  that queued while a worker was busy for less than `spareAfterMs` moves there once that worker
+  turns long (a timer at its call's start plus `spareAfterMs`).
+- **Starvation of `long`**: `verify` and `long` calls wait for a free worker, and a freed worker
+  serves every more urgent call first, so long work can wait as long as urgent work keeps arriving.
+  That is the intent: long work is what nobody is waiting on. It never waits forever on a pool that
+  cannot serve it: workers above the first start while every one is busy (`spareAfterMs`), up to
+  the cap, and a busy worker frees up when its call ends.
+- **No stranded calls**: when the last worker fails and no other can start (a spawn failing after
+  workers ran), calls still waiting run on the in-process endpoint (`strandedInProcess`); a worker
+  that failed to start is not retried for them (a spawn that keeps failing would loop).
+- **An aborted call keeps its worker busy**: `abortCalls` rejects a sandbox's calls at once, but a
+  worker thread still runs them; it counts as busy (`draining`) until each reply arrives, and what
+  a late reply reports beyond its answer (a jet divergence) still applies at the session.
 
-`poolStats()` counts `byPriority`, `waited`, `nestedInProcess`, `longInProcess` and
-`computeTasks` (`reducer-pool-scheduling.test.ts`; folds under every priority, at the cap and
-through the long fallback agree in `page-log-host-parity.test.ts`).
+`poolStats()` counts `byPriority`, `waited`, `nestedInProcess`, `longInProcess`,
+`strandedInProcess` and `computeTasks` (`reducer-pool-scheduling.test.ts`; folds under every
+priority, at the cap and through the long fallback agree in `page-log-host-parity.test.ts`).
 
 Which worker ran a call never changes its result: workers hold caches only, and each call's fuel,
 meter, outcome and state are those of the in-process sandbox (`page-log-host-parity.test.ts`).
@@ -206,7 +225,12 @@ same (`sameComputeValue` in process, on one and on N workers).
 
 The session prewarms signatures this way (`prewarmSignatures`): workers return receipts for the
 signatures they accepted, the session takes them into its verification memo, and its unchanged
-checks find them there. The pool never decides what is accepted.
+checks find them there. The pool never decides what is accepted. A prewarm is opportunistic
+(`ComputeRunOptions.opportunistic`): one part per worker free now, each run only on a free worker,
+never queued and never on the session thread (it would only do the session's checks earlier while
+the session waits); a part that finds no free worker is skipped (`ComputeSkippedError`), and fewer
+than `PREWARM_MIN_CHECKS` checks are not sent. A compute task given jets (`runWithJets`) holding a
+live one workers cannot run runs on the in-process endpoint, as a sandbox's calls do.
 
 ## Jets on workers
 
@@ -220,10 +244,21 @@ One jet dispatch, wherever a call, job or task runs (`@chronolog/kernel` `worker
   it (or when a worker reported it could not build the jet) the jet's runs stay on the session
   thread: a sandbox holding such a live jet for reducer calls (`riscv-linux-v1`, `wasm-pure`) runs
   its calls in process, and a `wasi-proc-v3` job whose jet it is runs here.
+  A jet a worker could not build stays off workers for a while that doubles with each failure (1 s
+  up to 60 s, `UnavailableJets`), and the worker builds it afresh when it is sent again.
+- `workerSafe` and process-wide native state: workers share one process, so an addon's process-wide
+  state is shared too. The wasmtime WASI jet's pooling allocator has one pool of instance slots
+  (`total_memories`) for the whole process: N workers running it at once draw from the same slots,
+  and a run that finds none falls back to the canonical engine (same result, slower). Its
+  `workerSafe: true` holds because that fallback is a slower run, never a different one; a jet whose
+  shared native state could change a result must not say `workerSafe`.
 - The session registry decides: each call to a worker carries its live worker-safe jets
-  (`jetsForWorker`; never a quarantined one) and the registry's audit rate. The worker's
-  `WorkerJetRegistry` resolves, samples (`auditSampled`, the same rule and rate) and audits exactly
-  as the session's registry would.
+  (`jetsForWorker`; never a quarantined one) and the registry's audit rate. A profile's own jet
+  left out (quarantined, not worker-safe, or not built there) is sent as `blocked`: the session's
+  registry resolves that profile to its own jet or none, never to the profile-free jet, and so does
+  the worker's. The worker's `WorkerJetRegistry` resolves, samples (`auditSampled`, the same rule
+  and rate) and audits exactly as the session's registry would (driven in process by
+  `packages/kernel/src/worker-jets.test.ts`, where mutations reach it).
 - The worker reports back (`done.jets`): hits and audits count in the session registry, and a jet
   it quarantined after a divergence is quarantined there (`recordDivergence`, `onDivergence`), so
   the next call is not sent it. Audit mode sends no jets.
@@ -306,9 +341,9 @@ log through the in-process and the worker host and compares state roots and dige
   read-ahead, one round trip per level).
 - Memory: one QuickJS and SQLite instance per worker plus their CAS caches (byte-bounded); a second
   worker only while a call runs long, stopped when idle.
-- Jets (`JetRegistry`) do not cross to a worker: a worker runs the canonical WebAssembly (same
-  results, by the jet contract), so a program with a native jet (Chronolog OS's wasmtime WASI jet,
-  its Cranelift RISC-V jet) runs at the canonical engine's speed there.
+- A jet that is not `workerSafe` keeps its runs on the session thread (see "Jets on workers"); a
+  worker-safe native jet shares process-wide state across workers (the wasmtime pooling
+  allocator's slots), so many concurrent runs may fall back to the canonical engine's speed.
 - A topic value mutated in place after being sent would leave a stale mirror; kernel topic values
   are immutable and the determinism test guards it.
 - A spare worker loads its module graph before it serves (seconds in Node from source, less in a

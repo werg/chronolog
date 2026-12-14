@@ -50,8 +50,8 @@
   {
     "id": "hosts-busy-pool-runs-in-process",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "    this.#stats.waited++\n    return new Promise((resolve, reject) => { this.#waiters[priority].push",
-    "replace": "    return this.#take(this.#loopbackWorker(), priority)\n    return new Promise((resolve, reject) => { this.#waiters[priority].push",
+    "find": "      this.#stats.waited++\n      return new Promise((resolve, reject) => { this.#nested.push",
+    "replace": "      return this.#take(this.#loopbackWorker(), priority)\n      return new Promise((resolve, reject) => { this.#nested.push",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it"
   },
@@ -106,8 +106,8 @@
   {
     "id": "hosts-jetted-calls-sent-to-worker",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "{ inProcess: this.#jetStaysHere() })",
-    "replace": "{ inProcess: false })",
+    "find": "{ inProcess: this.#jetStaysHere(), nested:",
+    "replace": "{ inProcess: false, nested:",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a sandbox holding a live machine jet that is not worker-safe runs its calls in process; a worker-safe one, or a quarantined one, on a worker"
   },
@@ -170,32 +170,32 @@
   {
     "id": "hosts-signature-receipts-not-taken",
     "source": "packages/kernel/src/compute-tasks.ts",
-    "find": "for (const receipts of answers) accepted += acceptMLDSA65Receipts(receipts)",
-    "replace": "for (const receipts of answers) accepted += receipts.length",
+    "find": "for (const receipts of answer.value) accepted += acceptMLDSA65Receipts(receipts)",
+    "replace": "for (const receipts of answer.value) accepted += receipts.length",
     "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
     "test": "ingests the same facts and anchors without a pool, in process, on one worker and on two"
   },
   {
     "id": "hosts-quarantined-jet-sent",
     "source": "packages/kernel/src/worker-jets.ts",
-    "find": "if (!jetRunsOnWorkers(jet) || registry.isQuarantined(jet.jetId) || unavailable?.has(jet.jetId) === true) continue",
-    "replace": "if (!jetRunsOnWorkers(jet) || unavailable?.has(jet.jetId) === true) continue",
+    "find": "if (!jetRunsOnWorkers(jet) || registry.isQuarantined(jet.jetId) || unavailable?.has(jet.jetId) === true) {",
+    "replace": "if (!jetRunsOnWorkers(jet) || unavailable?.has(jet.jetId) === true) {",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a wasi-proc-v3 job runs its jet on a worker with the outcome, fuel and meter of a canonical run; quarantined, it runs canonical there"
   },
   {
     "id": "hosts-worker-divergence-not-reported",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)\n    this.#applyJets(reply)\n",
-    "replace": "    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)\n",
+    "find": "this.#sid, { late: reply => { this.#applyJets(reply) } })\n    this.#applyJets(reply)\n",
+    "replace": "this.#sid, { late: reply => { this.#applyJets(reply) } })\n",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a divergence a worker audit finds quarantines the jet at the session, with the canonical answer; the next job runs canonical"
   },
   {
     "id": "hosts-worker-jet-unaudited",
     "source": "packages/kernel/src/worker-jets.ts",
-    "find": "{ auditSampleRate: registry.auditSampleRate, jets }",
-    "replace": "{ auditSampleRate: 0, jets }",
+    "find": "{ auditSampleRate: registry.auditSampleRate, jets, ",
+    "replace": "{ auditSampleRate: 0, jets, ",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a divergence a worker audit finds quarantines the jet at the session, with the canonical answer; the next job runs canonical"
   },
@@ -214,5 +214,141 @@
     "replace": "return jet !== undefined && !registry.isQuarantined(jet.jetId)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a wasi-proc-v3 job runs its jet on a worker with the outcome, fuel and meter of a canonical run; quarantined, it runs canonical there"
+  },
+  {
+    "id": "hosts-nested-call-queued-behind-work",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (options.nested === true) return this.#nestedCall(priority)\n",
+    "replace": "",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "serves a run its parent waits on before queued own work: on a worker started for it, never behind the queue"
+  },
+  {
+    "id": "hosts-waited-on-job-runs-as-long",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true })",
+    "replace": "await this.#host.acquire('long')",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "runs a derivation job its caller waits on at the caller's priority, in process beside long work; one nobody waits on queues as long work"
+  },
+  {
+    "id": "hosts-derive-read-unscheduled",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "await host.resolve(request, view, { priority: invocationPriority(input), nested: true })",
+    "replace": "await host.resolve(request, view)",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "serves a run its parent waits on before queued own work: on a worker started for it, never behind the queue"
+  },
+  {
+    "id": "hosts-queued-own-waits-behind-long",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (priority === 'own' || priority === 'ingest') this.#armLongFallback()\n",
+    "replace": "",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "runs queued own and ingest work in process once every worker the cap allows turns long; queued backlog work keeps waiting"
+  },
+  {
+    "id": "hosts-waiters-stranded",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (this.#waiting() === 0 || this.#workers.length > 0) return\n",
+    "replace": "    return\n",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "runs calls left waiting in process when the last worker fails and no other can start"
+  },
+  {
+    "id": "hosts-aborted-worker-looks-free",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "      else { pending.aborted = true; this.draining++ }",
+    "replace": "      else this.#pending.delete(id)",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "keeps a worker still running an aborted call busy until its reply; that late reply's divergence report applies"
+  },
+  {
+    "id": "hosts-late-divergence-dropped",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "      try { pending.late?.(message) } finally",
+    "replace": "      try { /* dropped */ } finally",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "keeps a worker still running an aborted call busy until its reply; that late reply's divergence report applies"
+  },
+  {
+    "id": "hosts-task-jets-sent-to-worker",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "const inProcess = jets !== undefined && jets.list().some(j => !jets.isQuarantined(j.jetId) && !this.jetRunsOnWorkers(j))",
+    "replace": "const inProcess = false",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "runs a compute task in process when its jets hold a live one workers cannot run; with a worker-safe one, on a worker"
+  },
+  {
+    "id": "hosts-opportunistic-task-queued",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (options.opportunistic !== undefined) throw new ComputeSkippedError(options.opportunistic)\n",
+    "replace": "",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "runs an opportunistic task only on a free worker: busy, it is skipped, never queued; a signature prewarm skips small batches"
+  },
+  {
+    "id": "hosts-own-write-folded-as-ingest",
+    "source": "packages/peer-session/src/log-programs.ts",
+    "find": "priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',",
+    "replace": "priority: 'ingest',",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "folds this device's write as own work: it overtakes a peer's fact queued before it"
+  },
+  {
+    "id": "hosts-shadowed-jet-not-blocked",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "      if (jet.profileId !== undefined) blocked.push({ programHash: jet.programHash, profileId: jet.profileId })\n",
+    "replace": "",
+    "suite": "packages/kernel/src/worker-jets.test.ts",
+    "test": "never falls back to the profile-free jet where the session's profile jet is quarantined, not worker-safe or not built"
+  },
+  {
+    "id": "hosts-worker-takes-blocked-key",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "this.#blocked.has(blockKey(programHash, options.profileId))) {",
+    "replace": "false) {",
+    "suite": "packages/kernel/src/worker-jets.test.ts",
+    "test": "never falls back to the profile-free jet where the session's profile jet is quarantined, not worker-safe or not built"
+  },
+  {
+    "id": "hosts-worker-audit-skipped",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "override shouldAudit(sampleKey: string): boolean { return auditSampled(this.#rate, sampleKey) }",
+    "replace": "override shouldAudit(_sampleKey: string): boolean { return false }",
+    "suite": "packages/kernel/src/worker-jets.test.ts",
+    "test": "runs the jets it was sent with the session's audit rate, and reports its hits and audits"
+  },
+  {
+    "id": "hosts-worker-divergence-not-recorded",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "    this.#quarantined.push({ jetId: jet.jetId, reason, divergence:",
+    "replace": "    void ({ jetId: jet.jetId, reason, divergence:",
+    "suite": "packages/kernel/src/worker-jets.test.ts",
+    "test": "reports a divergence its audit found; the session quarantines the jet and records the divergence"
+  },
+  {
+    "id": "hosts-worker-quarantined-jet-taken",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "    super.quarantine(jetId, reason, nowMs)\n    if (!this.#divergence)",
+    "replace": "    if (!this.#divergence)",
+    "suite": "packages/kernel/src/worker-jets.test.ts",
+    "test": "reports a divergence its audit found; the session quarantines the jet and records the divergence"
+  },
+  {
+    "id": "hosts-worker-jet-load-failure-cached",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "        this.#built.delete(key)\n",
+    "replace": "",
+    "suite": "packages/kernel/src/worker-jets.test.ts",
+    "test": "builds a jet again after a failed load; the session keeps it off workers for a doubling while"
+  },
+  {
+    "id": "hosts-machine-jet-skips-emulator-check",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "                if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')\n                const module = useJet",
+    "replace": "                if (useJet && !metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')\n                const module = useJet",
+    "suite": "packages/materializer/src/machine-bridge.test.ts",
+    "test": "dispatches a registered MachineReactorBackend jet via JetRegistry, frees on close, and bypasses in auditMode"
   }
 ]

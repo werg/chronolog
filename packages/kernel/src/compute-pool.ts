@@ -31,6 +31,8 @@ export interface ComputeRunner {
   readonly cap: number
   /** True once a worker thread listens (until then, tasks run in process). */
   readonly parallel: boolean
+  /** Workers listening with nothing to run now (what an `opportunistic` task can take). */
+  readonly idle: number
   /** Start the first worker now, so its load overlaps other work. */
   start(): void
   /** One task. */
@@ -55,6 +57,22 @@ export interface ComputeRunOptions {
   readonly chain?: string
   /** Input buffers to move to the worker instead of copying (the caller gives them up). */
   readonly transfer?: readonly ArrayBuffer[]
+  /**
+   * Run only on a worker that is free now: never queue behind other work and never take this
+   * thread; otherwise the task is skipped (`runTask` rejects with `ComputeSkippedError`). For work
+   * the caller would only do earlier than it must (a signature prewarm). A pool without workers
+   * runs it in process as any task.
+   */
+  readonly opportunistic?: boolean
+}
+
+/** An `opportunistic` task found no free worker: it did not run. */
+export class ComputeSkippedError extends Error {
+  readonly code = 'COMPUTE_SKIPPED' as const
+  constructor(kind: string) {
+    super(`COMPUTE_SKIPPED:${kind}`)
+    this.name = 'ComputeSkippedError'
+  }
 }
 
 export interface ComputeBatchOptions {

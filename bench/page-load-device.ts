@@ -4,17 +4,20 @@
  * every domain shows the state the driver expects, then print one JSON line with the wall time,
  * the perf counters, and the device's requests to the service.
  *
- *   tsx bench/page-load-device.ts <page.bin> <store.sqlite> <cold|warm|catchup> [--trust admins|none] [--profile dir] [--pool N]
+ *   tsx bench/page-load-device.ts <page.bin> <store.sqlite> <cold|warm|catchup> [--trust admins|none] [--profile dir] [--pool N] [--fine-timers]
  *
  * `--pool N`: a reducer host with up to N worker threads as the page's `reducerHost`: its pool runs
  * reducer calls and the signature prewarm (compute tasks). 0 or absent: the default host, in process
  * (no prewarm: a pool without workers would only do the session's checks earlier).
+ *
+ * `--fine-timers`: time per-call hot paths too (CBOR, SHA-256: `setFinePerfTimers`), at two clock
+ * reads per call; without it they are counted only.
  */
 import { performance } from 'node:perf_hooks'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { deserialize } from 'node:v8'
 import { Session as InspectorSession } from 'node:inspector/promises'
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, setFinePerfTimers } from '@chronolog/canonical'
 import { NativeBytesStore } from '@chronolog/records/native'
 import { LogApplicationSession, connectLogService } from '@chronolog/peer-session/log-service'
 import { createSourceReducerHost } from '../packages/peer-session/src/test-reducer-host.js'
@@ -66,6 +69,7 @@ const union = (xs: [number, number][]) => {
 
 const store = await NativeBytesStore.open(storePath)
 const wire = connectLogService(page.base, { fetch: meteredFetch, webSocket: false })
+setFinePerfTimers(process.argv.includes('--fine-timers'))
 resetPerfCounters()
 const inspector = PROFILE ? new InspectorSession() : null
 if (inspector) { inspector.connect(); await inspector.post('Profiler.enable'); await inspector.post('Profiler.start') }

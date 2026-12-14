@@ -7,6 +7,8 @@
  * the session's registry would (same jets, same `auditSampled` rule and rate), and reports what
  * happened: hits, audits, and any jet it quarantined after a divergence. The session applies that
  * report to its registry (`applyWorkerJetReport`), so the next run is not sent the quarantined jet.
+ * A profile's own jet that is not sent (quarantined, not worker-safe, or not buildable) is sent as
+ * blocked, so the worker never falls back to the profile-free jet the session's would shadow.
  */
 import { perfCount } from '@chronolog/canonical'
 import { auditSampled, JetRegistry, type ChronologJet, type ExecutionProfileId, type JetDivergenceRecord, type JetWorkerEntry } from './contracts.js'
@@ -23,6 +25,11 @@ export interface WireJet {
 export interface WireJets {
   readonly auditSampleRate: number
   readonly jets: readonly WireJet[]
+  /**
+   * Profile-specific keys whose jet is not sent: the session's registry resolves them to that jet
+   * (or to none, quarantined), never to the profile-free one, and so does the worker's.
+   */
+  readonly blocked?: readonly { readonly programHash: string; readonly profileId: ExecutionProfileId }[]
 }
 
 /** What a worker's jets did during one run. */
@@ -46,23 +53,48 @@ export function jetRunsOnWorkers(jet: ChronologJet): boolean {
 
 /**
  * The jets a run on a worker takes from `registry`: each live jet with a worker-safe entry and not
- * in `unavailable`. Undefined when there is none (the worker's registry stays empty).
+ * in `unavailable`; each profile-specific jet left out is `blocked`. Undefined when there is
+ * neither (the worker's registry stays empty).
  */
-export function jetsForWorker(registry: JetRegistry | undefined, unavailable?: ReadonlySet<string>): WireJets | undefined {
+export function jetsForWorker(registry: JetRegistry | undefined, unavailable?: { has(jetId: string): boolean }): WireJets | undefined {
   if (registry === undefined) return undefined
   const jets: WireJet[] = []
+  const blocked: { programHash: string; profileId: ExecutionProfileId }[] = []
   for (const jet of registry.list()) {
-    if (!jetRunsOnWorkers(jet) || registry.isQuarantined(jet.jetId) || unavailable?.has(jet.jetId) === true) continue
+    if (!jetRunsOnWorkers(jet) || registry.isQuarantined(jet.jetId) || unavailable?.has(jet.jetId) === true) {
+      if (jet.profileId !== undefined) blocked.push({ programHash: jet.programHash, profileId: jet.profileId })
+      continue
+    }
     jets.push({ jetId: jet.jetId, programHash: jet.programHash, ...(jet.profileId === undefined ? {} : { profileId: jet.profileId }), worker: jet.worker! })
   }
-  return jets.length === 0 ? undefined : { auditSampleRate: registry.auditSampleRate, jets }
+  if (jets.length === 0 && blocked.length === 0) return undefined
+  return { auditSampleRate: registry.auditSampleRate, jets, ...(blocked.length === 0 ? {} : { blocked }) }
+}
+
+/**
+ * Jets a worker could not build, each kept off workers for a while that doubles with every
+ * failure (1 s up to 60 s by default), then sent again: a transient load failure (a module still
+ * being written, a worker short of memory) does not keep a jet off workers for the session's life.
+ */
+export class UnavailableJets {
+  readonly #until = new Map<string, { readonly until: number; readonly backoff: number }>()
+  constructor(readonly baseMs = 1_000, readonly maxMs = 60_000, readonly now: () => number = Date.now) {}
+  has(jetId: string): boolean {
+    const entry = this.#until.get(jetId)
+    return entry !== undefined && this.now() < entry.until
+  }
+  add(jetId: string): void {
+    const prev = this.#until.get(jetId)
+    const backoff = prev === undefined ? this.baseMs : Math.min(this.maxMs, prev.backoff * 2)
+    this.#until.set(jetId, { until: this.now() + backoff, backoff })
+  }
 }
 
 /**
  * Apply a worker's report to the session registry: its hits and audits count there, and a jet it
  * quarantined is quarantined there (a divergence recorded as one, through `onDivergence`).
  */
-export function applyWorkerJetReport(registry: JetRegistry, report: WireJetReport, unavailable?: Set<string>): void {
+export function applyWorkerJetReport(registry: JetRegistry, report: WireJetReport, unavailable?: { add(jetId: string): void }): void {
   registry.recordWorkerRuns(report.hits, report.audits)
   for (const q of report.quarantined) {
     if (registry.isQuarantined(q.jetId)) continue
@@ -73,6 +105,8 @@ export function applyWorkerJetReport(registry: JetRegistry, report: WireJetRepor
 }
 
 type Register = (registry: JetRegistry, ...args: unknown[]) => unknown
+
+const blockKey = (programHash: string, profileId: ExecutionProfileId): string => `${profileId}:${programHash}`
 
 /**
  * A pool worker's registry: the jets the current run was sent, built from their entries (each
@@ -87,6 +121,7 @@ export class WorkerJetRegistry extends JetRegistry {
   #quarantined: WireJetReport['quarantined'][number][] = []
   #unavailable: string[] = []
   #divergence = false
+  readonly #blocked = new Set<string>()
 
   /** Set up for one run: exactly the jets sent (built on first use), none quarantined, the session's rate. */
   async prepare(wire: WireJets | undefined): Promise<void> {
@@ -99,9 +134,17 @@ export class WorkerJetRegistry extends JetRegistry {
     this.#audits = 0
     this.#quarantined = []
     this.#unavailable = []
+    this.#blocked.clear()
+    for (const b of wire?.blocked ?? []) this.#blocked.add(blockKey(b.programHash, b.profileId))
     for (const sent of wire?.jets ?? []) {
       const jet = (await this.#build(sent.worker)).find(j => j.jetId === sent.jetId && j.programHash === sent.programHash && j.profileId === sent.profileId)
-      if (jet === undefined) { perfCount('worker.jet.unavailable'); this.#unavailable.push(sent.jetId); continue }
+      if (jet === undefined) {
+        perfCount('worker.jet.unavailable')
+        this.#unavailable.push(sent.jetId)
+        // Not built here: its profile runs canonical, as the session would never use the profile-free jet for it
+        if (sent.profileId !== undefined) this.#blocked.add(blockKey(sent.programHash, sent.profileId))
+        continue
+      }
       this.register(jet)
     }
   }
@@ -123,7 +166,11 @@ export class WorkerJetRegistry extends JetRegistry {
         if (typeof register !== 'function') return []
         await (register as Register)(capture, ...(entry.args ?? []))
         return capture.list()
-      })().catch(() => [])
+      })().catch(() => {
+        // Built again the next time a run sends it (the session backs off: `UnavailableJets`)
+        this.#built.delete(key)
+        return []
+      })
       this.#built.set(key, built)
     }
     return built
@@ -134,6 +181,11 @@ export class WorkerJetRegistry extends JetRegistry {
   override shouldAudit(sampleKey: string): boolean { return auditSampled(this.#rate, sampleKey) }
 
   override resolve(programHash: string, options?: { readonly profileId?: ExecutionProfileId; readonly disableJets?: boolean }): ChronologJet | null {
+    if (options?.profileId !== undefined && options.disableJets !== true && this.#blocked.has(blockKey(programHash, options.profileId))) {
+      perfCount('jet.resolve')
+      perfCount('jet.blocked-skip')
+      return null
+    }
     const jet = super.resolve(programHash, options)
     if (jet !== null) this.#hits++
     return jet
