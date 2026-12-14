@@ -1,11 +1,18 @@
 //! Setup, proving and verification of a batch.
 
-use p3_batch_stark::{prove_batch, verify_batch, BatchProof, CommonData, ProverData, StarkInstance};
+use p3_air::symbolic::AirLayout;
+use p3_batch_stark::common::{GlobalPreprocessed, PreprocessedInstanceMeta};
+use p3_batch_stark::symbolic::get_log_num_quotient_chunks_for_domain;
+use p3_batch_stark::{
+    prove_batch, verify_batch, BatchProof, CommonData, ProverData, ProverOnlyData, StarkInstance,
+};
+use p3_field::coset::TwoAdicMultiplicativeCoset;
+use p3_lookup::LogUpGadget;
 use p3_challenger::DuplexChallenger;
 use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField32};
-use p3_fri::{FriParameters, TwoAdicFriPcs};
+use p3_fri::{FriParameters, HidingFriPcs, TwoAdicFriPcs};
 use p3_koala_bear::{default_koalabear_poseidon2_16, Poseidon2KoalaBear};
 use p3_lookup::traits::LookupTraceBuilder;
 use p3_lookup::{Kind, Lookups};
@@ -13,9 +20,11 @@ use p3_matrix::dense::{RowMajorMatrix, RowMajorMatrixView};
 use p3_matrix::stack::VerticalPair;
 use p3_matrix::Matrix;
 use p3_maybe_rayon::prelude::*;
-use p3_merkle_tree::MerkleTreeMmcs;
+use p3_merkle_tree::{MerkleTreeHidingMmcs, MerkleTreeMmcs};
 use p3_symmetric::{PaddingFreeSponge, TruncatedPermutation};
 use p3_uni_stark::StarkConfig;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 
 use crate::common::{keys, B, EF, F, RANGE, XOR};
 use crate::layout::{Batch, Layout};
@@ -27,56 +36,194 @@ type Hash = PaddingFreeSponge<Perm, 16, 8, 8>;
 type Compress = TruncatedPermutation<Perm, 2, 8, 16>;
 type ValMmcs = MerkleTreeMmcs<<F as Field>::Packing, <F as Field>::Packing, Hash, Compress, 2, 8>;
 type ChallengeMmcs = ExtensionMmcs<F, EF, ValMmcs>;
+/// Salt elements per hidden Merkle leaf: 4 × 31 bits.
+const SALT: usize = 4;
+type HidingValMmcs =
+    MerkleTreeHidingMmcs<<F as Field>::Packing, <F as Field>::Packing, Hash, Compress, StdRng, 2, 8, SALT>;
+type HidingChallengeMmcs = ExtensionMmcs<F, EF, HidingValMmcs>;
 type Challenger = DuplexChallenger<F, Perm, 16, 8>;
 type Dft = Radix2DitParallel<F>;
-type Pcs = TwoAdicFriPcs<F, Dft, ValMmcs, ChallengeMmcs>;
-pub type Config = StarkConfig<Pcs, EF, Challenger>;
-pub type Proof = BatchProof<Config>;
+type PublicPcs = TwoAdicFriPcs<F, Dft, ValMmcs, ChallengeMmcs>;
+type ZkPcs = HidingFriPcs<F, Dft, HidingValMmcs, HidingChallengeMmcs, StdRng>;
+/// Non-hiding configuration: openings reveal trace values (pk, signature bytes).
+pub type PublicConfig = StarkConfig<PublicPcs, EF, Challenger>;
+/// Hiding configuration: salted Merkle leaves, randomized traces and quotient.
+pub type ZkConfig = StarkConfig<ZkPcs, EF, Challenger>;
 
-/// FRI security level.
-#[derive(Clone, Copy, Debug)]
-pub enum Security {
-    /// Rate 1/2, 100 queries, 16 bits of query grinding: 116 conjectured bits (ethSTARK).
-    Standard,
-    /// Two queries: for tests of constraint and bus soundness only.
-    Testing,
+/// A named, fixed parameter set. A proof names its set by `id`; a verifier accepts only the
+/// sets in [`Params::ALL`], so neither the mode nor the FRI parameters are prover-chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Params {
+    pub id: u8,
+    pub name: &'static str,
+    /// Hiding (zero-knowledge) proof. `false` is the explicit opt-in for public data.
+    pub zk: bool,
+    pub log_blowup: usize,
+    pub num_queries: usize,
+    pub query_pow: usize,
+    pub commit_pow: usize,
+    pub lookup_pow: usize,
+    /// Grinding before the opening-batching challenge.
+    pub batch_pow: usize,
+    /// Grinding before the out-of-domain point.
+    pub ood_pow: usize,
+    pub max_log_arity: usize,
+    pub log_final_poly_len: usize,
+    pub cap_height: usize,
+    /// Fraction-pin degree floor for same-bus LogUp packing (0: only the free budget).
+    pub lookup_budget: usize,
 }
 
-pub fn config(sec: Security) -> Config {
-    let perm = default_koalabear_poseidon2_16();
-    let hash = Hash::new(perm.clone());
-    let compress = Compress::new(perm.clone());
-    let val_mmcs = ValMmcs::new(hash, compress, 0);
-    let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let (num_queries, pow) = match sec {
-        Security::Standard => (100, 16),
-        Security::Testing => (2, 1),
-    };
-    let fri = FriParameters {
-        log_blowup: 1,
-        log_final_poly_len: 0,
+impl Params {
+    /// Default: hiding, rate 1/4, 50 queries, 16 bits of grinding at every challenge.
+    /// About 100 conjectured and 66 proven bits (see `security`).
+    pub const ZK: Params = Params {
+        id: 1,
+        name: "zk-b2",
+        zk: true,
+        log_blowup: 2,
+        num_queries: 50,
+        query_pow: 16,
+        commit_pow: 0,
+        lookup_pow: 16,
+        batch_pow: 16,
+        ood_pow: 16,
         max_log_arity: 3,
-        num_queries,
-        batch_proof_of_work_bits: 0,
-        commit_proof_of_work_bits: 0,
-        query_proof_of_work_bits: pow,
-        mmcs: challenge_mmcs,
+        log_final_poly_len: 0,
+        cap_height: 0,
+        lookup_budget: 0,
     };
-    let pcs = Pcs::new(Dft::default(), val_mmcs, fri);
-    StarkConfig::new(pcs, Challenger::new(perm))
+    /// Hiding, rate 1/8, 34 queries: same security, smaller proofs, twice the prover memory.
+    pub const ZK_COMPACT: Params = Params { id: 2, name: "zk-b3", log_blowup: 3, num_queries: 34, ..Params::ZK };
+    /// Explicit opt-in for public data: no hiding, rate 1/4.
+    pub const PUBLIC: Params = Params { id: 3, name: "public-b2", zk: false, ..Params::ZK };
+    /// Explicit opt-in for public data: no hiding, rate 1/2, 100 queries (the phase-1 shape).
+    pub const PUBLIC_B1: Params =
+        Params { id: 4, name: "public-b1", zk: false, log_blowup: 1, num_queries: 100, ..Params::ZK };
+    /// Two queries: constraint and bus tests only; never accepted by [`verify_envelope`].
+    pub const TESTING: Params = Params {
+        id: 0xF0,
+        name: "testing-zk",
+        num_queries: 2,
+        query_pow: 1,
+        lookup_pow: 0,
+        batch_pow: 0,
+        ood_pow: 0,
+        ..Params::ZK
+    };
+    pub const TESTING_PUBLIC: Params = Params { id: 0xF1, name: "testing-public", zk: false, ..Params::TESTING };
+
+    /// The sets a verifier accepts.
+    pub const ALL: &'static [Params] = &[Params::ZK, Params::ZK_COMPACT, Params::PUBLIC, Params::PUBLIC_B1];
+
+    pub fn by_id(id: u8) -> Option<Params> {
+        Params::ALL.iter().copied().find(|p| p.id == id)
+    }
+
+    /// Experimental sets for parameter sweeps: id 0xFF, never accepted by [`verify_envelope`].
+    pub fn from_env(base: Params) -> Params {
+        let get = |k: &str, d: usize| std::env::var(k).ok().map_or(d, |v| v.parse().unwrap());
+        let p = Params {
+            log_blowup: get("MLDSA_BLOWUP", base.log_blowup),
+            num_queries: get("MLDSA_QUERIES", base.num_queries),
+            query_pow: get("MLDSA_POW", base.query_pow),
+            max_log_arity: get("MLDSA_ARITY", base.max_log_arity),
+            log_final_poly_len: get("MLDSA_FINAL", base.log_final_poly_len),
+            cap_height: get("MLDSA_CAP", base.cap_height),
+            lookup_budget: get("MLDSA_LOOKUP_BUDGET", base.lookup_budget),
+            zk: get("MLDSA_ZK", base.zk as usize) != 0,
+            commit_pow: get("MLDSA_COMMIT_POW", base.commit_pow),
+            lookup_pow: get("MLDSA_LOOKUP_POW", base.lookup_pow),
+            batch_pow: get("MLDSA_BATCH_POW", base.batch_pow),
+            ood_pow: get("MLDSA_OOD_POW", base.ood_pow),
+            ..base
+        };
+        if p == base { p } else { Params { id: 0xFF, name: "experimental", ..p } }
+    }
+
+    fn fri<M>(&self, mmcs: M) -> FriParameters<M> {
+        FriParameters {
+            log_blowup: self.log_blowup,
+            log_final_poly_len: self.log_final_poly_len,
+            max_log_arity: self.max_log_arity,
+            num_queries: self.num_queries,
+            batch_proof_of_work_bits: self.batch_pow,
+            commit_proof_of_work_bits: self.commit_pow,
+            query_proof_of_work_bits: self.query_pow,
+            mmcs,
+        }
+    }
+
+    fn public_config(&self) -> PublicConfig {
+        let perm = default_koalabear_poseidon2_16();
+        let val_mmcs = ValMmcs::new(Hash::new(perm.clone()), Compress::new(perm.clone()), self.cap_height);
+        let fri = self.fri(ChallengeMmcs::new(val_mmcs.clone()));
+        StarkConfig::new(PublicPcs::new(Dft::default(), val_mmcs, fri), Challenger::new(perm))
+            .with_lookup_proof_of_work_bits(self.lookup_pow)
+            .with_ood_proof_of_work_bits(self.ood_pow)
+    }
+
+    /// `rng` seeds the salts and masks; a verifier never draws from it.
+    fn zk_config(&self, mut rng: StdRng) -> ZkConfig {
+        let perm = default_koalabear_poseidon2_16();
+        let salts = StdRng::from_rng(&mut rng);
+        let val_mmcs =
+            HidingValMmcs::new(Hash::new(perm.clone()), Compress::new(perm.clone()), self.cap_height, salts);
+        let fri = self.fri(HidingChallengeMmcs::new(val_mmcs.clone()));
+        let pcs = ZkPcs::new(Dft::default(), val_mmcs, fri, ZK_RANDOM_CODEWORDS, rng);
+        StarkConfig::new(pcs, Challenger::new(perm))
+            .with_lookup_proof_of_work_bits(self.lookup_pow)
+            .with_ood_proof_of_work_bits(self.ood_pow)
+    }
+}
+
+/// Seed of the preprocessed commitment's salts (public data; see `Setup::with_rng`).
+const PREPROCESSED_SALT_SEED: u64 = 0x6368726f6e6f6c6f;
+
+/// Random codewords the hiding PCS appends per committed batch.
+const ZK_RANDOM_CODEWORDS: usize = 4;
+
+/// Fresh OS entropy for a prover's salts and masks.
+#[cfg(feature = "prove")]
+fn prover_rng() -> StdRng {
+    rand::make_rng()
+}
+#[cfg(not(feature = "prove"))]
+fn prover_rng() -> StdRng {
+    StdRng::seed_from_u64(0)
 }
 
 /// Table indices in proof order.
 pub const KECCAK: usize = 0;
 pub const SPONGE: usize = 1;
-const FIRST_TABLE: usize = 12;
+
+pub enum Keys {
+    Zk { config: ZkConfig, data: ProverData<ZkConfig> },
+    Public { config: PublicConfig, data: ProverData<PublicConfig> },
+}
+
+pub enum Proof {
+    Zk(BatchProof<ZkConfig>),
+    Public(BatchProof<PublicConfig>),
+}
+
+/// Expands `$body` once per backend with `$config` and `$data` bound to that backend's types.
+macro_rules! with_keys {
+    ($keys:expr, |$config:ident, $data:ident| $body:expr) => {
+        match $keys {
+            Keys::Zk { config: $config, data: $data } => $body,
+            Keys::Public { config: $config, data: $data } => $body,
+        }
+    };
+}
 
 pub struct Setup {
     pub layout: Layout,
     pub airs: Vec<MlDsaAir>,
+    /// Trace heights before any zk extension.
     pub log_heights: Vec<usize>,
-    pub config: Config,
-    pub data: ProverData<Config>,
+    pub params: Params,
+    pub keys: Keys,
 }
 
 fn log2(h: usize) -> usize {
@@ -84,10 +231,52 @@ fn log2(h: usize) -> usize {
 }
 
 impl Setup {
-    pub fn new(n: usize, sec: Security) -> Self {
+    pub fn new(n: usize, params: Params) -> Self {
+        Self::with_rng(n, params, prover_rng())
+    }
+
+    /// A verifier's setup: identical public data, no entropy drawn.
+    pub fn verifier(n: usize, params: Params) -> Self {
+        Self::with_rng(n, params, StdRng::seed_from_u64(0))
+    }
+
+    /// A verifier's setup from a pinned preprocessed commitment (see [`Setup::commitment_bytes`]):
+    /// no preprocessed column is committed, so it costs only the AIR construction.
+    pub fn from_commitment(n: usize, params: Params, commitment: &[u8]) -> Result<Self, String> {
+        let (layout, airs, log_heights) = Self::airs(n, params);
+        let ext: Vec<usize> = log_heights.iter().map(|h| h + params.zk as usize).collect();
+        let budgets = vec![params.lookup_budget; airs.len()];
+        let err = |e: postcard::Error| format!("commitment: {e}");
+        macro_rules! common {
+            ($config:expr) => {{
+                let config = $config;
+                let commitment = postcard::from_bytes(commitment).map_err(err)?;
+                let common = common_data(&config, &airs, &ext, &budgets, commitment);
+                (config, ProverData { common, prover_only: ProverOnlyData { preprocessed_prover_data: None } })
+            }};
+        }
+        let keys = if params.zk {
+            let (config, data) = common!(params.zk_config(StdRng::seed_from_u64(0)));
+            Keys::Zk { config, data }
+        } else {
+            let (config, data) = common!(params.public_config());
+            Keys::Public { config, data }
+        };
+        Ok(Setup { layout, airs, log_heights, params, keys })
+    }
+
+    /// The preprocessed commitment, as pinned in a verifying-key table.
+    pub fn commitment_bytes(&self) -> Vec<u8> {
+        with_keys!(&self.keys, |_c, data| postcard::to_allocvec(
+            &data.common.preprocessed.as_ref().expect("every table has preprocessed columns").commitment
+        )
+        .expect("serialize"))
+    }
+
+    fn airs(n: usize, _params: Params) -> (Layout, Vec<MlDsaAir>, Vec<usize>) {
         let layout = Layout::new(n);
         let airs = vec![
-            MlDsaAir::Keccak(tables::keccak::KeccakTable),
+            MlDsaAir::Keccak(tables::keccak::KeccakTable::new(layout.perms())),
             MlDsaAir::Sponge(tables::sponge::SpongeTable::new(&layout)),
             MlDsaAir::Bfly(tables::ntt::BflyTable::new(&layout)),
             MlDsaAir::Pw(tables::ntt::PwTable::new(&layout)),
@@ -103,29 +292,49 @@ impl Setup {
             MlDsaAir::Xor(tables::lookup::XorTable::new()),
             MlDsaAir::Const(tables::lookup::ConstTable::new()),
         ];
-        let keccak_rows = (layout.perms() * 24).next_power_of_two();
         let log_heights: Vec<usize> = airs
             .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if i == KECCAK {
-                    log2(keccak_rows)
-                } else {
-                    let prep = match a {
-                        MlDsaAir::Keccak(_) => unreachable!(),
-                        _ => p3_air::BaseAir::<F>::preprocessed_trace(a).unwrap(),
-                    };
-                    log2(prep.height())
-                }
-            })
+            .map(|a| log2(p3_air::BaseAir::<F>::preprocessed_trace(a).unwrap().height()))
             .collect();
-        let config = config(sec);
-        let data = ProverData::from_airs_and_degrees(&config, &airs, &log_heights).expect("setup");
-        Setup { layout, airs, log_heights, config, data }
+        (layout, airs, log_heights)
     }
 
-    pub fn common(&self) -> &CommonData<Config> {
-        &self.data.common
+    fn with_rng(n: usize, params: Params, rng: StdRng) -> Self {
+        let (layout, airs, log_heights) = Self::airs(n, params);
+        if params.zk {
+            let need = 2 * (4 * 2 + params.num_queries);
+            assert!(log_heights.iter().all(|&h| 1 << h >= need), "tables too short to hide {need} openings");
+        }
+        let ext: Vec<usize> = log_heights.iter().map(|h| h + params.zk as usize).collect();
+        let budgets = vec![params.lookup_budget; airs.len()];
+        let keys = if params.zk {
+            // The preprocessed columns are public, and every party must derive the same
+            // commitment to them, so their Merkle salts come from a fixed seed. Main, lookup and
+            // quotient commitments use `config`, salted from `rng`.
+            let fixed = params.zk_config(StdRng::seed_from_u64(PREPROCESSED_SALT_SEED));
+            let data = ProverData::from_airs_and_degrees_with_lookup_budgets(
+                &fixed, &airs, &ext, &budgets, params.log_blowup,
+            )
+            .expect("setup");
+            Keys::Zk { config: params.zk_config(rng), data }
+        } else {
+            let config = params.public_config();
+            let data = ProverData::from_airs_and_degrees_with_lookup_budgets(
+                &config, &airs, &ext, &budgets, params.log_blowup,
+            )
+            .expect("setup");
+            Keys::Public { config, data }
+        };
+        Setup { layout, airs, log_heights, params, keys }
+    }
+
+    pub fn n(&self) -> usize {
+        self.layout.n
+    }
+
+    /// Committed LogUp columns per table after same-bus packing.
+    pub fn lookup_columns(&self) -> Vec<usize> {
+        with_keys!(&self.keys, |_c, data| data.common.lookups.iter().map(|l| l.len()).collect())
     }
 
     /// Rows and widths per table: (name, height, main width, preprocessed width).
@@ -142,7 +351,17 @@ impl Setup {
 
 /// All main traces, the lookup tables' multiplicities computed from the others.
 pub fn traces(setup: &Setup, batch: &Batch) -> Vec<RowMajorMatrix<F>> {
-    let layout = &setup.layout;
+    traces_for(&setup.layout, &setup.airs, batch)
+}
+
+/// The batch's tables (layout and AIRs) without any commitment: for constraint-level checks.
+pub fn tables_for(n: usize) -> (Layout, Vec<MlDsaAir>) {
+    let (layout, airs, _) = Setup::airs(n, Params::TESTING);
+    (layout, airs)
+}
+
+/// As [`traces`] for explicit tables.
+pub fn traces_for(layout: &Layout, airs: &[MlDsaAir], batch: &Batch) -> Vec<RowMajorMatrix<F>> {
     let timing = std::env::var("MLDSA_TIMING").is_ok();
     let t0 = std::time::Instant::now();
     let mut perms = Vec::with_capacity(layout.perms());
@@ -172,7 +391,7 @@ pub fn traces(setup: &Setup, batch: &Batch) -> Vec<RowMajorMatrix<F>> {
     let mut xor = vec![0u64; 1 << 16];
     let mut konst = vec![0u64; 256];
     for (i, t) in ts.iter().enumerate() {
-        let air = &setup.airs[i];
+        let air = &airs[i];
         let prep = p3_air::BaseAir::<F>::preprocessed_trace(air);
         let pvs: &[F] = if i == SPONGE { &pv } else { &[] };
         let t1 = std::time::Instant::now();
@@ -242,12 +461,19 @@ fn count_queries(
                         }
                         let v: Vec<u32> = tuple.iter().map(|x| -> u32 { let y: F = x.resolve(&builder); y.as_canonical_u32() }).collect();
                         let mu = mlt.as_canonical_u32() as u64;
+                        // A query outside a table is left uncounted: the bus then cannot
+                        // balance, which is what a cheating prover faces too.
                         match which {
                             0 => {
-                                assert!(v[1] <= 16 && v[0] < 1 << v[1], "{}: row {r}: {} out of {} bits", air.name(), v[0], v[1]);
-                                acc.0[tables::lookup::range_row(v[0], v[1])] += mu;
+                                if v[1] <= 16 && v[0] < 1 << v[1] {
+                                    acc.0[tables::lookup::range_row(v[0], v[1])] += mu;
+                                }
                             }
-                            1 => acc.1[(v[0] * 256 + v[1]) as usize] += mu,
+                            1 => {
+                                if v[0] < 256 && v[1] < 256 {
+                                    acc.1[(v[0] * 256 + v[1]) as usize] += mu;
+                                }
+                            }
                             _ => {
                                 if v[0] >= konst0 && v[0] < konst0 + 256 {
                                     acc.2[(v[0] - konst0) as usize] += mu;
@@ -292,10 +518,19 @@ pub fn batch(entries: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> Result<Batch, (usize, 
 }
 
 pub fn prove_traces(setup: &Setup, batch: &Batch, ts: &[RowMajorMatrix<F>]) -> Proof {
+    assert_eq!(batch.wits.len(), setup.n());
     let pvs = all_public_values(setup, &batch.digest);
     let refs: Vec<&RowMajorMatrix<F>> = ts.iter().collect();
-    let instances = StarkInstance::new_multiple(&setup.airs, &refs, &pvs);
-    prove_batch(&setup.config, &instances, &setup.data).expect("prove")
+    match &setup.keys {
+        Keys::Zk { config, data } => {
+            let instances = StarkInstance::new_multiple(&setup.airs, &refs, &pvs);
+            Proof::Zk(prove_batch(config, &instances, data).expect("prove"))
+        }
+        Keys::Public { config, data } => {
+            let instances = StarkInstance::new_multiple(&setup.airs, &refs, &pvs);
+            Proof::Public(prove_batch(config, &instances, data).expect("prove"))
+        }
+    }
 }
 
 pub fn prove(setup: &Setup, batch: &Batch) -> Proof {
@@ -305,12 +540,155 @@ pub fn prove(setup: &Setup, batch: &Batch) -> Proof {
 
 pub fn verify(setup: &Setup, proof: &Proof, digest: &[u8; 64]) -> Result<(), String> {
     let pvs = all_public_values(setup, digest);
-    verify_batch(&setup.config, &setup.airs, proof, &pvs, setup.common()).map_err(|e| format!("{e:?}"))
+    match (&setup.keys, proof) {
+        (Keys::Zk { config, data }, Proof::Zk(p)) => verify_batch(config, &setup.airs, p, &pvs, &data.common),
+        (Keys::Public { config, data }, Proof::Public(p)) => verify_batch(config, &setup.airs, p, &pvs, &data.common),
+        _ => return Err("proof mode differs from the setup's".into()),
+    }
+    .map_err(|e| format!("{e:?}"))
 }
 
-pub fn proof_bytes(proof: &Proof) -> Vec<u8> {
-    postcard::to_allocvec(proof).expect("serialize")
+/// Envelope: `MAGIC ‖ params id ‖ u16le(n) ‖ postcard(proof)`.
+pub const MAGIC: &[u8; 8] = b"CLMLDSA\x01";
+
+pub fn proof_bytes(setup: &Setup, proof: &Proof) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    out.push(setup.params.id);
+    out.extend_from_slice(&(setup.n() as u16).to_le_bytes());
+    match proof {
+        Proof::Zk(p) => postcard::to_extend(p, out),
+        Proof::Public(p) => postcard::to_extend(p, out),
+    }
+    .expect("serialize")
 }
 
-#[allow(dead_code)]
-const _: usize = FIRST_TABLE;
+/// The envelope header: (params, n). Refuses unknown or experimental parameter sets.
+pub fn envelope_header(bytes: &[u8]) -> Result<(Params, usize), String> {
+    if bytes.len() < 11 || &bytes[..8] != MAGIC {
+        return Err("not an ML-DSA-65 batch proof".into());
+    }
+    let params = Params::by_id(bytes[8]).ok_or_else(|| format!("unaccepted parameter set {}", bytes[8]))?;
+    let n = u16::from_le_bytes([bytes[9], bytes[10]]) as usize;
+    if n == 0 || n > crate::common::MAX_SIGS {
+        return Err(format!("batch size {n}"));
+    }
+    Ok((params, n))
+}
+
+/// Decodes an envelope for `setup` (whose params and n must match the header).
+pub fn decode(setup: &Setup, bytes: &[u8]) -> Result<Proof, String> {
+    if bytes.len() < 11 || &bytes[..8] != MAGIC || bytes[8] != setup.params.id {
+        return Err("envelope does not match the setup".into());
+    }
+    if u16::from_le_bytes([bytes[9], bytes[10]]) as usize != setup.n() {
+        return Err("batch size does not match the setup".into());
+    }
+    let body = &bytes[11..];
+    let err = |e: postcard::Error| format!("decode: {e}");
+    Ok(match setup.params.zk {
+        true => Proof::Zk(postcard::from_bytes(body).map_err(err)?),
+        false => Proof::Public(postcard::from_bytes(body).map_err(err)?),
+    })
+}
+
+/// What a verified envelope establishes: every one of `n` signatures behind `digest` verifies,
+/// proven under `params` (whose `zk` field says whether the proof hides its witness).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub params: Params,
+    pub n: usize,
+}
+
+/// Verifies an envelope against the digest the caller expects, building the setup.
+pub fn verify_envelope(bytes: &[u8], digest: &[u8; 64]) -> Result<Verified, String> {
+    let (params, n) = envelope_header(bytes)?;
+    let setup = Setup::verifier(n, params);
+    verify_with(&setup, bytes, digest)
+}
+
+/// As [`verify_envelope`] with a cached setup, whose parameter set and size the envelope must
+/// name.
+pub fn verify_with(setup: &Setup, bytes: &[u8], digest: &[u8; 64]) -> Result<Verified, String> {
+    let proof = decode(setup, bytes)?;
+    verify(setup, &proof, digest)?;
+    Ok(Verified { params: setup.params, n: setup.n() })
+}
+
+/// `CommonData` as `ProverData::from_airs_and_degrees_with_lookup_budgets` derives it, with the
+/// preprocessed commitment supplied instead of computed: the same per-table metadata and the
+/// same same-bus LogUp packing. `tests/prove.rs` checks the two agree.
+fn common_data<SC>(
+    config: &SC,
+    airs: &[MlDsaAir],
+    ext: &[usize],
+    budgets: &[usize],
+    commitment: p3_batch_stark::config::Commitment<SC>,
+) -> CommonData<SC>
+where
+    SC: p3_batch_stark::StarkGenericConfig<Challenge = EF>,
+    SC::Pcs: p3_commit::Pcs<EF, SC::Challenger, Domain = TwoAdicMultiplicativeCoset<F>>,
+{
+    use p3_commit::{Pcs as _, PolynomialSpace as _};
+    let is_zk = config.is_zk();
+    let pcs = config.pcs();
+    let gadget = LogUpGadget::new();
+    let instances = airs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            Some(PreprocessedInstanceMeta {
+                matrix_index: i,
+                width: p3_air::BaseAir::<F>::preprocessed_width(a),
+                degree_bits: ext[i],
+            })
+        })
+        .collect();
+    let lookups = airs
+        .iter()
+        .zip(ext)
+        .zip(budgets)
+        .map(|((air, &ext_db), &over)| {
+            let domain = pcs.natural_domain_for_degree(1usize << (ext_db - is_zk));
+            let unpacked = Lookups::<F>::from_air::<EF, _>(air);
+            let log_chunks = get_log_num_quotient_chunks_for_domain::<F, EF, _, _>(
+                air,
+                AirLayout::from_air(air),
+                domain,
+                &unpacked,
+                is_zk,
+                &gadget,
+            );
+            let budget = ((1usize << log_chunks) + 1 - is_zk).max(over);
+            unpacked.pack_same_bus_with_degree(budget, |l| {
+                gadget.constraint_degree_with_transition(l, domain.transition_degree_multiple())
+            })
+        })
+        .collect();
+    CommonData {
+        preprocessed: Some(GlobalPreprocessed {
+            commitment,
+            instances,
+            matrix_to_instance: (0..airs.len()).collect(),
+        }),
+        lookups,
+    }
+}
+
+/// Why [`verify_pinned`] refused a proof.
+#[derive(Debug)]
+pub enum VerifyError {
+    /// Not an envelope, or an unaccepted parameter set or size.
+    Header(String),
+    /// No pinned verifying key for the envelope's parameter set and size.
+    NoKey,
+    /// The proof does not verify for the digest.
+    Invalid(String),
+}
+
+/// Verifies an envelope with the verifying key pinned in [`crate::vk`] (no preprocessing).
+pub fn verify_pinned(bytes: &[u8], digest: &[u8; 64]) -> Result<Verified, VerifyError> {
+    let (params, n) = envelope_header(bytes).map_err(VerifyError::Header)?;
+    let commitment = crate::vk::commitment(params.id, n).ok_or(VerifyError::NoKey)?;
+    let setup = Setup::from_commitment(n, params, &commitment).map_err(VerifyError::Invalid)?;
+    verify_with(&setup, bytes, digest).map_err(VerifyError::Invalid)
+}

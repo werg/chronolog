@@ -7,6 +7,7 @@ license = "MIT"
 description = "A Plonky3 STARK proving FIPS 204 ML-DSA-65 signature verification"
 
 [workspace]
+exclude = ["wasm"]
 
 [dependencies]
 p3-air = "=0.8.0"
@@ -23,14 +24,22 @@ p3-dft = "=0.8.0"
 p3-fri = "=0.8.0"
 p3-merkle-tree = "=0.8.0"
 p3-symmetric = "=0.8.0"
-p3-maybe-rayon = { version = "=0.8.0", features = ["parallel"] }
+p3-maybe-rayon = "=0.8.0"
+p3-security = "=0.8.0"
 keccak = "=0.1.6"
-rand = "0.10"
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 postcard = { version = "1", features = ["alloc"] }
 serde_json = "1"
 hex = "0.4"
 
+[features]
+default = ["prove", "parallel"]
+# Fresh OS entropy for hiding proofs' salts and masks. A verifier-only build leaves it off.
+prove = ["rand/sys_rng", "rand/thread_rng"]
+parallel = ["p3-maybe-rayon/parallel"]
+
 [dev-dependencies]
+serde = "1"
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core"] }
 
 [profile.release]

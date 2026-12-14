@@ -4,4 +4,6 @@ pub mod common;
 pub mod layout;
 pub mod mldsa;
 pub mod prover;
+pub mod security;
 pub mod tables;
+pub mod vk;

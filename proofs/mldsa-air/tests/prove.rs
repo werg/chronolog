@@ -2,7 +2,7 @@
 use chronolog_mldsa_air::common::{EF, F};
 use chronolog_mldsa_air::layout::statement_digest;
 use chronolog_mldsa_air::mldsa;
-use chronolog_mldsa_air::prover::{self, Security, Setup, SPONGE};
+use chronolog_mldsa_air::prover::{self, Params, Setup, SPONGE};
 use ml_dsa::{signature::Keypair, MlDsa65, Seed, SigningKey};
 use p3_air::BaseAir;
 use p3_lookup::debug_util::{check_lookups, LookupDebugInstance};
@@ -26,7 +26,7 @@ fn buses_balance_and_one_signature_proves() {
     let es = entries(1);
     let batch = prover::batch(&es).unwrap();
     assert_eq!(batch.digest, statement_digest(&es));
-    let setup = Setup::new(1, Security::Testing);
+    let setup = Setup::new(1, Params::TESTING);
     let ts = prover::traces(&setup, &batch);
     let pv = prover::public_values(&batch.digest);
     let preps: Vec<_> = setup.airs.iter().map(|a| a.preprocessed_trace()).collect();
@@ -52,7 +52,7 @@ fn buses_balance_and_one_signature_proves() {
 fn tampered(table: usize, row: usize, col: usize) -> bool {
     let es = entries(1);
     let batch = prover::batch(&es).unwrap();
-    let setup = Setup::new(1, Security::Testing);
+    let setup = Setup::new(1, Params::TESTING);
     let mut ts = prover::traces(&setup, &batch);
     let w = ts[table].width;
     ts[table].values[row * w + col] += F::from_u32(1);
@@ -68,7 +68,39 @@ use p3_field::PrimeCharacteristicRing;
 #[test]
 fn tampered_traces_do_not_prove() {
     // A butterfly output limb, a sponge output byte, a pointwise input, a hint byte.
-    for (table, row, col) in [(2, 100, 6), (1, 3, 200), (3, 7, 0), (10, 2, 0), (11, 5, 8)] {
+    for (table, row, col) in [(2, 100, 6), (1, 3, 9), (3, 7, 0), (10, 2, 0), (11, 5, 8)] {
         assert!(!tampered(table, row, col), "table {table} row {row} col {col} still proves");
+    }
+}
+
+/// A verifier that builds its own setup (no shared state with the prover) accepts the envelope,
+/// rejects a wrong digest, a flipped byte, and a mismatched mode; the envelope names its mode.
+#[test]
+fn independent_verifier_accepts_envelope() {
+    let es = entries(1);
+    let batch = prover::batch(&es).unwrap();
+    for params in [Params::TESTING, Params::TESTING_PUBLIC] {
+        let setup = Setup::new(1, params);
+        let proof = prover::prove(&setup, &batch);
+        let bytes = prover::proof_bytes(&setup, &proof);
+        let verifier = Setup::verifier(1, params);
+        let v = prover::verify_with(&verifier, &bytes, &batch.digest).expect("independent verifier");
+        // The pinned-commitment setup derives the same common data and verifies too.
+        let pinned = Setup::from_commitment(1, params, &verifier.commitment_bytes()).unwrap();
+        assert_eq!(pinned.lookup_columns(), verifier.lookup_columns());
+        assert_eq!(pinned.commitment_bytes(), setup.commitment_bytes(), "preprocessed commitment is deterministic");
+        prover::verify_with(&pinned, &bytes, &batch.digest).expect("pinned verifier");
+        assert_eq!(v.params.zk, params.zk);
+        let mut wrong = batch.digest;
+        wrong[63] ^= 1;
+        assert!(prover::verify_with(&verifier, &bytes, &wrong).is_err());
+        let mut flipped = bytes.clone();
+        let at = flipped.len() / 2;
+        flipped[at] ^= 1;
+        assert!(prover::verify_with(&verifier, &flipped, &batch.digest).is_err());
+        let other = Setup::verifier(1, if params.zk { Params::TESTING_PUBLIC } else { Params::TESTING });
+        assert!(prover::verify_with(&other, &bytes, &batch.digest).is_err(), "mode is not interchangeable");
+        // Testing parameters are never accepted from an envelope.
+        assert!(prover::verify_envelope(&bytes, &batch.digest).is_err());
     }
 }

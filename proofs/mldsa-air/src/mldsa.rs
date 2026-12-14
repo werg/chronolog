@@ -323,6 +323,32 @@ fn modq(x: i64) -> u32 {
 
 /// `ML-DSA.Verify_internal` with external µ, recording the witness. `Ok` means accept.
 pub fn witness(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> Result<Witness, Reject> {
+    witness_with(pk, mu, sig, true)
+}
+
+/// HintBitUnpack without its encoding checks: every index byte below the (clamped) cut sets its
+/// bit, whatever the order, and padding is ignored.
+pub fn hint_unpack_lenient(y: &[u8]) -> [[bool; 256]; K] {
+    let mut h = [[false; 256]; K];
+    let mut index = 0usize;
+    for (i, hi) in h.iter_mut().enumerate() {
+        let cut = (y[OMEGA + i] as usize).min(OMEGA);
+        while index < cut {
+            hi[y[index] as usize] = true;
+            index += 1;
+        }
+    }
+    h
+}
+
+/// The witness a cheating prover would build: the hint decoded leniently and neither the
+/// z-norm bound nor `c̃ = c̃'` checked. For adversarial tests of the circuit only; a batch built
+/// from it must not prove.
+pub fn witness_unchecked(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> Result<Witness, Reject> {
+    witness_with(pk, mu, sig, false)
+}
+
+fn witness_with(pk: &[u8], mu: &[u8; 64], sig: &[u8], strict: bool) -> Result<Witness, Reject> {
     if pk.len() != PK_BYTES || sig.len() != SIG_BYTES {
         return Err(Reject::Length);
     }
@@ -337,8 +363,11 @@ pub fn witness(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> Result<Witness, Reject> 
         let off = Z_OFFSET + 640 * j;
         uj.copy_from_slice(&decode_bits(&sig[off..off + 640], 20, 256));
     }
-    let h = hint_unpack(&sig[HINT_OFFSET..]).ok_or(Reject::Hint)?;
-    if u.iter().flatten().any(|&x| !(BETA + 1..=2 * GAMMA1 - BETA - 1).contains(&x)) {
+    let h = match strict {
+        true => hint_unpack(&sig[HINT_OFFSET..]).ok_or(Reject::Hint)?,
+        false => hint_unpack_lenient(&sig[HINT_OFFSET..]),
+    };
+    if strict && u.iter().flatten().any(|&x| !(BETA + 1..=2 * GAMMA1 - BETA - 1).contains(&x)) {
         return Err(Reject::ZNorm);
     }
     let tr = shake(SHAKE256_RATE, pk, 64);
@@ -397,7 +426,7 @@ pub fn witness(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> Result<Witness, Reject> 
     let mut ct_in = mu.to_vec();
     ct_in.extend_from_slice(&w1enc);
     let ct = shake(SHAKE256_RATE, &ct_in, CTILDE_BYTES);
-    if ct.output != ctilde {
+    if strict && ct.output != ctilde {
         return Err(Reject::CTilde);
     }
     let sd = shake(SHAKE256_RATE, sig, 64);

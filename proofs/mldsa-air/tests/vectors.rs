@@ -2,7 +2,7 @@
 //! @noble/post-quantum 0.7.1 (hedged, Chronolog context) and the accepting NIST ACVP
 //! external-µ cases.
 use chronolog_mldsa_air::mldsa;
-use chronolog_mldsa_air::prover::{self, Security, Setup};
+use chronolog_mldsa_air::prover::{self, Params, Setup};
 
 type Entry = (Vec<u8>, [u8; 64], Vec<u8>);
 
@@ -44,7 +44,7 @@ fn noble_and_acvp_signatures_prove() {
     es.extend(acvp().into_iter().filter(|(_, ok)| *ok).map(|(e, _)| e));
     assert_eq!(es.len(), 9);
     let batch = prover::batch(&es).unwrap();
-    let setup = Setup::new(es.len(), Security::Testing);
+    let setup = Setup::new(es.len(), Params::TESTING);
     let proof = prover::prove(&setup, &batch);
     prover::verify(&setup, &proof, &batch.digest).unwrap();
 }
