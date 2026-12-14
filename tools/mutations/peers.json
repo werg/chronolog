@@ -254,5 +254,37 @@
     "replace": "    if (method === 'getContent' && request.headers.get('accept') === 'none') {\n",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED"
+  },
+  {
+    "id": "peers-body-unverified",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "    if (programRef(bytes) !== message.ref) {",
+    "replace": "    if (false) {",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
+  },
+  {
+    "id": "peers-body-none-waits",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        request.done(null)\n        return",
+    "replace": "        if (request === undefined) fail('PEER_FACT_BODY_UNASKED')\n        return",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
+  },
+  {
+    "id": "peers-body-size-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "n < 1 || n > PEER_BODY_MAX_BYTES ||",
+    "replace": "n < 1 ||",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "refuses a wrong body and an oversized one as violations, and takes a peer with none as unavailable at once"
+  },
+  {
+    "id": "peers-body-budget-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": " || this.#budgetUsed + bytes.byteLength > (this.#o.bodyBudgetBytes ?? PEER_BODY_BUDGET_BYTES)",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "a peer serves a body its registry names, checked against the ref, within the budget only"
   }
 ]
