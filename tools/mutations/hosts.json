@@ -50,23 +50,23 @@
   {
     "id": "hosts-busy-pool-runs-in-process",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "    if (this.#degraded) return this.#take(this.#loopbackWorker())\n    return new Promise(",
-    "replace": "    return this.#take(this.#loopbackWorker())\n    return new Promise(",
+    "find": "    this.#stats.waited++\n    return new Promise((resolve, reject) => { this.#waiters[priority].push",
+    "replace": "    return this.#take(this.#loopbackWorker(), priority)\n    return new Promise((resolve, reject) => { this.#waiters[priority].push",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it"
   },
   {
     "id": "hosts-page-log-host-ignored",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "options.sandbox ?? (options.reducerHost ?? defaultReducerHost()).sandbox({",
-    "replace": "options.sandbox ?? defaultReducerHost().sandbox({",
+    "find": "const sandbox = options.sandbox ?? reducerHost.sandbox({",
+    "replace": "const sandbox = options.sandbox ?? defaultReducerHost().sandbox({",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "on the worker pool, a peer fact, a query and writes complete while a long derivation runs; in process they wait for it"
   },
   {
     "id": "hosts-wasi-job-on-session-thread",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    if (sb.runJob !== undefined && !jetted(job, sb.jetRegistry)) return sb.runJob(job, env)\n",
+    "find": "    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)\n",
     "replace": "",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "a long wasi-proc-v3 derivation runs as a job on the pool: a peer fact, a query and writes complete meanwhile; in process they wait for it"
@@ -90,25 +90,129 @@
   {
     "id": "hosts-jetted-job-sent-to-worker",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "if (sb.runJob !== undefined && !jetted(job, sb.jetRegistry)) return sb.runJob(job, env)",
+    "find": "if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)",
     "replace": "if (sb.runJob !== undefined) return sb.runJob(job, env)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "a wasi-proc-v3 job with a live jet runs here through the jet; once the jet is quarantined it goes to a worker"
+    "test": "a wasi-proc-v3 jet that is not worker-safe runs its job here; once quarantined the job goes to a worker"
   },
   {
     "id": "hosts-jet-guard-ignores-quarantine",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "return jet !== undefined && !registry.isQuarantined(jet.jetId)",
-    "replace": "return jet !== undefined",
+    "find": "return jet !== undefined && !registry.isQuarantined(jet.jetId) && !runsOnWorkers(jet)",
+    "replace": "return jet !== undefined && !runsOnWorkers(jet)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "a wasi-proc-v3 job with a live jet runs here through the jet; once the jet is quarantined it goes to a worker"
+    "test": "a wasi-proc-v3 jet that is not worker-safe runs its job here; once quarantined the job goes to a worker"
   },
   {
     "id": "hosts-jetted-calls-sent-to-worker",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "acquire({ inProcess: this.#jetted() })",
-    "replace": "acquire({ inProcess: false })",
+    "find": "{ inProcess: this.#jetStaysHere() })",
+    "replace": "{ inProcess: false })",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
-    "test": "a sandbox whose registry holds a live machine jet runs its calls in process; quarantined, they go to a worker"
+    "test": "a sandbox holding a live machine jet that is not worker-safe runs its calls in process; a worker-safe one, or a quarantined one, on a worker"
+  },
+  {
+    "id": "hosts-priority-reversed",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    for (const p of COMPUTE_PRIORITIES) {\n      const waiter = this.#waiters[p].shift()",
+    "replace": "    for (const p of [...COMPUTE_PRIORITIES].reverse()) {\n      const waiter = this.#waiters[p].shift()",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "hands a free worker to own work first, then ingest, backlog and long runs, first come first served within one"
+  },
+  {
+    "id": "hosts-cap-ignored",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "return this.#workers.length < this.#ceiling && this.#active() < this.#cap",
+    "replace": "return this.#workers.length < this.#ceiling",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "hands a free worker to own work first, then ingest, backlog and long runs, first come first served within one"
+  },
+  {
+    "id": "hosts-ceiling-ignored",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "return this.#workers.length < this.#ceiling && this.#active() < this.#cap",
+    "replace": "return this.#active() < this.#cap",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "lets nested runs hold workers up to the ceiling, and runs one level past it in process with the same answer"
+  },
+  {
+    "id": "hosts-nested-run-queued",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "if (!spareStarting && !this.#canSpawn() && this.#workers.length >= this.#ceiling && this.#workers.some(w => w.suspended > 0)) {",
+    "replace": "if (false) {",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "lets nested runs hold workers up to the ceiling, and runs one level past it in process with the same answer"
+  },
+  {
+    "id": "hosts-suspended-counted-toward-cap",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "if (!w.dead && w.suspended === 0) n++",
+    "replace": "if (!w.dead) n++",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "lets nested runs hold workers up to the ceiling, and runs one level past it in process with the same answer"
+  },
+  {
+    "id": "hosts-own-work-behind-long",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "if ((priority === 'own' || priority === 'ingest') && !this.#canSpawn() && this.#allLong()) {",
+    "replace": "if (false) {",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "runs own and ingest work in process when every worker the cap allows runs long; backlog work waits"
+  },
+  {
+    "id": "hosts-priority-posted",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "localViewReader: _localViewReader, priority: _priority, ",
+    "replace": "localViewReader: _localViewReader, ",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "never posts a call's priority: the message a worker gets and the answer are the same under every priority"
+  },
+  {
+    "id": "hosts-signature-receipts-not-taken",
+    "source": "packages/kernel/src/compute-tasks.ts",
+    "find": "for (const receipts of answers) accepted += acceptMLDSA65Receipts(receipts)",
+    "replace": "for (const receipts of answers) accepted += receipts.length",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "ingests the same facts and anchors without a pool, in process, on one worker and on two"
+  },
+  {
+    "id": "hosts-quarantined-jet-sent",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "if (!jetRunsOnWorkers(jet) || registry.isQuarantined(jet.jetId) || unavailable?.has(jet.jetId) === true) continue",
+    "replace": "if (!jetRunsOnWorkers(jet) || unavailable?.has(jet.jetId) === true) continue",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a wasi-proc-v3 job runs its jet on a worker with the outcome, fuel and meter of a canonical run; quarantined, it runs canonical there"
+  },
+  {
+    "id": "hosts-worker-divergence-not-reported",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)\n    this.#applyJets(reply)\n",
+    "replace": "    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)\n",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a divergence a worker audit finds quarantines the jet at the session, with the canonical answer; the next job runs canonical"
+  },
+  {
+    "id": "hosts-worker-jet-unaudited",
+    "source": "packages/kernel/src/worker-jets.ts",
+    "find": "{ auditSampleRate: registry.auditSampleRate, jets }",
+    "replace": "{ auditSampleRate: 0, jets }",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a divergence a worker audit finds quarantines the jet at the session, with the canonical answer; the next job runs canonical"
+  },
+  {
+    "id": "hosts-worker-safe-calls-kept-here",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "!registry.isQuarantined(j.jetId) && !this.jetRunsOnWorkers(j))",
+    "replace": "!registry.isQuarantined(j.jetId))",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a sandbox holding a live machine jet that is not worker-safe runs its calls in process; a worker-safe one, or a quarantined one, on a worker"
+  },
+  {
+    "id": "hosts-worker-safe-job-kept-here",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "return jet !== undefined && !registry.isQuarantined(jet.jetId) && !runsOnWorkers(jet)",
+    "replace": "return jet !== undefined && !registry.isQuarantined(jet.jetId)",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a wasi-proc-v3 job runs its jet on a worker with the outcome, fuel and meter of a canonical run; quarantined, it runs canonical there"
   }
 ]

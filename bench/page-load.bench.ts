@@ -3,7 +3,7 @@
  * Tendriller page, broken down by kind of work (ML-DSA verification, the authority fold, the app
  * domains' folds, hashing, decryption, checkpoint restore, waits on the service).
  *
- *   pnpm tsx bench/page-load.bench.ts [--facts 2400] [--gap 300] [--delay-ms 0] [--json out.json] [--profile dir]
+ *   pnpm tsx bench/page-load.bench.ts [--facts 2400] [--gap 300] [--delay-ms 0] [--json out.json] [--profile dir] [--pool N]
  *
  * The page: 4 members (owner and 3 writers), a public `notes` domain (the `chronolog/sql` module, a
  * table of notes), a public `chat` domain and a private `team` domain (QuickJS modules), `--facts`
@@ -66,7 +66,7 @@ async function startHost(): Promise<{ child: ChildProcess; base: string; control
 
 function device(pagePath: string, storePath: string, phase: string, trust: 'admins' | 'none'): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const args = ['bench/page-load-device.ts', pagePath, storePath, phase, '--trust', trust, ...(PROFILE ? ['--profile', PROFILE] : []), ...(arg('limit-ms') ? ['--limit-ms', arg('limit-ms')!] : [])]
+    const args = ['bench/page-load-device.ts', pagePath, storePath, phase, '--trust', trust, ...(PROFILE ? ['--profile', PROFILE] : []), ...(arg('limit-ms') ? ['--limit-ms', arg('limit-ms')!] : []), ...(arg('pool') !== undefined ? ['--pool', arg('pool')!] : [])]
     const child = spawn(TSX, args, { stdio: ['ignore', 'pipe', 'inherit'] })
     let out = ''
     child.stdout!.on('data', (d: Buffer) => { out += d.toString() })
@@ -185,10 +185,13 @@ async function main() {
     await writePage()
     await run('catchup', 'a.sqlite', 'admins')
     await run('warm', 'a.sqlite', 'admins')
-    const report = { at: new Date().toISOString(), node: process.version, facts: FACTS, gap: GAP, delayMs: DELAY_MS, slackMs: SLACK_MS, written: counts, held: await expected(), results }
+    const report = { at: new Date().toISOString(), node: process.version, pool: arg('pool') ?? null, facts: FACTS, gap: GAP, delayMs: DELAY_MS, slackMs: SLACK_MS, written: counts, held: await expected(), results }
     for (const a of apps) await a.close()
     if (JSON_PATH) writeFileSync(JSON_PATH, JSON.stringify(report, null, 2))
-    console.log(JSON.stringify(results.map(r => ({ phase: r['phase'], trust: r['trust'], readyMs: r['readyMs'], ok: r['ok'] }))))
+    console.log(JSON.stringify(results.map(r => {
+      const c = r['counters'] as Record<string, number>
+      return { phase: r['phase'], trust: r['trust'], readyMs: r['readyMs'], ok: r['ok'], verifies: c['mldsa65.verify'] ?? 0, poolVerifies: c['pool.worker:mldsa65.verify'] ?? 0, receipts: c['pool.signatures.receipts'] ?? 0, jetHits: c['jet.hit'] ?? 0, jetAudits: c['jet.audit'] ?? 0, rssMB: r['rssMB'] }
+    })))
   } finally {
     host.child.kill()
     rmSync(dir, { recursive: true, force: true })

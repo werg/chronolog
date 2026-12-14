@@ -67,7 +67,7 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
-import type { CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
@@ -570,6 +570,12 @@ export interface ReducerInvocationInput {
    * and run in a fresh QuickJS runtime so GC/memory-limit behaviour is history-independent.
    */
   readonly local?: boolean
+  /**
+   * Who waits for this call, for a pooled host's scheduling (`WorkerReducerHost`): default `own`
+   * for a local call, else `ingest`. Scheduling only: never posted to a worker, never part of a
+   * key, memo or result.
+   */
+  readonly priority?: ComputePriority
 }
 
 export type ReducerInvocationResult =

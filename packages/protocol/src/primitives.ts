@@ -209,6 +209,8 @@ export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, pr
 
 // Fixed-size digest cache keys keep large PQ keys/signatures from multiplying cache memory.
 const VERIFY_MEMO_ENTRIES = 4096
+/** How many signature verdicts the memo keeps: receipts taken beyond this many are forgotten again. */
+export const MLDSA65_VERIFY_MEMO_ENTRIES = VERIFY_MEMO_ENTRIES
 const verifyMemo = new Map<string, boolean>()
 function memoKey(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): string {
   const digest = sha256Sync(concatBytes(publicKey, signature, sha256Sync(message)))

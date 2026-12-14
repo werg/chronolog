@@ -15,6 +15,12 @@ export interface NodeReducerHostOptions {
    * runs reducer calls in process until then instead of compiling two workers at once.
    */
   readonly deferStart?: boolean
+  /** See `WorkerReducerHostOptions.maxWorkers` (default hardwareConcurrency − 1, 1 on a phone). */
+  readonly maxWorkers?: number
+  /** See `WorkerReducerHostOptions.nestedWorkers`. */
+  readonly nestedWorkers?: number
+  /** See `WorkerReducerHostOptions.spareAfterMs`. */
+  readonly spareAfterMs?: number
 }
 
 /** The parts of a Node `worker_threads` Worker a reducer endpoint uses. */
@@ -52,5 +58,8 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
     })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
+    ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
+    ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    ...(options.spareAfterMs === undefined ? {} : { spareAfterMs: options.spareAfterMs }),
   })
 }

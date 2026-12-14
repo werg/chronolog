@@ -665,9 +665,9 @@ high; wall times are indicative, the test pins counters only):
   of all-busy), and a worker beyond the first stops after 30 s idle. Sequential warm calls never
   start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
 - WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
-  (`ReducerSandbox.runJob`); a worker runs the canonical engine (no `JetRegistry` crosses), so a
-  program with a native jet runs at canonical speed there. Not measured here: no jet ships in this
-  repository; Chronolog OS's wasmtime WASI jet is the case to measure.
+  (`ReducerSandbox.runJob`); a worker runs them with the session's live worker-safe jets
+  (docs/KERNEL_WORKER.md "Jets on workers"). Not measured here: no jet ships in this repository;
+  Chronolog OS's wasmtime WASI jet on a worker is the case to measure (queued).
 - A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
   the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
   load (≈ 0.5 s from source in Node).
@@ -1065,3 +1065,67 @@ Queued (the owner runs measurements): tendriller-perf `scripts/bench/run.mjs --s
 --large-gap 300 --cpu-profile` against a Tendriller built on this branch, then
 `scripts/bench/profile-breakdown.mjs` on the profiles, per thread (page, session worker).
 
+
+## One worker pool (phase 2, 2026-12-14)
+
+A device runs reducer calls, derivation jobs and **compute tasks** on one pool: the reducer
+host's (`WorkerReducerHost`, docs/KERNEL_WORKER.md "Scheduling" and "Compute tasks"). A compute
+task (`@chronolog/kernel` `compute-pool.ts`) is a pure function of its input, named by `kind`, with
+no sandbox, CAS or host reads, so a worker that ran only tasks never loads QuickJS or SQLite.
+Where any of them runs never changes its answer: on a worker, or on the calling thread through the
+in-process endpoint, which serves the same protocol.
+
+- **Size.** At most `computePoolCap()` active workers: `hardwareConcurrency - 1`, at least 1, and 1
+  on a phone. A worker waiting on a nested run (a `derive` or `topicQuery` host read) does not
+  count, up to a ceiling of the cap plus `nestedWorkers` (8). Past the ceiling, a nested run runs in
+  process instead of waiting for a worker it may itself hold.
+- **Priority.** `own` (this device's writes and queries) > `ingest` > `verify` (backlog) > `long`
+  (derivation jobs, Linux boots). A freed worker takes the most urgent waiting call, first come
+  first served within one. When every worker the cap allows runs long work, `own` and `ingest`
+  work runs in process rather than wait (on a phone, the only worker booting Linux). Priority is
+  scheduling only: it is never posted, keyed or hashed.
+- **Order.** Tasks with the same `chain` run one after another, so one domain's fold stays
+  sequential at any pool size. `runBatch` returns results in input order.
+- **Jets.** One dispatch wherever a run happens (`worker-jets.ts`): the session registry sends a
+  worker its live worker-safe jets and audit rate; the worker resolves and audits as the session
+  would, and reports hits, audits and quarantines back.
+- **Messages.** Structured clones; a `transfer` list moves buffers. No SharedArrayBuffer.
+
+**Signature checks run on the pool first.** A worker checks signatures with the one acceptance
+rule (`verifyMLDSA65Sync`) and returns a receipt for each signature it accepted
+(`collectMLDSA65Receipts`). The session adds the receipts to its verification memo
+(`acceptMLDSA65Receipts`), and its unchanged checks then find them there.
+
+The pool never decides what is accepted. A signature without a receipt, such as a forgery or one
+past the batch limit (half the 4,096-entry memo), is checked on the session thread as before. A page
+log uses its reducer host for this (`OpenLogApplicationOptions.reducerHost`, the default host
+otherwise; `LogSessionOptions.computePool` for a bare session), for these sources:
+- a service page of entries;
+- its anchor statements;
+- a peer's facts, envelopes (outer signature) and anchor statements.
+
+A pool whose workers don't listen yet is skipped, because the session thread would only do the
+same work earlier while the caller waits. A pool without workers runs the same path in process.
+
+`reducer-pool-scheduling.test.ts` checks that a reader's peer ingest of the authority, 12 notes with
+one forged fact, and the anchors with one forged statement comes out identical in four setups: no
+pool, in process, one worker and two workers. The comparison covers accepted, added and rejected
+facts, state, final commands and statuses. With workers, the session thread checks exactly the
+two forgeries (`mldsa65.verify` 2). Without workers, it checks every signature once. Mutations are
+in `tools/mutations/hosts.json`.
+
+Not yet on the pool:
+- **Per-domain folds and pinned programs** as compute tasks (`chain` gives per-domain order).
+- **The inner signature of a private fact.** It is checked after decryption.
+
+Measure with `pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --pool N --json out.json`.
+Here `N` is the most workers (a `createSourceReducerHost({ maxWorkers: N })` as the reader's
+`reducerHost`); 0, or leaving it out, runs the default host in process, with no prewarm. The
+summary line reports these counters per phase:
+- session-thread `verifies`;
+- `poolVerifies` (`pool.worker:mldsa65.verify`);
+- `receipts`;
+- `jetHits` and `jetAudits`;
+- `rssMB`.
+
+Numbers on the unified pool: queued (CHECK REQUEST, page-load `--pool 0/1/4`).

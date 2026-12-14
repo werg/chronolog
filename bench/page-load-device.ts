@@ -4,7 +4,11 @@
  * every domain shows the state the driver expects, then print one JSON line with the wall time,
  * the perf counters, and the device's requests to the service.
  *
- *   tsx bench/page-load-device.ts <page.bin> <store.sqlite> <cold|warm|catchup> [--trust admins|none] [--profile dir]
+ *   tsx bench/page-load-device.ts <page.bin> <store.sqlite> <cold|warm|catchup> [--trust admins|none] [--profile dir] [--pool N]
+ *
+ * `--pool N`: a reducer host with up to N worker threads as the page's `reducerHost`: its pool runs
+ * reducer calls and the signature prewarm (compute tasks). 0 or absent: the default host, in process
+ * (no prewarm: a pool without workers would only do the session's checks earlier).
  */
 import { performance } from 'node:perf_hooks'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -13,6 +17,7 @@ import { Session as InspectorSession } from 'node:inspector/promises'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { NativeBytesStore } from '@chronolog/records/native'
 import { LogApplicationSession, connectLogService } from '@chronolog/peer-session/log-service'
+import { createSourceReducerHost } from '../packages/peer-session/src/test-reducer-host.js'
 
 const [pagePath, storePath, phase] = process.argv.slice(2) as [string, string, string]
 const arg = (name: string): string | undefined => {
@@ -21,6 +26,13 @@ const arg = (name: string): string | undefined => {
 }
 const TRUST = (arg('trust') ?? 'admins') as 'admins' | 'none'
 const PROFILE = arg('profile')
+const POOL = arg('pool') === undefined ? null : Number(arg('pool'))
+const reducerHost = POOL === null || POOL === 0 ? null : createSourceReducerHost({ maxWorkers: POOL })
+// Workers load before the clock starts, as a page's pool is started with its owner
+if (reducerHost !== null) {
+  reducerHost.start()
+  for (let i = 0; i < 400 && !reducerHost.parallel; i++) await new Promise(resolve => { setTimeout(resolve, 25) })
+}
 const page = deserialize(readFileSync(pagePath)) as {
   base: string
   genesis: Parameters<typeof LogApplicationSession.open>[0]['genesis']
@@ -61,6 +73,7 @@ const t0 = performance.now()
 const app = await LogApplicationSession.open({
   genesis: page.genesis, identity: page.identity, host: wire, store, syncIntervalMs: 0,
   checkpoints: { trust: TRUST, publishEvery: 0 },
+  ...(reducerHost !== null ? { reducerHost } : {}),
 })
 const openedMs = performance.now() - t0
 const state = async () => {
@@ -103,10 +116,12 @@ if (!done()) {
 const bases = Object.fromEntries(['notes', 'chat', 'team'].map(d => [d, app.session.checkpointBaseOf(d)?.throughMs ?? null]))
 await app.close()
 await store.close()
+const pool = reducerHost === null ? null : { size: POOL, ...reducerHost.poolStats() }
+await reducerHost?.close()
 const mem = process.memoryUsage()
 console.log('RESULT ' + JSON.stringify({
   phase, trust: TRUST, ok: done(), seen, expected: page.expected, openedMs: Math.round(openedMs), readyMs: Math.round(readyMs), syncs,
   network: { calls, upBytes: up, downBytes: down, outstandingMs: Math.round(union(intervals)), requestMsSum: Math.round(intervals.reduce((s, [a, b]) => s + b - a, 0)) },
-  checkpointBases: bases, notAccepted, counters, rssMB: Math.round(mem.rss / 2 ** 20), heapMB: Math.round(mem.heapUsed / 2 ** 20),
+  checkpointBases: bases, notAccepted, pool, counters, rssMB: Math.round(mem.rss / 2 ** 20), heapMB: Math.round(mem.heapUsed / 2 ** 20),
 }))
 process.exit(0)

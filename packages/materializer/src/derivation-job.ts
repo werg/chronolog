@@ -37,7 +37,7 @@ export interface DerivationJobEnv {
   readonly cas: ContentAddressedStore
   /** `chronolog_proc.log_query` (a host read on a reducer worker). */
   readonly queryTopic?: ProcTopicQueryFn
-  /** Local accelerators (in process only: a reducer worker runs the canonical engine). */
+  /** Local accelerators: the session's in process; on a reducer worker, the live worker-safe ones it was sent (`worker-jets.ts`). */
   readonly jetRegistry?: JetRegistry
 }
 

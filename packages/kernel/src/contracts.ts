@@ -172,7 +172,37 @@ export interface ChronologJet<TInput = unknown, TContext = unknown, TResult = un
   readonly version: string
   readonly programHash: string
   readonly profileId?: ExecutionProfileId
+  /** How a pool worker builds this jet (`JetWorkerEntry`); without one its runs stay on the session thread. */
+  readonly worker?: JetWorkerEntry
   invoke(input: TInput, ctx: TContext): JetOutcome<TResult> | Promise<JetOutcome<TResult>>
+}
+
+/**
+ * How a reducer pool worker builds the same jet (docs/KERNEL_WORKER.md "Jets on workers"): it
+ * imports `module` (a URL or specifier the worker resolves) and calls its export `export` (default
+ * `registerJets`) with a registry of its own followed by `args` (structured-cloneable); the jet
+ * registered there under the same `jetId`, program and profile answers the worker's runs. Only a
+ * binding that loads in a worker thread, and in several at once, says `workerSafe: true`: plain
+ * JavaScript, WebAssembly, or a context-aware N-API addon (napi-rs, `napi_register_module_v1` /
+ * `NAPI_MODULE_INIT`; never a legacy `NODE_MODULE`). Otherwise the jet's runs stay on the session thread.
+ */
+export interface JetWorkerEntry {
+  readonly module: string
+  readonly export?: string
+  readonly args?: readonly unknown[]
+  readonly workerSafe: boolean
+}
+
+/** The registry's deterministic audit sampling: whether the run keyed `sampleKey` is audited at `rate`. */
+export function auditSampled(rate: number, sampleKey: string): boolean {
+  if (rate <= 0) return false
+  if (rate >= 1) return true
+  let h = 2166136261
+  for (let i = 0; i < sampleKey.length; i++) {
+    h ^= sampleKey.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return ((h >>> 0) / 0x1_0000_0000) < rate
 }
 
 /** True when `value` has the `JetOutcome` shape with a well-formed usage vector. */
@@ -337,14 +367,7 @@ export class JetRegistry {
 
   /** Deterministic audit sampling decision for an invocation key (e.g. factId or derivation key). */
   shouldAudit(sampleKey: string): boolean {
-    if (this.#auditSampleRate <= 0) return false
-    if (this.#auditSampleRate >= 1) return true
-    let h = 2166136261
-    for (let i = 0; i < sampleKey.length; i++) {
-      h ^= sampleKey.charCodeAt(i)
-      h = Math.imul(h, 16777619)
-    }
-    return ((h >>> 0) / 0x1_0000_0000) < this.#auditSampleRate
+    return auditSampled(this.#auditSampleRate, sampleKey)
   }
 
   register<TInput, TContext, TResult>(jet: ChronologJet<TInput, TContext, TResult>): void {
@@ -418,6 +441,12 @@ export class JetRegistry {
   recordAudit(): void {
     this.#audits++
     perfCount('jet.audit')
+  }
+
+  /** Count jet runs and audits a pool worker made for this registry (`applyWorkerJetReport`; its own perf counters came with its reply). */
+  recordWorkerRuns(hits: number, audits: number): void {
+    this.#hits += hits
+    this.#audits += audits
   }
 
   list(): readonly ChronologJet[] {

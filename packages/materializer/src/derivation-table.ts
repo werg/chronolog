@@ -1,6 +1,6 @@
 import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, type ExecutionProfileId, type JetRegistry, type SignedFact } from '@chronolog/kernel'
+import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ExecutionProfileId, type JetRegistry, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -175,17 +175,18 @@ export interface DerivationTableOptions {
 export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
 
 /**
- * Whether `registry` would answer `job` with a jet (`JetRegistry.resolve`'s rule: the exact profile
- * entry, else the profile-free one, and none if that is quarantined), without counting a hit.
- * Only `wasi-proc-v3` runs take jets; an audit-mode run never does.
+ * Whether `job` must run on this thread for its jet: `registry` would answer it with a live jet
+ * (`JetRegistry.resolve`'s rule: the exact profile entry, else the profile-free one, and none if that
+ * is quarantined; no hit counted) that the sandbox's workers cannot run (no worker-safe entry, or a
+ * worker could not build it). Only `wasi-proc-v3` runs take jets; an audit-mode run never does.
  */
-function jetted(job: DerivationJob, registry: JetRegistry | undefined): boolean {
+function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, runsOnWorkers: (jet: ChronologJet) => boolean): boolean {
   if (registry === undefined || job.kind !== 'wasi-proc-v3' || job.auditMode === true) return false
   const programHash = parseCasRef(job.descriptor.program)
   const profileId = WASI_PROC_V3_PROFILE as ExecutionProfileId
   const jets = registry.list().filter(j => j.programHash === programHash)
   const jet = jets.find(j => j.profileId === profileId) ?? jets.find(j => j.profileId === undefined)
-  return jet !== undefined && !registry.isQuarantined(jet.jetId)
+  return jet !== undefined && !registry.isQuarantined(jet.jetId) && !runsOnWorkers(jet)
 }
 
 function doesQueryLog(d: DerivationDescriptor): boolean {
@@ -757,13 +758,14 @@ export class DerivationTable implements DeriveHost {
   /**
    * A WASI run, where the sandbox's host runs reducer calls (`ReducerSandbox.runJob`: a reducer
    * worker, so a long run never stalls this thread), else here. `runDerivationJob` runs it either way.
-   * A run this device's jet registry accelerates stays here: workers have no jets yet, and a worker
-   * running the canonical engine would make it many times slower.
+   * A worker runs it with the session's live worker-safe jets (docs/KERNEL_WORKER.md "Jets on
+   * workers"). A run whose jet a worker cannot run stays here: a worker running the canonical engine
+   * would make it many times slower.
    */
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn): Promise<DerivationJobResult> {
-    const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry }
+    const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }) }
-    if (sb.runJob !== undefined && !jetted(job, sb.jetRegistry)) return sb.runJob(job, env)
+    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
     return runDerivationJob(job, { ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }) })
   }
 

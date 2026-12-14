@@ -306,10 +306,13 @@ describe('reducer pool overhead and workers on demand', () => {
       expect(w.fuel).toBe(a.fuel)
       expect(l.fuel).toBe(a.fuel)
       // Counters: sequential warm calls start no worker, each runs on one, none waited; no thread for the in-process host
-      expect(pool.poolStats()).toEqual({ ...warm, workerCalls: warm.workerCalls + N })
+      expect(pool.poolStats()).toEqual({ ...warm, workerCalls: warm.workerCalls + N, byPriority: { ...warm.byPriority, ingest: warm.byPriority.ingest + N } })
       expect(warm).toMatchObject({ workerCalls: 20, inProcessCalls: 0, waited: 0 })
       expect(warm.spawned).toBeLessThanOrEqual(2)
-      expect(loopbackHost.poolStats()).toEqual({ workers: 0, spawned: 0, workerCalls: 0, inProcessCalls: N + 20, waited: 0 })
+      expect(loopbackHost.poolStats()).toEqual({
+        workers: 0, spawned: 0, workerCalls: 0, inProcessCalls: N + 20, waited: 0, computeTasks: 0, nestedInProcess: 0, longInProcess: 0,
+        byPriority: { own: 0, ingest: N + 20, verify: 0, long: 0 },
+      })
     } finally {
       inProcess.dispose(); onWorker.dispose(); onLoopback.dispose()
     }

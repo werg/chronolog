@@ -21,26 +21,26 @@
 import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal,
   type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike, type JsonValue,
 } from '@chronolog/protocol'
 import {
   CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
-  putMachineDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type ReducerSandbox,
+  putMachineDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, SovereignFuelMeter, type ExecutionProfileId } from '@chronolog/kernel'
+import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, SovereignFuelMeter, type ComputePriority } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
-  type WasiProcV3JetInput, type WasiProcV3Output,
 } from '../../materializer/src/wasi-proc-v3.js'
 import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '../../materializer/src/wasi-process-derivation.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { wasiSpinWasm } from './wasi-spin-fixture.js'
+import { wasiLogQueryWasm, wasiSpinWasm } from './wasi-spin-fixture.js'
+import { registerIdleMachineJet, registerSpinJet } from './worker-jets-fixture.js'
 import { bindingProgramHash, type BindRegister } from '../../peer-session/src/datalog-authority.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
@@ -248,7 +248,10 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
 
     const results: Record<string, unknown> = {}
     for (const [name, c] of Object.entries(CASES)) {
+      // The pure wasi-proc-v3 memo is process-wide: cleared before each fold, so each really runs
+      clearPureWasiProcV3Memo()
       const reference = await foldOn(s, inProcess, c)
+      clearPureWasiProcV3Memo()
       const worker = await foldOn(s, onWorker, c)
       expect([name, worker]).toEqual([name, reference])
       results[name] = reference
@@ -262,6 +265,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const gate = new Promise<void>(resolve => { open = resolve })
     const held = foldOn(s, onWorker, { binding: x => x.gate, payload: null, localView: () => gate.then(() => true) })
     for (const [name, c] of Object.entries(CASES)) {
+      clearPureWasiProcV3Memo()
       expect([name, await foldOn(s, onWorker, c)]).toEqual([name, results[name]])
     }
     const stats = host.poolStats()
@@ -297,11 +301,75 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const sandbox = host.sandbox({})
     sandboxes.push(sandbox)
     for (const [name, c] of Object.entries(CASES)) {
-      expect([name, await foldOn(s, sandbox, c)]).toEqual([name, await foldOn(s, inProcess, c)])
+      clearPureWasiProcV3Memo()
+      const reference = await foldOn(s, inProcess, c)
+      clearPureWasiProcV3Memo()
+      expect([name, await foldOn(s, sandbox, c)]).toEqual([name, reference])
     }
     expect(host.poolStats()).toMatchObject({ spawned: 0, workerCalls: 0 })
     expect(host.poolStats().inProcessCalls).toBeGreaterThanOrEqual(Object.keys(CASES).length)
   }, 120_000)
+
+  it('where the pool runs a call never changes it: each priority, waiting at the cap, and own work run in process beside a long one', async () => {
+    const s = await programSetup()
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    const results: Record<string, unknown> = {}
+    for (const [name, c] of Object.entries(CASES)) {
+      clearPureWasiProcV3Memo()
+      results[name] = await foldOn(s, inProcess, c)
+    }
+    /** `sandbox` with every call it makes (and the derivations it runs) under `priority`. */
+    const under = (sandbox: ReducerSandbox, priority: ComputePriority): ReducerSandbox => new Proxy(sandbox, {
+      get: (target, key) => {
+        if (key === 'invoke') return (input: Parameters<ReducerSandbox['invoke']>[0]) => target.invoke({ ...input, priority })
+        const value: unknown = Reflect.get(target, key, target)
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    })
+    const host = createSourceReducerHost({ maxWorkers: 1, spareAfterMs: 0 })
+    hosts.push(host)
+    const sandbox = host.sandbox({})
+    sandboxes.push(sandbox)
+    for (let i = 0; i < 3_000 && !host.workersReady && !host.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    expect([host.workersReady, host.degraded]).toEqual([true, false])
+    for (const priority of COMPUTE_PRIORITIES) {
+      for (const [name, c] of Object.entries(CASES)) {
+        clearPureWasiProcV3Memo()
+        expect([priority, name, await foldOn(s, under(sandbox, priority), c)]).toEqual([priority, name, results[name]])
+      }
+    }
+    expect(host.poolStats().byPriority).toMatchObject({ own: expect.any(Number), ingest: expect.any(Number), verify: expect.any(Number), long: expect.any(Number) })
+    for (const priority of COMPUTE_PRIORITIES) expect(host.poolStats().byPriority[priority], priority).toBeGreaterThan(0)
+
+    // On a phone (one worker), that worker held by a call waiting on the session: own work runs in
+    // process (it never waits behind a long call), backlog work waits at the cap; both fold alike
+    const phone = createSourceReducerHost({ maxWorkers: 1, spareAfterMs: 0 })
+    hosts.push(phone)
+    const one = phone.sandbox({})
+    sandboxes.push(one)
+    for (let i = 0; i < 3_000 && !phone.workersReady && !phone.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    let open!: () => void
+    const gate = new Promise<void>(resolve => { open = resolve })
+    const held = foldOn(s, one, { binding: x => x.gate, payload: null, localView: () => gate.then(() => true) })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const before = phone.poolStats()
+    // No WASI case here: a derivation job is long work, which waits for the worker
+    const direct = Object.entries(CASES).filter(([name]) => !name.includes('wasi'))
+    for (const [name, c] of direct) {
+      expect(['own', name, await foldOn(s, under(one, 'own'), c)]).toEqual(['own', name, results[name]])
+    }
+    const fellBack = phone.poolStats()
+    expect(fellBack.longInProcess - before.longInProcess).toBeGreaterThanOrEqual(direct.length)
+    expect(fellBack).toMatchObject({ spawned: before.spawned, workerCalls: before.workerCalls })
+    const waiting = foldOn(s, under(one, 'verify'), CASES['plain write']!)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(phone.poolStats().waited).toBe(fellBack.waited + 1)
+    open()
+    expect((await held).outcome).toEqual({ state: 1 })
+    expect(await waiting).toEqual(results['plain write'])
+    expect(phone.poolStats()).toMatchObject({ spawned: 1 })
+  }, 180_000)
 
   it('a WASI job on a worker stores what it wrote in the session CAS before it answers, as in process', async () => {
     const host = await readyWorkerHost()
@@ -320,6 +388,57 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
       expect(await w.cas.get(ref.slice('cas:sha256-'.length), 'public'), ref).not.toBeNull()
     }
     expect(host.poolStats().inProcessCalls).toBe(0)
+  }, 120_000)
+
+  it('a WASI job asking the log (topicQuery host read) gets the same answers, output and fuel on a worker as in process; a refused query too', async () => {
+    const s = await programSetup()
+    const REFUSER = `export default { reduce(state) { return { ok: true, state }; }, query(state, q) { throw new Error('refused ' + q.key); } };`
+    const refuser = (await putPackageDag(s.cas, { name: 'test/refuser', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': REFUSER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
+    const view: DeriveView = {
+      topics: { kv: { n: 7 }, raw: { b: 1 } },
+      topicBindings: { kv: { module: s.counter.module }, refuser: { module: refuser } },
+      imports: {},
+    }
+    // A bound topic through its program; an unbound one (its raw state, or none); a query its program refuses
+    const queries: Record<string, [string, string]> = { bound: ['kv', '{}'], unbound: ['raw', '{}'], absent: ['missing', '{}'], refused: ['refuser', '{"key":"x"}'] }
+    const fns: Record<string, string> = {}
+    for (const [name, [topic, query]] of Object.entries(queries)) {
+      fns[name] = await putWasiProcV3Descriptor(s.cas, {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, queriesLog: true,
+        program: `cas:sha256-${await s.cas.put(wasiLogQueryWasm(topic, query), [], 'public')}`,
+        maxMemoryBytes: 2 * 1024 * 1024, maxFuel: 10_000_000,
+      })
+    }
+    const run = async (sandbox: ReducerSandbox) => {
+      const table = new DerivationTable({ cas: s.cas, sandbox, allowed: new Set(Object.values(fns)), policy: { mode: 'execute' }, logId: LOG_ID })
+      const out: Record<string, unknown> = {}
+      for (const [name, fn] of Object.entries(fns)) {
+        const request = { fn, inputs: { args: ['main'], timeMs: 1, intentId: '3'.repeat(64) }, context: null }
+        clearPureWasiProcV3Memo()
+        await table.resolve(request, view)
+        out[name] = table.answer(request, view)
+      }
+      return out
+    }
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    const reference = await run(inProcess)
+    const host = await readyWorkerHost()
+    const onWorker = host.sandbox({})
+    sandboxes.push(onWorker)
+    const before = host.poolStats()
+    expect(await run(onWorker)).toEqual(reference)
+    // Four jobs and the two queries a program answers ran on workers, none in process
+    const after = host.poolStats()
+    expect(after.workerCalls - before.workerCalls).toBe(6)
+    expect(after.inProcessCalls).toBe(before.inProcessCalls)
+
+    const stdout = (name: string): unknown => JSON.parse((reference[name] as { output: { stdout: string } }).output.stdout)
+    expect(stdout('bound')).toEqual({ ok: true, value: { n: 7 } })
+    expect(stdout('unbound')).toEqual({ ok: true, value: { b: 1 } })
+    expect(stdout('absent')).toEqual({ ok: true, value: null })
+    expect(stdout('refused')).toEqual({ ok: false, error: expect.stringContaining('refused x') })
+    expect((reference['bound'] as { output: { usage: { wasmOps: number } } }).output.usage.wasmOps).toBeGreaterThan(0)
   }, 120_000)
 
   it('a machine derivation on a worker loads chronolog:machine through the session runtime: its state and use show there', async () => {
@@ -345,72 +464,101 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
   }, 120_000)
 })
 
-describe('interim: a run a jet accelerates stays on the session thread (workers have no jets yet)', () => {
-  /** A wasi-proc-v3 jet for the spin program: the same engine through `runWithEngine`, counted. */
-  async function wasiJet(s: Setup) {
-    const registry = new JetRegistry()
+describe('jets on workers: the session registry decides, a worker runs them', () => {
+  /** The spin program's hash, a registry (audit rate `rate`) and a worker sandbox using it. */
+  async function jetted(s: Setup, rate = 0) {
     const programHash = await s.cas.put(wasiSpinWasm('hello from wasi', 1_000), [], 'public')
-    let invoked = 0
-    registry.register<WasiProcV3JetInput, undefined, unknown>({
-      jetId: 'spin-v3', version: '1', profileId: WASI_PROC_V3_PROFILE as ExecutionProfileId, programHash,
-      async invoke({ runWithEngine }) {
-        invoked++
-        const value = await runWithEngine((bytes, imports) => new WebAssembly.Instance(new WebAssembly.Module(bytes.slice()), imports))
-        return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
-      },
-    })
-    return { registry, invoked: () => invoked }
+    const divergences: unknown[] = []
+    const registry = new JetRegistry({ auditSampleRate: rate, onDivergence: d => { divergences.push(d) } })
+    const host = await readyWorkerHost()
+    const sandbox = host.sandbox({ jetRegistry: registry })
+    sandboxes.push(sandbox)
+    return { programHash, registry, host, sandbox, divergences }
   }
 
-  it('a wasi-proc-v3 job with a live jet runs here through the jet; once the jet is quarantined it goes to a worker', async () => {
-    const s = await programSetup()
-    const c = CASES['wasi-proc-v3 derivation']!
+  /** The canonical in-process fold of the wasi-proc-v3 case, the memo cleared so it really runs. */
+  async function canonical(s: Setup) {
     const inProcess = new QuickJsSandbox()
     sandboxes.push(inProcess)
     clearPureWasiProcV3Memo()
-    const reference = await foldOn(s, inProcess, c)
-    const host = await readyWorkerHost()
-    const jet = await wasiJet(s)
-    const onWorker = host.sandbox({ jetRegistry: jet.registry })
-    sandboxes.push(onWorker)
-    // The pure-run memo is process-wide: clear it so each fold really runs the program
-    clearPureWasiProcV3Memo()
-    const before = host.poolStats().workerCalls
-    expect(await foldOn(s, onWorker, c)).toEqual(reference)
-    expect(jet.invoked()).toBe(1)
-    expect(jet.registry.diagnostics().hits).toBeGreaterThanOrEqual(1)
-    // Only the reduce crossed to a worker; the job ran on this thread
-    expect(host.poolStats().workerCalls - before).toBe(1)
+    return foldOn(s, inProcess, CASES['wasi-proc-v3 derivation']!)
+  }
 
-    // Nearest contrast: the jet quarantined, the job runs canonical on a worker, to the same result
-    jet.registry.quarantine('spin-v3', 'test')
+  /** Fold the wasi-proc-v3 case on `sandbox` (memo cleared): the result, the jet's runs, and the calls each side ran. */
+  async function foldJetted(s: Setup, host: WorkerReducerHost, sandbox: ReducerSandbox) {
     clearPureWasiProcV3Memo()
-    const quarantined = host.poolStats().workerCalls
-    expect(await foldOn(s, onWorker, c)).toEqual(reference)
-    expect(jet.invoked()).toBe(1)
-    expect(host.poolStats().workerCalls - quarantined).toBe(2)
+    resetPerfCounters()
+    const before = host.poolStats()
+    const result = await foldOn(s, sandbox, CASES['wasi-proc-v3 derivation']!)
+    const after = host.poolStats()
+    const counters = perfCounters()
+    return {
+      result, jetRuns: counters['test.jet.invoke'] ?? 0, hits: counters['jet.hit'] ?? 0, audits: counters['jet.audit'] ?? 0,
+      workerCalls: after.workerCalls - before.workerCalls, inProcessCalls: after.inProcessCalls - before.inProcessCalls,
+    }
+  }
+
+  it('a wasi-proc-v3 job runs its jet on a worker with the outcome, fuel and meter of a canonical run; quarantined, it runs canonical there', async () => {
+    const s = await programSetup()
+    const reference = await canonical(s)
+    const j = await jetted(s)
+    registerSpinJet(j.registry, j.programHash)
+    // The reduce and the job both ran on workers, the job through the jet
+    const run = await foldJetted(s, j.host, j.sandbox)
+    expect(run).toEqual({ result: reference, jetRuns: 1, hits: 1, audits: 0, workerCalls: 2, inProcessCalls: 0 })
+    expect(j.registry.diagnostics().hits).toBe(1)
+
+    // Nearest contrast: quarantined at the session, the jet is not sent; the job runs canonical on a worker
+    j.registry.quarantine('spin-v3', 'test')
+    expect(await foldJetted(s, j.host, j.sandbox)).toEqual({ result: reference, jetRuns: 0, hits: 0, audits: 0, workerCalls: 2, inProcessCalls: 0 })
   }, 120_000)
 
-  it('a sandbox whose registry holds a live machine jet runs its calls in process; quarantined, they go to a worker', async () => {
+  it('a divergence a worker audit finds quarantines the jet at the session, with the canonical answer; the next job runs canonical', async () => {
+    const s = await programSetup()
+    const reference = await canonical(s)
+    const j = await jetted(s, 1)
+    registerSpinJet(j.registry, j.programHash, { diverge: true })
+    expect(await foldJetted(s, j.host, j.sandbox)).toEqual({ result: reference, jetRuns: 1, hits: 1, audits: 1, workerCalls: 2, inProcessCalls: 0 })
+    expect(j.registry.isQuarantined('spin-v3')).toBe(true)
+    expect(j.divergences).toEqual([expect.objectContaining({ jetId: 'spin-v3', programHash: j.programHash, profileId: WASI_PROC_V3_PROFILE })])
+    expect(j.registry.diagnostics()).toMatchObject({ audits: 1, hits: 1 })
+    expect(await foldJetted(s, j.host, j.sandbox)).toEqual({ result: reference, jetRuns: 0, hits: 0, audits: 0, workerCalls: 2, inProcessCalls: 0 })
+  }, 120_000)
+
+  it('a wasi-proc-v3 jet that is not worker-safe runs its job here; once quarantined the job goes to a worker', async () => {
+    const s = await programSetup()
+    const reference = await canonical(s)
+    const j = await jetted(s)
+    registerSpinJet(j.registry, j.programHash, { sessionOnly: true })
+    // Only the reduce crossed to a worker; the job ran on this thread, through the jet
+    expect(await foldJetted(s, j.host, j.sandbox)).toEqual({ result: reference, jetRuns: 1, hits: 1, audits: 0, workerCalls: 1, inProcessCalls: 0 })
+    j.registry.quarantine('spin-v3', 'test')
+    expect(await foldJetted(s, j.host, j.sandbox)).toEqual({ result: reference, jetRuns: 0, hits: 0, audits: 0, workerCalls: 2, inProcessCalls: 0 })
+  }, 120_000)
+
+  it('a sandbox holding a live machine jet that is not worker-safe runs its calls in process; a worker-safe one, or a quarantined one, on a worker', async () => {
     const s = await programSetup()
     const c = CASES['plain write']!
     const host = await readyWorkerHost()
-    const registry = new JetRegistry()
-    registry.register({
-      jetId: 'riscv-test', version: '1', profileId: 'riscv-linux-v1' as ExecutionProfileId, programHash: 'ef'.repeat(32),
-      invoke: () => { throw new Error('never opened by this program') },
-    })
-    const jetted = host.sandbox({ jetRegistry: registry })
-    sandboxes.push(jetted)
     const bare = new QuickJsSandbox()
     sandboxes.push(bare)
     const reference = await foldOn(s, bare, c)
-    const { inProcessCalls, workerCalls } = host.poolStats()
-    expect(await foldOn(s, jetted, c)).toEqual(reference)
-    expect(host.poolStats()).toMatchObject({ inProcessCalls: inProcessCalls + 1, workerCalls })
-    registry.quarantine('riscv-test', 'test')
-    expect(await foldOn(s, jetted, c)).toEqual(reference)
-    expect(host.poolStats()).toMatchObject({ inProcessCalls: inProcessCalls + 1, workerCalls: workerCalls + 1 })
+    const on = async (registry: JetRegistry) => {
+      const sandbox = host.sandbox({ jetRegistry: registry })
+      sandboxes.push(sandbox)
+      const { inProcessCalls, workerCalls } = host.poolStats()
+      expect(await foldOn(s, sandbox, c)).toEqual(reference)
+      const after = host.poolStats()
+      return { inProcess: after.inProcessCalls - inProcessCalls, onWorker: after.workerCalls - workerCalls }
+    }
+    const sessionOnly = new JetRegistry()
+    registerIdleMachineJet(sessionOnly, false)
+    expect(await on(sessionOnly)).toEqual({ inProcess: 1, onWorker: 0 })
+    sessionOnly.quarantine('riscv-test', 'test')
+    expect(await on(sessionOnly)).toEqual({ inProcess: 0, onWorker: 1 })
+    const workerSafe = new JetRegistry()
+    registerIdleMachineJet(workerSafe, true)
+    expect(await on(workerSafe)).toEqual({ inProcess: 0, onWorker: 1 })
   }, 120_000)
 })
 

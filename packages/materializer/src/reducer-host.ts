@@ -12,6 +12,7 @@
  */
 import { CasMissingNodeError } from '@chronolog/records'
 import { perfCount } from '@chronolog/canonical'
+import { applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, jetRunsOnWorkers, jetsForWorker, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -148,9 +149,12 @@ export type ToWorker =
   | { readonly t: 'open'; readonly sid: number; readonly options: WireSandboxOptions; readonly quickjs?: WebAssembly.Module; readonly loopback?: QuickJsSandboxOptions }
   | { readonly t: 'close'; readonly sid: number }
   | { readonly t: 'sqlite'; readonly module: WebAssembly.Module | null }
-  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
+  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
-  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  /** A compute task (`@chronolog/kernel` compute-pool.ts): no sandbox, CAS or host reads; answered with `done`. */
+  | { readonly t: 'compute'; readonly id: number; readonly kind: string; readonly input: unknown; readonly jets?: WireJets; readonly loopback?: { readonly jets?: JetRegistry } }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
   | { readonly t: 'read'; readonly rid: number; readonly reply: HostReadReply }
 
@@ -175,6 +179,8 @@ export type FromWorker =
     readonly durable?: readonly WireDurablePut[]
     readonly reads: readonly string[]
     readonly perf: Readonly<Record<string, number>>
+    /** What the call's jets did on a worker, for the session registry (`applyWorkerJetReport`). */
+    readonly jets?: WireJetReport
   }
 
 // ---- host reads: what a worker asks the session while a call runs ----
@@ -323,7 +329,24 @@ export interface WorkerReducerHostOptions {
    * starts one at once.
    */
   readonly spareAfterMs?: number
+  /**
+   * At most this many workers that are not waiting on a host read (default `computePoolCap()`:
+   * hardwareConcurrency − 1, at least 1, 1 on a phone). A worker whose call waits on a `derive` or
+   * `topicQuery` read does not count, so the nested run it waits for always finds a worker.
+   */
+  readonly maxWorkers?: number
+  /**
+   * How many workers beyond `maxWorkers` nested runs may hold (default `NESTED_WORKERS`). Past
+   * that, a call while some call waits on a nested run goes to the in-process endpoint, never a queue.
+   */
+  readonly nestedWorkers?: number
 }
+
+/** Default workers beyond the cap that calls waiting on nested runs may hold (`WorkerReducerHostOptions.nestedWorkers`). */
+export const NESTED_WORKERS = 8
+
+/** Host reads that run more work on the pool while the asking call keeps its worker. */
+const NESTING_READS: ReadonlySet<HostReadKind> = new Set<HostReadKind>(['derive', 'topicQuery'])
 
 /** The host gave up on workers (they could not start): the call runs in process instead. */
 class WorkersUnavailableError extends Error {
@@ -335,8 +358,8 @@ type Done = Extract<FromWorker, { t: 'done' }>
 interface Pending {
   /** The call's session callbacks (`HOST_READS`). */
   readonly context: HostReadContext
-  /** The session CAS the call reads (`get`). */
-  readonly cas: ContentAddressedStore
+  /** The session CAS the call reads (`get`); none for a compute task. */
+  readonly cas: ContentAddressedStore | null
   readonly sid: number
   /** What a session callback threw while serving one of the call's host reads (rethrown if the call ends with it). */
   hostFailure?: { readonly wire: WireError; readonly error: unknown }
@@ -406,13 +429,19 @@ class PoolWorker {
    * module (and the reducer code it imports on demand) has loaded, and a message a Worker receives
    * before it listens is lost, so nothing is posted before `ready`.
    */
-  #queued: { readonly message: ToWorker; readonly id?: number }[] = []
+  #queued: { readonly message: ToWorker; readonly id?: number; readonly transfer?: readonly ArrayBuffer[] }[] = []
   readonly #pending = new Map<number, Pending>()
   readonly opened = new Map<number, SandboxMirror>()
   #sentQuickjs = new WeakSet<WebAssembly.Module>()
   #sentSqlite: WebAssembly.Module | null | undefined = undefined
   /** Calls handed to this worker that have not finished (`WorkerReducerHost.acquire`). */
   inFlight = 0
+  /** Host reads being served that run nested work on the pool (`NESTING_READS`): the worker waits, it does not compute. */
+  suspended = 0
+  /** When the call in flight was handed over (`performance.now()`). */
+  busySince = 0
+  /** The call in flight is a derivation job: long work from its start. */
+  job = false
 
   constructor(host: WorkerReducerHost, endpoint: ReducerWorkerEndpoint, loopback: boolean) {
     this.#host = host
@@ -484,16 +513,16 @@ class PoolWorker {
   }
 
   /** Post now when the worker is listening, else queue until `ready` (see `#queued`). */
-  #send(message: ToWorker, id?: number): void {
-    if (this.#ready) { this.endpoint.postMessage(message); return }
-    this.#queued.push(id === undefined ? { message } : { message, id })
+  #send(message: ToWorker, id?: number, transfer?: readonly ArrayBuffer[]): void {
+    if (this.#ready) { this.endpoint.postMessage(message, transfer); return }
+    this.#queued.push({ message, ...(id === undefined ? {} : { id }), ...(transfer === undefined ? {} : { transfer }) })
   }
 
   #flush(): void {
     const queued = this.#queued
     this.#queued = []
-    for (const { message, id } of queued) {
-      try { this.endpoint.postMessage(message) } catch (error) {
+    for (const { message, id, transfer } of queued) {
+      try { this.endpoint.postMessage(message, transfer) } catch (error) {
         if (id === undefined) continue
         const pending = this.#pending.get(id)
         this.#pending.delete(id)
@@ -503,12 +532,12 @@ class PoolWorker {
     }
   }
 
-  call(id: number, context: HostReadContext, cas: ContentAddressedStore, message: ToWorker, sid: number): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
+  call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, transfer?: readonly ArrayBuffer[]): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
     return new Promise((resolve, reject) => {
       if (this.#dead) { reject(new Error('REDUCER_WORKER_FAILED: stopped')); return }
       if (this.#pending.size === 0) this.endpoint.setBusy?.(true)
       this.#pending.set(id, { context, cas, sid, resolve, reject })
-      try { this.#send(message, id) } catch (error) {
+      try { this.#send(message, id, this.loopback ? undefined : transfer) } catch (error) {
         this.#pending.delete(id)
         if (this.#pending.size === 0) this.endpoint.setBusy?.(false)
         reject(error instanceof Error ? error : new Error(String(error)))
@@ -531,15 +560,21 @@ class PoolWorker {
         const values: (Uint8Array | null)[] = []
         for (const key of message.keys) {
           const parsed = parseCasStoreKey(key)
-          values.push(parsed === null || pending === undefined ? null : await pending.cas.getRaw(parsed.hash, parsed.partition).catch(() => null))
+          values.push(parsed === null || pending === undefined || pending.cas === null ? null : await pending.cas.getRaw(parsed.hash, parsed.partition).catch(() => null))
         }
         return values
       })().then(values => { if (!this.#dead) this.endpoint.postMessage({ t: 'cas', rid: message.rid, values } satisfies ToWorker) })
       return
     }
     if (message.t === 'read') {
+      // A read that runs nested work leaves this worker waiting: it stops counting toward the cap
+      const nesting = NESTING_READS.has(message.read.kind)
+      if (nesting) { this.suspended++; this.#host.capacityChanged() }
       void serveHostRead(this.#pending.get(message.id), message.read)
-        .then(reply => { if (!this.#dead) this.endpoint.postMessage({ t: 'read', rid: message.rid, reply } satisfies ToWorker) })
+        .then(reply => {
+          if (nesting) this.suspended--
+          if (!this.#dead) this.endpoint.postMessage({ t: 'read', rid: message.rid, reply } satisfies ToWorker)
+        })
       return
     }
     if (message.t === 'use') { this.#host.noteUse(message.sid, message.builtin, message.logId); return }
@@ -644,17 +679,33 @@ class WorkerSandbox implements ReducerSandbox {
    * yet, so it would run the canonical engine many times slower. `wasi-proc-v3` jets are decided per
    * job (`DerivationTable`). Interim, until workers resolve jets themselves.
    */
-  #jetted(): boolean {
+  #jetStaysHere(): boolean {
     const registry = this.#options.jetRegistry
     return registry !== undefined &&
-      registry.list().some(j => j.profileId !== 'wasi-proc-v3' && !registry.isQuarantined(j.jetId))
+      registry.list().some(j => j.profileId !== 'wasi-proc-v3' && !registry.isQuarantined(j.jetId) && !this.jetRunsOnWorkers(j))
+  }
+
+  /** Whether `jet` can run on this host's workers: worker-safe, and no worker failed to build it. */
+  jetRunsOnWorkers(jet: ChronologJet): boolean {
+    return jetRunsOnWorkers(jet) && !this.#host.jetsUnavailable.has(jet.jetId)
+  }
+
+  /** The jets a call on `worker` takes: none in process (the session's registry is used there) or in audit mode. */
+  #jetsFor(worker: PoolWorker): WireJets | undefined {
+    if (worker.loopback || this.#options.auditMode === true) return undefined
+    return jetsForWorker(this.#options.jetRegistry, this.#host.jetsUnavailable)
+  }
+
+  #applyJets(reply: Done): void {
+    const registry = this.#options.jetRegistry
+    if (reply.jets !== undefined && registry !== undefined) applyWorkerJetReport(registry, reply.jets, this.#host.jetsUnavailable)
   }
 
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire({ inProcess: this.#jetted() })
+      const worker = await this.#host.acquire(input.priority ?? (input.local === true ? 'own' : 'ingest'), { inProcess: this.#jetStaysHere() })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -675,11 +726,13 @@ class WorkerSandbox implements ReducerSandbox {
     // Encoding updates this sandbox's topic mirror on that worker, so it is posted in the same
     // synchronous step and mirror updates arrive in order. Execution views are structured-cloneable data.
     const wire = encodeInvocation(input, worker.open(this.#sid, this.#options), this.#options.builtins)
+    const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas } }
-      : { t: 'invoke', id, sid: this.#sid, cid, input: wire }
+      : { t: 'invoke', id, sid: this.#sid, cid, input: wire, ...(jets === undefined ? {} : { jets }) }
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid)
     settle(input.cas, reply, input.onCasRead)
+    this.#applyJets(reply)
     return answer(reply, hostFailure) as ReducerInvocationResult
   }
 
@@ -687,7 +740,9 @@ class WorkerSandbox implements ReducerSandbox {
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire()
+      // A derivation job is long work: it waits behind everything else and is long from its start
+      const worker = await this.#host.acquire('long')
+      worker.job = true
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -707,10 +762,12 @@ class WorkerSandbox implements ReducerSandbox {
     worker.open(this.#sid, this.#options)
     const context: HostReadContext = { job: env, builtins: this.#options.builtins }
     const hostReads = hostReadKinds(context)
+    const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'job', id, sid: this.#sid, cid, job, hostReads, loopback: { cas: env.cas } }
-      : { t: 'job', id, sid: this.#sid, cid, job, hostReads }
+      : { t: 'job', id, sid: this.#sid, cid, job, hostReads, ...(jets === undefined ? {} : { jets }) }
     const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)
+    this.#applyJets(reply)
     // What the run stored durably is stored before its answer, as in process
     if (reply.durable !== undefined && reply.durable.length > 0) await env.cas.putManyVerified(reply.durable)
     settle(env.cas, reply)
@@ -738,7 +795,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader, topics, state, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader, priority: _priority, topics, state, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
   const wireRest: WireInvocation['rest'] = historyRows === undefined
     ? rest
     : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
@@ -780,6 +837,20 @@ export interface ReducerPoolStats {
   readonly inProcessCalls: number
   /** Calls that found every worker busy and waited for one to free up or start. */
   readonly waited: number
+  /** Compute tasks run (on a worker or the in-process endpoint). */
+  readonly computeTasks: number
+  /** Calls sent to the in-process endpoint past the nested-worker ceiling while a call waited on a nested run. */
+  readonly nestedInProcess: number
+  /** `own` and `ingest` calls sent to the in-process endpoint because every worker the cap allows ran long work. */
+  readonly longInProcess: number
+  /** Calls handed a worker, by priority. */
+  readonly byPriority: Readonly<Record<ComputePriority, number>>
+}
+
+interface Waiter {
+  readonly priority: ComputePriority
+  readonly resolve: (worker: PoolWorker) => void
+  readonly reject: (error: Error) => void
 }
 
 /**
@@ -791,12 +862,19 @@ export interface ReducerPoolStats {
  * CAS nodes faulted in from the session, topic mirrors), so a call computes exactly what it
  * computes in process, whichever worker ran it.
  */
-export class WorkerReducerHost implements ReducerHost {
+export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #options: WorkerReducerHostOptions
   /** Live worker threads, oldest first. */
   readonly #workers: PoolWorker[] = []
   #loopback: PoolWorker | null = null
-  readonly #waiters: { readonly resolve: (worker: PoolWorker) => void; readonly reject: (error: Error) => void }[] = []
+  /** Calls waiting for a worker, by priority, first come first served within one. */
+  readonly #waiters: Record<ComputePriority, Waiter[]> = { own: [], ingest: [], verify: [], long: [] }
+  /** The last task of each compute chain (`ComputeRunOptions.chain`). */
+  readonly #chains = new Map<string, Promise<unknown>>()
+  /** Jets a worker reported it could not build: their runs stay on the session thread. */
+  readonly jetsUnavailable = new Set<string>()
+  readonly #cap: number
+  readonly #ceiling: number
   readonly #casIds = new WeakMap<ContentAddressedStore, number>()
   readonly #sandboxes = new Set<number>()
   /** Each sandbox's builtin runtime (`QuickJsSandboxOptions.builtins`), by sandbox id. */
@@ -810,13 +888,23 @@ export class WorkerReducerHost implements ReducerHost {
   #degraded = false
   #everReady = false
   #started: boolean
-  #stats = { spawned: 0, workerCalls: 0, inProcessCalls: 0, waited: 0 }
+  #stats = { spawned: 0, workerCalls: 0, inProcessCalls: 0, waited: 0, computeTasks: 0, nestedInProcess: 0, longInProcess: 0 }
+  #byPriority: Record<ComputePriority, number> = { own: 0, ingest: 0, verify: 0, long: 0 }
 
   constructor(options: WorkerReducerHostOptions) {
     this.#options = options
     this.#started = options.deferStart !== true
     this.#sqliteWasm = options.sqliteWasmModule ?? null
+    this.#cap = options.spawn === undefined ? 0 : Math.max(1, Math.floor(options.maxWorkers ?? computePoolCap()))
+    this.#ceiling = this.#cap + Math.max(0, Math.floor(options.nestedWorkers ?? NESTED_WORKERS))
   }
+
+  /** The most workers not waiting on a nested run (0: no workers, every call in process). */
+  get cap(): number { return this.#cap }
+  /** The most workers at all: the cap plus those nested runs may hold. */
+  get ceiling(): number { return this.#ceiling }
+  /** True once a worker thread listens (`ComputeRunner`). */
+  get parallel(): boolean { return this.workersReady }
 
   get sqliteWasm(): WebAssembly.Module | null { return this.#sqliteWasm }
   get startupTimeoutMs(): number { return this.#options.startupTimeoutMs ?? 20_000 }
@@ -832,7 +920,7 @@ export class WorkerReducerHost implements ReducerHost {
   get workersReady(): boolean { return !this.#degraded && this.#workers.some(w => w.ready) }
 
   poolStats(): ReducerPoolStats {
-    return { workers: this.#workers.length, ...this.#stats }
+    return { workers: this.#workers.length, ...this.#stats, byPriority: { ...this.#byPriority } }
   }
 
   nextId(): number { return ++this.#nextId }
@@ -864,7 +952,50 @@ export class WorkerReducerHost implements ReducerHost {
     clearTimeout(this.#spare)
     // Calls in flight on a worker run again in process; calls waiting for one go there at once
     for (const worker of this.#workers.splice(0)) void worker.terminate(new WorkersUnavailableError(cause))
-    for (const waiter of this.#waiters.splice(0)) waiter.resolve(this.#take(this.#loopbackWorker()))
+    for (const waiter of this.#takeWaiters()) waiter.resolve(this.#take(this.#loopbackWorker()))
+  }
+
+  #takeWaiters(): Waiter[] {
+    const all: Waiter[] = []
+    for (const p of COMPUTE_PRIORITIES) all.push(...this.#waiters[p].splice(0))
+    return all
+  }
+
+  #waiting(): number {
+    let n = 0
+    for (const p of COMPUTE_PRIORITIES) n += this.#waiters[p].length
+    return n
+  }
+
+  /** The most urgent waiting call, the oldest of its priority. */
+  #nextWaiter(): Waiter | undefined {
+    for (const p of COMPUTE_PRIORITIES) {
+      const waiter = this.#waiters[p].shift()
+      if (waiter !== undefined) return waiter
+    }
+    return undefined
+  }
+
+  /** Workers that count toward the cap: alive and not waiting on a nested run. */
+  #active(): number {
+    let n = 0
+    for (const w of this.#workers) if (!w.dead && w.suspended === 0) n++
+    return n
+  }
+
+  /** One more worker may start: below the cap of active workers and below the ceiling of all. */
+  #canSpawn(): boolean {
+    return this.#workers.length < this.#ceiling && this.#active() < this.#cap
+  }
+
+  /** A worker's call started or stopped waiting on a nested run: start workers for waiting calls the cap now allows. */
+  capacityChanged(): void {
+    if (this.#closed || this.#degraded || !this.#started) return
+    while (this.#waiting() > this.#workers.filter(w => w.starting).length && this.#canSpawn()) {
+      const before = this.#workers.length
+      this.#spawnWorker()
+      if (this.#workers.length === before) return
+    }
   }
 
   #spawnWorker(): void {
@@ -888,10 +1019,25 @@ export class WorkerReducerHost implements ReducerHost {
     return this.#loopback = new PoolWorker(this, inProcessEndpoint(), true)
   }
 
-  #take(worker: PoolWorker): PoolWorker {
+  #take(worker: PoolWorker, priority?: ComputePriority): PoolWorker {
     worker.inFlight++
+    worker.busySince = performance.now()
     worker.disarmIdle()
+    if (priority !== undefined) this.#byPriority[priority]++
     return worker
+  }
+
+  /** Every worker the cap counts is running long work (a job, or a call longer than `spareAfterMs`). */
+  #allLong(): boolean {
+    const spare = this.#options.spareAfterMs ?? 100
+    const now = performance.now()
+    let counted = 0
+    for (const w of this.#workers) {
+      if (w.dead || w.suspended > 0) continue
+      counted++
+      if (w.starting || w.inFlight === 0 || !(w.job || now - w.busySince >= spare)) return false
+    }
+    return counted > 0
   }
 
   #free(): PoolWorker | undefined {
@@ -901,41 +1047,56 @@ export class WorkerReducerHost implements ReducerHost {
   /**
    * The endpoint for one call: a free worker; the in-process endpoint while no worker listens (a
    * worker loading its module graph never delays a session's first materialization) or none can;
-   * otherwise the first worker to free up or start (one more starts for every call waiting).
+   * otherwise the first worker to free up, most urgent call first, while one more starts for each
+   * call waiting as far as the cap allows. Two cases never queue and run in process instead: a call
+   * past the nested-worker ceiling while some call waits on a nested run (it may be that run), and
+   * an `own` or `ingest` call when every worker the cap allows runs long work. Where a call runs
+   * never changes its result.
    */
-  /** A worker for one call; `inProcess`: the in-process endpoint (a call that must keep this thread's jets). */
-  async acquire(options: { readonly inProcess?: boolean } = {}): Promise<PoolWorker> {
+  async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean } = {}): Promise<PoolWorker> {
     if (this.#closed) throw new Error('REDUCER_HOST_CLOSED')
-    if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker())
+    // `inProcess`: the in-process endpoint (a call that must keep this thread's jets)
+    if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker(), priority)
     const free = this.#free()
     if (free !== undefined) {
-      this.#take(free)
+      this.#take(free, priority)
       this.#armSpare()
       return free
     }
     if (!this.#workers.some(w => w.ready)) {
       if (!this.#workers.some(w => w.starting)) this.#spawnWorker()
-      return this.#take(this.#loopbackWorker())
+      return this.#take(this.#loopbackWorker(), priority)
+    }
+    const starting = this.#workers.filter(w => w.starting).length
+    if (starting <= this.#waiting() && this.#canSpawn()) this.#spawnWorker()
+    if (this.#degraded) return this.#take(this.#loopbackWorker(), priority)
+    // Past the ceiling, with no starting worker left for this call, while some call waits on a nested run
+    const spareStarting = this.#workers.filter(w => w.starting).length > this.#waiting()
+    if (!spareStarting && !this.#canSpawn() && this.#workers.length >= this.#ceiling && this.#workers.some(w => w.suspended > 0)) {
+      this.#stats.nestedInProcess++
+      return this.#take(this.#loopbackWorker(), priority)
+    }
+    if ((priority === 'own' || priority === 'ingest') && !this.#canSpawn() && this.#allLong()) {
+      this.#stats.longInProcess++
+      return this.#take(this.#loopbackWorker(), priority)
     }
     this.#stats.waited++
-    const starting = this.#workers.filter(w => w.starting).length
-    if (starting <= this.#waiters.length) this.#spawnWorker()
-    if (this.#degraded) return this.#take(this.#loopbackWorker())
-    return new Promise((resolve, reject) => { this.#waiters.push({ resolve, reject }) })
+    return new Promise((resolve, reject) => { this.#waiters[priority].push({ priority, resolve, reject }) })
   }
 
   /** A call on `worker` finished. */
   release(worker: PoolWorker): void {
     worker.inFlight--
+    if (worker.inFlight === 0) worker.job = false
     if (worker.loopback || worker.dead || worker.inFlight > 0) return
     this.#handOff(worker)
   }
 
   /** `worker` is free and listening: give it to the next waiting call, or let it idle. */
   #handOff(worker: PoolWorker): void {
-    const waiter = this.#waiters.shift()
+    const waiter = this.#nextWaiter()
     if (waiter !== undefined) {
-      waiter.resolve(this.#take(worker))
+      waiter.resolve(this.#take(worker, waiter.priority))
       this.#armSpare()
       return
     }
@@ -961,7 +1122,7 @@ export class WorkerReducerHost implements ReducerHost {
     if (this.#spare !== undefined || this.#free() !== undefined || this.#workers.some(w => w.starting)) return
     this.#spare = setTimeout(() => {
       this.#spare = undefined
-      if (this.#closed || this.#degraded || this.#free() !== undefined || this.#workers.some(w => w.starting)) return
+      if (this.#closed || this.#degraded || this.#free() !== undefined || this.#workers.some(w => w.starting) || !this.#canSpawn()) return
       this.#spawnWorker()
     }, this.#options.spareAfterMs ?? 100)
     ;(this.#spare as { unref?(): void }).unref?.()
@@ -1007,6 +1168,71 @@ export class WorkerReducerHost implements ReducerHost {
     this.#loopback?.close(sid)
   }
 
+  // ---- compute tasks (`@chronolog/kernel` compute-pool.ts) on the same workers ----
+
+  /**
+   * Run one compute task on the pool (default priority `verify`). It opens no sandbox and has no
+   * CAS or host reads, so a worker that only ran tasks never loads QuickJS or SQLite. Tasks of one
+   * `chain` run one after another in submission order.
+   */
+  async runTask<O = unknown>(kind: string, input: unknown, options: ComputeRunOptions = {}): Promise<O> {
+    const run = (): Promise<O> => this.#runTaskNow<O>(kind, input, options)
+    const chain = options.chain
+    if (chain === undefined) return run()
+    const before = this.#chains.get(chain) ?? Promise.resolve()
+    const mine = before.then(run, run)
+    const settled = mine.then(() => undefined, () => undefined)
+    this.#chains.set(chain, settled)
+    void settled.then(() => { if (this.#chains.get(chain) === settled) this.#chains.delete(chain) })
+    return mine
+  }
+
+  async #runTaskNow<O>(kind: string, input: unknown, options: ComputeRunOptions): Promise<O> {
+    const priority = options.priority ?? 'verify'
+    for (;;) {
+      const worker = await this.acquire(priority)
+      try {
+        return await this.#taskOn<O>(worker, kind, input, options)
+      } catch (error) {
+        if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
+      } finally {
+        this.release(worker)
+      }
+    }
+  }
+
+  async #taskOn<O>(worker: PoolWorker, kind: string, input: unknown, options: ComputeRunOptions): Promise<O> {
+    const id = this.nextId()
+    this.countCall(worker)
+    this.#stats.computeTasks++
+    const jets = worker.loopback ? undefined : jetsForWorker(options.jets, this.jetsUnavailable)
+    const message: ToWorker = worker.loopback
+      ? { t: 'compute', id, kind, input, loopback: options.jets === undefined ? {} : { jets: options.jets } }
+      : { t: 'compute', id, kind, input, ...(jets === undefined ? {} : { jets }) }
+    const { reply } = await worker.call(id, {}, null, message, 0, options.transfer)
+    // A worker's counters are its own thread's: kept apart from the session thread's
+    for (const [name, n] of Object.entries(reply.perf)) perfCount(`pool.worker:${name}`, n)
+    if (reply.jets !== undefined && options.jets !== undefined) applyWorkerJetReport(options.jets, reply.jets, this.jetsUnavailable)
+    if (reply.error !== undefined) throw fromWireError(reply.error)
+    return reply.value as O
+  }
+
+  /** A task over `items` in parts across workers (two per worker; one in process); results in input order. */
+  async runBatch<I, O>(kind: string, items: readonly I[], options: ComputeBatchOptions = {}): Promise<O[]> {
+    if (items.length === 0) return []
+    const size = Math.max(1, options.partSize ?? (this.#cap === 0 ? items.length : Math.ceil(items.length / (this.#cap * 2))))
+    const parts: Promise<readonly O[]>[] = []
+    for (let i = 0; i < items.length; i += size) {
+      const part = items.slice(i, i + size)
+      const run: ComputeRunOptions = { ...(options.priority === undefined ? {} : { priority: options.priority }), ...(options.jets === undefined ? {} : { jets: options.jets }) }
+      parts.push(this.runTask<readonly O[]>(kind, part, run).then(out => {
+        if (!Array.isArray(out) || out.length !== part.length) throw new Error(`COMPUTE_BATCH_SHAPE: ${kind} returned ${Array.isArray(out) ? out.length : typeof out} for ${part.length}`)
+        return out
+      }))
+    }
+    return (await Promise.all(parts)).flat() as O[]
+  }
+
   useSqliteWasm(module: WebAssembly.Module | undefined): void {
     if (module !== undefined && this.#options.sqliteWasmModule === undefined) this.#sqliteWasm = module
   }
@@ -1016,7 +1242,8 @@ export class WorkerReducerHost implements ReducerHost {
     this.#closed = true
     clearTimeout(this.#spare)
     const reason = new Error('REDUCER_HOST_CLOSED')
-    for (const waiter of this.#waiters.splice(0)) waiter.reject(reason)
+    for (const waiter of this.#takeWaiters()) waiter.reject(reason)
+    this.#chains.clear()
     const endpoints = [...this.#workers.splice(0), ...(this.#loopback === null ? [] : [this.#loopback])]
     this.#loopback = null
     await Promise.all(endpoints.map(worker => worker.terminate(reason)))
