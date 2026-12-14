@@ -56,17 +56,25 @@ Options:
   `await_input` that finds nothing stops, then calls again once resumed, and `sched_yield` stops
   after its call. A quantum then runs until the program waits or exits, and Asyncify instruments
   only the functions that can reach such a call. `io+fuel` stops where the program waits, as
-  `io` does, and also at the first fuel check once its quantum's fuel is used, so a program that
-  never waits still runs in bounded quanta. The program makes that test itself, against a slice
-  mark the host sets each quantum (`__chronolog_continuation_slice`, never in a checkpoint), so
-  only a quantum's last check calls the host. A function with no loop and no call that can run
-  long gets no such stop: it cannot run long, and Asyncify leaves it as it was. Use it for jobs
+  `io` does, and also at the first slice stop once its quantum's fuel is used, so a program that
+  never waits still runs in bounded quanta. A slice stop sits at the top of every loop iteration
+  and on entry to every function that calls into the program (directly, through the table, or
+  into another module), the only other way to run long. A function with neither (a leaf, or
+  one that calls only the host) gets none, and Asyncify leaves it as it was unless it calls one
+  that may stop. The fuel checks themselves are unchanged, so a run is charged the same fuel
+  under `io` and `io+fuel`; only where it may pause differs. The program tests its fuel against
+  a slice mark the host sets each quantum (`__chronolog_continuation_slice`, never in a
+  checkpoint), so only a quantum's last stop calls the host. Past the mark, a quantum runs at
+  most until the next stop: the rest of each frame on the stack run forward without a loop or a
+  call into the program, so at most the static fuel of each such function and of the host-only
+  or leaf functions it calls, for at most `WASM_MAX_CALL_DEPTH` (1024) frames, plus the length
+  charge of a bulk memory operation and the work of a host call. Use it for jobs
   ([stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program)).
 - Under `io` and `io+fuel`, a program that exports its libc `raise(signo)` (and does not take
   signals itself through `wasi_ext.sig_next`) gets its signals where it waits: a wait that would
   block first raises each queued signal (CPython's handler raises KeyboardInterrupt on SIGINT) and
-  answers `EINTR`. Under `io+fuel` it also raises them where it resumes after a fuel stop. The
-  export is removed.
+  answers `EINTR`. Under `io+fuel` it also raises them where it resumes after a slice stop (one
+  call per stop, to a routine that stops and then raises). The export is removed.
 - A program that takes no signals (neither `raise` nor `sig_next`) gets each signal's default
   action from the host at a quantum boundary, under every `polls`: see
   [stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program).

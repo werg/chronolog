@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME } from './wasm-continuation-prototype.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import type { WasmContinuationProgram } from './wasm-continuation-prototype.js'
@@ -36,6 +37,58 @@ const COUNT = wasmFromText(`(module ${WRITE}
       (i32.store (i32.add (i32.const 4096) (i32.and (i32.shl (local.get $i) (i32.const 2)) (i32.const 4095))) (local.get $s))
       (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 200000))))
     (call $out (i32.const 96) (i32.const 4))))`)
+
+/**
+ * Runs long without a loop: tree recursion, called directly (\`fib\`) and through the table
+ * (\`fibi\`). Besides, a function with two loops and no calls, a leaf, and \`out\`, which calls
+ * the host alone. \`_start\` stores both sums and prints \`done\`.
+ */
+const PLACES = wasmFromText(`(module ${WRITE}
+  (memory (export "memory") 1)
+  (type $unary (func (param i32) (result i32)))
+  (table 1 funcref)
+  (elem (i32.const 0) $fibi)
+  (data (i32.const 96) "done")
+  (func $out (export "out") (param $p i32) (param $n i32)
+    (i32.store (i32.const 16) (local.get $p)) (i32.store (i32.const 20) (local.get $n))
+    (drop (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24))))
+  (func $leaf (export "leaf") (param $x i32) (result i32) (i32.add (i32.mul (local.get $x) (i32.const 31)) (i32.const 7)))
+  (func $fib (export "fib") (param $n i32) (result i32)
+    (if (result i32) (i32.lt_u (local.get $n) (i32.const 2)) (then (local.get $n))
+      (else (i32.add (call $fib (i32.sub (local.get $n) (i32.const 1))) (call $fib (i32.sub (local.get $n) (i32.const 2)))))))
+  (func $fibi (export "fibi") (param $n i32) (result i32)
+    (if (result i32) (i32.lt_u (local.get $n) (i32.const 2)) (then (local.get $n))
+      (else (i32.add (call_indirect (type $unary) (i32.sub (local.get $n) (i32.const 1)) (i32.const 0))
+                     (call_indirect (type $unary) (i32.sub (local.get $n) (i32.const 2)) (i32.const 0))))))
+  (func $loops (export "loops") (param $n i32) (result i32) (local $i i32) (local $s i32)
+    (loop $a
+      (local.set $s (i32.add (local.get $s) (local.get $i)))
+      (br_if $a (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+    (loop $b (result i32)
+      (local.set $s (i32.xor (local.get $s) (local.get $i)))
+      (br_if $b (i32.ne (local.tee $i (i32.sub (local.get $i) (i32.const 1))) (i32.const 0)))
+      (local.get $s)))
+  (func (export "_start") (local $i i32)
+    (i32.store (i32.const 4096) (call $fib (i32.const 21)))
+    (i32.store (i32.const 4100) (call_indirect (type $unary) (i32.const 21) (i32.const 0)))
+    (loop $l
+      (i32.store (i32.const 4104) (call $loops (i32.add (call $leaf (local.get $i)) (i32.const 1))))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 50))))
+    (call $out (i32.const 96) (i32.const 4))))`)
+
+/** The calls to the stop import in the function a program exports as \`name\`: its stops. */
+function stopsIn(program: WasmContinuationProgram, name: string): number {
+  const module = binaryen.readBinary(program.bytes)
+  try {
+    let poll = ''
+    for (let i = 0; i < module.getNumFunctions(); i++) {
+      const fn = binaryen.getFunctionInfo(module.getFunctionByIndex(i))
+      if (fn.module === WASM_CONTINUATION_IMPORT_MODULE && fn.base === WASM_CONTINUATION_IMPORT_NAME) poll = fn.name
+    }
+    const body = binaryen.emitText(binaryen.getFunctionInfo(module.getFunction(binaryen.getExportInfo(module.getExport(name)).value)).body)
+    return body.split(`(call $${poll}\n`).length - 1 + body.split(`(call $${poll})`).length - 1
+  } finally { module.dispose() }
+}
 
 /** Spins forever. With `raise`, the handler (`$mode`: 0 ignores, 1 ends the loop on SIGINT) prints `!` and the signal. */
 function spin(handler: 'none' | 'ignore' | 'stop' | 'sig_next'): Uint8Array {
@@ -139,6 +192,43 @@ describe('fuel slices of a program compiled to stop where it waits', () => {
     // The profile is bound in the checkpoint: a build stopping only where it waits refuses it.
     const other = await processOf(io, run.bytes)
     expect(await other({ quantumFuel: QUANTUM, checkpointRoot: steps[0]!.checkpointRoot! })).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_binding' })
+  })
+
+  it('stops at the top of each loop iteration and on entry to a function that calls into the program, nowhere else', async () => {
+    const sliced = await compileWasmContinuation(PLACES, { ...limits, polls: 'io+fuel' })
+    // A loop stops at each iteration; a function calling into the program (recursion, directly or
+    // through the table) stops on entry; one calling only the host, or nothing, runs as it was.
+    expect(Object.fromEntries(['_start', 'loops', 'fib', 'fibi', 'leaf', 'out'].map(name => [name, stopsIn(sliced, name)])))
+      .toEqual({ _start: 2, loops: 2, fib: 1, fibi: 1, leaf: 0, out: 0 })
+    expect(instrumented(sliced, 'leaf')).toBe(false)
+    expect(instrumented(sliced, 'fibi')).toBe(true)
+    // \`out\` has no stop of its own, but its write is a wait point (it may stop where it would block)
+    expect(instrumented(sliced, 'out')).toBe(true)
+  })
+
+  it('slices a program that runs long by recursion alone within its bound, and runs it as io does: the same output, fuel and memory', async () => {
+    const sliced = await compileWasmContinuation(PLACES, { ...limits, polls: 'io+fuel' })
+    const io = await compileWasmContinuation(PLACES, { ...limits, polls: 'io' })
+    const [whole] = await runOut(await processOf(io))
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'done' })
+    // Without a slice it never stops: io+fuel runs it exactly as io does
+    const [unsliced] = await runOut(await processOf(sliced))
+    expect([unsliced!.stdout, unsliced!.cumulativeFuelUsed, unsliced!.memoryRoot]).toEqual([whole!.stdout, whole!.cumulativeFuelUsed, whole!.memoryRoot])
+    // Sliced, each quantum ends at the first stop past its fuel. A stop-free stretch runs forward
+    // in the frames on the stack (fib's add and return, a few dozen fuel each, 21 frames deep)
+    const run = await processOf(sliced)
+    const steps = await runOut(run, QUANTUM)
+    expect(steps.length).toBeGreaterThan(4)
+    for (const s of steps.slice(0, -1)) {
+      expect(s).toMatchObject({ status: 'suspended', waitReason: 'quantum' })
+      expect(s.quantumFuelUsed).toBeGreaterThanOrEqual(QUANTUM)
+      expect(s.quantumFuelUsed).toBeLessThan(QUANTUM + 1_000)
+    }
+    expect(steps.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'done', cumulativeFuelUsed: whole!.cumulativeFuelUsed, memoryRoot: whole!.memoryRoot })
+    const cold = run.cold()
+    for (let i = 1; i < steps.length; i++) {
+      expect(await cold({ quantumFuel: QUANTUM, checkpointRoot: steps[i - 1]!.checkpointRoot! })).toEqual(steps[i])
+    }
   })
 
   it('ends a program without a handler at the next boundary by the signal\'s default action', async () => {

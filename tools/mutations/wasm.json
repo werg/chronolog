@@ -272,12 +272,44 @@
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   },
   {
-    "id": "wasm-slices-every-function-unstoppable",
+    "id": "wasm-slices-no-loop-stop",
     "source": "packages/materializer/src/wasm-continuation-compiler.ts",
-    "find": "      if (!current.runs) for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())",
-    "replace": "      for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())",
+    "find": "api('LoopSetBody', expression, current.slicing ? module.block(null, [sliceStop(), body], binaryen.auto) : body)",
+    "replace": "api('LoopSetBody', expression, body)",
     "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
     "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-no-entry-stop",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "api('FunctionSetBody', fn, current.slicing && current.calls ?",
+    "replace": "api('FunctionSetBody', fn, current.slicing && false ?",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a program that runs long by recursion alone within its bound, and runs it as io does: the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-indirect-call-bounded",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "          current.calls = true\n          child('CallIndirectSetTarget'",
+    "replace": "          child('CallIndirectSetTarget'",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "stops at the top of each loop iteration and on entry to a function that calls into the program, nowhere else"
+  },
+  {
+    "id": "wasm-slices-host-call-unbounded",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "if (!boundedCalls.has(call.target)) current.calls = true",
+    "replace": "current.calls = true",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "stops at the top of each loop iteration and on entry to a function that calls into the program, nowhere else"
+  },
+  {
+    "id": "wasm-slices-program-call-bounded",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "if (imported(info) && !(side && info.module === 'env')) boundedCalls.add(info.name)",
+    "replace": "boundedCalls.add(info.name)",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "stops at the top of each loop iteration and on entry to a function that calls into the program, nowhere else"
   },
   {
     "id": "wasm-slices-mark-never-set",
@@ -298,8 +330,8 @@
   {
     "id": "wasm-slices-no-raise-at-boundary",
     "source": "packages/materializer/src/wasm-continuation-compiler.ts",
-    "find": "signals === null ? poll() : module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))])",
-    "replace": "poll())])",
+    "find": "module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))])",
+    "replace": "poll()",
     "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
     "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
   },

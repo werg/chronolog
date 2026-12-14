@@ -513,8 +513,9 @@ run is proven under its limits; adoption requires them to be the packages' own
 Every runaway program must be stoppable, so no page waits on a run it cannot stop.
 
 - **Jobs run in slices.** A resident process (a job) compiled with `polls: 'io+fuel'`
-  ([continuations](WASM_CONTINUATIONS.md)) stops where it waits and also at the first fuel check
-  once its step's `quantumFuel` is used. A program that never waits (`while True: pass`, a C
+  ([continuations](WASM_CONTINUATIONS.md)) stops where it waits and also at the first slice stop
+  (the top of a loop iteration, or entry to a function that calls into the program) once its
+  step's `quantumFuel` is used. A program that never waits (`while True: pass`, a C
   infinite loop) then runs as a series of short steps, each a fact of its own. Give a job a slice
   well below its `maxFuel` (`halt.quantumFuel`, for instance 500 M fuel with `fuelPolicy:
   'per-transition'`). Resuming slice after slice gives the same output, fuel and memory as one

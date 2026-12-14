@@ -35,10 +35,12 @@ export interface WasmContinuationCompileOptions {
    * `io`: only where it waits for input, after a read, poll or `await_input` that would block
    * (then the call is made again) and after `sched_yield`. A quantum then runs until the program
    * waits or exits, and Asyncify instruments only the functions that can reach such a call.
-   * `io+fuel`: where it waits, as `io`, and also at the first fuel check after its quantum's fuel
-   * is used, so a program that never waits still runs in bounded quanta. The test is inline (the
-   * fuel left against a slice mark the host sets each quantum), so only a quantum's last check
-   * calls the host. Functions without a loop or a call cannot run long and get no such stop.
+   * `io+fuel`: where it waits, as `io`, and also at the first slice stop after its quantum's fuel
+   * is used, so a program that never waits still runs in bounded quanta. A slice stop is at the
+   * top of each loop iteration and on entry to each function that calls into the program; the
+   * fuel checks are unchanged, so the fuel is the same as under `io`. The test is inline (the fuel
+   * left against a slice mark the host sets each quantum), so only a quantum's last stop calls
+   * the host. Functions without a loop or such a call cannot run long and get no stop.
    * Signals then also land at these stops: see `WASM_CONTINUATION_SIGNAL_EXPORT`.
    */
   readonly polls?: ContinuationProfile['polls']
@@ -554,24 +556,41 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         module.addGlobalExport(WASM_CONTINUATION_SLICE, WASM_CONTINUATION_SLICE)
       }
     }
-    // Calls that return within a bounded amount of work: host calls, except a side module's calls
-    // into the other modules and a wait (which stops by itself).
+    // Calls that return within a bounded amount of work: host calls (a wait among them, which
+    // stops by itself where it would block), except a side module's calls into the other modules.
     const boundedCalls = new Set<string>()
     for (const fn of functions) {
       const info = binaryen.getFunctionInfo(fn)
-      if (imported(info) && !(side && info.module === 'env') && !wrappers.has(info.name)) boundedCalls.add(info.name)
+      if (imported(info) && !(side && info.module === 'env')) boundedCalls.add(info.name)
     }
     /**
-     * The function being visited: its slice stops, and whether it may run long (it has a loop or a
-     * call that is not bounded). A function that cannot loses its stops, so Asyncify leaves it as
-     * it was unless it calls one that may stop.
+     * Under `polls: 'io+fuel'`, a slice stop: once the fuel left reaches the slice mark, stop, and
+     * when resumed raise the queued signals. With signals both are one call to a helper, so each
+     * stop is one call site for Asyncify.
      */
-    let current = { stops: [] as binaryen.ExpressionRef[], runs: false }
+    let stopCall = POLL
+    if (sliced && signals !== null) {
+      stopCall = `${WASM_CONTINUATION_PREFIX}slice_stop`
+      module.addFunction(stopCall, binaryen.none, binaryen.none, [], module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))
+    }
+    const sliceStop = (): binaryen.ExpressionRef => module.if(
+      module.i64.le_s(module.global.get(fuelName, binaryen.i64), module.global.get(WASM_CONTINUATION_SLICE, binaryen.i64)),
+      module.call(stopCall, [], binaryen.none))
+    /**
+     * Where a slice may stop (docs/WASM_CONTINUATIONS.md): at the top of every loop iteration, and
+     * on entry to a function that calls one that is not a host call (directly, through the table, or
+     * into another module), which is the only other way a program runs long (recursion). A
+     * function with neither gets no stop, and Asyncify leaves it as it was unless it calls one that
+     * may stop. The fuel guards are left as they are: every replica charges the same fuel, and only
+     * where a pause may come changes.
+     */
+    let current = { slicing: false, calls: false }
 
     const debit = { max: 0, checks: 0, bulk: false }
     /**
      * Visit the entire supported IR: under `polls: 'fuel'` each fuel guard gains a poll call, and
-     * under `polls: 'io+fuel'` a poll when the fuel left reaches the slice mark, then the signals.
+     * under `polls: 'io+fuel'` each loop iteration a slice stop (a function calling into the
+     * program gets one on entry, below).
      */
     const instrument = (expression: binaryen.ExpressionRef): binaryen.ExpressionRef => {
       if (expression === 0) return 0
@@ -602,18 +621,15 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
                 binaryen.getExpressionInfo(branch.ifTrue).id === binaryen.UnreachableId && branch.ifFalse === 0) {
               debit.checks++
               if (polls === 'fuel') return module.block(null, [expression, poll()])
-              if (sliced) {
-                const reached = module.i64.le_s(module.global.get(fuelName, binaryen.i64), module.global.get(WASM_CONTINUATION_SLICE, binaryen.i64))
-                const stop = module.block(null, [expression, module.if(reached,
-                  signals === null ? poll() : module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))])
-                current.stops.push(stop)
-                return stop
-              }
             }
           }
           break
         }
-        case binaryen.LoopId: current.runs = true; child('LoopSetBody', (info as binaryen.LoopInfo).body); break
+        case binaryen.LoopId: {
+          const body = instrument((info as binaryen.LoopInfo).body)
+          api('LoopSetBody', expression, current.slicing ? module.block(null, [sliceStop(), body], binaryen.auto) : body)
+          break
+        }
         case binaryen.BreakId: {
           const branch = info as binaryen.BreakInfo
           child('BreakSetCondition', branch.condition); child('BreakSetValue', branch.value); break
@@ -625,13 +641,13 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         case binaryen.CallId: {
           const call = info as binaryen.CallInfo
           const wrapper = wrappers.get(call.target)
-          if (!boundedCalls.has(call.target)) current.runs = true
+          if (!boundedCalls.has(call.target)) current.calls = true
           if (wrapper !== undefined) (binaryen as unknown as { Call: { setTarget(call: number, target: string): void } }).Call.setTarget(expression, wrapper)
           children('CallSetOperandAt', call.operands); break
         }
         case binaryen.CallIndirectId: {
           const call = info as binaryen.CallIndirectInfo
-          current.runs = true
+          current.calls = true
           child('CallIndirectSetTarget', call.target); children('CallIndirectSetOperandAt', call.operands); break
         }
         case binaryen.LocalSetId: child('LocalSetSetValue', (info as binaryen.LocalSetInfo).value); break
@@ -700,14 +716,16 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       return expression
     }
     // Under `polls: 'io'`, the signal helper reads and restores the word at address 0: it is checked too.
-    const bodies = [...functions, ...(resident !== null && signals !== null ? [module.getFunction(signals)] : [])]
+    const signalsFunction = resident !== null && signals !== null ? module.getFunction(signals) : null
+    const bodies = [...functions, ...(signalsFunction !== null ? [signalsFunction] : [])]
     for (const fn of bodies) {
       const info = binaryen.getFunctionInfo(fn)
       if (imported(info) || info.body === 0) continue
-      current = { stops: [], runs: false }
+      // The program's own functions stop at slices; the signal helper, which is ours, does not
+      current = { slicing: sliced && fn !== signalsFunction, calls: false }
       residentScope = { fn, locals: new Map() }
-      api('FunctionSetBody', fn, instrument(info.body))
-      if (!current.runs) for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())
+      const body = instrument(info.body)
+      api('FunctionSetBody', fn, current.slicing && current.calls ? module.block(null, [sliceStop(), body], binaryen.auto) : body)
     }
     residentScope = null
     if (polls === 'fuel' && debit.checks === 0 && functions.length > 0) throw new Error('WASM_CONTINUATION_NO_CHECKPOINT_SITES')
