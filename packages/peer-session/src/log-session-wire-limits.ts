@@ -60,6 +60,12 @@ export const LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES = 8 * LOG_SERVICE_CONTENT_BAT
 /** Most nodes a `getContent` answer with `closure: true` carries, and links it queues, besides the requested ones. */
 export const LOG_SERVICE_CONTENT_CLOSURE_NODES = 4096
 
+/**
+ * Most hashes one `holdsContent` probe asks about. A writer asks only about the top of a large new
+ * graph (its interior nodes, breadth first, and nodes it does not hold itself), never every node.
+ */
+export const LOG_SERVICE_HOLDS_CONTENT_HASHES = 256
+
 /** True when a caller's options or request body list `deflate-raw` among the node encodings it reads. */
 export function acceptsDeflate(options: unknown): boolean {
   const encodings = options !== null && typeof options === 'object' ? (options as { encodings?: unknown }).encodings : undefined

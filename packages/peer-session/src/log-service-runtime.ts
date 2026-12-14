@@ -34,7 +34,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, checkPresenceChain, decodePresenceTick, isPresenceTick, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -156,9 +156,30 @@ export interface LogServiceOptions {
    * change and when a window closes (default true). `false`: only when `anchor` is called.
    */
   readonly autoAnchor?: boolean
+  /**
+   * Public content held beyond any one log: an operator's store of admitted images, shared by every
+   * log it hosts (docs/PERFORMANCE.md#shared-content-one-copy-per-host). `getContent` reads through to it,
+   * `holdsContent` and the declared-content check take its whole graphs as held, and `putContent`
+   * accepts its roots. The service never writes or sweeps it.
+   */
+  readonly sharedContent?: SharedContentSource
 }
 
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor'])
+/**
+ * Public CAS nodes shared by the logs of one host (and readable by others): read only to the
+ * service. A reader checks every node against its hash, so nothing here is trusted.
+ */
+export interface SharedContentSource {
+  /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
+  readonly store: BytesStore
+  /**
+   * Whether the whole graph under `hash` is held (an admitted root, or a node under one). Asked of
+   * nodes a log lacks; it should answer from an index, never by walking the graph.
+   */
+  holdsWhole(hash: string): Promise<boolean>
+}
+
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints, views and notices. It
@@ -195,6 +216,8 @@ export class LogService {
   readonly store: BytesStore
   readonly #casStore: BytesStore
   readonly cas: ContentAddressedStore
+  /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
+  readonly #shared: { readonly cas: ContentAddressedStore; readonly holdsWhole: (hash: string) => Promise<boolean> } | null
 
   /** Logs loaded from the store, by id. */
   readonly #logs = new Map<string, HostLogState>()
@@ -233,6 +256,8 @@ export class LogService {
       throw new Error('LOG_SERVICE_CAS_STORE: a separate casStore must support delete or deleteMany for rollback')
     }
     this.cas = new ContentAddressedStore({ store: this.#casStore })
+    const shared = options?.sharedContent
+    this.#shared = shared === undefined ? null : { cas: new ContentAddressedStore({ store: shared.store }), holdsWhole: hash => shared.holdsWhole(hash) }
   }
 
   // --- Store and calls ---
@@ -2885,7 +2910,7 @@ export class LogService {
       const rootHashes: string[] = []
       for (const r of roots) {
         if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
-        if (!known.has(r) && (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null) throw new Error('CONTENT_ROOT_UNKNOWN')
+        if (!known.has(r) && (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null && !(await this.#sharedWhole(r))) throw new Error('CONTENT_ROOT_UNKNOWN')
         rootHashes.push(r)
       }
       // A guest's upload counts against the log's guest limits like a guest's fact: without it,
@@ -2914,12 +2939,41 @@ export class LogService {
       while (todo.length > 0) {
         const hash = todo.pop()!
         const encoded = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getRaw(hash, 'public')
-        if (encoded === null) return hash
+        if (encoded === null) {
+          // Under a shared root (an admitted image): held whole, so its graph is not walked
+          if (await this.#sharedWhole(hash)) continue
+          return hash
+        }
         for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
       }
       this.#put(LogStoreKeys.contentComplete(logId, root), 1, this.#casStore)
     }
     return null
+  }
+
+  /** Whether shared content (`LogServiceOptions.sharedContent`) holds the whole graph under `hash`. */
+  async #sharedWhole(hash: string): Promise<boolean> {
+    return this.#shared !== null && await this.#shared.holdsWhole(hash)
+  }
+
+  /**
+   * Of `hashes`, the ones whose whole graph the log holds as content: a root whose graph the log
+   * was found to hold (`contentComplete`), or one shared content holds whole. A writer asks before
+   * it publishes (`LogSession.publishContent`) and sends nothing under a held node. The answer
+   * comes from records, never a walk, so a node held but never checked whole is not reported.
+   */
+  holdsContent(logId: string, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
+    return this.#run(async () => {
+      await this.#getLog(logId)
+      if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES) throw new Error('CONTENT_INVALID')
+      const held: string[] = []
+      for (const hash of hashes) {
+        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
+        if (held.includes(hash)) continue
+        if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) held.push(hash)
+      }
+      return { held }
+    })
   }
 
   /**
@@ -2946,7 +3000,13 @@ export class LogService {
       const linked: string[] = []
       let bytes = 0, plainBytes = 0
       const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
-        const got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getTransferBody(hash, compression)
+        // The log's own content first, then content shared beyond it (an admitted image)
+        let from = this.cas
+        let got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getTransferBody(hash, compression)
+        if (got === null && this.#shared !== null) {
+          from = this.#shared.cas
+          got = await this.#shared.cas.getTransferBody(hash, compression)
+        }
         if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
@@ -2955,7 +3015,7 @@ export class LogService {
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength
         if (options?.closure === true) {
-          const node = await this.cas.get(hash, 'public')
+          const node = await from.get(hash, 'public')
           if (node !== null) for (const link of node.links) if (linked.length < 16 * LOG_SERVICE_CONTENT_CLOSURE_NODES) linked.push(link)
         }
         return 'added'
@@ -3300,6 +3360,7 @@ export const LOG_SERVICE_METHODS = [
   'hasCasNode',
   'putContent',
   'getContent',
+  'holdsContent',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]

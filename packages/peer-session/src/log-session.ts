@@ -84,6 +84,7 @@ import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type Previe
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
+import { contentToPublish } from './log-content-probe.js'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import {
   type LogSessionBranchesAccess,
@@ -376,6 +377,7 @@ export {
   type LogServiceMethod,
   type LogServiceApi,
   type LogServiceOptions,
+  type SharedContentSource,
 } from './log-service-runtime.js'
 export {
   createLog,
@@ -2393,8 +2395,10 @@ export class LogSession {
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.host) throw new Error('SESSION_NO_HOST')
     // Only what the host does not hold yet: a machine's next state shares all but a few pages
-    // with the one it already took, so the walk stops at every subtree it took before
-    const hashes = [...(await cas.reachableExcept(roots, this.#hostHolds))]
+    // with the one it already took, so the walk stops at every subtree it took before. A large new
+    // graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
+    const host = this.host
+    const hashes = await contentToPublish(cas, roots, this.#hostHolds, async asked => (await host.holdsContent(this.logId, asked)).held)
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
     let sent = 0

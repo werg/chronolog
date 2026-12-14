@@ -303,6 +303,31 @@ SHA-256 for a private 16 MiB pull fell from 128 MiB hashed to 32 MiB (one hash o
 store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s. Raw results:
 `bench/results/content-before.json`, `bench/results/content-after.json`.
 
+## Shared content: one copy per host
+
+A page that pins a large public graph many pages share (an OS image: about 10,000 nodes, 137 MB)
+stores only its own nodes. Two pieces make that so:
+
+- **The service reads through to shared content.** `LogServiceOptions.sharedContent` is a
+  read-only CAS store of public nodes held for every log of a host (an operator admits whole image
+  roots into it; `holdsWhole(hash)` answers from the operator's index, never by a walk).
+  `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
+  counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
+  service never writes or sweeps it.
+- **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
+  its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
+  the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it
+  read (at most `LOG_SERVICE_HOLDS_CONTENT_HASHES`, 256). The service answers from records only: a
+  root the log was found to hold whole (`contentComplete`) or a shared one. What it holds joins the
+  session's `hostHolds`, with everything the device holds under it, and nothing under it is sent.
+  A node the device lacks past the first read gets one more probe. A smaller publication costs no
+  round trip, and a host that cannot answer gets everything new, as before.
+
+The probe only shortens the walk. A wrong answer makes a reader miss a node, which it takes from
+another source, checked against its hash. `log-shared-content.test.ts` gates it: a page binding a
+shared image uploads only its descriptor and module, a second page (on a device without the image)
+none of the image, and a reader running one package fetches that package's nodes only.
+
 ## Lazy builtins
 
 Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox.

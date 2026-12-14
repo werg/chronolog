@@ -678,5 +678,53 @@
     "replace": "a => ofFact.steps.get(a.keys.execKey) === table))",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-shared-root-not-held",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) held.push(hash)",
+    "replace": "if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) held.push(hash)",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
+  },
+  {
+    "id": "lazy-shared-declared-walked",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "          if (await this.#sharedWhole(hash)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
+  },
+  {
+    "id": "lazy-shared-not-read-through",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (got === null && this.#shared !== null) {",
+    "replace": "        if (got === null && this.#shared === null) {",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
+  },
+  {
+    "id": "lazy-shared-probe-unseeded",
+    "source": "packages/peer-session/src/log-content-probe.ts",
+    "find": "  for (const hash of (await walk(cas, added, held)).order) held.add(hash)",
+    "replace": "  for (const hash of (await walk(cas, added, held)).order) void hash",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
+  },
+  {
+    "id": "lazy-shared-probe-every-publication",
+    "source": "packages/peer-session/src/log-content-probe.ts",
+    "find": "  if (!top.capped && top.missing.length === 0) return [...top.order]",
+    "replace": "  if (!top.capped && top.missing.length === 0 && top.order.length === 0) return [...top.order]",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "sends everything new when the image is not shared, the host cannot answer, or a publication is small"
+  },
+  {
+    "id": "lazy-shared-probe-answer-unchecked",
+    "source": "packages/peer-session/src/log-content-probe.ts",
+    "find": "    if (typeof hash === 'string' && wanted.has(hash) && !held.has(hash) && !added.includes(hash)) added.push(hash)",
+    "replace": "    if (typeof hash === 'string' && !held.has(hash) && !added.includes(hash)) added.push(hash)",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "a publication takes only what it asked about, and asks again about nodes it lacks below the top"
   }
 ]

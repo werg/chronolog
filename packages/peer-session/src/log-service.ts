@@ -17,6 +17,7 @@ import {
   type LogServiceApi,
   type LogServiceMethod,
   type LogServiceOptions,
+  type SharedContentSource,
 } from './log-session.js'
 
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
@@ -139,7 +140,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor',
+  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent',
 ])
 
 /**
@@ -161,6 +162,8 @@ export function openLogServiceHost(options: {
   readonly prefetch?: (logId: string) => readonly string[] | undefined
   /** Sign anchors for logs whose settlement policy names this service's key, as they change (default true). */
   readonly autoAnchor?: boolean
+  /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
+  readonly sharedContent?: SharedContentSource
 }): LogServiceHost {
   assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')
   const service = new LogService({
@@ -172,6 +175,7 @@ export function openLogServiceHost(options: {
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
+    ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
     if (method !== 'relaySignalFrame' && !LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
