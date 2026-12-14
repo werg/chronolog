@@ -394,7 +394,7 @@
   {
     "id": "lazy-hot-pages-unprefetched",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    await this.#prefetchMachine(request, this.#keys(request, d))\n",
+    "find": "    await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))\n",
     "replace": "",
     "suite": "packages/materializer/src/machine-hot-pages.test.ts",
     "test": "a run records the pages it touched as advice outside its output and read set; a cold replica that has it fetches just those pages, runs once, and folds the same output with the same fuel"
@@ -462,5 +462,29 @@
     "replace": "await this.session.fetchContent([rootOf(target)], undefined, undefined)",
     "suite": "packages/peer-session/src/log-content-progress.test.ts",
     "test": "a cold blob read reports up to its declared size, a held one nothing, and a page client hears the owner's reads while it listens"
+  },
+  {
+    "id": "lazy-wasi-hot-pages-unprefetched",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      await this.#prefetchPages(keys, await this.#quantumMemoryRoot(request.inputs))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
+  },
+  {
+    "id": "lazy-wasi-hot-pages-next-unhinted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (d.profile === MACHINE_PROFILE || (d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs))) {",
+    "replace": "    if (d.profile === MACHINE_PROFILE) {",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "the next quantum resumes from the checkpoint a claimed answer named: its run prefetches by that claim's advice"
+  },
+  {
+    "id": "lazy-wasi-hot-pages-unclaimed",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      return { output: res.output, reads: reads as unknown as JsonValue, ...(res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }",
+    "replace": "      return { output: res.output, reads: reads as unknown as JsonValue }",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
   }
 ]

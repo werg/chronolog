@@ -20,6 +20,7 @@ import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-ru
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -900,8 +901,8 @@ export class DerivationTable implements DeriveHost {
     if (qualifying.length === 0) return null
     const output = await this.#readJson(qualifying[0]!.outputRoot, strict)
     if (output === undefined) return null
-    if (d.profile === MACHINE_PROFILE) {
-      // The machines this output names resume from roots its claimers' runs touched: remember where that advice is
+    if (d.profile === MACHINE_PROFILE || (d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs))) {
+      // The machines or the process this output names resume from roots its claimers' runs touched: remember where that advice is
       const taken = qualifying[0]!
       const hint = this.#options.claims?.(keys.drvHash).find(c => c.hotPages !== undefined && c.outputRoot === taken.outputRoot && c.readsRoot === taken.readsRoot)?.hotPages
       if (hint !== undefined) for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)
@@ -996,17 +997,18 @@ export class DerivationTable implements DeriveHost {
   }
 
   /**
-   * Before a machine run here: fetch the RAM pages it is likely to touch, one request per tree level
-   * (docs/LAZY_MEMORY.md, D), so it does not stop and start again for each page it lacks. The advice
-   * is what a run touched at a root this request names: a claim of this very run, or the claim of the
-   * answer whose output named the root. Best effort and outside the run: what it fetches changes what
-   * this replica holds, never what the run reads, outputs or is charged.
+   * Before a machine run, or a quantum of a resident Wasm process, here: fetch the memory pages it is
+   * likely to touch, one request per tree level (docs/LAZY_MEMORY.md, D), so it does not stop for
+   * each page it lacks. The advice is what a run touched at a root this request resumes from: a
+   * claim of this very run, or the claim of the answer whose output named the root. Best effort and
+   * outside the run: what it fetches changes what this replica holds, never what the run reads,
+   * outputs or is charged.
    */
-  async #prefetchMachine(request: DeriveRequest, keys: DeriveKeys): Promise<void> {
+  async #prefetchPages(keys: DeriveKeys, resumes: readonly string[]): Promise<void> {
     const fetch = this.#options.fetchClaimNodes
     if (fetch === undefined) return
     const partition = this.#options.partition ?? 'public'
-    const roots = contentResourceHashes([request.inputs, request.context]).filter(h => !this.#pagesHeld.has(h))
+    const roots = resumes.filter(h => !this.#pagesHeld.has(h))
     if (roots.length === 0) return
     const refs = new Set<string>()
     for (const c of this.#options.claims?.(keys.drvHash) ?? []) if (c.hotPages !== undefined) refs.add(c.hotPages)
@@ -1034,6 +1036,28 @@ export class DerivationTable implements DeriveHost {
       if (pages === undefined) continue
       remember(this.#pagesHeld, root, true)
       await prefetchMerklePages(this.#options.cas, root, pages, { partition, fetch }).catch(() => 0)
+    }
+  }
+
+  /** The memory root a quantum resumes from: its checkpoint's (fetched if this replica lacks it), or none. */
+  async #quantumMemoryRoot(inputs: JsonValue): Promise<string[]> {
+    const fetch = this.#options.fetchClaimNodes
+    const checkpoint = isWasiQuantum(inputs) ? (inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot : undefined
+    const hash = typeof checkpoint === 'string' ? CAS_REF.exec(checkpoint)?.[1] : undefined
+    if (hash === undefined || fetch === undefined) return []
+    const partition = this.#options.partition ?? 'public'
+    let node = await this.#options.cas.get(hash, partition)
+    if (node === null) {
+      await fetch([hash]).catch(() => {})
+      node = await this.#options.cas.get(hash, partition)
+    }
+    if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown }
+      const root = parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
+      return root === undefined ? [] : [root]
+    } catch {
+      return []
     }
   }
 
@@ -1122,6 +1146,7 @@ export class DerivationTable implements DeriveHost {
       const sb = this.#options.sandbox as { readonly jetRegistry?: JetRegistry; readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel) : undefined
+      await this.#prefetchPages(keys, await this.#quantumMemoryRoot(request.inputs))
       const res = await executeWasiProcV3({
         cas: this.#options.cas,
         descriptor: d,
@@ -1132,6 +1157,8 @@ export class DerivationTable implements DeriveHost {
         ...(sb.jetRegistry !== undefined ? { jetRegistry: sb.jetRegistry } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
+        // A lazy resume brings the pages it misses without ending the run
+        ...(this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
         drvHash: keys.drvHash,
       })
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
@@ -1139,7 +1166,7 @@ export class DerivationTable implements DeriveHost {
         : res.reads
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
-      return { output: res.output, reads: reads as unknown as JsonValue }
+      return { output: res.output, reads: reads as unknown as JsonValue, ...(res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       if (this.#wasiProcessRunner === undefined) {
@@ -1151,7 +1178,7 @@ export class DerivationTable implements DeriveHost {
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
       return { output, reads: { context: request.context } }
     }
-    await this.#prefetchMachine(request, this.#keys(request, d))
+    await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, sets => { workingSets = sets })
     if (res.usage !== undefined) this.#options.onUsage?.(res.usage)

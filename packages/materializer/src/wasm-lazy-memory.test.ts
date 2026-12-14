@@ -5,7 +5,11 @@ import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
+import { parseMachineHotPages } from './machine-hot-pages.js'
+import { MissingDependencyError } from './sandbox-errors.js'
+import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
   runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
   type LazyContinuationMemory, type WasmContinuationProgram,
@@ -248,3 +252,126 @@ async function pageLeaf(cas: ContentAddressedStore, rootRef: string, page: numbe
   const slot = async (hash: string, index: number) => hex((await cas.get(hash, 'public'))!.bytes.subarray(index * 32, index * 32 + 32))
   return slot(await slot(manifest.treeRoot, Math.floor(page / 64)), page % 64)
 }
+
+/**
+ * Working-set advice for resident processes (docs/LAZY_MEMORY.md, D): an origin runs three quanta
+ * through a derivation table; a cold replica, which fetches every node it lacks from the origin
+ * one request at a time (as a log does), resumes them with and without the advice the claims carry.
+ */
+describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
+  const ALICE = '1'.repeat(64)
+  const hex = (ref: string) => ref.slice('cas:sha256-'.length)
+
+  async function origin() {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const compiled = await compileWasmContinuation(wasm(WAT), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, residency: true })
+    const program = await putWasmContinuationProgram(cas, compiled, 'public')
+    const fn = await putWasiProcV3Descriptor(cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000,
+    }, 'public')
+    const usage: UsageVector[] = []
+    // Audit mode here too: the process-wide memo of pure runs would answer with another test's store's nodes
+    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
+    const t = new DerivationTable({
+      cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
+      onUsage: u => { usage.push(u) },
+    })
+    const step = (quantum: Record<string, JsonValue>) => ({ fn, inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, ...quantum } } as never, context: {} as never })
+    const answers: DerivationAnswer[] = []
+    let checkpoint: JsonValue | undefined
+    for (const stdin of [null, 'xy', 'z']) {
+      const request = step({ ...(checkpoint !== undefined ? { checkpointRoot: checkpoint } : {}), ...(stdin !== null ? { deliveries: [{ kind: 'stdin', data: stdin }] } : {}) })
+      await t.resolve(request)
+      const answer = t.known(request)!
+      answers.push(answer)
+      checkpoint = (answer.output as { checkpointRoot?: JsonValue }).checkpointRoot
+    }
+    return { cas, fn, step, answers, usage }
+  }
+  type Origin = Awaited<ReturnType<typeof origin>>
+
+  /** A cold replica: it holds nothing and fetches each node it lacks from the origin, counting requests. */
+  function replica(o: Origin, policy: DerivePolicy, claims: (drvHash: string) => readonly DerivationClaim[] = () => []) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const counts = { requests: 0, nodes: 0 }
+    const copy = async (hashes: readonly string[]) => {
+      counts.requests++
+      for (const h of hashes) {
+        const node = await o.cas.get(h, 'public')
+        if (node !== null) { counts.nodes++; await cas.put(node.bytes, node.links, 'public') }
+      }
+    }
+    const usage: UsageVector[] = []
+    // Audit mode: the process-wide memo of pure runs must not answer for the replica
+    const sandbox = { invoke: () => Promise.reject(new Error('no reducer sandbox')), auditMode: true }
+    const t = new DerivationTable({
+      cas, sandbox, allowed: new Set([o.fn]), policy, claims,
+      onUsage: u => { usage.push(u) }, fetchClaimNodes: copy,
+    })
+    const resolve = async (request: ReturnType<Origin['step']>): Promise<DerivationAnswer> => {
+      for (let i = 0; i < 256; i++) {
+        try {
+          await t.resolve(request)
+          return t.known(request)!
+        } catch (err) {
+          if (err instanceof MissingDependencyError) await copy([err.hash])
+          else if (err instanceof FoldInterruptedError && err.reason === 'missing-content') await copy(err.missing)
+          else throw err
+        }
+      }
+      throw new Error('too many faults')
+    }
+    return { cas, t, counts, usage, resolve }
+  }
+
+  const withoutAdvice = ({ hotPages: _hotPages, ...claim }: DerivationClaim): DerivationClaim => claim
+  const claimOf = (a: DerivationAnswer): DerivationClaim => ({
+    runtime: WASI_PROC_V3_PROFILE, signerHex: ALICE, outputRoot: a.outputRoot, readsRoot: a.readsRoot, factId: 'f'.repeat(64), ...(a.hotPagesRef !== undefined ? { hotPages: a.hotPagesRef } : {}),
+  })
+
+  it('a quantum\'s claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel', async () => {
+    const o = await origin()
+    const second = o.answers[1]!
+    expect(second.hotPagesRef).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
+    const sets = parseMachineHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
+    expect(sets).toHaveLength(1)
+    expect(sets[0]!.pages).toEqual(expect.arrayContaining([5, 77, 300, 400, 500, 700, 800]))
+    // Advice: nothing a run computes names it
+    expect(JSON.stringify([second.output, second.reads])).not.toContain(hex(second.hotPagesRef!))
+    const request = o.step({ checkpointRoot: (o.answers[0]!.output as { checkpointRoot: string }).checkpointRoot, deliveries: [{ kind: 'stdin', data: 'xy' }] })
+
+    const blind = replica(o, { mode: 'execute' })
+    const b = await blind.resolve(request)
+    const advised = replica(o, { mode: 'execute' }, drv => drv === second.keys.drvHash ? [claimOf(second)] : [])
+    const a = await advised.resolve(request)
+    for (const r of [b, a]) expect(r.outputRoot).toBe(second.outputRoot)
+    expect(blind.usage.at(-1)).toEqual(o.usage[1])
+    expect(advised.usage.at(-1)).toEqual(o.usage[1])
+    // Neither loads the image; the advised replica asks fewer times, since the run stops for no page
+    expect(advised.counts.nodes).toBeLessThan(IMAGE_PAGES / 4)
+    expect(blind.counts.nodes).toBeLessThan(IMAGE_PAGES / 4)
+    expect(advised.counts.requests).toBeLessThan(blind.counts.requests)
+    // Exactly the touched pages, where the blind run reads ahead the rest of each 64 KiB block
+    expect(advised.counts.nodes).toBeLessThan(blind.counts.nodes)
+  })
+
+  it('the next quantum resumes from the checkpoint a claimed answer named: its run prefetches by that claim\'s advice', async () => {
+    const o = await origin()
+    const [first, second, third] = o.answers as [DerivationAnswer, DerivationAnswer, DerivationAnswer]
+    const steps = [0, 1, 2].map(i => o.answers[i]!.request as ReturnType<Origin['step']>)
+    const trusting = (advice: boolean) => replica(o, { mode: 'trust', trustedSigners: '*', threshold: 1 },
+      drv => drv === first.keys.drvHash ? [claimOf(first)] : drv === second.keys.drvHash ? [advice ? claimOf(second) : withoutAdvice(claimOf(second))] : [])
+    const results = []
+    for (const advice of [false, true]) {
+      const r = trusting(advice)
+      expect((await r.resolve(steps[0]!)).basis).toBe('claimed')
+      expect((await r.resolve(steps[1]!)).basis).toBe('claimed')
+      const before = r.counts.requests
+      const n = await r.resolve(steps[2]!)
+      expect(n.outputRoot).toBe(third.outputRoot)
+      expect(n.output).toMatchObject({ status: 'exited', stdout: 'ok\n' })
+      results.push(r.counts.requests - before)
+    }
+    expect(results[1]).toBeLessThan(results[0]!)
+  })
+})
