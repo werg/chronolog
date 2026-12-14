@@ -255,6 +255,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // A quorum naming a role that day-to-day admission grants (QUORUM_APPROVER_ROLES refuses it)
     ['an approver role below admin', 'ApproverRoles == {"admin"}', 'ApproverRoles == {"admin", "writer"}', 'NoUnilateralGovernance'],
   ],
+  QuantumSignals: [
+    ['a signal delivered while a slice runs', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "running"} /\\ queued < MaxSignals', 'NothingWaitsBehindWork'],
+    ['a step past its slice', '/\\ status = "running" /\\ work < Limit /\\ since < Slice', '/\\ status = "running" /\\ work < Limit', 'BoundedStep'],
+    ['a boundary that is not a slice count', '/\\ status = "running" /\\ since >= Slice', '/\\ status = "running" /\\ since >= 1', 'LandsAtBoundary'],
+    ['a finished process taking signals', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "exited"} /\\ queued < MaxSignals', 'FinishedTakesNone'],
+    ['an ignored signal ending the program', "status' = next /\\ queued' = 0 /\\ handled' = handled + 1", "status' = \"exited\" /\\ queued' = 0 /\\ handled' = handled + 1", 'OnlyHandledEnds'],
+    ['a raised signal left queued behind running code', 'ELSE IF queued > 0 /\\ handler = "raise" THEN', 'ELSE IF FALSE THEN', 'NothingWaitsBehindWork'],
+  ],
   ReplaySequencePages: [
     ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],
     ['reuse after a change of interpretation context', 'ReuseCachedPrefix == /\\ version = 0 /\\ context = 0', 'ReuseCachedPrefix == /\\ version = 0', 'NoStaleContextPermission'],
@@ -298,6 +306,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  QuantumSignals: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
 }
 
