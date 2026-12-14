@@ -149,7 +149,8 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
           (await app.write('app', command, { command, arguments: { delta } })).materialized()
         expect((await change('increment', 10)).outcome).toBe('accepted')
         expect((await change('decrement', 3)).outcome).toBe('accepted')
-        expect((await change('decrement', 8)).rejectionCode).toBe('underflow')
+        // The refusal names its code first, then the program's detail
+        expect((await change('decrement', 8)).rejectionCode).toMatch(/^underflow: /)
         expect(await app.query('app', { query: 'summary', arguments: {} })).toMatchObject({ count: 7 })
       } finally {
         await app.close()

@@ -134,7 +134,7 @@ describe('effects on the page log', () => {
     const other = await open(writer, new MemoryBytesStore())
     await other.sync()
     const refused = await other.effects().request({ ...request, destination: 'ledger' })
-    expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required' })
+    expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
 
     // A retried request (signed again under the same command id) names the same effect
     const retried = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, commandId: 'pay-1' })

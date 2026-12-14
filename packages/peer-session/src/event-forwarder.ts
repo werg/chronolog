@@ -2,7 +2,6 @@ import { compareEntryKeys } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { awaitOwnedTask } from './lifetime.js'
 import type { LogApplicationSession, LogReadView, LogEvent, LogEvents, LogOperationInspection, LogRevision } from './log-application.js'
-import { rejectionCodeOf } from './log-application.js'
 
 export type EventForwarderSession = Pick<LogApplicationSession, 'applicationId' | 'signal' | 'onChange' | 'onStatus' | 'readView'>
 
@@ -52,7 +51,7 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
   const observation = (event: LogEvent, revision: LogRevision, present: boolean): EventDeliveryObservation => ({
     stored: true, retained: [], excluded: false, finalized: present && event.final,
     materialized: present ? { opId: event.opId, revision, outcome: event.outcome === 'accepted' ? 'accepted' : 'rejected',
-      rejectionCode: rejectionCodeOf(event.reason ?? undefined) ?? null } : null,
+      rejectionCode: event.reason } : null,
   })
   try {
     const raw = await awaitOwnedTask(signal, () => checkpoint.load())
