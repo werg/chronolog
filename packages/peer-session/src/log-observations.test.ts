@@ -1,12 +1,12 @@
 import { utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore, computeCasHash, encodeCasNode } from '@chronolog/records'
+import { PAGE_REPLAY_CAS_REF, QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore, computeCasHash, decodeCasNode, encodeCasNode } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
-import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageReplayCertificate } from './page-observation.js'
+import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageReplayCertificate, type PageSequenceReplayCertificate } from './page-observation.js'
 
 const SECRET = 'ab'.repeat(32)
 const POLL = `export default {
@@ -253,5 +253,77 @@ describe('a session reads a key-group domain only as a reader of the log', () =>
     expect((await session.syncWithHost()).rejected).toEqual([])
     expect(pulled).toContain('poll')
     await session.flush()
+  }, 180_000)
+})
+
+/** Each voter's last ballot, tallied: the verified-poll program, over the signed facts themselves. */
+const LAST_BALLOTS = {
+  profile: { kind: 'signed-updates' },
+  filter: { op: 'and', args: [
+    { op: 'eq', left: { op: 'field', path: ['topic'] }, right: { op: 'literal', value: 'votes' } },
+    { op: 'eq', left: { op: 'field', path: ['command'] }, right: { op: 'literal', value: 'vote' } },
+  ] },
+  distinct: { op: 'field', path: ['author'] },
+  output: { kind: 'tally', key: { op: 'field', path: ['input', 'choice'] } },
+} as const
+const SEQUENCE = { kind: 'page-sequence', program: LAST_BALLOTS } as const
+
+describe('page-sequence programs verified by replay (Tier R)', () => {
+  it('replays a public poll\'s program from its signed facts, delivers it through the outbox, and rejects a changed statement', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service)
+    const target = await page(service)
+    await vote(source.owner, 'yes')
+    await vote(source.voter, 'no')
+    await vote(source.voter, 'yes')
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
+    // No proof attached and a public domain: the packet is a replay of the domain's signed facts
+    const packet = await source.owner.observations.share('tally')
+    const certificate = packet.certificate as PageSequenceReplayCertificate
+    expect(certificate).toMatchObject({ page: { profile: 'page-sequence-replay/v1', domain: 'poll', programRef: PAGE_REPLAY_CAS_REF }, result: { present: true, value: { yes: 2 } } })
+    const verdict = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)), { source: source.genesis.logId })
+    expect(verdict).toMatchObject({ evidence: 'replay', domain: 'poll', result: { present: true, value: { yes: 2 } } })
+    expect(verdict.coverage.count).toBe(3)
+
+    const verify = (c: PageSequenceReplayCertificate) => verifyPageObservation({ certificate: c, nodes: packet.nodes })
+    await expect(verify({ ...certificate, result: { present: true, value: { yes: 3 } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    await expect(verify({ ...certificate, coverage: { ...certificate.coverage, count: 2 } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    // Every ballot, not each voter's last, is another statement
+    const { distinct: _distinct, ...everyBallot } = LAST_BALLOTS
+    await expect(verify({ ...certificate, projection: { kind: 'page-sequence', program: everyBallot } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    // Only the pinned replay module evaluates it
+    await expect(verify({ ...certificate, page: { ...certificate.page, programRef: `cas:sha256-${'0'.repeat(64)}` } })).rejects.toThrow('PAGE_OBSERVATION_INVALID')
+    // A fact dropped from the manifest: the facts no longer match the certificate
+    const manifest = packet.nodes.find(n => `cas:sha256-${n.hash}` === certificate.page.factsRef)!
+    const m = JSON.parse(new TextDecoder().decode(decodeCasNode(manifest.bytes).bytes)) as { facts: string[] }
+    const shorter = { ...m, facts: m.facts.slice(1) }
+    const node = encodeCasNode(utf8(JSON.stringify(shorter)), [...new Set(shorter.facts)].sort())
+    const hash = computeCasHash(utf8(JSON.stringify(shorter)), [...new Set(shorter.facts)].sort())
+    await expect(verifyPageObservation({ certificate: { ...certificate, page: { ...certificate.page, factsRef: `cas:sha256-${hash}` } }, nodes: [...packet.nodes, { hash, bytes: node }] }))
+      .rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+
+    await source.owner.outbox.install('outbox')
+    await source.owner.observations.consent('tally', [target.genesis.logId])
+    const sent = await source.owner.outbox.send('tally', target.genesis.logId)
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: SEQUENCE })
+    const follower = await target.owner.observations.follow({ genesis: source.genesis, host: service })
+    expect(follower.rejected.size).toBe(0)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', evidence: 'replay', certificate: sent.certificate, result: { value: { yes: 2 } } })
+    await follower.stop()
+  }, 180_000)
+
+  it('replays a private domain\'s program only when asked, and never publishes it through the outbox', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service, { private: true })
+    const target = await page(service)
+    await vote(source.owner, 'yes')
+    await vote(source.voter, 'no')
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
+    await expect(source.owner.observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+    const packet = await source.owner.observations.share('tally', { evidence: 'replay' })
+    expect(await verifyPageObservation(packet)).toMatchObject({ evidence: 'replay', result: { value: { yes: 1, no: 1 } } })
+    await source.owner.outbox.install('outbox')
+    await source.owner.observations.consent('tally', [target.genesis.logId])
+    await expect(source.owner.outbox.send('tally', target.genesis.logId, { evidence: 'replay' })).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
 })

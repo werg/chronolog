@@ -22,6 +22,18 @@ const MAX_PAYLOAD_BYTES: usize = 131072;
 const MAX_PARTS: usize = 64;
 const MAX_AUTHORS: usize = 128;
 const MAX_TALLY_GROUPS: usize = 64;
+/// Facts one replay run covers (`PAGE_OBSERVATION_MAX_FACTS`): a receiver's own CPU, not a prover's.
+pub const REPLAY_MAX_FACTS: usize = 8192;
+
+/// What one run may cover. The guests run under `PROOF`; the replay form under `REPLAY`.
+#[derive(Clone, Copy)]
+struct Limits {
+    facts: usize,
+    journal: usize,
+    work: usize,
+}
+const PROOF: Limits = Limits { facts: MAX_FACTS, journal: 32768, work: 1_000_000 };
+const REPLAY: Limits = Limits { facts: REPLAY_MAX_FACTS, journal: 1 << 20, work: 32_000_000 };
 const SIGNATURE_BYTES: usize = 3309;
 const KEY_BYTES: usize = 1952;
 
@@ -176,7 +188,56 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
     hex::encode(h.finalize())
 }
 
-fn parse_fact(f: &PageFact, source: &str, label: &str, authenticate: bool) -> Result<Fact> {
+/// The domain prefix of a signed fact message: ML-DSA-65 signs `FACT_DOMAIN ‖ payload`.
+pub const FACT_DOMAIN: &[u8] = b"chronolog/fact/v1";
+/// The FIPS 204 context string of every fact signature.
+pub const SIGNATURE_CONTEXT: &[u8] = b"chronolog/ML-DSA-65/v1";
+
+/// One signature a batch's facts carry, after the fact parsed: the whole input of the signature
+/// step. `verify_signatures` is the only place a signature is checked, so a split proof can commit
+/// these checks and prove them in another circuit without touching the rest of the statement.
+#[derive(Clone, Debug)]
+pub struct SignatureCheck<'a> {
+    /// The encoded ML-DSA-65 key (`KEY_BYTES`); the fact's `author` is its SHA-256.
+    pub key: Vec<u8>,
+    /// The signed payload; the message is `FACT_DOMAIN ‖ payload`, under `SIGNATURE_CONTEXT`.
+    pub payload: &'a [u8],
+    /// `SIGNATURE_BYTES`; the fact id is SHA-256 of `payload ‖ signature`.
+    pub signature: &'a [u8],
+}
+
+/// Decoded verifying keys by encoded key: decoding expands the matrix `A` from `rho`, about a third
+/// of one verification, so an author's later facts in the run skip it.
+const MAX_CACHED_KEYS: usize = 64;
+
+/// Check every signature, in order; the first refused one fails the run.
+pub fn verify_signatures(checks: &[SignatureCheck]) -> Result<()> {
+    let mut keys: BTreeMap<&[u8], VerifyingKey<MlDsa65>> = BTreeMap::new();
+    let mut message = Vec::new();
+    for c in checks {
+        let decode = || -> Result<VerifyingKey<MlDsa65>> {
+            Ok(VerifyingKey::<MlDsa65>::decode(&EncodedVerifyingKey::<MlDsa65>::try_from(c.key.as_slice()).map_err(|_| "author_length")?))
+        };
+        let decoded;
+        let public = match keys.get(c.key.as_slice()) {
+            Some(k) => k,
+            None if keys.len() < MAX_CACHED_KEYS => keys.entry(c.key.as_slice()).or_insert(decode()?),
+            None => {
+                decoded = decode()?;
+                &decoded
+            }
+        };
+        let sig = Signature::<MlDsa65>::try_from(c.signature).map_err(|_| "signature_encoding")?;
+        message.clear();
+        message.extend_from_slice(FACT_DOMAIN);
+        message.extend_from_slice(c.payload);
+        need(public.verify_with_context(&message, SIGNATURE_CONTEXT, &sig), "invalid_signature")?;
+    }
+    Ok(())
+}
+
+/// Parse and check one fact's payload; its signature is left to `verify_signatures`.
+fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str) -> Result<(Fact, SignatureCheck<'a>)> {
     need(f.payload.len() <= MAX_PAYLOAD_BYTES, "payload_limit")?;
     need(f.signature.len() == SIGNATURE_BYTES, "signature_length")?;
     let c = decode_canonical(&f.payload)?;
@@ -222,30 +283,27 @@ fn parse_fact(f: &PageFact, source: &str, label: &str, authenticate: bool) -> Re
         integers_only(p["input"], 0)?;
         commands.push((topic.to_string(), command.to_string(), shared::json_value(p["input"], 0, &mut budget)?));
     }
-    if authenticate {
-        let public = VerifyingKey::<MlDsa65>::decode(&EncodedVerifyingKey::<MlDsa65>::try_from(key).map_err(|_| "author_length")?);
-        let sig = Signature::<MlDsa65>::try_from(f.signature.as_slice()).map_err(|_| "signature_encoding")?;
-        let mut message = b"chronolog/fact/v1".to_vec();
-        message.extend(&f.payload);
-        need(public.verify_with_context(&message, b"chronolog/ML-DSA-65/v1", &sig), "invalid_signature")?;
-    }
-    Ok(Fact {
+    let fact = Fact {
         // `computeFactId`: SHA-256 of the signed payload and the signature
         id: sha256_hex(&[&f.payload, &f.signature]),
         author: sha256_hex(&[key]),
         time,
         command_id,
         commands,
-    })
+    };
+    Ok((fact, SignatureCheck { key: key.to_vec(), payload: &f.payload, signature: &f.signature }))
 }
 
 fn authored(facts: &mut [Fact]) {
     facts.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
 }
 
-fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool) -> Result<(PageAuthentication, Vec<Fact>)> {
-    need(b.salt.len() == 32 && b.facts.len() <= MAX_FACTS, "batch_limit")?;
-    let mut facts = b.facts.iter().map(|f| parse_fact(f, source, label, authenticate)).collect::<Result<Vec<_>>>()?;
+fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: Limits) -> Result<(PageAuthentication, Vec<Fact>)> {
+    need(b.salt.len() == 32 && b.facts.len() <= limits.facts, "batch_limit")?;
+    let (mut facts, checks): (Vec<_>, Vec<_>) = b.facts.iter().map(|f| parse_fact(f, source, label)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    if authenticate {
+        verify_signatures(&checks)?;
+    }
     authored(&mut facts);
     let mut coverage = BTreeSet::new();
     for f in &facts {
@@ -325,7 +383,9 @@ fn validate_program(program: &PageProgram) -> Result<()> {
     Ok(())
 }
 
-fn project(w: &PageWitness) -> Result<PageProjection> {
+/// `authenticate`: check every signature in the same run (the replay form); the projection guest
+/// leaves that to the authentication receipts it links.
+fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PageProjection> {
     need(w.program.len() <= 16384, "program_bytes_limit")?;
     let program: PageProgram = serde_json::from_str(&w.program).map_err(|_| "program_encoding")?;
     validate_program(&program)?;
@@ -333,14 +393,14 @@ fn project(w: &PageWitness) -> Result<PageProjection> {
     let mut facts = Vec::new();
     let mut coverage = BTreeSet::new();
     for b in &w.batches {
-        let (a, mut items) = batch(b, &w.source, &w.label, false)?;
+        let (a, mut items) = batch(b, &w.source, &w.label, authenticate, limits)?;
         for id in &a.coverage {
             need(coverage.insert(id.clone()), "overlapping_batches")?;
         }
         authentication.push(a);
         facts.append(&mut items);
     }
-    need(facts.len() <= MAX_FACTS, "fact_limit")?;
+    need(facts.len() <= limits.facts, "fact_limit")?;
     authentication.sort_by(|a, b| a.commitment.cmp(&b.commitment));
     need(authentication.windows(2).all(|p| p[0].commitment != p[1].commitment), "duplicate_batch")?;
     authored(&mut facts);
@@ -363,7 +423,7 @@ fn project(w: &PageWitness) -> Result<PageProjection> {
             state.as_object().unwrap().iter().map(|(k, v)| json!({"key": k, "value": v})).collect()
         }
     };
-    let mut budget = 1_000_000;
+    let mut budget = limits.work;
     let mut matched = Vec::new();
     for row in &rows {
         if as_boolean(evaluate(&program.filter, row, &mut budget)?)? {
@@ -455,21 +515,29 @@ fn check_shape(w: &PageWitness) -> Result<()> {
     need(hex64(&w.source), "source_invalid")?;
     need(w.label == "public" || w.label == "default" || hex64(&w.label), "label_invalid")
 }
-fn journal<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+fn journal<T: Serialize>(v: &T, limits: Limits) -> Result<Vec<u8>> {
     let b = serde_json::to_vec(v).map_err(|_| "journal_encoding")?;
-    need(b.len() <= 32768, "journal_limit")?;
+    need(b.len() <= limits.journal, "journal_limit")?;
     Ok(b)
 }
 /// Separate guest entrypoints keep signature verification out of the projection image.
 pub fn authenticate(w: &PageWitness) -> Result<Vec<u8>> {
     check_shape(w)?;
     need(w.mode == "authenticate" && w.batches.len() == 1 && w.program.is_empty() && w.snapshot_salt.is_empty(), "authentication_shape")?;
-    journal(&batch(&w.batches[0], &w.source, &w.label, true)?.0)
+    journal(&batch(&w.batches[0], &w.source, &w.label, true, PROOF)?.0, PROOF)
 }
 pub fn projection(w: &PageWitness) -> Result<Vec<u8>> {
     check_shape(w)?;
     need(w.mode == "project", "projection_shape")?;
-    journal(&project(w)?)
+    journal(&project(w, false, PROOF)?, PROOF)
+}
+/// The replay form (docs/VERIFIABLE_SHARING.md, Tier R): the projection guest's statement, with
+/// every signature checked in the same run, over up to `REPLAY_MAX_FACTS` facts. A receiver runs it
+/// itself (`rust/page-replay`, wasm); its journal is the one `projection` would commit.
+pub fn replay_projection(w: &PageWitness) -> Result<Vec<u8>> {
+    check_shape(w)?;
+    need(w.mode == "replay", "replay_shape")?;
+    journal(&project(w, true, REPLAY)?, REPLAY)
 }
 pub fn replay(w: &PageWitness) -> Result<Vec<u8>> {
     match w.mode.as_str() {
@@ -505,6 +573,20 @@ mod tests {
         assert_eq!(p.coverage, a.coverage);
         let expected: Value = serde_json::from_str(include_str!("../../fixtures/page-tally.expected.json")).unwrap();
         assert_eq!(p.output, expected);
+    }
+    #[test]
+    fn the_replay_form_states_what_the_projection_guest_commits_and_checks_signatures() {
+        let mut w = fixture("tally");
+        let proved = replay(&w).unwrap();
+        w.mode = "replay".into();
+        assert_eq!(replay_projection(&w).unwrap(), proved);
+        // The projection guest leaves signatures to the authentication receipts; the replay form cannot
+        w.batches[0].facts[0].signature[7] ^= 1;
+        assert_eq!(replay_projection(&w).unwrap_err(), "invalid_signature");
+        let mut w = fixture("tally");
+        assert_eq!(replay_projection(&w).unwrap_err(), "replay_shape");
+        w.mode = "replay".into();
+        assert_eq!(replay(&w).unwrap_err(), "mode_unsupported");
     }
     #[test]
     fn altered_signature_source_or_label_fail() {

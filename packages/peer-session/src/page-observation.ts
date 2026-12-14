@@ -10,8 +10,8 @@ import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, en
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import {
-  FuelMeter, MissingDependencyError, normalizeObservationProjection, normalizePageSequenceProgram, observationCoverageRelation, projectObservation,
-  putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof,
+  FuelMeter, MissingDependencyError, normalizeObservationProjection, normalizePageSequenceProgram, observationCoverageRelation, PAGE_REPLAY_CAS_REF, projectObservation,
+  putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, replayPageSequence, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof,
   type ObservationProjection, type PageSequenceProgram, type PageSequenceProofBundle, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { AUTHORITY_DOMAIN, genesisLogId, type BindRegister } from './datalog-authority.js'
@@ -75,8 +75,28 @@ export interface PageProofCertificate {
   readonly result: { readonly present: true; readonly value: JsonValue }
 }
 
-/** Either evidence kind a page shares: replay of its facts, or a proof over them. */
-export type PageObservationCertificate = PageReplayCertificate | PageProofCertificate
+/**
+ * A page-sequence replay certificate (docs/VERIFIABLE_SHARING.md, Tier R): the statement a proof
+ * certificate makes, with the domain's signed facts instead of receipts. The receiver runs the
+ * pinned replay module (`programRef`, its own copy) over them: every signature checked, the program
+ * evaluated. Coverage is the domain's fact ids, as a proof's is.
+ */
+export interface PageSequenceReplayCertificate {
+  readonly format: 'chronolog-page-observation/v1'
+  readonly source: string
+  readonly page: { readonly profile: 'page-sequence-replay/v1'; readonly genesisRef: string; readonly domain: string; readonly factsRef: string; readonly programRef: string }
+  readonly projection: PageSequenceProjection
+  /** The coverage commitment of the facts (`chronolog-coverage/v1`) and their count. */
+  readonly coverage: { readonly facts: string; readonly count: number }
+  readonly consent?: string
+  readonly result: { readonly present: true; readonly value: JsonValue }
+}
+
+/** Every evidence kind a page shares: replay of its facts (a fold, or a page-sequence program), or a proof over them. */
+export type PageObservationCertificate = PageReplayCertificate | PageProofCertificate | PageSequenceReplayCertificate
+
+const isFoldReplay = (c: PageObservationCertificate): c is PageReplayCertificate => c.page.profile === 'page-replay/v1'
+const isProof = (c: PageObservationCertificate): c is PageProofCertificate => c.page.profile === 'page-proof/v1'
 
 /** A content node of a packet (canonical encoded CAS node bytes). */
 export interface PageObservationNode { readonly hash: string; readonly bytes: Uint8Array }
@@ -179,6 +199,17 @@ export function normalizePageCertificate(raw: unknown): PageObservationCertifica
     }
   }
   exactKeys(c, ['format', 'source', 'page', 'projection', 'coverage', ...consent, 'result'])
+  if (page.profile === 'page-sequence-replay/v1') {
+    exactKeys(page, ['profile', 'genesisRef', 'domain', 'factsRef', 'programRef'])
+    if (!isRef(page.factsRef) || page.programRef !== PAGE_REPLAY_CAS_REF || result.present !== true) throw new Error('PAGE_OBSERVATION_INVALID')
+    const projection = normalizeExportProjection(c.projection)
+    if (projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_INVALID')
+    return {
+      format: 'chronolog-page-observation/v1', source: c.source,
+      page: { profile: 'page-sequence-replay/v1', genesisRef: page.genesisRef, domain: page.domain, factsRef: page.factsRef, programRef: PAGE_REPLAY_CAS_REF },
+      projection, coverage: { facts: coverage.facts, count: coverage.count }, ...tail, result: { present: true, value },
+    }
+  }
   exactKeys(page, ['profile', 'genesisRef', 'domain', 'factsRef'])
   if (page.profile !== 'page-replay/v1' || !isRef(page.factsRef) || coverage.facts !== page.factsRef) throw new Error('PAGE_OBSERVATION_INVALID')
   if (!result.present && value !== null) throw new Error('PAGE_OBSERVATION_ABSENCE_INVALID')
@@ -191,9 +222,9 @@ export function normalizePageCertificate(raw: unknown): PageObservationCertifica
   }
 }
 
-/** Every content node a certificate names (its links); the pinned verifier is not one of them. */
+/** Every content node a certificate names (its links); the pinned verifier and replay module are not among them. */
 function certificateLinks(c: PageObservationCertificate): string[] {
-  const refs = 'proof' in c
+  const refs = isProof(c)
     ? [c.page.genesisRef, ...[c.proof.projection, ...c.proof.authentication].flatMap(r => [r.receiptRef, r.journalRef])]
     : [c.page.genesisRef, c.page.factsRef]
   if (c.consent !== undefined) refs.push(c.consent)
@@ -392,14 +423,13 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
 // ── Producing ──
 
 /** The domain's facts a page-fact proof covers: what `heldFacts` returns, deduplicated, in authored order. */
-function proofFacts(genesis: DomainLogGenesis, domain: string, facts: readonly SignedFact[]): { readonly label: string; readonly facts: SignedFact[] } {
+function sequenceFacts(genesis: DomainLogGenesis, domain: string, facts: readonly SignedFact[], max: number): { readonly label: string; readonly facts: SignedFact[] } {
   if (domain === AUTHORITY_DOMAIN) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:authority-domain')
   const spec = domainSpecOf(genesis, domain)
   const ordered = authoredOrder(facts)
   checkFacts(genesis, spec, ordered)
   if (ordered.some(f => f.target.kind !== 'log')) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:fact-target')
-  if (ordered.length === 0) throw new Error('PAGE_OBSERVATION_PROOF_EMPTY')
-  if (ordered.length > PAGE_PROOF_MAX_FACTS) throw new Error('PAGE_OBSERVATION_PROOF_TOO_MANY_FACTS')
+  if (ordered.length > max) throw new Error('PAGE_OBSERVATION_TOO_MANY_FACTS')
   return { label: spec.label, facts: ordered }
 }
 
@@ -432,7 +462,8 @@ export function pageProofWitnesses(input: {
   readonly salt?: Uint8Array
 }): PageProofWitnesses {
   const program = normalizePageSequenceProgram(input.program)
-  const { label, facts } = proofFacts(input.genesis, input.domain, input.facts)
+  const { label, facts } = sequenceFacts(input.genesis, input.domain, input.facts, PAGE_PROOF_MAX_FACTS)
+  if (facts.length === 0) throw new Error('PAGE_OBSERVATION_PROOF_EMPTY')
   const salt = input.salt ?? globalThis.crypto.getRandomValues(new Uint8Array(32))
   if (salt.length !== 32) throw new Error('PAGE_OBSERVATION_PROOF_SALT_INVALID')
   const batch = { salt: [...salt], facts: facts.map(f => ({ payload: [...encodeUnsignedFactPayload(f)], signature: [...f.signature] })) }
@@ -493,6 +524,46 @@ export async function createPageObservation(input: {
     format: 'chronolog-page-observation/v1', source: input.genesis.logId,
     page: { profile: 'page-replay/v1', genesisRef: casRef(genesisHash), domain: input.domain, factsRef: casRef(factsHash) },
     projection, coverage: { facts: casRef(factsHash), count }, ...(consent === undefined ? {} : { consent }), result,
+  }))
+}
+
+interface SequenceFactsManifest {
+  readonly format: 'chronolog-page-sequence-facts/v1'
+  readonly source: string
+  readonly domain: string
+  /** The domain's facts by content hash, in authored order. */
+  readonly facts: readonly string[]
+}
+
+/**
+ * A page-sequence replay certificate over the given facts of `domain` (every fact the device holds,
+ * decrypted), evaluated here with the pinned replay module. The packet holds the genesis and the
+ * facts: over a private domain it discloses them to whoever gets it.
+ */
+export async function createPageSequenceReplayObservation(input: {
+  readonly genesis: DomainLogGenesis
+  readonly domain: string
+  readonly program: PageSequenceProgram
+  readonly facts: readonly SignedFact[]
+  readonly consent?: PageObservationPacket
+}): Promise<PageObservationPacket> {
+  const program = normalizePageSequenceProgram(input.program)
+  const { label, facts } = sequenceFacts(input.genesis, input.domain, input.facts, PAGE_OBSERVATION_MAX_FACTS)
+  const statement = await replayPageSequence({ source: input.genesis.logId, label, program,
+    facts: facts.map(f => ({ payload: encodeUnsignedFactPayload(f), signature: f.signature })) })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const genesisHash = await cas.put(encodeKernelCbor(input.genesis), [], 'public')
+  const hashes = await Promise.all(facts.map(f => cas.put(encodeSignedFact(f), [], 'public')))
+  const manifest: SequenceFactsManifest = { format: 'chronolog-page-sequence-facts/v1', source: input.genesis.logId, domain: input.domain, facts: hashes }
+  const factsHash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [...new Set(hashes)].sort(), 'public')
+  const consent = await addPacket(cas, input.consent)
+  return packetOf(cas, normalizePageCertificate({
+    format: 'chronolog-page-observation/v1', source: input.genesis.logId,
+    page: { profile: 'page-sequence-replay/v1', genesisRef: casRef(genesisHash), domain: input.domain, factsRef: casRef(factsHash), programRef: PAGE_REPLAY_CAS_REF },
+    projection: { kind: 'page-sequence', program },
+    coverage: { facts: coverageDigest(statement.coverage), count: statement.coverage.length },
+    ...(consent === undefined ? {} : { consent }),
+    result: { present: true, value: normalizeJsonValue(statement.output) },
   }))
 }
 
@@ -576,6 +647,21 @@ async function readManifest(cas: ContentAddressedStore, c: PageReplayCertificate
   return { authority: await read(sections[0]!.facts), facts: await read(sections[1]!.facts), programs: m.programs as string[] }
 }
 
+async function readSequenceFacts(cas: ContentAddressedStore, c: PageSequenceReplayCertificate): Promise<SignedFact[]> {
+  const node = await readNode(cas, parseCasRef(c.page.factsRef))
+  const m = record(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)), 'PAGE_OBSERVATION_FACTS_INVALID')
+  exactKeys(m, ['format', 'source', 'domain', 'facts'], 'PAGE_OBSERVATION_FACTS_INVALID')
+  if (m.format !== 'chronolog-page-sequence-facts/v1' || m.source !== c.source || m.domain !== c.page.domain || !Array.isArray(m.facts) ||
+      m.facts.length > PAGE_OBSERVATION_MAX_FACTS || m.facts.some(h => typeof h !== 'string' || !HASH.test(h))) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
+  const hashes = m.facts as string[]
+  if (canonicalJson([...new Set(hashes)].sort()) !== canonicalJson([...node.links])) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
+  const out: SignedFact[] = []
+  for (const h of hashes) out.push(decodeSignedFact((await readNode(cas, h)).bytes))
+  const ordered = authoredOrder(out)
+  if (ordered.length !== out.length || ordered.some((f, i) => f !== out[i])) throw new Error('PAGE_OBSERVATION_FACTS_NOT_CANONICAL')
+  return out
+}
+
 const isList = (value: unknown): boolean => Array.isArray(value)
 
 async function loadPacket(packet: PageObservationPacket, cas: ContentAddressedStore): Promise<void> {
@@ -604,6 +690,10 @@ export interface VerifyPageObservationOptions {
   readonly verifierWasm?: Uint8Array
   /** Precompiled verifier modules (static Workers). */
   readonly verifierModules?: Readonly<Record<string, WebAssembly.Module>>
+  /** The pinned page-sequence replay module's bytes (checked against `PAGE_REPLAY_CAS_REF`; default: the embedded copy). */
+  readonly replayWasm?: Uint8Array
+  /** The replay module precompiled (static Workers). */
+  readonly replayModule?: WebAssembly.Module
   /** Reject unless the certificate's source is this log id. */
   readonly source?: string
   /** Reject unless the source consented to share this export with this page log (`PAGE_OBSERVATION_NOT_CONSENTED`). */
@@ -623,7 +713,7 @@ async function verifyConsent(cas: ContentAddressedStore, c: PageObservationCerti
   if (c.consent === undefined) return null
   const node = await readNode(cas, parseCasRef(c.consent))
   const nested = normalizePageCertificate(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)))
-  if (pageObservationId(nested) !== c.consent || 'proof' in nested || nested.consent !== undefined || nested.source !== c.source ||
+  if (pageObservationId(nested) !== c.consent || !isFoldReplay(nested) || nested.consent !== undefined || nested.source !== c.source ||
       nested.projection.kind !== 'query' || nested.projection.topic !== PAGE_OUTBOX_TOPIC) throw new Error('PAGE_OBSERVATION_CONSENT_INVALID')
   const input = record(nested.projection.input, 'PAGE_OBSERVATION_CONSENT_INVALID')
   if (typeof input.consent !== 'string' || canonicalJson(nested.projection as unknown as JsonValue) !== canonicalJson(pageConsentProjection(input.consent))) throw new Error('PAGE_OBSERVATION_CONSENT_INVALID')
@@ -651,7 +741,7 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
   const genesis = await readGenesis(cas, certificate)
   const sandbox = await sandboxFor(options.sandbox)
   let verdict: Omit<PageObservationVerdict, 'consent'>
-  if ('proof' in certificate) {
+  if (isProof(certificate)) {
     if (options.verifierModules === undefined) {
       if (options.verifierWasm === undefined) throw new Error('PAGE_OBSERVATION_VERIFIER_REQUIRED')
       if (casRef(computeCasHash(options.verifierWasm, [])) !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('PAGE_OBSERVATION_VERIFIER_MISMATCH')
@@ -669,6 +759,19 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
         canonicalJson(normalizeJsonValue(statement.output)) !== canonicalJson(certificate.result.value)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
       coverage: { ids: [...statement.coverage], count: statement.coverage.length, digest }, evidence: 'page-proof' }
+  } else if (!isFoldReplay(certificate)) {
+    const label = domainSpecOf(genesis, certificate.page.domain).label
+    const facts = await readSequenceFacts(cas, certificate)
+    if (facts.length !== certificate.coverage.count) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    const statement = await replayPageSequence({
+      source: certificate.source, label, program: certificate.projection.program,
+      facts: facts.map(f => ({ payload: encodeUnsignedFactPayload(f), signature: f.signature })),
+    }, { ...(options.replayWasm === undefined ? {} : { wasm: options.replayWasm }), ...(options.replayModule === undefined ? {} : { module: options.replayModule }) })
+    const digest = coverageDigest(statement.coverage)
+    if (digest !== certificate.coverage.facts || statement.coverage.length !== certificate.coverage.count ||
+        canonicalJson(normalizeJsonValue(statement.output)) !== canonicalJson(certificate.result.value)) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,
+      coverage: { ids: [...statement.coverage], count: statement.coverage.length, digest }, evidence: 'replay' }
   } else {
     const { authority, facts } = await readManifest(cas, certificate)
     if (authority.length + facts.length !== certificate.coverage.count) throw new Error('PAGE_OBSERVATION_STATEMENT_MISMATCH')
@@ -691,8 +794,8 @@ function coverageDigest(ids: readonly string[]): string {
 /** The knowledge a verdict joins into: per source, domain and evidence kind (their coverage sets differ). */
 export function pageKnowledgeKey(certificate: PageObservationCertificate): string {
   const c = normalizePageCertificate(certificate)
-  // A proof covers the domain's facts; a replay also covers the authority domain's
-  return `${c.source}:${'proof' in c ? 'page-proof' : 'page'}:${c.page.domain}`
+  // A page-sequence statement (proved or replayed) covers the domain's facts; a fold replay also the authority domain's
+  return `${c.source}:${isFoldReplay(c) ? 'page' : 'page-sequence'}:${c.page.domain}`
 }
 
 /** How a verified coverage relates to everything known of its source: usable only when it covers it all. */

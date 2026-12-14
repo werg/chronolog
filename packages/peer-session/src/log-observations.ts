@@ -241,15 +241,25 @@ export class PageObservations {
 
   /**
    * A packet for export `name`, carrying the log's consent for it when declared: a fresh replay
-   * certificate, or for a `page-sequence` export the attached proof (`attachProof`). A replay over a
-   * private domain discloses its inner facts to whoever gets the packet: hand it to the recipient only.
+   * certificate, or for a `page-sequence` export the attached proof (`attachProof`) or a replay of
+   * the domain's signed facts. A `page-sequence` export of a public domain replays when no proof is
+   * attached; over a private domain a replay is made only when asked for. A replay over a private
+   * domain discloses its inner facts to whoever gets the packet: hand it to the recipient only.
    */
   async share(name: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<PageObservationPacket> {
     const lib = await observationLib()
     const entry = await this.#export(name)
     const consent = await this.#consentPacket(name)
     if (entry.projection.kind === 'page-sequence') {
-      if (options.evidence === 'replay') throw new Error('PAGE_OBSERVATION_REPLAY_UNAVAILABLE')
+      const proved = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
+      const label = this.#host.genesis.domains.find(d => d.domain === entry.domain)?.label
+      if (options.evidence === 'replay' || (options.evidence === undefined && (proved === null || proved.byteLength === 0) && label === 'public')) {
+        await this.#host.flush()
+        const facts = this.#host.session.heldFacts(entry.domain)
+        if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
+        return lib.createPageSequenceReplayObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts,
+          ...(consent === undefined ? {} : { consent }) })
+      }
       const raw = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
       if (raw === null || raw.byteLength === 0) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
       const stored = JSON.parse(new TextDecoder().decode(raw)) as StoredProof
@@ -531,7 +541,7 @@ export class PageOutbox {
     const entry = (await this.#observations.exports()).find(e => e.name === name)
     if (entry === undefined) throw new Error(`PAGE_OBSERVATION_EXPORT_UNKNOWN:${name}`)
     const label = this.#host.genesis.domains.find(d => d.domain === entry.domain)?.label
-    if (entry.projection.kind !== 'page-sequence' && label !== 'public') throw new Error('PAGE_OUTBOX_PRIVATE_REPLAY')
+    if (label !== 'public' && (entry.projection.kind !== 'page-sequence' || options.evidence === 'replay')) throw new Error('PAGE_OUTBOX_PRIVATE_REPLAY')
     if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) throw new Error('PAGE_OUTBOX_NOT_INSTALLED')
     const consent = await this.#observations.consentOf(name)
     if (consent === null || (consent.to !== '*' && !consent.to.includes(target))) throw new Error('PAGE_OUTBOX_NOT_CONSENTED')
