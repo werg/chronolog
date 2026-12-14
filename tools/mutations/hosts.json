@@ -374,5 +374,29 @@
     "replace": "    const starting = this.#workers.filter(w => w.starting).length",
     "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
     "test": "moves queued own work in process when the worker started for it fails and every counted worker runs a job"
+  },
+  {
+    "id": "hosts-compute-chain-unordered",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "    if (chain === undefined) return run()\n    const before = this.#chains.get(chain)",
+    "replace": "    if (chain === undefined || chain !== undefined) return run()\n    const before = this.#chains.get(chain)",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "keeps one compute chain sequential while other work takes a free worker"
+  },
+  {
+    "id": "hosts-cap-ignores-phone",
+    "source": "packages/kernel/src/compute-pool.ts",
+    "find": "  if (env.mobile === true) return 1\n",
+    "replace": "",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "caps active workers at hardwareConcurrency − 1, at least one, one on a phone; no spawn means in process"
+  },
+  {
+    "id": "hosts-cap-every-core",
+    "source": "packages/kernel/src/compute-pool.ts",
+    "find": "  return Math.max(1, Math.floor(cores) - 1)",
+    "replace": "  return Math.max(1, Math.floor(cores))",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "caps active workers at hardwareConcurrency − 1, at least one, one on a phone; no spawn means in process"
   }
 ]

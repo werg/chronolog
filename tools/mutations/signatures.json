@@ -86,5 +86,13 @@
     "replace": "    if (!verifyMLDSA65Representative(hexToBytes(r.publicKey), hexToBytes(r.mu), hexToBytes(r.signature))) void 0",
     "suite": "packages/verify/src/page-signature-rows.test.ts",
     "test": "checks every disclosed signature itself, even when the statement matches the rows"
+  },
+  {
+    "id": "signatures-receipt-for-rejected-signature",
+    "source": "packages/protocol/src/primitives.ts",
+    "find": "  if (ok) receipts?.push(key)\n  verifyMemo.set(key, ok)",
+    "replace": "  receipts?.push(key)\n  verifyMemo.set(key, ok)",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "gives the same receipts in process, on one worker and on two, none for a forgery, without loading QuickJS or SQLite"
   }
 ]
