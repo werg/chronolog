@@ -510,5 +510,13 @@
     "replace": "if (!held(id)) checks.push({ fact: f })",
     "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
     "test": "a catch-up past a checkpoint floor prewarms nothing behind it: only the facts the device checks reach the pool"
+  },
+  {
+    "id": "peers-checkpoint-floor-envelopes-prewarmed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) continue\n        checks.push({ envelope: env })",
+    "replace": "        checks.push({ envelope: env })",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a private catch-up past a checkpoint floor prewarms no envelope behind it"
   }
 ]
