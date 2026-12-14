@@ -8,7 +8,7 @@ import {
   type FactPart,
   type UnsignedFact,
 } from './codec.js'
-import { JetRegistry } from './contracts.js'
+import { auditProvingForm, JetRegistry, parseJetManifest } from './contracts.js'
 import { ZERO_USAGE } from './fuel.js'
 
 const LOG_ID = 'a'.repeat(64)
@@ -98,5 +98,38 @@ describe('Phase 0 contracts: semantic intent identity & JetRegistry', () => {
 
     registry.unquarantine('jet-riscv')
     expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1' })?.jetId).toBe('jet-riscv')
+  })
+
+  it('audits a proving-form jet on the prover side and quarantines it on a wrong verdict', async () => {
+    const jet = { jetId: 'mldsa65-batch-stark', programHash: '2'.repeat(64), profileId: 'wasm-pure' as const }
+    const manifest = parseJetManifest({
+      format: 'chronolog-jet-manifest/v1', jetId: jet.jetId, version: 'v1', targetProgram: jet.programHash, profile: 'wasm-pure',
+      abi: 'stark-verifier-wasm-v1', artifact: `cas:sha256-${'c'.repeat(64)}`, usageParity: 'bounded-oracle',
+      buildAttestation: { builder: 'build.mjs', sourceCommit: 'tree-sha256:0', reproducible: true },
+    })
+    expect(manifest.abi).toBe('stark-verifier-wasm-v1')
+    const canonical = (x: number) => x % 2 === 0
+    let calls = 0
+    const counted = (x: number) => { calls++; return canonical(x) }
+
+    const never = new JetRegistry({ auditSampleRate: 0 })
+    expect(await auditProvingForm(never, jet, 'op-1', [1, 2], [true, true], counted)).toBe(true)
+    expect(calls).toBe(0)
+
+    const always = new JetRegistry({ auditSampleRate: 1 })
+    expect(await auditProvingForm(always, jet, 'op-1', [2, 3, 4], [true, false, true], counted)).toBe(true)
+    expect(calls).toBe(3)
+    expect(always.diagnostics().audits).toBe(1)
+    expect(always.isQuarantined(jet.jetId)).toBe(false)
+
+    expect(await auditProvingForm(always, jet, 'op-2', [2, 3], [true, true], counted)).toBe(false)
+    expect(always.isQuarantined(jet.jetId)).toBe(true)
+    expect(always.divergences()).toHaveLength(1)
+    expect(always.divergences()[0]!.reason).toContain('input 1')
+    // Once quarantined the proving form is refused without re-auditing.
+    calls = 0
+    expect(await auditProvingForm(always, jet, 'op-3', [2], [true], counted)).toBe(false)
+    expect(calls).toBe(0)
+    await expect(auditProvingForm(always, { ...jet, jetId: 'other' }, 'op-4', [2], [], counted)).rejects.toThrow('JET_AUDIT_LENGTH_MISMATCH')
   })
 })
