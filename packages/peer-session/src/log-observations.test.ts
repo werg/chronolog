@@ -227,3 +227,31 @@ describe('verified observations between page logs', () => {
     await expect(source.owner.outbox.send('tally', target.genesis.logId)).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
 })
+
+describe('a session reads a key-group domain only as a reader of the log', () => {
+  it('a visitor never asks for the group domain; once admitted, it reads it', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service, { private: true })
+    await vote(source.voter, 'blue')
+    const pulled: string[] = []
+    const host = new Proxy(service, { get(target, key) {
+      const value = Reflect.get(target, key, target)
+      if (key !== 'pullAfter' || typeof value !== 'function') return typeof value === 'function' ? value.bind(target) : value
+      return (logId: string, domain: string, ...rest: unknown[]) => { pulled.push(domain); return value.call(target, logId, domain, ...rest) }
+    } })
+    const visitor = createLogIdentity()
+    const session = new LogSession({ logId: source.genesis.logId, identity: visitor, host, domains: source.genesis.domains,
+      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+    await session.bootFromHost()
+    const synced = await session.syncWithHost()
+    expect(pulled).toContain('outbox')
+    expect(pulled).not.toContain('poll')
+    expect(synced.rejected.filter(r => r.code === 'PULL_UNAUTHORIZED')).toEqual([])
+    // Admitted as a writer (a reader of the log), the next sync reads the group's domain
+    await admitPrincipal(service, source.genesis.logId, { admitter: source.ownerIdentity, principalHex: visitor.publicKeyHex, role: 'writer' })
+    pulled.length = 0
+    expect((await session.syncWithHost()).rejected).toEqual([])
+    expect(pulled).toContain('poll')
+    await session.flush()
+  }, 180_000)
+})
