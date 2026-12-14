@@ -15,7 +15,8 @@ import {
   computeTotalFuel,
   createEmptyProllyTree,
   createLogIdentity,
-  DATALOG_DEFAULT_COST_SCHEDULE,
+  delegationWorkloadFacts,
+  delegationWorkloadProgram,
   decodeProllyProof,
   DEFAULT_COST_SCHEDULE,
   deleteProllyEntry,
@@ -29,7 +30,6 @@ import {
   generateEpochKey,
   groupEpoch,
   getProllyRootInfo,
-  getStandardJetAnalyzedProgram,
   mutateProllyTree,
   NegentropyReconciler,
   proveAbsence,
@@ -44,14 +44,12 @@ import {
   signFact,
   SovereignFuelExhaustedError,
   SovereignFuelMeter,
-  standardJetInputToFacts,
   toStorageKey,
   VerifierFuelCeilingError,
   verifyAuthorityCanProof,
   verifyProllyProof,
   vInt,
   vString,
-  WasmAuthorityJet,
   admitPrincipal,
   createLog,
   removeMemberAndRotateGroup,
@@ -62,9 +60,6 @@ import type {
   CostSchedule,
   DatalogTuple,
   DomainProgram,
-  JetGrantInput,
-  JetImpliesInput,
-  JetRevokeInput,
   NegentropyItem,
   ProllyAbsenceProof,
   ProllyChunkerConfig,
@@ -75,7 +70,10 @@ import type {
   ProllyMutation,
   ProllyProof,
   UsageVector,
-  WasmJetInput,
+  WorkloadGrant,
+  WorkloadImplies,
+  WorkloadRevoke,
+  DelegationWorkloadInput,
 } from '@chronolog/peer-session'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
@@ -575,23 +573,22 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   // =========================================================================
   // 3. Authority differential chaos
   // =========================================================================
-  describe('3. Authority 3-Way Differential Chaos (Reference === SQL/DBSP+DRed === Rust WASM Jet)', () => {
+  describe('3. Authority Differential Chaos (Reference === SQL/DBSP+DRed)', () => {
     it('maintains bit-identical authorityRoot, can, settled, thin-client Prolly proofs, and fuel-exhaustion boundary parity across 45 randomized histories', async () => {
-      const analyzed = getStandardJetAnalyzedProgram()
-      const jet = await WasmAuthorityJet.create()
+      const analyzed = delegationWorkloadProgram()
       const cas = createTestCas()
       const rng = mulberry32(0x30da_7a10)
 
       const users = ['alice', 'bob', 'carol', 'dave', 'eve', 'frank', 'grace']
       const caps = ['owner', 'admin', 'write', 'read']
       const resources = ['doc1', 'doc2', 'doc3']
-      const implies: JetImpliesInput[] = [
+      const implies: WorkloadImplies[] = [
         { parentCap: 'owner', childCap: 'admin' },
         { parentCap: 'admin', childCap: 'write' },
         { parentCap: 'write', childCap: 'read' },
       ]
 
-      const toGrantTuple = (g: JetGrantInput): DatalogTuple => [
+      const toGrantTuple = (g: WorkloadGrant): DatalogTuple => [
         vString(g.hash),
         vString(g.issuer),
         vString(g.subject),
@@ -601,7 +598,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         vInt(BigInt(g.until)),
       ]
 
-      const toRevokeTuple = (r: JetRevokeInput): DatalogTuple => [
+      const toRevokeTuple = (r: WorkloadRevoke): DatalogTuple => [
         vString(r.grantHash),
         vInt(BigInt(r.from)),
       ]
@@ -613,11 +610,11 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
       for (let h = 0; h < 45; h += 1) {
         const evalPos = BigInt(randInt(rng, 25, 75))
-        const activeGrants = new Map<string, JetGrantInput>()
-        const activeRevokes = new Map<string, JetRevokeInput>()
+        const activeGrants = new Map<string, WorkloadGrant>()
+        const activeRevokes = new Map<string, WorkloadRevoke>()
         let nextGrantSeq = 0
 
-        const addGrant = (g: JetGrantInput): JetGrantInput => {
+        const addGrant = (g: WorkloadGrant): WorkloadGrant => {
           activeGrants.set(g.hash, g)
           return g
         }
@@ -649,7 +646,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             until,
           })
           if (rng() < 0.25) {
-            const rev: JetRevokeInput = { grantHash: g.hash, from: BigInt(randInt(rng, 5, 80)) }
+            const rev: WorkloadRevoke = { grantHash: g.hash, from: BigInt(randInt(rng, 5, 80)) }
             activeRevokes.set(`${rev.grantHash}:${rev.from}`, rev)
           }
         }
@@ -672,7 +669,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
         }
 
-        const buildInput = (): WasmJetInput => ({
+        const buildInput = (): DelegationWorkloadInput => ({
           evalPos,
           grants: [...activeGrants.values()],
           revokes: [...activeRevokes.values()],
@@ -684,31 +681,25 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
         const initialInput = buildInput()
         const sqlEval = evaluateSqlDbsp(analyzed, {
-          facts: standardJetInputToFacts(initialInput),
+          facts: delegationWorkloadFacts(initialInput),
           recomputeThresholdRatio: 0.45,
         })
 
         try {
-          const verify3Way = async (checkProofs: boolean): Promise<void> => {
+          const verifyParity = async (checkProofs: boolean): Promise<void> => {
             const curInput = buildInput()
-            const curFacts = standardJetInputToFacts(curInput)
+            const curFacts = delegationWorkloadFacts(curInput)
             const refRes = evaluateProgram(analyzed, { facts: curFacts })
-            const jetRes = jet.evaluate(curInput)
 
             expect(sqlEval.query('can')).toEqual(refRes.query('can'))
-            expect(jetRes.can).toEqual(refRes.query('can'))
             expect(sqlEval.query('settled')).toEqual(refRes.query('settled'))
-            expect(jetRes.settled).toEqual(refRes.query('settled'))
 
-            const [cRef, cSql, cJet] = await Promise.all([
+            const [cRef, cSql] = await Promise.all([
               commitAuthorityToProlly(cas, analyzed, refRes),
               commitAuthorityToProlly(cas, analyzed, sqlEval),
-              commitAuthorityToProlly(cas, analyzed, jetRes),
             ])
             expect(cSql.authorityRoot).toBe(cRef.authorityRoot)
-            expect(cJet.authorityRoot).toBe(cRef.authorityRoot)
             expect(cSql.relationRoots).toEqual(cRef.relationRoots)
-            expect(cJet.relationRoots).toEqual(cRef.relationRoots)
             totalStepChecks += 1
 
             if (checkProofs) {
@@ -726,14 +717,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
                 expect(allowProof.allowed).toBe(true)
                 expect(verifyAuthorityCanProof(cRef.authorityRoot, allowProof).valid).toBe(true)
                 expect(verifyAuthorityCanProof(cSql.authorityRoot, allowProof).valid).toBe(true)
-                expect(verifyAuthorityCanProof(cJet.authorityRoot, allowProof).valid).toBe(true)
                 // Tampered root must fail!
                 expect(verifyAuthorityCanProof(corruptHex(cRef.authorityRoot, rng), allowProof).valid).toBe(false)
                 totalProofChecks += 1
               }
 
               // Negative proof for guaranteed unauthorized query
-              const denyProof = await proveAuthorityCan(cas, analyzed, cJet, {
+              const denyProof = await proveAuthorityCan(cas, analyzed, cSql, {
                 principal: vString('nobody_outsider'),
                 action: vString('owner'),
                 resource: vString('doc1'),
@@ -745,7 +735,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             }
           }
 
-          await verify3Way(true)
+          await verifyParity(true)
 
           // Snapshot watermark before churn so we can test watermark rewind later
           const wmName = `wm-${h}`
@@ -758,7 +748,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           const toRevoke = shuffle(grantList, rng).slice(0, randInt(rng, 2, 4))
           const step1Deltas: Array<{ relation: string; tuple: DatalogTuple; weight: 1 | -1 }> = []
           for (const g of toRevoke) {
-            const rev: JetRevokeInput = { grantHash: g.hash, from: BigInt(randInt(rng, 1, Number(evalPos))) }
+            const rev: WorkloadRevoke = { grantHash: g.hash, from: BigInt(randInt(rng, 1, Number(evalPos))) }
             const rKey = `${rev.grantHash}:${rev.from}`
             if (!activeRevokes.has(rKey)) {
               activeRevokes.set(rKey, rev)
@@ -767,7 +757,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
           if (step1Deltas.length > 0) {
             sqlEval.applyDeltas(step1Deltas)
-            await verify3Way(false)
+            await verifyParity(false)
           }
 
           // Step 2: Retract revocations AND add/retract grants (`weight: -1` + `weight: 1`)
@@ -779,9 +769,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             step2Deltas.push({ relation: 'revoke', tuple: toRevokeTuple(rev), weight: -1 })
           }
           // Add 2 speculative grants then retract 1 existing grant
-          const specGrants: JetGrantInput[] = []
+          const specGrants: WorkloadGrant[] = []
           for (let s = 0; s < 2; s += 1) {
-            const g: JetGrantInput = {
+            const g: WorkloadGrant = {
               hash: `g_${h}_${nextGrantSeq++}`,
               issuer: pick(rng, ['root', ...users]),
               subject: pick(rng, users),
@@ -796,7 +786,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
           if (step2Deltas.length > 0) {
             sqlEval.applyDeltas(step2Deltas)
-            await verify3Way(false)
+            await verifyParity(false)
           }
 
           // Retract the speculative grants via `weight: -1`
@@ -805,7 +795,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             return { relation: 'grant', tuple: toGrantTuple(g), weight: -1 as const }
           })
           sqlEval.applyDeltas(retractDeltas)
-          await verify3Way(h % 3 === 0)
+          await verifyParity(h % 3 === 0)
 
           // Step 3: Explicit watermark rewind -> restores EXACT watermark state across all 3 engines!
           if (h % 2 === 0) {
@@ -815,13 +805,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             activeRevokes.clear()
             for (const [k, v] of wmRevokesSnapshot.entries()) activeRevokes.set(k, v)
             totalWatermarkRewinds += 1
-            await verify3Way(false)
+            await verifyParity(false)
           }
 
-          // Step 4: Exact fuel-exhaustion boundary parity & randomized tight budgets across ALL 3 engines!
+          // Step 4: Exact fuel-exhaustion boundary parity & randomized tight budgets across both engines
           if (h < 15) {
             const fuelInput = buildInput()
-            const fuelFacts = standardJetInputToFacts(fuelInput)
+            const fuelFacts = delegationWorkloadFacts(fuelInput)
 
             const refFull = evaluateProgram(analyzed, { facts: fuelFacts })
             expect(() => evaluateProgram(analyzed, { facts: fuelFacts, maxFuel: refFull.totalFuel })).not.toThrow()
@@ -849,18 +839,12 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
               sqlCold.close()
             }
 
-            const jetFull = jet.evaluate(fuelInput)
-            const exactJetFuel = jetFull.steps * DATALOG_DEFAULT_COST_SCHEDULE.sqlSteps
-            expect(jet.evaluate(fuelInput, { maxFuel: exactJetFuel }).can).toEqual(jetFull.can)
-            expect(() => jet.evaluate(fuelInput, { maxFuel: exactJetFuel - 1 })).toThrow(FuelExhaustedError)
-
-            // Randomized tight budget strictly below all 3 engines' thresholds -> identical `vm:fuel_exhausted`
-            const minThreshold = Math.min(refFull.totalFuel, sqlEval.totalFuel, exactJetFuel)
+            // Randomized tight budget strictly below both engines' thresholds -> identical `vm:fuel_exhausted`
+            const minThreshold = Math.min(refFull.totalFuel, sqlEval.totalFuel)
             const tightBudget = randInt(rng, 1, Math.max(1, Math.min(minThreshold - 1, 25)))
             for (const run of [
               () => evaluateProgram(analyzed, { facts: fuelFacts, maxFuel: tightBudget }),
               () => evaluateSqlDbsp(analyzed, { facts: fuelFacts, maxFuel: tightBudget }),
-              () => jet.evaluate(fuelInput, { maxFuel: tightBudget }),
             ]) {
               let caught: unknown
               try {

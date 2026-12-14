@@ -11,23 +11,24 @@ takeover governance, publishing rules, builder trust, sovereign fuel budgets, in
 notification revocation, and Paranoid trust axes in **one deterministic, terminating, stratifiable
 Datalog language**.
 
-Three evaluators implement this specification:
+Two evaluators implement this specification:
 
 1. **Reference Interpreter** (`@chronolog/datalog`, Phase 1): direct executable semantics.
 2. **SQL/DBSP + DRed Evaluator** (Phase 2): compiles arbitrary rule sets to fuel-metered SQLite-CAS
    with incremental Z-set maintenance and recursive deletion.
-3. **Ascent Native/WASM Jets** (Phase 2): ahead-of-time compiled jets for the standard presets.
+
+A Rust authority jet was measured against the incremental path and deleted; it never beat it
+([performance](PERFORMANCE.md#authority-jet-measured-and-deleted)).
 
 **Normative Parity Law.** For every well-formed program $P$, input fact store $F$, imported/view
 cuts $(I, V)$, hook oracle $H$, clock time $\tau$, `CostSchedule` $W$, and fuel cap $B$:
 
-- Either all three evaluators terminate with identical canonical tuple sets for every relation and
-  bit-identical canonical prolly-tree `authorityRoot`s, OR all three abort with
+- Either both evaluators terminate with identical canonical tuple sets for every relation and
+  bit-identical canonical prolly-tree `authorityRoot`s, OR both abort with
   `FuelExhaustedError` (`vm:fuel_exhausted`) at the same logical `UsageVector` boundary (see §7 for
   which evaluators currently meet the fuel half of this law).
 - An accelerator that cannot reproduce the reference for a program or input MUST refuse with a
-  deterministic error (the jet's `DatalogJetUnsupportedError`, `DATALOG_JET_UNSUPPORTED`) rather
-  than return a different answer; callers then use the reference.
+  deterministic error rather than return a different answer; callers then use the reference.
 - Provenance proofs are **never** stored inside hashed relation state; they are reconstructed on
   demand by deterministic top-down search over materialized relations.
 
@@ -261,7 +262,7 @@ $$M_{s+1} = \mathrm{lfp}\bigl(T_s,\; M_s\bigr)$$
 
 where $T_s$ is the immediate consequence operator of stratum $s$'s rules, computed via **semi-naive
 evaluation** until $\Delta = \emptyset$. Every evaluator runs this one algorithm
-(`evaluateStratum` in `reference.ts`; the Rust jet's `evaluate_program_bin` is its port):
+(`evaluateStratum` in `reference.ts`):
 
 1. **Pass 0.** Every rule fires once against $\mathrm{total}$; its new head tuples form $\Delta$
    and are merged into $\mathrm{total}$ after the pass. A recursive stratum also seeds $\Delta$
@@ -374,23 +375,6 @@ checks through `evaluateChecks`); since `totalFuel` only grows, "aborts at the s
   `rank` or hook builtins, each only when its inputs changed), and charge the work they perform
   under the same schedule; `maxFuel` bounds that step, and an exhausted (or otherwise failing) apply
   is rolled back atomically.
-- The Rust jet runs the algorithm of §6.2 and counts its steps at exactly the reference's
-  `sqlSteps` charge points, so for every program it evaluates `steps` equals the reference's
-  `usage.sqlSteps` (the random-program differential suite asserts this). It does not count the
-  other components (`jsTicks`, `pageReads`, `pageWrites`, `casBytes`, …): its budget
-  (`budgetSteps = n` succeeds iff `n >= steps`; `maxFuel` converts to
-  `floor(maxFuel / schedule.sqlSteps)` steps) bounds the same work but exhausts at a different
-  `maxFuel` than the reference's `totalFuel`. Hook builtins on the preset path are resolved to
-  relations before the jet runs, so there its steps also count those relations' probes.
-
-**Jet refusals.** The jet evaluates the general `CDLG\x01` IR only (no per-ruleset twin). It refuses
-(`DatalogJetUnsupportedError`) integer arithmetic or inputs outside i128, rank order values that
-are or contain records, composite tuples anywhere but a rank key / order, IR fields wider than the
-format (relation arity > 255, more than 65535 relations / variables), non-literal ground facts,
-`hash(...)`, `.field` / record expressions, and — on the general `evaluateProgram` path — any
-builtin, because hooks are not resolved there (`not attests(...)` would otherwise read as true).
-`authority-jet.wasm` is built only by `tools/build-authority-jet.mjs`; its manifest pins the Rust
-sources' hash and a test fails when the artifact is stale.
 
 ---
 

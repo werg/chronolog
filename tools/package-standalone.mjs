@@ -123,7 +123,7 @@ export const STANDALONE_SPECS = {
   datalog: {
     name: '@chronolog/datalog',
     slug: 'chronolog-datalog',
-    description: 'Biscuit-style stratifiable Datalog authority engine with JS reference, SQL/DBSP, and compiled Rust WASM jet (authority-jet.wasm)',
+    description: 'Biscuit-style stratifiable Datalog authority engine with a JS reference interpreter and an incremental SQL/DBSP evaluator',
     repositoryDirectory: 'packages/datalog',
     workspacePackageJson: 'packages/datalog/package.json',
     readmePath: 'packages/datalog/README.md',
@@ -131,22 +131,14 @@ export const STANDALONE_SPECS = {
       index: 'packages/datalog/src/index.ts',
     },
     portableEntries: ['index'],
-    assets: [
-      { src: 'packages/datalog/wasm/authority-jet.wasm', dest: 'wasm/authority-jet.wasm' },
-    ],
-    extraExports: {
-      './authority-jet.wasm': './wasm/authority-jet.wasm',
-    },
-    keywords: ['chronolog', 'datalog', 'authorization', 'wasm', 'dbsp'],
+    keywords: ['chronolog', 'datalog', 'authorization', 'dbsp'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
-        import { parseProgram, analyzeProgram, evaluateProgram, loadAuthorityJetModule } from '@chronolog/datalog'
+        import { parseProgram, analyzeProgram, evaluateProgram } from '@chronolog/datalog'
         const prog = analyzeProgram(parseProgram('member("alice"). allow(X) :- member(X).'))
         const out = evaluateProgram(prog)
         assert.equal(out.query('allow').length, 1)
-        const mod = await loadAuthorityJetModule()
-        assert.ok(mod instanceof WebAssembly.Module)
       `)
     },
   },

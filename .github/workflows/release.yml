@@ -317,9 +317,9 @@ jobs:
           node --input-type=module -e '
             import assert from "node:assert/strict"
             import { buildProllyTree } from "@chronolog/prolly"
-            import { loadAuthorityJetModule } from "@chronolog/datalog"
+            import { analyzeProgram, evaluateProgram, parseProgram } from "@chronolog/datalog"
             import { createSqliteCasDriver } from "chronolog-db"
             assert.equal(typeof buildProllyTree, "function")
-            assert.ok((await loadAuthorityJetModule()) instanceof WebAssembly.Module)
+            assert.equal(evaluateProgram(analyzeProgram(parseProgram("ok(\"yes\")."))).query("ok").length, 1)
             assert.ok((await createSqliteCasDriver()).builtinId.startsWith("sqlite-cas@"))
           '

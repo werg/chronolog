@@ -5,7 +5,7 @@
  *    side-by-side into one isolated external project and verifies:
  *    - Cross-package `instanceof CasMissingNodeError` works between `@chronolog/records`
  *      and `@chronolog/materializer` (bundle-safe brand symbol).
- *    - Prolly trees, Datalog + authority-jet.wasm, Kernel fuel, SQLite-CAS, Materializer,
+ *    - Prolly trees, Datalog, Kernel fuel, SQLite-CAS, Materializer,
  *      Protocol, Crypto, and Derivations interoperate cleanly in one consumer app.
  * 2. Umbrella + CLI + TypeScript E2E test: installs `@chronolog/peer-session` + `@chronolog/pack`
  *    into isolated external directories for all 4 templates (`counter`, `sql`, `private`, `worker`),
@@ -64,7 +64,7 @@ try {
     import { generateMlKemKeyPair, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
     import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
     import { buildProllyTree } from '@chronolog/prolly'
-    import { parseProgram, analyzeProgram, evaluateProgram, loadAuthorityJetModule } from '@chronolog/datalog'
+    import { parseProgram, analyzeProgram, evaluateProgram } from '@chronolog/datalog'
     import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
     import { createSqliteCasDriver } from 'chronolog-db'
     import { QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
@@ -97,7 +97,6 @@ try {
     assert.equal(typeof buildProllyTree, 'function')
     const prog = analyzeProgram(parseProgram('ok("yes").'))
     assert.equal(evaluateProgram(prog).query('ok').length, 1)
-    assert.ok((await loadAuthorityJetModule()) instanceof WebAssembly.Module)
 
     const meter = new SovereignFuelMeter({ budget: 500, schedule: DEFAULT_COST_SCHEDULE })
     assert.equal(meter.remaining, 500)

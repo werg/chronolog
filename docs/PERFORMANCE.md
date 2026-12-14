@@ -837,6 +837,45 @@ before ran at load ≈ 7–12, after at ≈ 3–5):
 The debounced local-cache persist still re-encodes the cache. Folding bounds active reducer
 replay, while persisted coverage, retained-resource roots and audit metadata can grow with history.
 
+## Authority jet: measured and deleted
+
+The Rust authority jet (`authority-jet.wasm`, `WasmAuthorityJet`) was measured against the incremental path
+(`IncrementalDatalogViews.syncBaseFactsSync`), the engine the page-log authority fold runs, before deciding
+whether to register it in the kernel `JetRegistry`. It was deleted, together with its loader, the `CDLG`
+compiler, `tools/build-authority-jet.mjs` and the `rust/authority-jet` crate. This is the measurement.
+
+Setup: Node 24, shared 16-core machine under load, with medians over repeated runs. The workloads were the
+attested and open admission presets, at 1k, 5k and 10k members. Answers were equal in every case. The
+"new member" column is the cost of one more admit: one incremental sync, against a full jet evaluation
+(the jet has no incremental mode).
+
+| Preset, members | cold incremental | cold reference | cold jet | new member, incremental | new member, jet | revoke, incremental |
+|---|---|---|---|---|---|---|
+| attested 1k | 1777 ms | 1990 ms | 2837 ms | 5.5 ms | 2124 ms | 8.3 ms |
+| attested 5k | 8901 ms | 8601 ms | 11933 ms | 26.6 ms | 11174 ms | 39.4 ms |
+| attested 10k | 21108 ms | 16745 ms | 19932 ms | 48.5 ms | 13825 ms | 58.0 ms |
+| open 1k | 473 ms | 437 ms | 354 ms | 1.2 ms | 319 ms | 2.0 ms |
+| open 5k | 2052 ms | 2228 ms | 2585 ms | 9.8 ms | 3049 ms | 12.1 ms |
+| open 10k | 4684 ms | 4587 ms | 5989 ms | 16.5 ms | 5932 ms | 29.0 ms |
+
+A cold fold of 2,000 attested facts applied one at a time takes 13.2 s incrementally. The jet took
+27.2 s for its first 200 facts.
+
+The decision rule was: delete the jet if it never wins, and dispatch it only on cold evaluation if it
+wins only there.
+
+- **Incremental.** The jet never wins: a new member costs 266 to 420 times more through it.
+- **Cold.** It wins once, on open at 1k, by 119 ms. Elsewhere it loses to the incremental path or to the
+  reference interpreter.
+- **Rotations** are incremental deltas under the authority model (`docs/AUTHORITY_MODEL.md` §10), so a
+  full re-evaluation is the wrong shape for them too.
+
+The measurement also shows that the incremental per-write cost grows with members, from 5.5 ms to 48.5 ms
+between 1k and 10k (attested). This is not jet-related. `config("authority_time")` changes on every fact,
+so every attestation's freshness is re-derived, and `LogAuthorityView.grants()` rebuilds a
+members × capabilities table on every authority change. The authority model removes both, and asserts
+equal per-write deltas at 1k and 10k (`docs/AUTHORITY_MODEL.md` §10).
+
 ## Ordered SQLite insertion
 
 A public in-memory log held one schema migration and either 32 or 128 signed, materialized single-row inserts. A fresh observer loaded the same history before each measurement. The timed interval covered merging one previously signed insert through local materialization. A SQL query checked the final row count after the timer stopped. The benchmark alternates measurement order and excludes key generation, signing, bootstrap, query, and networking.

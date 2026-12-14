@@ -1,23 +1,19 @@
 /**
  * Deterministic algorithmic & hot-path regression guard (`pnpm bench:check`).
  *
- * Uses exact counters (`perfCounters()`, jet evaluation `steps`, SQL/DBSP page writes, CAS reads) to
+ * Uses exact counters (`perfCounters()`, Datalog `sqlSteps`, SQL/DBSP page writes, CAS reads) to
  * assert that core Chronolog invariants never silently regress to O(N) or O(N^2). Every algorithmic
  * assertion is a counter, so it does not flake on noisy CI runners. Timings in the report are
- * informational only. Two coarse, deliberately generous ceilings are not counters and only catch
- * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s) and the JS heap
- * growth across 100 repeated jet evaluations (<= 64 MiB, a GC-dependent measurement):
+ * informational only. One coarse, deliberately generous ceiling is not a counter and only catches
+ * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s):
  *   1. Appending a signed fact invokes QuickJS once with bounded hashing work.
  *   2. A retry of the original request runs no reducer.
  *   3. Duplicate peer delivery leaves the fold untouched.
  *   4. A single Prolly mutation rewrites only the affected paths.
  *   5. SQLite-CAS clean-fork reconstruction scaling + zero deleted-secret leakage.
- *   6. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
- *      and 100-iteration repeated evaluation heap/RSS stability.
- *   7. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
- *   8. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) steps in the
- *      jet (<= 10k at 501 nodes, < 2.5x per doubling), and the jet's steps equal the reference's `sqlSteps`.
- *   9. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
+ *   6. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) reference
+ *      `sqlSteps` (<= 10k at 501 nodes, < 2.5x per doubling), and a 10k-member roster takes <= 5N.
+ *   7. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
  *      members (counter), and its wall time stays flat (ratio < 2.5, generous absolute ceiling).
  */
 import { readFile } from 'node:fs/promises'
@@ -25,15 +21,14 @@ import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
-  WasmAuthorityJet,
+  delegationWorkloadFacts,
+  delegationWorkloadProgram,
   evaluateProgram,
   evaluateSqlDbsp,
-  getStandardJetAnalyzedProgram,
-  standardJetInputToFacts,
   vInt,
   vString,
 } from '@chronolog/datalog'
-import type { JetGrantInput, WasmJetInput } from '@chronolog/datalog'
+import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
   encodeKernelCbor,
@@ -159,9 +154,9 @@ async function checkProllyOlogNMutationAndDiff(): Promise<Record<string, number>
   }
 }
 
-async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, number>> {
-  const analyzed = getStandardJetAnalyzedProgram()
-  const grants: JetGrantInput[] = Array.from({ length: 500 }, (_, i) => ({
+async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>> {
+  const analyzed = delegationWorkloadProgram()
+  const grants: WorkloadGrant[] = Array.from({ length: 500 }, (_, i) => ({
     hash: `g_${i}`,
     issuer: 'root',
     subject: `u_${i}`,
@@ -170,7 +165,7 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
     from: 1n,
     until: 1000n,
   }))
-  const input: WasmJetInput = {
+  const input: DelegationWorkloadInput = {
     evalPos: 50n,
     grants,
     revokes: [],
@@ -179,7 +174,7 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
       { parentCap: 'write', childCap: 'read' },
     ],
   }
-  const sqlEval = evaluateSqlDbsp(analyzed, { facts: standardJetInputToFacts(input) })
+  const sqlEval = evaluateSqlDbsp(analyzed, { facts: delegationWorkloadFacts(input) })
   try {
     // Incremental 1-member grant & revoke delta must write O(1) pages (never recompute 500-row `can`!)
     const t0 = performance.now()
@@ -197,11 +192,11 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
     assert(ins.usage.pageWrites <= 6, `SQL/DBSP 1-member grant expected pageWrites<=6 (O(1)), got ${ins.usage.pageWrites}`)
     assert(rev.usage.pageWrites <= 6, `SQL/DBSP 1-member revoke expected pageWrites<=6 (O(1)), got ${rev.usage.pageWrites}`)
 
-    // Semi-naive indexed Rust WASM jet on a delegation tree (root -> lead -> teams -> 49 workers each)
+    // Semi-naive indexed evaluation of a delegation tree (root -> lead -> teams -> 49 workers each)
     // must take O(|E| + |can|) steps, never O(N^2): <= 10k at 501 nodes, and doubling the tree at most
-    // ~doubles them. Both evaluators run one algorithm, so the jet's steps are the reference's `sqlSteps`.
-    const delegation = (teams: number): JetGrantInput[] => {
-      const out: JetGrantInput[] = [
+    // ~doubles them.
+    const delegation = (teams: number): WorkloadGrant[] => {
+      const out: WorkloadGrant[] = [
         { hash: 'g_root', issuer: 'root', subject: 'lead', cap: 'admin', resource: 'doc1', from: 1n, until: 1000n },
       ]
       for (let t = 0; t < teams; t++) {
@@ -212,25 +207,42 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
       }
       return out
     }
-    const jet = await WasmAuthorityJet.create()
     const t1 = performance.now()
-    const jetRes = jet.evaluate({ ...input, grants: delegation(10) })
-    const jet501Ms = Math.round((performance.now() - t1) * 100) / 100
-    assert(jetRes.can.length === 501 * 3, `expected 1503 can tuples, got ${jetRes.can.length}`)
-    assert(jetRes.steps <= 10_000, `WASM jet semi-naive expected steps<=10000 on 501-node delegation, got ${jetRes.steps}`)
-    const jet1001 = jet.evaluate({ ...input, grants: delegation(20) })
-    assert(jet1001.can.length === 1001 * 3, `expected 3003 can tuples, got ${jet1001.can.length}`)
-    const doubling = jet1001.steps / jetRes.steps
-    assert(doubling < 2.5, `WASM jet steps must grow linearly: steps(1001)/steps(501) = ${jet1001.steps}/${jetRes.steps} = ${doubling.toFixed(2)} >= 2.5`)
-    const ref501 = evaluateProgram(getStandardJetAnalyzedProgram(), { facts: standardJetInputToFacts({ ...input, grants: delegation(10) }) })
-    assert(ref501.usage.sqlSteps === jetRes.steps, `jet steps ${jetRes.steps} != reference sqlSteps ${ref501.usage.sqlSteps} on the same program`)
+    const ref501 = evaluateProgram(analyzed, { facts: delegationWorkloadFacts({ ...input, grants: delegation(10) }) })
+    const delegation501Ms = Math.round((performance.now() - t1) * 100) / 100
+    const can501 = ref501.query('can').length
+    assert(can501 === 501 * 3, `expected 1503 can tuples, got ${can501}`)
+    assert(ref501.usage.sqlSteps <= 10_000, `semi-naive expected sqlSteps<=10000 on 501-node delegation, got ${ref501.usage.sqlSteps}`)
+    const ref1001 = evaluateProgram(analyzed, { facts: delegationWorkloadFacts({ ...input, grants: delegation(20) }) })
+    const can1001 = ref1001.query('can').length
+    assert(can1001 === 1001 * 3, `expected 3003 can tuples, got ${can1001}`)
+    const doubling = ref1001.usage.sqlSteps / ref501.usage.sqlSteps
+    assert(doubling < 2.5, `sqlSteps must grow linearly: steps(1001)/steps(501) = ${ref1001.usage.sqlSteps}/${ref501.usage.sqlSteps} = ${doubling.toFixed(2)} >= 2.5`)
+
+    // A 10,000-member roster: semi-naive evaluation derives each `can` tuple once, and the steps count
+    // each grant read, its indexed `config` probe, and each derived tuple read once as the delta of the
+    // one rule that can join it (`implies`; the delegation rules skip an empty `delegate_edge`) plus its
+    // probe: 5N here, never N^2.
+    const N = 10_000
+    const roster: WorkloadGrant[] = Array.from({ length: N }, (_, i) => ({
+      hash: `g_${i}`, issuer: 'root', subject: `user-${i}`, cap: 'write', resource: 'doc', from: 1n, until: 1000n,
+    }))
+    const t2 = performance.now()
+    const ref10k = evaluateProgram(analyzed, {
+      facts: delegationWorkloadFacts({ evalPos: 50n, grants: roster, revokes: [], implies: [{ parentCap: 'write', childCap: 'read' }] }),
+    })
+    const roster10kMs = Math.round((performance.now() - t2) * 100) / 100
+    assert(ref10k.query('can').length === N * 2, `10k-member roster expected ${N * 2} can tuples, got ${ref10k.query('can').length}`)
+    assert(ref10k.usage.sqlSteps <= 5 * N, `10k-member roster expected sqlSteps<=${5 * N} (O(|can|)), got ${ref10k.usage.sqlSteps}`)
     return {
       deltaMs,
       insPageWrites: ins.usage.pageWrites,
       revPageWrites: rev.usage.pageWrites,
-      jetDelegationSteps: jetRes.steps,
-      jetDelegation1001Steps: jet1001.steps,
-      jetDelegation501Ms: jet501Ms,
+      delegationSteps: ref501.usage.sqlSteps,
+      delegation1001Steps: ref1001.usage.sqlSteps,
+      delegation501Ms,
+      roster10kSteps: ref10k.usage.sqlSteps,
+      roster10kMs,
     }
   } finally {
     sqlEval.close()
@@ -726,80 +738,11 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
   return { smallMs: small.ms, largeMs: large.ms, smallSha: small.sha, largeSha: large.sha, shaRatio: Math.round(shaRatio * 100) / 100 }
 }
 
-async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<string, number>> {
-  const tInst0 = performance.now()
-  const jet = await WasmAuthorityJet.create()
-  const instantiateMs = Math.round((performance.now() - tInst0) * 100) / 100
-
-  // 10,000-member roster evaluation inside authority-jet.wasm (Worker CPU & 128 MiB isolate ceiling)
-  const N = 10_000
-  const grants: JetGrantInput[] = Array.from({ length: N }, (_, i) => ({
-    hash: `g_${i}`,
-    issuer: 'root',
-    subject: `user-${i}`,
-    cap: 'write',
-    resource: 'doc',
-    from: 1n,
-    until: 1000n,
-  }))
-  const input10k: WasmJetInput = {
-    evalPos: 50n,
-    grants,
-    revokes: [],
-    implies: [{ parentCap: 'write', childCap: 'read' }],
-  }
-  const tEval0 = performance.now()
-  const res10k = jet.evaluate(input10k)
-  const eval10kMs = Math.round((performance.now() - tEval0) * 100) / 100
-  assert(res10k.can.length === N * 2, `10k-member authority-jet.wasm expected ${N * 2} can tuples, got ${res10k.can.length}`)
-
-  const wasmMemAfter10kBytes = jet.linearMemoryBytes
-  // Cloudflare Workers enforce a 128 MiB total isolate limit; keep authority-jet linear memory well under 32 MiB!
-  const MAX_JET_LINEAR_BYTES = 32 * 1024 * 1024
-  assert(
-    wasmMemAfter10kBytes <= MAX_JET_LINEAR_BYTES,
-    `authority-jet.wasm linearMemoryBytes=${wasmMemAfter10kBytes} exceeded 32 MiB Worker budget`,
-  )
-  // Semi-naive evaluation derives each `can` tuple once, and the steps (the reference's `sqlSteps`) count
-  // each grant read, its indexed `config` probe, and each derived tuple read once as the delta of the
-  // one rule that can join it (`implies`; the delegation rules skip an empty `delegate_edge`) plus its
-  // probe: 5N here, never N^2. Counter-based (the jet reports exact steps), so it cannot flake.
-  assert(res10k.steps <= 5 * N, `authority-jet.wasm 10k-member eval expected steps<=${5 * N} (O(|can|)), got ${res10k.steps}`)
-
-  // Repeated evaluation leak check: 100 consecutive evaluations must not steadily grow WASM memory or leak JS heap
-  const smallInput: WasmJetInput = {
-    evalPos: 50n,
-    grants: grants.slice(0, 200),
-    revokes: [],
-    implies: [{ parentCap: 'write', childCap: 'read' }],
-  }
-  jet.evaluate(smallInput)
-  const memBeforeLoop = jet.linearMemoryBytes
-  const heapBeforeMiB = process.memoryUsage().heapUsed / (1024 * 1024)
-  for (let i = 0; i < 100; i++) {
-    const r = jet.evaluate(smallInput)
-    assert(r.can.length === 400, `repeated jet eval ${i} failed`)
-  }
-  const memAfterLoop = jet.linearMemoryBytes
-  const heapDeltaMiB = Math.round((process.memoryUsage().heapUsed / (1024 * 1024) - heapBeforeMiB) * 100) / 100
-  assert(memAfterLoop === memBeforeLoop, `authority-jet.wasm linear memory grew during repeated small evals: ${memBeforeLoop} -> ${memAfterLoop}`)
-  assert(heapDeltaMiB <= 64, `JS heap grew by ${heapDeltaMiB} MiB across 100 small jet evals`)
-
-  return {
-    instantiateMs,
-    eval10kMs,
-    eval10kSteps: res10k.steps,
-    wasmLinearMiB: Math.round((wasmMemAfter10kBytes / (1024 * 1024)) * 100) / 100,
-    heapDelta100EvalsMiB: heapDeltaMiB,
-    peakRssMiB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100,
-  }
-}
-
 const report = {
   ok: true,
   logAppend: await checkLogAppend(),
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
-  datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
+  datalogO1DeltaAndSemiNaive: await checkDatalogO1DeltaAndSemiNaive(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   delegationImportScaling: await checkDelegationImportScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
@@ -807,7 +750,6 @@ const report = {
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),
-  wasmAuthorityJetMemoryAndWorkerEnvelope: await checkWasmAuthorityJetMemoryAndWorkerEnvelope(),
 }
 console.log(JSON.stringify(report, null, 2))
 process.exit(0)

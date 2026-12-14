@@ -152,7 +152,7 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, Key-Tagged TreeKEM, Shamir secret sharing, and outbox sealing. |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
 | `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
-| `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, all 7 presets, and zero-import `authority-jet.wasm`. |
+| `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, and all 7 presets. |
 | `@chronolog/kernel` | Yes | Height-stratified settlement clocks, sovereign 3-layer fuel, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
 | `@chronolog/materializer` | Yes | Standalone `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, standard modules, and derivation evaluator for custom runtimes. |

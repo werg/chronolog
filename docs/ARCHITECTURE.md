@@ -25,11 +25,12 @@ Authenticated sets, authority relation indexes, settlement deltas, and exported 
 
 ### Unified Datalog Authority (`@chronolog/datalog`)
 
-Membership, capabilities, delegation, settlement verification, publishing rules, builder trust, fuel budgets, and trust axes are expressed in one deterministic, stratifiable Biscuit-style Datalog language specified in [Datalog Formal Specification](DATALOG_SPEC.md). Three evaluators obey a strict normative parity law producing bit-identical relation tuples and prolly-tree `authorityRoot`s, and the jet refuses (`DatalogJetUnsupportedError`) what it cannot reproduce. Fuel is normative only for the reference: its from-scratch `UsageVector` defines the `vm:fuel_exhausted` boundary, the incremental evaluator matches it on its first apply, and the WASM jet runs the same semi-naive, hash-indexed algorithm and counts exactly its `sqlSteps` component, not the whole vector ([spec §6.2, §7](DATALOG_SPEC.md)):
+Membership, capabilities, delegation, settlement verification, publishing rules, builder trust, fuel budgets, and trust axes are expressed in one deterministic, stratifiable Biscuit-style Datalog language specified in [Datalog Formal Specification](DATALOG_SPEC.md). Two evaluators obey a strict normative parity law producing bit-identical relation tuples and prolly-tree `authorityRoot`s. Fuel is normative only for the reference: its from-scratch `UsageVector` defines the `vm:fuel_exhausted` boundary, and the incremental evaluator matches it on its first apply ([spec §6.2, §7](DATALOG_SPEC.md)). The two evaluators are:
 
-1. **Reference Interpreter** (`packages/datalog/src/reference.ts`),
-2. **SQL/DBSP + DRed Evaluator** (`packages/datalog/src/sql-dbsp.ts`) for incremental Z-set maintenance and recursive deletion, and
-3. **Rust Pure-WASM Authority Jet** (`packages/datalog/wasm/authority-jet.wasm`, `packages/datalog/src/wasm-jet.ts`) for standard presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`, `settlementAndHistory`, `publishingAndBuilders`, `fuelAndNotifications`, `paranoidAxes`). Constrained serverless hosts (`tier: 'worker'`) allow statically bundled jets and fail loudly with `authority:unsupported_ruleset_on_worker` on custom or dynamic WASM predicate rulesets.
+1. **Reference Interpreter** (`packages/datalog/src/reference.ts`), and
+2. **SQL/DBSP + DRed Evaluator** (`packages/datalog/src/sql-dbsp.ts`) for incremental Z-set maintenance and recursive deletion.
+
+A Rust authority jet was measured against the incremental path and deleted, because it never beat it ([performance](PERFORMANCE.md#authority-jet-measured-and-deleted)).
 
 ### Finality
 
@@ -476,7 +477,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`chronolog-db`](../packages/sqlite-cas/README.md) | Deterministic SQLite + FTS5 + `sqlite-vec` WASM over a 4 KiB Merkle-paged CAS VFS. |
 | [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md) | WebRTC data-channel and media transport with in-band negotiation. |
 | [`@chronolog/prolly`](../packages/prolly/src/index.ts) | History-independent prolly trees, O(Δ) diffs, and `hash-keyed` / `order-keyed` inclusion and absence proofs. |
-| [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, prolly commitments and `authority-jet.wasm`. |
+| [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, and prolly commitments. |
 | [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas and intrinsic Negentropy. |
 | [`@chronolog/derivations`](../packages/derivations/src/index.ts) | ML-DSA-65 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
 | [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
