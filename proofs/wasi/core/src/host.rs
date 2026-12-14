@@ -1695,7 +1695,7 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn posix_spawn(&mut self, sh: &mut Shared, sp: &mut dyn Spawner, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
-        if !(1..=69).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
+        if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
             return Ok(ERRNO_INVAL);
         }
         {
@@ -1710,10 +1710,8 @@ impl Process {
         }
         sh.charge_host(inst, (path_len + len + count * 12) as u64)?;
         let Some(path) = ext_text(inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
-        let name_ok = path.strip_prefix("/pkg/").is_some_and(|n| {
-            (1..=64).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        });
-        if !name_ok || path == "/pkg/." || path == "/pkg/.." {
+        // An absolute path, as the caller resolved it against its own working directory.
+        if !path.starts_with('/') || path.contains('\0') {
             return Ok(ERRNO_NOENT);
         }
         let Some(arg_text) = ext_text(inst.memory(), argv, len) else { return Ok(ERRNO_INVAL) };
@@ -1753,12 +1751,19 @@ impl Process {
                 }
             }
             sh.nets[net].next_pid += 1;
-            // host.spawn(name, args, child, options)
-            let name = &path[5..];
+            // host.spawn(path, args, child, options)
             if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
                 sh.nets[net].next_pid -= 1;
                 return Ok(ERRNO_AGAIN);
             }
+            let Some(name) = package_command(&path) else {
+                // The runtime runs a program file by its path; posix/v1 proves no such run.
+                sh.nets[net].next_pid -= 1;
+                return match sh.vfs.stat(&path)? {
+                    None => Ok(ERRNO_NOENT),
+                    Some(_) => unsupported("wasi_ext.posix_spawn of a program file"),
+                };
+            };
             let Some(pkg) = sh.package_ref(name).map(String::from) else {
                 sh.nets[net].next_pid -= 1;
                 return Ok(ERRNO_NOENT);
@@ -1881,6 +1886,13 @@ fn launch_option(sh: &mut Shared, inst: &mut dyn Instance, op: i32, ptr: i32, le
     }
     *env = Some(map);
     Ok(ERRNO_SUCCESS)
+}
+
+/// `packageCommand`: the package `/pkg/<name>` names, or none for any other path.
+fn package_command(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/pkg/")?;
+    let ok = (1..=64).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'));
+    (ok && name != "." && name != "..").then_some(name)
 }
 
 fn topic_ok(topic: &str, base: &str) -> bool {
