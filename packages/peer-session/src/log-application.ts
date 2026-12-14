@@ -1631,17 +1631,20 @@ export class LogApplicationSession {
    * write happens once on this device however often it is submitted, concurrently or later.
    */
   submit(submission: LogSubmission): Promise<LogOperation> {
+    // Dated by this device's clock (here, or by the simulation it follows), not at a time the caller
+    // asked for: refused as late (it reached the signers after its window), it is written again
+    const datedByClock = submission.authorTimeMs === undefined
     submission = this.#fromSimulation(submission)
     const operationId = submission.operationId
-    if (operationId === undefined) return this.#submit(submission)
+    if (operationId === undefined) return this.#submit(submission, datedByClock)
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission).finally(() => this.#submitting.delete(operationId))
+    const run = this.#submit(submission, datedByClock).finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
     return run
   }
 
-  async #submit(submission: LogSubmission): Promise<LogOperation> {
+  async #submit(submission: LogSubmission, datedByClock: boolean): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     const operationId = submission.operationId
@@ -1698,6 +1701,7 @@ export class LogApplicationSession {
       command: commandOf(first),
       input: first.input,
       authorTimeMs,
+      ...(datedByClock ? { datedByClock } : {}),
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
@@ -2126,7 +2130,8 @@ export class LogApplicationSession {
     const read = (): LogMaterialized | null => {
       const { record } = this.#current(operationId, first)
       const refused = this.session.refusalOf(record.factId)
-      if (refused?.code === 'quota' && this.session.requeuePending(record.factId)) return null
+      // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
+      if (refused !== undefined && this.session.requeuePending(record.factId)) return null
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
       return outcome(record)
     }

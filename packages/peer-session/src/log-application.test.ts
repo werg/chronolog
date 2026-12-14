@@ -345,7 +345,7 @@ describe('the application session over a log service', () => {
 })
 
 describe('final outcomes', () => {
-  it('a submitted write is not final until the signers\' decision is pulled, and an offline write authored before a closed window is refused as late', async () => {
+  it('a submitted write is not final until the signers\' decision is pulled, and an offline write authored before a closed window is refused as late, then written again', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const peer = createLogIdentity()
@@ -397,11 +397,14 @@ describe('final outcomes', () => {
 
     // The link heals and nobody calls anything: the outcome lands by itself (the session keeps
     // retrying while someone awaits a final outcome, even with no sync timer). The peer's claim is
-    // authored first, but the service listed it only after its window closed: refused as late
+    // authored first, but the service listed it only after its window closed: refused as late, and
+    // dated by the peer's clock, so written again in the open window, after the owner's claim. The
+    // app hears the program's answer to it, never a write that vanished
     dropPulls = false
     expect(await outcome).toBe('rejected')
-    expect(await late.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
-    expect(await late.inspect()).toMatchObject({ finalized: false, status: 'refused' })
+    expect(await late.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'taken' })
+    expect(await late.inspect()).toMatchObject({ finalized: true, status: 'final', revisions: [{ factId: late.id, code: 'late' }] })
+    expect(peerApp.session.refusalOf(late.id)?.code).toBe('late')
     expect(await peerApp.query('claim', null)).toBe('owner')
     await peerApp.close()
     await ownerApp.close()

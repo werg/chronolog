@@ -134,6 +134,15 @@ a signer that was offline accepts what reached the log while it was away, and on
 up after the signer already passed its window is vetoed. When one statement can't hold everything,
 the facts whose deadline it is go into the first chunk.
 
+A signer's own writes are dated before they are signed and folded. While one is still being written,
+the signer signs no statement that would pass its window. The next statement after the write lists
+it, so a signer never vetoes its own write. A device's write that reached the signers after its
+window (the device was offline, or its upload was slow) is refused as `late` like any other.
+Unless it was dated at a time the caller asked for (`authorTimeMs`), the device writes it again
+in the open window, as a new fact with the same command id, at most three times. The app's outcome
+follows the new fact (`LogSession.revisedWrite`). A write refused for good reads as refused
+(`refusalOf`) and is counted as `session.ownWrite.refused:<code>`.
+
 ### Votes and decisions
 
 For a signer `s` and a fact `f` with author time `t`:

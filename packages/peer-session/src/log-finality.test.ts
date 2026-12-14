@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
 import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -158,6 +158,72 @@ describe('finality with no service', () => {
     for (const s of [a, w]) expect(s.factStatus('notes', timely)).toBe('final')
     expect(finalTexts(w)).toEqual(['early', 'timely'])
   }, 120_000)
+
+  it('a signer never closes a window over its own write still being written: the write is listed, never refused as late', async () => {
+    const clock = { t: 70_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
+    const a = open(genesis, owner, clock)
+    await a.ingestPeerFacts('authority', facts)
+    clock.t += 10
+    await write(a, 'before')
+    // The write takes its time now, then waits (signing, the domain's lock: a loaded device can
+    // wait longer than the window) while the signer's statement falls due past that window
+    const writing = write(a, 'in flight')
+    clock.t += SLACK + 10
+    const statements = a.publishAnchors()
+    const id = await writing
+    await statements
+    await settle(clock, 10, a)
+    await settle(clock, SLACK + 10, a)
+    expect(a.refusalOf(id)).toBeUndefined()
+    expect(a.factStatus('notes', id)).toBe('final')
+    expect(finalTexts(a)).toEqual(['before', 'in flight'])
+  }, 60_000)
+
+  it('a write that reached the signer after its window closed is written again in the open window, never lost; one dated where asked stays refused', async () => {
+    const clock = { t: 90_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const writer = createLogIdentity({ accountId: 'writer' })
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
+    const a = open(genesis, owner, clock)
+    const w = open(genesis, writer, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, w)
+    clock.t += 10
+    resetPerfCounters()
+    // Written by the clock while away from the signer, longer than the window
+    const away = await write(w, 'while away')
+    await settle(clock, SLACK + 10, a)
+    await settle(clock, SLACK + 10, a)
+    await gossip(a, w)
+    await settle(clock, 10, a, w)
+    expect(w.refusalOf(away)?.code).toBe('late')
+    // Written again, once, in the open window, by itself: the same command, a new fact
+    await w.requeueQuotaWrites()
+    const again = w.revisedWrite(away)!
+    expect(again).toBeDefined()
+    expect(w.requeuePending(away)).toBe(false)
+    expect(w.knownFact('notes', again)?.commandId).toBe(w.knownFact('notes', away)?.commandId ?? away)
+    expect(await w.requeueQuotaWrites()).toBe(0)
+    await gossip(a, w)
+    await settle(clock, 10, a, w)
+    await settle(clock, SLACK + 10, a, w)
+    for (const s of [a, w]) expect(s.factStatus('notes', again)).toBe('final')
+    expect(finalTexts(w)).toEqual(['while away'])
+    // Written again, never refused for good: the counter a bench holds at 0 stays there
+    expect(perfCounters()['session.ownWrite.rewritten:late']).toBe(1)
+    expect(perfCounters()['session.ownWrite.refused:late']).toBeUndefined()
+    // Dated where the writer asked, behind the closed window: refused, and stays refused
+    const backdated = await write(w, 'backdated', a.finality('notes').finalThroughMs! - 5)
+    await gossip(a, w)
+    await settle(clock, 10, a, w)
+    expect(w.refusalOf(backdated)?.code).toBe('late')
+    expect(w.requeuePending(backdated)).toBe(false)
+    expect(await w.requeueQuotaWrites()).toBe(0)
+    expect(finalTexts(w)).toEqual(['while away'])
+    expect(perfCounters()['session.ownWrite.refused:late']).toBe(1)
+  }, 60_000)
 
   it('a signer back from offline accepts what reached it meanwhile, but not what came after its statement', async () => {
     const clock = { t: 60_000 }

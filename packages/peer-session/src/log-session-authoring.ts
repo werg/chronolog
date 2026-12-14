@@ -61,6 +61,18 @@ export interface LogSessionAuthoringAccess {
   readonly online: boolean
   readonly simulatedNonces: Map<string, Uint8Array>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
+  /**
+   * Mark a write of `domain` dated `authorTime` as being written (signed, folded, stored): until the
+   * returned function runs, this device's statements never close that write's window
+   * (`LogSession.publishAnchors`). Called before the first await after the time was taken.
+   */
+  writing(domain: string, authorTime: number): () => void
+  /**
+   * Note this device's write `factId` of `domain`, before anything can decide it: its signers'
+   * decision is looked for after each fold (one refused as late is written again, unless
+   * `backdated`, dated at a time asked for: that one stays refused).
+   */
+  ownWrite(domain: string, factId: string, backdated: boolean): void
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
   attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
@@ -105,6 +117,11 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   readonly command: string
   readonly input: unknown
   readonly authorTimeMs?: number
+  /**
+   * The `authorTimeMs` given is this device's clock (`nextAuthorTime`), not a time the caller asked
+   * for: refused as late, the write is written again in the open window, as one dated here is.
+   */
+  readonly datedByClock?: boolean
   readonly gasLimit?: number
   readonly maxFeePerGas?: number
   readonly target?: FactTarget
@@ -205,6 +222,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   }
   return commitAuthored(session, params.domain, unsigned, {
     nowMs,
+    ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
     attest: params.attest ?? false,
     ...(currentEpoch !== undefined ? { currentEpoch } : {}),
     ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
@@ -275,18 +293,31 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly previews?: readonly PreviewAttachment[]
   /** The fact `unsigned` declares, already signed (a companion signed in its write's batch). */
   readonly signed?: SignedFact
+  /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
+  readonly backdated?: boolean
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
   readonly provisionalOutcome: CommandOutcomeRecord | undefined
   readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
 }> {
+  options.signal?.throwIfAborted()
+  // Dated already: its window must stay open for it while it is written (a loaded device can take
+  // longer than the window to sign it and get the domain's lock)
+  const written = session.writing(domain, unsigned.authorTime ?? options.nowMs)
+  try {
+    return await commitAuthoredNow(session, domain, unsigned, options)
+  } finally {
+    written()
+  }
+}
+
+async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: Parameters<typeof commitAuthored>[3]): ReturnType<typeof commitAuthored> {
   const additionalContent = options.content === undefined ? undefined : [...options.content]
   const declare = (u: UnsignedFact): UnsignedFact => {
     const content = declarations(session, u, additionalContent)
     return content.length > 0 ? { ...u, content } : u
   }
-  options.signal?.throwIfAborted()
   // A run the abort stopped fails the fold that asked for it: the write rejects with the reason.
   const attest = (f: SignedFact) => session.attestDerivations(domain, f, options.nowMs, options.signal).catch((error: unknown) => {
     options.signal?.throwIfAborted()
@@ -371,6 +402,9 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
       throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
     }
 
+    // Before anything can refuse it: a write dated where the caller asked is never written again
+    // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
+    session.ownWrite(domain, factId, options.backdated === true)
     session.knownFacts.get(domain)!.set(factId, fact)
     session.ingestClaims(fact)
     if (deferExecution) {

@@ -476,6 +476,12 @@ class TaggedFacts extends Map<string, SignedFact> {
   }
 }
 
+/**
+ * Times one write of this device refused as late is written again (`#lateRewritable`): a clock so
+ * far off that every new date is late again ends there, the write refused for good.
+ */
+const MAX_LATE_REWRITES = 3
+
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -3473,6 +3479,11 @@ export class LogSession {
     readonly command: string
     readonly input: unknown
     readonly authorTimeMs?: number
+    /**
+     * The `authorTimeMs` given is this device's clock (`nextAuthorTime`), not a time the caller asked
+     * for: refused as late, the write is written again in the open window, as one dated here is.
+     */
+    readonly datedByClock?: boolean
     readonly gasLimit?: number
     readonly maxFeePerGas?: number
     readonly target?: FactTarget
@@ -4590,6 +4601,72 @@ export class LogSession {
     return out.sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
   }
 
+  /** This device's writes dated at a time asked for (`authorTimeMs`): refused as late, they stay refused. */
+  readonly #backdated = new Set<string>()
+  /**
+   * Per domain, this device's writes whose signers have not decided them yet (written here, or read
+   * back from this device's store): what `#sweepOwnWrites` looks at after a fold, instead of every
+   * decision of the domain.
+   */
+  readonly #ownUndecided = new Map<string, Set<string>>()
+
+  #noteOwnWrite(domain: string, factId: string): void {
+    // The authority's facts are not written again; their own paths answer for them
+    if (domain === AUTHORITY_DOMAIN) return
+    let ids = this.#ownUndecided.get(domain)
+    if (ids === undefined) this.#ownUndecided.set(domain, ids = new Set())
+    ids.add(factId)
+  }
+
+  /**
+   * Whether this device's write `factId` of `domain`, refused by its signers, is written again
+   * (`#requeueNow`): refused as late (not dated before the log's genesis), dated by the clock (not
+   * at a time asked for), not written again yet, and written again fewer than `MAX_LATE_REWRITES`
+   * times. A write that took longer than its window to reach a signer (a device offline, or loaded)
+   * is the user's still: it goes into the open window.
+   */
+  #lateRewritable(domain: string, factId: string): boolean {
+    if (this.#backdated.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
+    if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
+    const facts = this.#knownFacts.get(domain)
+    const fact = facts?.get(factId)
+    if (facts === undefined || fact === undefined) return false
+    const me = this.identity.publicKeyHex
+    // A write of commands (a fact of claims alone is made again by its derivations)
+    if (bytesToHex(fact.author) !== me || !fact.parts.some(p => p.kind === 'command')) return false
+    if (this.#genesis !== null && (fact.authorTime ?? 0) < this.#genesis.createdAtMs) return false
+    if (this.revisedWrite(factId) !== undefined) return false
+    const command = fact.commandId ?? factId
+    let rewrites = 0
+    for (const [id, f] of facts) if (id !== factId && (f.commandId ?? id) === command && bytesToHex(f.author) === me) rewrites++
+    return rewrites < MAX_LATE_REWRITES
+  }
+
+  /**
+   * After a fold of `domain`: this device's writes there its signers decided leave `#ownUndecided`.
+   * Each refused as late and dated by the clock is written again (`#requeueNow`); each refused for
+   * good is counted once by its code (`session.ownWrite.refused:<code>`, a bench budget holds it at
+   * 0), and its outcome reads as refused (`refusalOf`). Returns those to write again.
+   */
+  #sweepOwnWrites(domain: string): { readonly domain: string; readonly id: string; readonly fact: SignedFact }[] {
+    const ids = this.#ownUndecided.get(domain)
+    const decided = this.#decisions.get(domain)?.decisions
+    if (ids === undefined || decided === undefined) return []
+    const again: { domain: string; id: string; fact: SignedFact }[] = []
+    for (const id of ids) {
+      const decision = decided.get(id)
+      if (decision === undefined) continue
+      if (decision === 'refused' && this.#lateRewritable(domain, id)) { again.push({ domain, id, fact: this.#knownFacts.get(domain)!.get(id)! }); continue }
+      ids.delete(id)
+      // Past the guest limits: written again by its own path (`#requeueQuota`)
+      if (decision === 'refused' && !this.#quotaRefused.has(id) && this.revisedWrite(id) === undefined) {
+        perfCount(`session.ownWrite.refused:${this.refusalOf(id)?.code ?? 'refused'}`)
+      }
+    }
+    if (ids.size === 0) this.#ownUndecided.delete(domain)
+    return again
+  }
+
   /** Writes of this device the guest limits refused, waiting to be written again in a later window. */
   readonly #quotaBounced = new Map<string, { readonly domain: string; readonly fact: SignedFact }>()
   #requeueing: Promise<void> | null = null
@@ -4643,8 +4720,29 @@ export class LogSession {
         if (fact !== undefined && bytesToHex(fact.author) === me) todo.set(id, { domain, fact })
       }
     }
+    // Refused as late, dated by the clock: written again now, in the open window
+    const late = new Map([...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d)).map(w => [w.id, w] as const))
+    for (const [id, w] of late) todo.set(id, { domain: w.domain, fact: w.fact })
     let written = 0
     for (const [id, { domain, fact }] of todo) {
+      if (late.has(id)) {
+        const { signature: _signature, nonce: _nonce, content: _content, epoch: _epoch, ...rest } = fact
+        const authorTime = this.#authorNow(domain)
+        // A group's write goes out under the group's current epoch
+        const epoch = fact.label === 'public' ? undefined : (this.getGroupKey(fact.label)?.epoch ?? fact.epoch ?? 1)
+        await commitAuthored(this.#authoringAccess, domain, {
+          ...rest,
+          authorTime,
+          ...(epoch !== undefined ? { epoch } : {}),
+          commandId: fact.commandId ?? id,
+          // Claims are made again for the new fact; its previews and sign-in stay with it
+          parts: fact.parts.filter(part => !isEvidenceAssertionPart(part) || (part.kind === 'assertion' && (part.relation === 'preview' || part.relation === 'credential' || part.relation === 'guest_name'))),
+          nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+        }, { nowMs: authorTime, attest: false, ...(epoch !== undefined ? { currentEpoch: epoch } : {}) })
+        perfCount('session.ownWrite.rewritten:late')
+        written++
+        continue
+      }
       const settled = (): void => {
         if (recorded.has(id)) this.#store?.putQuotaRefusal({ domain, factId: id, fact, requeued: true })
       }
@@ -4707,6 +4805,8 @@ export class LogSession {
   /** Whether this device's write `factId`, refused as past the guest limits, is still to be written again. */
   requeuePending(factId: string): boolean {
     if (this.revisedWrite(factId) !== undefined) return false
+    // Refused as late, dated by the clock: written again shortly (`#lateRewritable`)
+    for (const [domain, ids] of this.#ownUndecided) if (ids.has(factId)) return this.#lateRewritable(domain, factId)
     let fact = this.#quotaBounced.get(factId)?.fact
     if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
     if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
@@ -4987,6 +5087,11 @@ export class LogSession {
       const now = this.#now()
       const atMs = Math.max(now, tip?.atMs ?? 0)
       if (tip !== undefined && now < tip.atMs + policy.intervalMs) continue
+      // This device's own write, dated, still being written (signed, folded): a statement now would
+      // pass its window without listing it, and its own signer would refuse it as late. The
+      // statement waits for it: the next one, once it is written, lists it. Nothing else waits
+      const writing = this.#oldestWriting(domain)
+      if (writing !== undefined && writing + policy.slackMs <= atMs) { perfCount('session.anchor.awaitedOwnWrite'); continue }
       const held: { id: string; entryId: string; t: number | null }[] = []
       let needsClose = false
       const consider = (id: string, entryIds: readonly string[], t: number) => {
@@ -5103,6 +5208,29 @@ export class LogSession {
 
   #lastAuthored = 0
   #newestAuthority = { version: -1, t: 0 }
+
+  /** Per domain, the author times of this device's writes being written now (`commitAuthored`), by token. */
+  readonly #writing = new Map<string, Map<object, number>>()
+
+  #startWriting(domain: string, authorTime: number): () => void {
+    let times = this.#writing.get(domain)
+    if (times === undefined) this.#writing.set(domain, times = new Map<object, number>())
+    const token = {}
+    times.set(token, authorTime)
+    return () => {
+      times.delete(token)
+      if (times.size === 0 && this.#writing.get(domain) === times) this.#writing.delete(domain)
+    }
+  }
+
+  /** The oldest author time among this device's writes of `domain` still being written, if any. */
+  #oldestWriting(domain: string): number | undefined {
+    const times = this.#writing.get(domain)
+    if (times === undefined) return undefined
+    let oldest = Number.POSITIVE_INFINITY
+    for (const t of times.values()) if (t < oldest) oldest = t
+    return oldest
+  }
 
   /** The newest author time among the domain's facts this device holds: its writes sort after what it saw. */
   #newestHeldTime(domain: string): number {
@@ -5450,6 +5578,8 @@ export class LogSession {
       const f = this.#knownFacts.get(domain)?.get(id)
       return f !== undefined && bytesToHex(f.author) === this.identity.publicKeyHex && this.revisedWrite(id) === undefined
     })) this.#scheduleRequeue()
+    // A write of this device refused as late goes into the open window again; one refused for good is counted
+    if (this.#sweepOwnWrites(domain).length > 0) this.#scheduleRequeue()
     if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
   }
 
@@ -6550,6 +6680,11 @@ export class LogSession {
       get online() { return session.#online },
       simulatedNonces: this.#simulatedNonces,
       withDomainLock: (...args) => this.#withDomainLock(...args),
+      writing: (domain, authorTime) => this.#startWriting(domain, authorTime),
+      ownWrite: (domain, factId, backdated) => {
+        if (backdated) { this.#backdated.add(factId); this.#store?.putBackdated(factId) }
+        this.#noteOwnWrite(domain, factId)
+      },
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
@@ -6659,6 +6794,8 @@ export class LogSession {
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
       restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
+      restoreBackdated: factId => { this.#backdated.add(factId) },
+      restoreOwnWrite: (domain, factId, fact) => { if (bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId) },
       pendingOutbox: this.#pendingOutbox,
       disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),

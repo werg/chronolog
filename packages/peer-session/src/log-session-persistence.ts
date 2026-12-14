@@ -37,6 +37,9 @@ export interface LogSessionPersistenceAccess {
   readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
   restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
+  restoreBackdated(factId: string): void
+  /** A fact read back from this device's store: one this device wrote is looked at once its signers decide it. */
+  restoreOwnWrite(domain: string, factId: string, fact: SignedFact): void
   rebuildDomainEngine(domain: string): Promise<void>
   /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
   dropFolds(domain: string): void
@@ -94,7 +97,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   for (const [domain,facts] of loaded.facts) {
     const known = session.knownFacts.get(domain)
     if (!known) continue
-    for (const [id,fact] of facts) if (!known.has(id) && storedFactIntact(id, fact)) { known.set(id,fact); session.ingestClaims(fact) }
+    for (const [id,fact] of facts) if (!known.has(id) && storedFactIntact(id, fact)) { known.set(id,fact); session.ingestClaims(fact); session.restoreOwnWrite(domain, id, fact) }
   }
   // Taken after the facts, so only the fold of everything held tries them
   for (const [domain, snapshot] of loaded.foldSnapshots) {
@@ -111,6 +114,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     })
   }
   for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)
+  for (const id of loaded.backdated ?? []) session.restoreBackdated(id)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
 

@@ -62,6 +62,8 @@ export interface LoadedSessionState {
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
+  /** Writes of this device dated at a time asked for (`authorTimeMs`): one refused as late stays refused. */
+  readonly backdated: readonly string[]
   readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   /** Builds this device made: build key (`buildKey`) to stored program. */
@@ -205,6 +207,11 @@ export class LogSessionStore {
     this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
   }
 
+  /** Record a write of this device dated at a time asked for (`LoadedSessionState.backdated`). */
+  putBackdated(factId: string): void {
+    this.#put(`bd/${factId}`, 1)
+  }
+
   /** Keep a claim this device disproved by running it (`DerivationOverturn.disproof`). */
   putDisproof(record: StoredDisproof): void {
     this.#put(`dc/${seg(record.disproof)}`, record)
@@ -241,6 +248,7 @@ export class LogSessionStore {
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
+    const backdated: string[] = []
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const builds = new Map<string, string>()
@@ -269,6 +277,9 @@ export class LogSessionStore {
         case 'q':
           quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
+        case 'bd':
+          if (/^[0-9a-f]{64}$/u.test(parts[1] ?? '')) backdated.push(parts[1]!)
+          break
         case 'dc':
           disproofs.push(value as StoredDisproof)
           break
@@ -290,6 +301,7 @@ export class LogSessionStore {
       facts,
       outbox,
       quotaRefusals,
+      backdated,
       disproofs,
       groupKeys,
       builds,

@@ -358,5 +358,29 @@
     "replace": "  if (false) {",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a base fact dated at or after the copy's creation (the same millisecond) is applied once"
+  },
+  {
+    "id": "finality-statement-closes-over-own-write-in-flight",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (writing !== undefined && writing + policy.slackMs <= atMs) { perfCount('session.anchor.awaitedOwnWrite'); continue }\n",
+    "replace": "      void writing\n",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a signer never closes a window over its own write still being written: the write is listed, never refused as late"
+  },
+  {
+    "id": "finality-late-own-write-dropped",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    return rewrites < MAX_LATE_REWRITES\n",
+    "replace": "    return rewrites < 0\n",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a write that reached the signer after its window closed is written again in the open window, never lost; one dated where asked stays refused"
+  },
+  {
+    "id": "finality-app-write-taken-as-backdated",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      ...(datedByClock ? { datedByClock } : {}),\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a submitted write is not final until the signers' decision is pulled, and an offline write authored before a closed window is refused as late, then written again"
   }
 ]
