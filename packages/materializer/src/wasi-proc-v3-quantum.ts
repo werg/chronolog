@@ -21,6 +21,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   MerklePageFile,
+  openBlobDagSync,
   parseCasRef,
   putBlobDag,
   readBlobDag,
@@ -35,8 +36,8 @@ import {
 } from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {
-  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery,
-  type ChronologDeviceAnswer, type ChronologDeviceRequest,
+  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
+  chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import {
   runWasmContinuationQuantum,
@@ -106,6 +107,8 @@ interface StoredOpenFd {
   readonly detached?: true
   /** `/dev/chronolog`: a request written in part (its answer is `dataBase64`, read up to `offset`). */
   readonly requestBase64?: string
+  /** `/dev/chronolog`: the HTTP wait whose receipt it reads next. */
+  readonly http?: Readonly<Record<string, JsonValue>>
 }
 
 export interface ProcTtySpec {
@@ -446,12 +449,31 @@ interface QuantumFd {
   detached?: boolean
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
   request?: Uint8Array
+  /** `/dev/chronolog`: the HTTP wait whose receipt it reads next. */
+  http?: Readonly<Record<string, JsonValue>>
 }
 
 const isStdio = (entry?: QuantumFd) => entry?.kind === 'stdin' || entry?.kind === 'stdout' || entry?.kind === 'stderr'
 const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.data.byteLength
 
 const ERRNO_NOTCAPABLE = 76
+
+/** A valid `chronolog_proc.await_http` request (`chronolog-http/v2`), or null. */
+function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonly id: string }) | null {
+  const request = value as Record<string, JsonValue> | null
+  if (request === null || typeof request !== 'object' || Array.isArray(request) ||
+      request.format !== 'chronolog-http/v2' || typeof request.id !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(request.id) || Object.hasOwn(Object.prototype, request.id) ||
+      typeof request.url !== 'string' || !request.url.startsWith('https://') ||
+      typeof request.method !== 'string' || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) ||
+      (request.body !== undefined && request.bodyRef !== undefined) ||
+      (request.method === 'GET' && (request.body !== undefined || request.bodyRef !== undefined)) ||
+      (request.bodyRef !== undefined && (typeof request.bodyRef !== 'string' || !CAS_REF_RE.test(request.bodyRef))) ||
+      (request.secret !== undefined && typeof request.secret !== 'string') ||
+      Object.keys(request).some(key => !['format', 'id', 'url', 'method', 'body', 'bodyRef', 'secret'].includes(key)) ||
+      utf8(canonicalJson(request)).length > 8192) return null
+  return { ...request, id: request.id }
+}
 const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 
 function mountPath(sub: string): string {
@@ -702,6 +724,7 @@ function buildQuantumWasiHost(init: {
           dirty: saved.dirty,
           ...(saved.detached ? { detached: true } : {}),
           ...(saved.requestBase64 !== undefined ? { request: base64ToBytes(saved.requestBase64) } : {}),
+          ...(saved.http !== undefined ? { http: saved.http } : {}),
         })
         if (saved.fd >= nextFd) nextFd = saved.fd + 1
       }
@@ -992,6 +1015,17 @@ function buildQuantumWasiHost(init: {
       }
       const entry = fds.get(fd)
       if (entry?.kind === 'chronolog') {
+        if (entry.http !== undefined && entry.offset >= entry.data.byteLength) {
+          // An HTTP call waits, like `await_http`, until the owner's receipt is delivered.
+          const receipt = takeHttpReceipt(entry.http.id as string)
+          if (receipt === null) {
+            httpRequest = { ...entry.http, id: entry.http.id as string }
+            return 6 // AGAIN: the process suspends at its next poll point with waitReason http:<id>
+          }
+          entry.data = chronologDeviceHttpAnswer(receipt, httpBody, bytes => bytesToHex(sha256Sync(bytes)))
+          entry.offset = 0
+          delete entry.http
+        }
         for (let i = 0; i < (iovsLen >>> 0); i++) {
           const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
           const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
@@ -1403,11 +1437,35 @@ function buildQuantumWasiHost(init: {
     }
     return answer
   }
+  // The owner's receipt for an HTTP wait, taken from the inbox once.
+  const takeHttpReceipt = (id: string): string | null => {
+    const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === id)
+    if (i < 0) return null
+    const [receipt] = inbox.splice(i, 1)
+    return receipt!.data!
+  }
+  // A response body stored as a blob, read whole once its size is known to fit.
+  const httpBody = (ref: string): Uint8Array | null => {
+    const reader = openBlobDagSync(cas, parseCasRef(ref), partition, onMissingCas)
+    if (reader.byteLength > CHRONOLOG_DEVICE_HTTP_MAX_BYTES) return null
+    const bytes = new Uint8Array(reader.byteLength)
+    reader.readInto(0, bytes)
+    return bytes
+  }
   const STAGE_ERRORS: Readonly<Record<number, string>> = {
     [-1]: 'chronolog:invalid_request', [-2]: 'db:invalid_topic', [-3]: CHRONOLOG_DEVICE_UNAUTHORIZED, [-4]: 'chronolog:too_many_writes',
   }
-  const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
+  const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceReply => {
     chargeCall(req.bytes)
+    if (req.call === 'http') {
+      // The `await_http` request, under an id of the program's or one fixed by the operation that asks.
+      const { id, ...rest } = req.request as Record<string, JsonValue>
+      const request = httpWaitRequest({
+        format: 'chronolog-http/v2', ...rest,
+        id: id ?? `d${bytesToHex(sha256Sync(utf8(`${init.intentId}\0${canonicalJson(rest)}`))).slice(0, 32)}`,
+      })
+      return request === null ? { error: STAGE_ERRORS[-1]! } : { wait: request }
+    }
     if (req.call === 'sql_exec') {
       // The bounds of the `sql_exec` import.
       if (utf8(req.topic).byteLength > 128 || utf8(JSON.stringify(req.request)).byteLength > 8192) return { error: STAGE_ERRORS[-1]! }
@@ -1460,27 +1518,15 @@ function buildQuantumWasiHost(init: {
     // poll until a matching, committed observation is available. No host I/O.
     await_http: (ptr: number, len: number) => {
       if (len < 1 || len > 8192 || (ptr >>> 0) + len > u8().length) return -1
-      let request: Record<string, JsonValue>
-      try {
-        request = JSON.parse(readStr(ptr, len)) as Record<string, JsonValue>
-        if (request?.format !== 'chronolog-http/v2' || typeof request.id !== 'string' ||
-            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(request.id) || Object.hasOwn(Object.prototype, request.id) ||
-            typeof request.url !== 'string' || !request.url.startsWith('https://') ||
-            typeof request.method !== 'string' || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) ||
-            (request.body !== undefined && request.bodyRef !== undefined) ||
-            (request.method === 'GET' && (request.body !== undefined || request.bodyRef !== undefined)) ||
-            (request.bodyRef !== undefined && (typeof request.bodyRef !== 'string' || !CAS_REF_RE.test(request.bodyRef))) ||
-            (request.secret !== undefined && typeof request.secret !== 'string') ||
-            Object.keys(request).some(key => !['format', 'id', 'url', 'method', 'body', 'bodyRef', 'secret'].includes(key)) ||
-            utf8(canonicalJson(request)).length > 8192) return -1
-      } catch { return -1 }
-      const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === request.id)
-      if (i < 0) {
-        httpRequest = { ...request, id: request.id }
+      let request: ReturnType<typeof httpWaitRequest>
+      try { request = httpWaitRequest(JSON.parse(readStr(ptr, len))) } catch { return -1 }
+      if (request === null) return -1
+      const receipt = takeHttpReceipt(request.id)
+      if (receipt === null) {
+        httpRequest = request
         return 0
       }
-      const [receipt] = inbox.splice(i, 1)
-      lastOut = utf8(receipt!.data!)
+      lastOut = utf8(receipt)
       keepResult = true
       return lastOut.length
     },
@@ -1534,6 +1580,7 @@ function buildQuantumWasiHost(init: {
           ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'file' ? {} : { builtin: entry.kind }),
           ...(entry.detached ? { detached: true } : {}),
           ...(entry.request !== undefined ? { requestBase64: bytesToBase64(entry.request) } : {}),
+          ...(entry.http !== undefined ? { http: entry.http } : {}),
         })
         return fd
       }

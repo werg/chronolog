@@ -18,6 +18,8 @@ while ((bytes = await_http(request, length)) == 0) {}
 if (bytes > 0 && bytes <= capacity) read_last_out(receipt, bytes);
 ```
 
+A program that cannot import `chronolog_proc` (CPython's `pip`, a shell) makes the same wait through [`/dev/chronolog`](WASI_PROCESSES.md#host-calls-through-devchronolog): write `{"call":"http","request":{"id":"weather","url":"https://example.org/weather","method":"GET"}}` and a newline, then read until end of file, retrying a read that answers `AGAIN`. It reads a JSON line with the status, headers, SHA-256 and length, then the response bytes, whether the receipt inlined them or stored them as a blob.
+
 ## Gateway
 
 Query the settled process topic with `{ query: 'list', arguments: {} }`. A process with `status: 'waiting'` and `waitReason: 'http:' + proc.httpRequest.id` has an outstanding request. The owner's device releases only its own account's processes (`proc.owner`). Keep network release separate from the fold, and remember a dispatched request on the device so a reload does not send a write twice. A fork can share a suspended checkpoint and request while its PID, incarnation and step are distinct.

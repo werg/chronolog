@@ -342,5 +342,29 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it"
+  },
+  {
+    "id": "wasm-chronolog-device-http-wait-unreported",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "            httpRequest = { ...entry.http, id: entry.http.id as string }\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "waits on the owner's receipt like await_http and reads a stored response body, the same on replay and on a trusting replica"
+  },
+  {
+    "id": "wasm-chronolog-device-http-body-unchecked",
+    "source": "packages/materializer/src/wasi-chronolog-device.ts",
+    "find": "  if (sha256Hex(bytes) !== receipt.sha256) return fail('http:body_mismatch')\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "waits on the owner's receipt like await_http and reads a stored response body, the same on replay and on a trusting replica"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-http",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (req.call === 'http') return { error: 'chronolog:unavailable' }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
   }
 ]

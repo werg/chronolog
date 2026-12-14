@@ -304,6 +304,76 @@ const scopedGuest = [
 const ceiling = { vfsAllow: ['/mnt/bot/'], topicWrites: ['vfs', 'db/bot'], fuelBudget: 2000 }
 const run = { entry: 'run', wasi: true, args: [128, 13, 0] }
 
+/** A job that asks over `/dev/chronolog` and prints the SHA-256 of the whole answer it reads. */
+function deviceHttpGuest(line: string) {
+  const bytes = utf8(line)
+  return `(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "sha256" (func $sha (param i32 i32 i32) (result i32)))
+    (memory (export "memory") 4)
+    (data (i32.const 100) "dev/chronolog")
+    (data (i32.const 1024) "${Array.from(bytes, b => `\\${b.toString(16).padStart(2, '0')}`).join('')}")
+    (func (export "_start") (local $at i32) (local $rc i32)
+      (if (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 13) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0))
+        (then (unreachable)))
+      (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const ${bytes.byteLength}))
+      (if (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)) (then (unreachable)))
+      (local.set $at (i32.const 65536))
+      (block $done (loop $more
+        (i32.store (i32.const 8) (local.get $at)) (i32.store (i32.const 12) (i32.const 65536))
+        (local.set $rc (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+        ;; AGAIN until the receipt arrives: the job suspends, and the read is retried after it resumes.
+        (br_if $more (i32.eq (local.get $rc) (i32.const 6)))
+        (if (local.get $rc) (then (unreachable)))
+        (br_if $done (i32.eqz (i32.load (i32.const 24))))
+        (local.set $at (i32.add (local.get $at) (i32.load (i32.const 24))))
+        (br $more)))
+      (drop (call $sha (i32.const 65536) (i32.sub (local.get $at) (i32.const 65536)) (i32.const 512)))
+      (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 64))
+      (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24)))))`
+}
+
+describe('proc-tree HTTP through /dev/chronolog', () => {
+  it('waits on the owner\'s receipt like await_http and reads a stored response body, the same on replay and on a trusting replica', async context => {
+    const call = { call: 'http', request: { id: request.id, url: request.url, method: request.method } }
+    const { app, get, send, sign, requestDigest, reopen } = await fixture(context, deviceHttpGuest(`${JSON.stringify(call)}\n`))
+    expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    // The device's wait is the import's: the same request, reported the same way.
+    const waiting = await get()
+    expect(waiting).toMatchObject({ status: 'waiting', httpRequest: request, waitReason: 'http:weather', nextDeadlineMs: null })
+    // A body too large to inline (100 KiB, two blob chunks) comes as a stored blob.
+    const body = Uint8Array.from({ length: 100 * 1024 }, (_, i) => (i * 7 + (i >> 9)) & 0xff)
+    const content = await app.content.put(body, { visibility: 'public' }) as { readonly hash: string }
+    const sha256 = bytesToHex(sha256Sync(body))
+    const receipt = (fields: Record<string, JsonValue>) => sign({
+      id: request.id, requestDigest: requestDigest(request), origin: 'https://example.org', approval: 'origin', via: 'direct',
+      status: 200, headers: { 'content-type': 'application/octet-stream' }, fetchedAtMs: 10,
+      bodyRef: `cas:sha256-${content.hash}`, content, sha256, ...fields,
+    })
+    const deliver = (data: JsonValue, row: ProcessRow, pid = 'a') =>
+      ({ pid, kind: 'http', requestId: request.id, data, step: true, fence: fence(row) })
+    expect(await send('deliver', deliver(receipt({}), waiting))).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    const head = utf8(`${JSON.stringify({ value: { status: 200, headers: { 'content-type': 'application/octet-stream' }, sha256, length: body.byteLength } })}\n`)
+    const answer = new Uint8Array(head.byteLength + body.byteLength)
+    answer.set(head)
+    answer.set(body, head.byteLength)
+    expect(done).toMatchObject({ status: 'exited', httpRequest: null, stdout: bytesToHex(sha256Sync(answer)) })
+    // Nearest refusal: a receipt whose bytes are not the ones it names gives the job an error, not them.
+    const fork = await get('b')
+    expect(await send('deliver', deliver(receipt({ sha256: 'ab'.repeat(32) }), fork, 'b'))).toMatchObject({ outcome: 'accepted' })
+    expect(await get('b')).toMatchObject({ status: 'exited', stdout: bytesToHex(sha256Sync(utf8(`${JSON.stringify({ error: 'http:body_mismatch' })}\n`))) })
+    // Replicas that start from nothing, executing and trusting, end with the same bytes.
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      expect(await cold.query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
+    }
+  })
+})
+
 describe('process capability attenuation', () => {
   it('checks resolved VFS segments, exact topic grants and the binding ceiling', async context => {
     const { send, get } = await fixture(context, scopedGuest, { capabilities: ceiling })

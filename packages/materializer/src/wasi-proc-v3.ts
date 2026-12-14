@@ -1027,6 +1027,8 @@ function runSingleWasmInstance(
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
     chargeHost(req.bytes)
+    // A one-shot run is a function of its inputs: it has no `await_http`, so no HTTP either.
+    if (req.call === 'http') return { error: 'chronolog:unavailable' }
     if (!SQL_TOPIC_RE.test(req.topic) && req.call !== 'log_query') return { error: 'db:invalid_topic' }
     if (req.call === 'sql_exec') {
       if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
