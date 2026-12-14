@@ -78,6 +78,8 @@ export * from './sequence-program.js'
 export * from './page-sequence-proof.js'
 export * from './page-sequence-replay.js'
 export * from './page-replay-artifact.js'
+export * from './attest-quorum.js'
+export * from './attest-quorum-artifact.js'
 export { createOutboxObservation } from './observation-outbox-verifier.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 

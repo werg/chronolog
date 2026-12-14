@@ -5,9 +5,9 @@
  * page's outbox from that page's log and verifies each delivery. No host computes or vouches for a
  * result: services only store and relay content.
  */
-import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId } from '@chronolog/kernel'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, signMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
 import type { PageSequenceProofBundle, ReducerSandbox } from '@chronolog/materializer'
 import { SEQUENCE_VERIFIER_CAS_REF } from '../../materializer/src/sequence-proof-artifact.js'
@@ -52,7 +52,7 @@ export interface PageObservationState {
   readonly status: 'verified' | 'behind' | 'incomparable' | 'pending' | 'conflict'
   readonly result: { readonly present: boolean; readonly value: JsonValue } | null
   readonly certificate: string | null
-  readonly evidence: 'replay' | 'page-proof' | null
+  readonly evidence: 'replay' | 'page-proof' | 'attested' | null
   readonly coverage: { readonly count: number; readonly known: number } | null
   /** The source's consent the certificate carries (always one naming this page, or `'*'`). */
   readonly consent: PageConsent | null
@@ -186,15 +186,18 @@ export class PageObservations {
    * Declare on this page's log, signed, that export `name` (its current domain and projection) may
    * go to these page logs (`'*'`: anyone). Administrators only; it goes in the outbox topic
    * (`outbox.install` first). Every certificate this page shares for the export then carries a
-   * replay of this declaration, which receivers check (`PAGE_OBSERVATION_NOT_CONSENTED`).
+   * replay of this declaration, which receivers check (`PAGE_OBSERVATION_NOT_CONSENTED`). `quorum`:
+   * how many members must attest a result of a `page-sequence` export (`attest`; Tier A).
+   * TODO(ledger step 2): the quorum moves to the attestation verifier's `registry_entry`.
    */
-  async consent(name: string, to: readonly string[] | '*'): Promise<PageConsent> {
+  async consent(name: string, to: readonly string[] | '*', options: { readonly quorum?: number } = {}): Promise<PageConsent> {
     const lib = await observationLib()
     const entry = await this.#export(name)
     this.#outboxDomain()
     if (to !== '*' && (!Array.isArray(to) || to.length === 0 || to.length > 64 || to.some(t => typeof t !== 'string' || !/^[0-9a-f]{64}$/u.test(t)))) throw new Error('PAGE_OBSERVATION_CONSENT_INVALID')
     const recipients = to === '*' ? '*' : [...new Set(to)].sort()
-    await this.#write('consent', { name, export: lib.pageExportDigest(entry.domain, entry.projection), to: recipients })
+    if (options.quorum !== undefined && (!Number.isSafeInteger(options.quorum) || options.quorum < 1 || options.quorum > 64)) throw new Error('PAGE_OBSERVATION_CONSENT_INVALID')
+    await this.#write('consent', { name, export: lib.pageExportDigest(entry.domain, entry.projection), to: recipients, ...(options.quorum === undefined ? {} : { quorum: options.quorum }) })
     const declared = await this.consentOf(name)
     if (declared === null) throw new Error('PAGE_OBSERVATION_CONSENT_REFUSED')
     return declared
@@ -209,8 +212,33 @@ export class PageObservations {
   /** The consent this page's log declares for export `name`, or `null`. */
   async consentOf(name: string): Promise<PageConsent | null> {
     if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) return null
-    const c = await this.#host.query<{ name: string; export: string; to: readonly string[] | '*'; at: number } | null>(PAGE_OUTBOX_TOPIC, { consent: name })
-    return c === null || c === undefined ? null : { name: c.name, export: c.export, to: c.to, at: c.at }
+    const c = await this.#host.query<{ name: string; export: string; to: readonly string[] | '*'; at: number; quorum?: number } | null>(PAGE_OUTBOX_TOPIC, { consent: name })
+    return c === null || c === undefined ? null : { name: c.name, export: c.export, to: c.to, at: c.at, ...(c.quorum === undefined ? {} : { quorum: c.quorum }) }
+  }
+
+  /**
+   * Attest `page-sequence` export `name` as a member: evaluate its program over the facts this device
+   * holds of the export's domain (the replay module), sign the statement and post the signature in
+   * the outbox. Returns the statement's SHA-256. Members holding the same facts state the same bytes,
+   * so their attestations add up (`share(name, { evidence: 'attested' })`).
+   */
+  async attest(name: string): Promise<string> {
+    const { attestationMessage } = await import('@chronolog/materializer')
+    const statement = await this.#statement(name)
+    const digest = bytesToHex(sha256Sync(statement))
+    this.#outboxDomain()
+    await this.#write('attest', { name, statement: digest, signature: bytesToBase64(signMLDSA65Sync(this.#host.identity.signingSeed, attestationMessage(statement))) })
+    return digest
+  }
+
+  async #statement(name: string): Promise<Uint8Array> {
+    const lib = await observationLib()
+    const entry = await this.#export(name)
+    if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_ATTESTABLE')
+    await this.#host.flush()
+    const facts = this.#host.session.heldFacts(entry.domain)
+    if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
+    return lib.attestPageSequence({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts })
   }
 
   async #write(command: string, input: unknown): Promise<void> {
@@ -248,7 +276,8 @@ export class PageObservations {
    * domain discloses its inner facts to whoever gets the packet: hand it to the recipient only.
    */
   async share(name: string, options: {
-    readonly evidence?: 'replay' | 'proof'
+    /** `attested`: members' attestations of the statement this device states (`attest`), as many as the consent's quorum asks. */
+    readonly evidence?: 'replay' | 'proof' | 'attested'
     /**
      * A `page-sequence` replay complete through the domain's final cut: it covers exactly the facts
      * the domain's finality verifier accepted, with the finality certificate that shows it (nothing
@@ -259,6 +288,13 @@ export class PageObservations {
     const lib = await observationLib()
     const entry = await this.#export(name)
     const consent = await this.#consentPacket(name)
+    if (entry.projection.kind === 'page-sequence' && options.evidence === 'attested') {
+      if (consent === undefined) throw new Error('PAGE_OBSERVATION_ATTESTATION_UNDECLARED')
+      const statement = await this.#statement(name)
+      const listed = await this.#host.query<readonly { key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: name, statement: bytesToHex(sha256Sync(statement)) })
+      return lib.createPageAttestedObservation({ genesis: this.#host.genesis, statement, consent, authority: this.#host.session.heldFacts(AUTHORITY_DOMAIN) ?? [],
+        attestations: (listed ?? []).map(a => ({ key: hexToBytes(a.key), signature: base64ToBytes(a.signature) })) })
+    }
     if (entry.projection.kind === 'page-sequence') {
       const proved = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
       const label = this.#host.genesis.domains.find(d => d.domain === entry.domain)?.label
@@ -557,7 +593,7 @@ export class PageOutbox {
    * to `target` (`observations.consent`). Replay evidence over a private domain is refused: it would
    * publish the domain's inner facts. Share those packets directly, or export a proved program.
    */
-  async send(name: string, target: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<{ readonly certificate: string }> {
+  async send(name: string, target: string, options: { readonly evidence?: 'replay' | 'proof' | 'attested' } = {}): Promise<{ readonly certificate: string }> {
     const lib = await observationLib()
     if (!/^[0-9a-f]{64}$/u.test(target)) throw new Error('PAGE_OUTBOX_TARGET_INVALID')
     const entry = (await this.#observations.exports()).find(e => e.name === name)

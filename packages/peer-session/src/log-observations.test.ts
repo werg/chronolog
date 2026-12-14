@@ -1,12 +1,13 @@
 import { utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { PAGE_REPLAY_CAS_REF, QuickJsSandbox } from '@chronolog/materializer'
+import { attestationMessage, PAGE_REPLAY_CAS_REF, QuickJsSandbox } from '@chronolog/materializer'
+import { signMLDSA65Sync } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, computeCasHash, decodeCasNode, encodeCasNode } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
-import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageReplayCertificate, type PageSequenceReplayCertificate } from './page-observation.js'
+import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageAttestedCertificate, type PageReplayCertificate, type PageSequenceReplayCertificate } from './page-observation.js'
 
 const SECRET = 'ab'.repeat(32)
 const POLL = `export default {
@@ -326,4 +327,56 @@ describe('page-sequence programs verified by replay (Tier R)', () => {
     await source.owner.observations.consent('tally', [target.genesis.logId])
     await expect(source.owner.outbox.send('tally', target.genesis.logId, { evidence: 'replay' })).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
+})
+
+describe('page-sequence results attested by members (Tier A)', () => {
+  it('a secret poll\'s tally, attested by the quorum its log declares, verifies without a ballot and reaches the receiver', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service, { private: true })
+    const target = await page(service)
+    await vote(source.owner, 'yes')
+    await vote(source.voter, 'no')
+    await source.voter.sync()
+    await source.owner.sync()
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
+    await source.voter.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
+    await source.owner.outbox.install('outbox')
+    // Without a declared quorum there is nothing to attest against
+    await source.owner.observations.consent('tally', [target.genesis.logId])
+    await expect(source.owner.observations.share('tally', { evidence: 'attested' }).then(p => verifyPageObservation(p))).rejects.toThrow('PAGE_OBSERVATION_ATTESTATION_UNDECLARED')
+    await source.owner.observations.consent('tally', [target.genesis.logId], { quorum: 2 })
+    const digest = await source.owner.observations.attest('tally')
+    // One attestation of two
+    await expect(source.owner.observations.share('tally', { evidence: 'attested' }).then(p => verifyPageObservation(p))).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
+    await source.voter.sync()
+    expect(await source.voter.observations.attest('tally')).toBe(digest)
+    await source.owner.sync()
+    const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
+    const verdict = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)))
+    expect(verdict).toMatchObject({ evidence: 'attested', result: { present: true, value: { yes: 1, no: 1 } }, consent: { quorum: 2 } })
+    expect(verdict.coverage.count).toBe(2)
+    // No ballot travels: the packet holds no fact of the poll domain
+    const ballots = source.owner.session.heldFacts('poll')!.map(f => encodeKernelCbor(f.signature).subarray(0, 64))
+    expect(packet.nodes.some(n => ballots.some(b => Buffer.from(n.bytes).includes(Buffer.from(b))))).toBe(false)
+
+    const certificate = packet.certificate as PageAttestedCertificate
+    const verify = (c: PageAttestedCertificate) => verifyPageObservation({ certificate: c, nodes: packet.nodes })
+    await expect(verify({ ...certificate, result: { present: true, value: { yes: 2 } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    // A signer who may not read the domain does not count, even with a valid signature
+    const stranger = createLogIdentity()
+    const content = (ref: string) => decodeCasNode(packet.nodes.find(n => `cas:sha256-${n.hash}` === ref)!.bytes).bytes
+    const statement = content(certificate.page.statementRef)
+    const attestations = decodeKernelCbor(content(certificate.page.attestationsRef)) as { key: Uint8Array; signature: Uint8Array }[]
+    const forged = encodeKernelCbor([attestations[0]!, { key: stranger.publicKey, signature: signMLDSA65Sync(stranger.signingSeed, attestationMessage(statement)) }])
+    const forgedHash = computeCasHash(forged, [])
+    await expect(verifyPageObservation({ certificate: { ...certificate, page: { ...certificate.page, attestationsRef: `cas:sha256-${forgedHash}` } },
+      nodes: [...packet.nodes, { hash: forgedHash, bytes: encodeCasNode(forged, []) }] })).rejects.toThrow('ATTEST_QUORUM_REFUSED:ineligible_signer')
+
+    const sent = await source.owner.outbox.send('tally', target.genesis.logId, { evidence: 'attested' })
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: SEQUENCE })
+    const follower = await target.owner.observations.follow({ genesis: source.genesis, host: service })
+    expect(follower.rejected.size).toBe(0)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', evidence: 'attested', certificate: sent.certificate, result: { value: { yes: 1, no: 1 } } })
+    await follower.stop()
+  }, 240_000)
 })
