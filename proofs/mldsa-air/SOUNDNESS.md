@@ -304,4 +304,10 @@ proven level needs about 120 queries at blowup 4, or 100 at blowup 8, to reach a
   - a well-formed but wrong hint;
   - nonzero hint padding, a duplicate hint index and out-of-order hint indices (`c̃` still matching under
     lenient decoding).
-- `tests/reference.rs` and `tests/vectors.rs`: differential against `ml-dsa` 0.1.2, ACVP and noble vectors.
+- `tests/reference.rs` and `tests/vectors.rs`: the reference module against `ml-dsa` 0.1.2, ACVP and noble
+  vectors; every accepted vector proves.
+- `tests/differential.rs`: the AIR's verdict (all constraints on all rows, all buses balanced, over the
+  cheating prover's witness) equals `ml-dsa`'s on 357 cases: 48 random keys, each valid and with flips in
+  `c̃`, `z`, hint indices, hint cuts and the public key, plus another message; the ACVP external-µ set; the
+  noble vectors. 57 are accepted and 300 refused.
+- `tests/vk.rs`: every accepted parameter set has a pinned key for n = 1..16, and fresh setups reproduce it.
