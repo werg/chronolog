@@ -21,7 +21,6 @@
 export const STANDARD_PROGRAMS = [
   { name: 'chronolog/reducer', file: 'reducer.mjs', builtins: [] },
   { name: 'chronolog/schema', file: 'schema.mjs', builtins: [] },
-  { name: 'chronolog/forks', file: 'forks.mjs', builtins: [] },
   { name: 'chronolog/groups', file: 'groups.mjs', builtins: ['chronolog:cas', 'chronolog:crypto'] },
   { name: 'chronolog/keybox', file: 'keybox.mjs', builtins: [] },
   { name: 'chronolog/publications', file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },

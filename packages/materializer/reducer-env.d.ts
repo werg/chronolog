@@ -264,13 +264,6 @@ declare module 'chronolog/schema' {
   export default validate
 }
 
-declare module 'chronolog/forks' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const registeredForksComponent: BuiltReducer
-  export const registeredForks: BuiltReducer
-  export default registeredForks
-}
-
 declare module 'chronolog/groups' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const DEFAULT_GROUP: 'default'
