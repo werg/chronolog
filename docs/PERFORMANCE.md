@@ -1,4 +1,4 @@
-# Performance: sync v3, kernel cost model and benchmarks
+# Performance: page-log peer protocol, kernel cost model and benchmarks
 
 > The dated measurements below describe the versions tested, including runs before the ML-DSA-65 / mandatory ML-KEM-768 cutover and before the current original-fact replay requirement for snapshot and serialized-cache restoration. Treat those runs as historical baselines, not qualification of current cryptographic performance or verified bootstrap latency. Re-run the checked-in benchmarks on the current runtime before making capacity claims; see [post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md).
 
@@ -34,7 +34,49 @@ wire bytes each way and calls), steady-state live latency A→B, and reopening B
 ML-DSA-65 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
 messages by kind. Counters are deterministic, so compare them when wall time is noisy.
 
-## Sync v3 wire protocol
+## Page-log peer protocol (current)
+
+Two members of a page log exchange facts over a link's reliable `facts` lane
+(`packages/peer-session/src/log-peer-facts.ts`, one `PeerFactLink` per link; the mesh in
+`log-peer-mesh.ts` decides who links whom). Links are WebRTC data channels (DTLS), and every frame
+on them is also an AES-256-GCM record under the link's own ML-KEM-768 key (`log-link.ts`; see
+[page peers](PAGE_PEERS.md)). That key hides the lane and authenticates the linked device; it does
+not vouch for what the lane carries: public facts carry their authors' ML-DSA-65 signatures,
+private facts travel only as the envelopes the service holds (ciphertext under the group's key),
+statements carry their signers' signatures, and checkpoint nodes are checked by hash. Messages are
+`encodeLogWire` JSON, at most 1 MiB each.
+
+1. **Reconciliation:** on open, for each domain both sides may read (the authority domain
+   included), Negentropy finds the exact difference of two sets in O(difference · log n): the
+   facts each holds, keyed `(authorTime, fact id)`, and the anchor statements, keyed
+   `(atMs, statement hash)`. Each side sends what the other lacks (`facts`, `envelopes`,
+   `anchors`, ≤ 256 items or 512 KiB a batch) and asks for what it lacks (`want`).
+2. **Live push:** new facts and statements go to every link at most once per link and item.
+3. **Program bodies:** a member asks a peer for a body its registry names (`body-want`); the peer
+   serves only bodies it holds, within 32 MiB a minute per link; the asker checks the bytes against
+   the ref.
+4. **Checkpoints from peers:** a device the service does not answer asks a linked peer for the
+   checkpoint it offers of an empty domain (`ckpt-want`); the peer sends the signed claim and the
+   bundle's content nodes (`ckpt`, `ckpt-nodes`, ≤ 128 MiB, within 128 MiB a minute per link) or
+   `ckpt-none`. The device installs it through the same checks as one from the service and folds
+   only the tail ([FINALITY.md](FINALITY.md), "Checkpoints from peers"). Other content (reducer
+   writes, blobs) is pulled from the service by hash (`fetchContent`); links do not carry it.
+5. **Presence:** a link opens with the signed presence frames each side holds (on the `facts`
+   lane); later presence frames and signals ride the link's unreliable `live` lane.
+
+Finality comes from the domain's signers' statements wherever they travel, so a link delivers a
+fact before or after its statement; a fact that arrives first folds provisionally and again once
+final. The service answers boots, cursor pulls and content `GET`s over plain HTTP and relays
+signals and rendezvous for members no link reaches (one hibernating socket per page).
+
+## Sync v3 wire protocol (historical: the v2 runtime, removed in `eb972c8e`)
+
+Everything in this section described `ApplicationSession`'s replication, deleted with the v2
+stack when page logs (`LogSession`) became the only application path. None of it runs today: no
+HPKE hello or secure-channel handshake, no XOR range fingerprints (Negentropy replaced them), no
+retention receipts, and no `snapshot-want`. Its peer snapshot bootstrap lives on as checkpoints
+from peers (above), with the claim and bundle checks of a page log's checkpoint instead of a v6
+snapshot bundle.
 
 1. **Hello** carries only identity, nonce and the HPKE key share (no facts, no CAS). Proof completes
    the secure channel as before.

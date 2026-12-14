@@ -14,6 +14,14 @@ import { programRef } from './program-bodies.js'
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
 interface BodyPeer {
   fetchBody(ref: string, options?: { readonly signal?: AbortSignal }): Promise<Uint8Array | null>
+  /**
+   * Ask the peer for the checkpoint it offers of `domain` (`LogSession.peerCheckpoint`): its claim
+   * and bundle location, with the bundle's content nodes already taken into this device's CAS
+   * (checked against their hashes), or null. Nothing in it is trusted: `installCheckpoints` checks it.
+   */
+  fetchCheckpoint?(domain: string, options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LogCheckpoint | null>
+  /** Resolves once the link has nothing being reconciled or sent (the authority it carries is in). */
+  settled?(): Promise<void>
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
@@ -1223,7 +1231,15 @@ export class LogSession {
       readonly rebase?: ReadonlySet<string>
     },
   ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
-    return this.#whileOpen(() => installCheckpoints(this.#checkpointsAccess, candidates, options))
+    return this.#whileOpen(async () => {
+      const result = await installCheckpoints(this.#checkpointsAccess, candidates, options)
+      // What this device starts from, it offers its peers (they check it as it did)
+      for (const domain of result.installed) {
+        const installed = candidates.find(c => c.checkpoint.claim.domain === domain && c.checkpoint.stateRoot === this.#checkpointBases.get(domain)?.stateRoot)
+        if (installed !== undefined) this.notePeerCheckpoint(installed.checkpoint)
+      }
+      return result
+    })
   }
 
   /** Number of currently pinned immutable snapshots (prevents premature CAS GC while handles are open). */
@@ -2586,10 +2602,76 @@ export class LogSession {
   /** Peer links that serve program bodies (`log-peer-facts.ts`). */
   readonly #bodyPeers = new Set<BodyPeer>()
 
-  /** A peer link that can serve program bodies; the returned function detaches it. */
+  readonly #peerSourceListeners = new Set<() => void>()
+
+  /** A peer link that can serve program bodies (and checkpoints); the returned function detaches it. */
   attachBodyPeer(peer: BodyPeer): () => void {
     this.#bodyPeers.add(peer)
+    for (const l of [...this.#peerSourceListeners]) {
+      try { l() } catch { /* A listener's failure is its own */ }
+    }
     return () => { this.#bodyPeers.delete(peer) }
+  }
+
+  /** Linked peers that can be asked for checkpoints (`BodyPeer.fetchCheckpoint`). */
+  checkpointPeers(): readonly Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>>[] {
+    return [...this.#bodyPeers].filter((p): p is BodyPeer & Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>> => p.fetchCheckpoint !== undefined && p.settled !== undefined)
+  }
+
+  /** Called each time a peer link attaches as a source; returns the unsubscribe. */
+  onPeerSource(listener: () => void): () => void {
+    this.#peerSourceListeners.add(listener)
+    return () => { this.#peerSourceListeners.delete(listener) }
+  }
+
+  /**
+   * The checkpoint this device offers linked peers of each domain: the newest one it installed
+   * (`installCheckpoints`, from the service or a peer) or published (`notePeerCheckpoint`). Only its
+   * claim and the bundle's location are kept; the bundle's content is this device's CAS.
+   */
+  readonly #peerCheckpoints = new Map<string, LogCheckpoint>()
+
+  /** Offer `checkpoint` to peers if it is newer than the one offered for its domain (and names its bundle). */
+  notePeerCheckpoint(checkpoint: LogCheckpoint): void {
+    const domain = checkpoint.claim.domain
+    if (!this.#domainSpecs.has(domain) || checkpoint.bundle === undefined) return
+    const held = this.#peerCheckpoints.get(domain)
+    if (held !== undefined && held.throughMs >= checkpoint.throughMs) return
+    this.#peerCheckpoints.set(domain, checkpoint)
+    this.#store?.putPeerCheckpoint(domain, checkpoint)
+  }
+
+  /**
+   * The checkpoint of `domain` for a peer that asked: its claim, and every CAS node the bundle's
+   * parts reach (as stored: ciphertext of a private domain's bundle), or null when this device
+   * offers none or no longer holds all of its content, or it is larger than `maxBytes`. The peer
+   * checks everything (`installCheckpoints`); the link sends it only to a peer that may read the
+   * domain.
+   */
+  async peerCheckpoint(domain: string, maxBytes: number): Promise<{ readonly checkpoint: LogCheckpoint; readonly nodes: readonly TransferredCasNode[] } | null> {
+    this.#assertOpen()
+    const checkpoint = this.#peerCheckpoints.get(domain)
+    const cas = this.#modulePrograms?.options.cas
+    if (checkpoint?.bundle === undefined || checkpoint.bundle.roots.length === 0 || cas === undefined) return null
+    const nodes: TransferredCasNode[] = []
+    let bytes = 0
+    for (const hash of await cas.reachableExcept(checkpoint.bundle.roots, new Set())) {
+      // A node this device no longer holds (the walk names it but cannot read it): no bundle here
+      const got = await cas.getTransferBody(hash, 'none')
+      if (got === null) return null
+      bytes += got.body.byteLength
+      if (bytes > maxBytes) return null
+      nodes.push({ hash, encoded: got.body, partition: 'public' })
+    }
+    return { checkpoint, nodes }
+  }
+
+  /** Content nodes of a checkpoint bundle a peer sent: each is stored only if it hashes to its name. */
+  async takePeerCheckpointNodes(nodes: readonly TransferredCasNode[]): Promise<void> {
+    this.#assertOpen()
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined || nodes.length === 0) return
+    await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
   }
 
   /** This device's copy of a program body: inline in its registry entry, or in its own CAS (never fetched). */
@@ -4449,6 +4531,9 @@ export class LogSession {
       known.set(id, fact)
       this.#ingestClaims(fact, fact.authorTime ?? 0)
       this.#store?.putFact(domain, id, fact)
+      // Kept as received, as from the service: the domain's statements name envelopes, so a reopen
+      // matches them to this fact again (and the device passes the envelope on)
+      this.#store?.putReceived({ domain, label: env.label, factId: entryFactId({ encryptedEnvelope: env })!, authorTime: env.authorTime ?? 0, encryptedEnvelope: env })
       added.push(id)
     }
     if (added.length > 0) {
@@ -4956,6 +5041,7 @@ export class LogSession {
     const session = this
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
+      peerCheckpoints: this.#peerCheckpoints,
       foldSnapshots: this.#foldSnapshots,
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
       // The store holds only statements this device verified (`restore`)

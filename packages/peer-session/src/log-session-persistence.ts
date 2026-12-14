@@ -4,7 +4,7 @@ import type { AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
-import type { DomainRecord, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
+import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
@@ -13,6 +13,8 @@ export interface LogSessionPersistenceAccess {
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
+  /** The checkpoints this device offers peers (`LogSession.peerCheckpoint`). */
+  readonly peerCheckpoints: Map<string, LogCheckpoint>
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
@@ -68,6 +70,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
+    // Offered to peers as stored: a peer checks the claim and the bundle itself
+    for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
     session.takeStoredAnchors(loaded.anchors)
     for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
   for (const [domain,facts] of loaded.facts) {

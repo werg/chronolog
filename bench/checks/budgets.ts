@@ -26,6 +26,15 @@ export const BUDGET = {
     signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135 },
     receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, linkBytes: 17800 },
   } as Record<string, Record<string, number>>,
+  /**
+   * A device the service does not answer joining from a linked peer's checkpoint
+   * (`cold-join.check.ts`): per tail fact, and the claims checked. Set 2026-12-14 from the design
+   * (a tail fact folds provisionally, then final: 2; checked once: 1) with the usual headroom;
+   * replaying the genesis instead is ~FACTS / TAIL times these.
+   */
+  coldJoin: {
+    peersOnly: { reducesPerTailFact: 2.5, factVerifiesPerTailFact: 1.25, claimVerifies: 1 } as Record<string, number>,
+  },
   /** Per page size: per member-minute ceilings, idle and active (`server-load.check.ts`, mesh on). */
   serverLoad: {
     '2': {

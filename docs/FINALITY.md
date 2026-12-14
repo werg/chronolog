@@ -471,6 +471,39 @@ from peers and pulls nothing from the service until a boot tried the checkpoint 
 readable. A member whose key arrives after its first sync boots again once it holds the key. A
 link offering a device the history behind the checkpoint it started from is not opened or kept.
 
+#### Checkpoints from peers
+
+The service is storage, not the only way in. While the service does not answer (a boot failed,
+the device is offline or has no service, or none answered within `checkpoints.serviceWaitMs`,
+default 10 s), a device asks each linked peer for the checkpoint it offers of each held domain it
+reads (`ckpt-want` on the fact lane, `log-peer-facts.ts`). A peer offers the newest checkpoint it
+installed or published: the signed claim, where the bundle is, and every content node the bundle's
+parts reach, as stored (a private domain's bundle stays the ciphertext the service holds). It
+serves a domain only to a peer the log lets read it, within a byte budget per link.
+
+What is trusted, and what is still checked: the peer is not trusted at all. Each node is stored
+only if it hashes to its name; the bundle is then read from the device's own store, and installed
+through `installCheckpoints`, the same checks as a checkpoint from the service: the claim's
+ML-DSA-65 signature, its cut inside the authority domain's final prefix (the authority comes over
+the same link, with its statements), the claimer an owner or admin at that cut, and the bundle
+hashing to the claimed root. Trusting the checkpoint is trusting the log's owners and admins, as
+from the service. A refused offer is noted (`checkpointNotes`) and the next newest is tried. The
+domain then reads only the facts after the cut, from the links, and is reconciled on every link
+at once.
+
+The hold has a bound. Once the wait for the service is over and the linked peers were asked, a
+domain no peer offered an acceptable checkpoint for is released and read from the peers from the
+genesis. A held domain with no link and no service stays held: nothing could arrive. A device
+that read none of the log's authority yet (cold, no service answer) still announces its presence:
+it cannot know its own admission, and every receiver judges its frames by its own authority. The
+authority starts from the genesis the page was opened with, so the device knows the log's owners
+before anything arrives.
+
+Links carry facts, statements, keys, registry program bodies and checkpoints, not other content:
+a topic's reducer module that is not already in the device's store (a public checkpoint carries its
+working set) and blobs are still fetched from the service by hash. A device that reaches no service
+at all reads a domain over its links only once those are held.
+
 ### Service connection: one hibernating socket
 
 A page holds one socket to the service, used only to be woken: relayed signal frames for members

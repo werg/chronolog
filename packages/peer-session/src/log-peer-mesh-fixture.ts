@@ -9,7 +9,7 @@ import { assertKnownOptions, optionKeys, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
-import { LogApplicationSession } from './log-application.js'
+import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
@@ -118,7 +118,8 @@ export interface Page {
   readonly iceCalls: readonly number[]
   /** For a device in a Worker (`workers`): the page's end, which holds its connections. */
   readonly served: (WorkerWebRtcServer | undefined)[]
-  open(i: number, peers?: boolean): Promise<LogApplicationSession>
+  /** Open device `i` (again); `checkpoints` as `LogApplicationSession.open` takes them. */
+  open(i: number, peers?: boolean, checkpoints?: OpenLogApplicationOptions['checkpoints']): Promise<LogApplicationSession>
   /**
    * Another session of device `i` (a second tab or process: the device's key, its own store, gate
    * and connections), named `name` on the network. Closed with the page.
@@ -221,9 +222,10 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   // milliseconds restarts the peer's attempt (LOG_RTC_PEER_RESTARTED) before any can finish
   const page: Page = {
     service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
-    async open(i, peers = options.mesh !== false) {
+    async open(i, peers = options.mesh !== false, checkpoints) {
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
+        ...(checkpoints !== undefined ? { checkpoints } : {}),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 } } : {}),
       })

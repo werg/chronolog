@@ -240,6 +240,14 @@ export class LogPeerMesh {
     this.#reconcileSoon()
   }
 
+  /**
+   * Reconcile `domain` on every link now (a domain this device just started reading: one held for
+   * its checkpoint and released, from the checkpoint or the genesis).
+   */
+  reconcileDomain(domain: string): void {
+    for (const link of this.#links.values()) link.facts.reconcile(domain)
+  }
+
   /** This session as a member of the mesh. */
   get #self(): string {
     return signalMember(this.#host.publicKeyHex, this.#host.signals.session)

@@ -710,5 +710,85 @@
     "replace": "        ? sealed.subarray(0, sealed.length - 16)",
     "suite": "packages/peer-session/src/log-link.test.ts",
     "test": "rekeys after its bound: both ends move to the next key, and a record of an erased key is refused"
+  },
+  {
+    "id": "peers-checkpoint-node-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "    try { await this.#o.session.takePeerCheckpointNodes(complete) } catch { refuse('PEER_FACT_CHECKPOINT_MISMATCH') }",
+    "replace": "    try { await this.#o.session.takePeerCheckpointNodes(complete) } catch { /* taken */ }",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a checkpoint node that does not hash to its name, and a checkpoint nobody asked for, are violations"
+  },
+  {
+    "id": "peers-checkpoint-served-to-nonreader",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "this.#o.selfReads(domain) && this.#o.peerMayRead(domain)\n      ? await this.#o.session.peerCheckpoint",
+    "replace": "this.#o.selfReads(domain)\n      ? await this.#o.session.peerCheckpoint",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "serves a checkpoint only to a peer that may read its domain, with every node its bundle reaches"
+  },
+  {
+    "id": "peers-checkpoint-bundle-unbound",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "claim.stateRoot !== checkpointStateRoot(headerText) || ",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "refuses a peer's checkpoint whose bundle is not the one its claim signs, and reads the domain from the genesis once the wait is over"
+  },
+  {
+    "id": "peers-held-never-released",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      } else if (this.#serviceWaitOver || this.session.host === null) {",
+    "replace": "      } else if (this.session.host === null) {",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "releases the held domains when the service does not answer, once the wait is over, and reads them from the peer"
+  },
+  {
+    "id": "peers-held-released-before-wait",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      } else if (this.#serviceWaitOver || this.session.host === null) {",
+    "replace": "      } else if (this.#serviceWaitOver || this.session.host !== null) {",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "releases the held domains when the service does not answer, once the wait is over, and reads them from the peer"
+  },
+  {
+    "id": "peers-service-wait-unbounded",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      this.#serviceWaitOver = true\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "releases the held domains when the service does not answer, once the wait is over, and reads them from the peer"
+  },
+  {
+    "id": "peers-released-domain-not-reconciled",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      this.session.holdForCheckpoint(domain, false)\n      this.#mesh?.reconcileDomain(domain)\n",
+    "replace": "      this.session.holdForCheckpoint(domain, false)\n",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-installed-checkpoint-not-offered",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (installed !== undefined) this.notePeerCheckpoint(installed.checkpoint)",
+    "replace": "        void installed",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-envelope-not-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      this.#store?.putReceived({ domain, label: env.label, factId: entryFactId({ encryptedEnvelope: env })!, authorTime: env.authorTime ?? 0, encryptedEnvelope: env })",
+    "replace": "      void entryFactId",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-cold-device-silent",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (author === this.publicKeyHex && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true",
+    "replace": "    void this.#serviceAnswered",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
   }
 ]
