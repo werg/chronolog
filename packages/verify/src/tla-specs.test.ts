@@ -124,7 +124,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
     ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],
     ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
-    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
+    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider \\/ challenged)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider \\/ challenged)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
   ],
   ProcCheckpointHistory: [
     ['retaining expired checkpoints', "retained' = Window(step')", "retained' = retained \\cup {step'}", 'BoundedHistory'],
@@ -163,6 +163,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['pre-join history via an unbroken key chain', "prevLink' = [prevLink EXCEPT ![nextE] = FALSE]", "prevLink' = [prevLink EXCEPT ![nextE] = TRUE]", 'InvFromJoinBlocksPreJoinHistory'],
     ['removed member receiving the new epoch key', '![nextE] = remaining]', '![nextE] = activeMembers]', 'InvRemovedNeverReachesPostRemoval'],
     ['reapplying a rewrapped operation', 'RewrapAndApplyOfflineOp ==\n  /\\ offlineApplied = 0', 'RewrapAndApplyOfflineOp ==\n  /\\ TRUE', 'InvRewrapNoDoubleApply'],
+    ['readmitting a removed member', '  /\\ removedAtEpoch[m] = 0\n  /\\ IF', '  /\\ TRUE\n  /\\ IF', 'InvRemovedNeverReachesPostRemoval'],
   ],
   ObservationFullCuts: [
     ['full cuts missing required originals', 'required \\subseteq authenticated', 'TRUE', 'NoCompleteWithoutOriginals'],
@@ -259,6 +260,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   SnapshotTrust: [
     ['signing a checkpoint from pending state', 'SignCheckpoint ==\n  /\\ adoptedKind = "replayed"', 'SignCheckpoint ==\n  /\\ adoptedKind = "pending"', 'InvCheckpointRequiresReplay'],
     ['retaining a forged result after replay', "adoptedForged' = FALSE\n  /\\ rejectedMem'", "adoptedForged' = adoptedForged\n  /\\ rejectedMem'", 'InvReplayedNeverForged'],
+    ['adopting a checkpoint an untrusted sealer claimed', '/\\ s \\in TrustedSealers', '/\\ s \\in Sealers', 'InvCheckpointOnlyTrusted'],
   ],
   SpeculativePresentation: [
     ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],

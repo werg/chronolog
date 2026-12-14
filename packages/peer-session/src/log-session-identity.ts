@@ -159,8 +159,9 @@ export async function sealGroupLockbox(params: {
 }): Promise<GroupLockbox> {
   const commitment = epochKeyCommitment(params.epochKey)
   if (params.pseudonymSeed !== undefined && params.pseudonymSeed.length !== 32) throw new Error('PSEUDONYM_SEED_INVALID')
-  const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.group}:${params.epoch}`)
+  const info = utf8(`chronolog/lockbox/v4:${KEY_BOX_SUITE_MLKEM}:${params.logId}:${params.group}:${params.epoch}`)
   const aad = encodeKernelCbor({
+    suite: KEY_BOX_SUITE_MLKEM,
     logId: params.logId,
     group: params.group,
     epoch: params.epoch,
@@ -190,8 +191,11 @@ export async function openGroupLockbox(params: {
   if (params.lockbox.recipientHex !== params.identity.publicKeyHex) {
     throw new Error('LOCKBOX_RECIPIENT_MISMATCH')
   }
-  const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
+  // The suite is bound into the sealed box: a box relabelled to another suite opens under none
+  if (params.lockbox.suite !== KEY_BOX_SUITE_MLKEM) throw new Error('LOCKBOX_SUITE_UNSUPPORTED')
+  const info = utf8(`chronolog/lockbox/v4:${params.lockbox.suite}:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
   const aad = encodeKernelCbor({
+    suite: params.lockbox.suite,
     logId: params.logId,
     group: params.lockbox.group,
     epoch: params.lockbox.epoch,

@@ -28,7 +28,7 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
+import { assertCreatorKey, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
@@ -494,6 +494,7 @@ export class LogService {
     if (genesis.v !== 1 || computeGenesisLogId(genesis) !== genesis.logId) {
       throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
     }
+    assertCreatorKey(genesis.creatorPublicKeyHex)
     for (const policy of [genesis.settlement, ...genesis.domains.flatMap(d => d.settlement === undefined ? [] : [d.settlement])]) {
       const problem = settlementPolicyProblem(policy)
       if (problem !== null) throw new Error(`GENESIS_SETTLEMENT_INVALID: ${problem}`)

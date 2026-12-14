@@ -53,6 +53,14 @@ export function groupEpoch(
 }
 
 /** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
+/**
+ * A log's creator must hold an ML-DSA-65 key (1952 bytes, hex): the log is post-quantum from its
+ * genesis, so a classical or malformed key is refused when the log is built and when a service opens it.
+ */
+export function assertCreatorKey(hex: unknown): void {
+  if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw new Error('GENESIS_CREATOR_KEY_INVALID: the creator key must be an ML-DSA-65 public key')
+}
+
 export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | DomainLogGenesis): string {
   return genesisLogId(genesis as unknown as { readonly [field: string]: unknown })
 }

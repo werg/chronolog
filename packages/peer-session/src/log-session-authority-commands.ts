@@ -5,7 +5,7 @@ import type { SignedFact } from '@chronolog/kernel'
 import { createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
-import { type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
+import { assertCreatorKey, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
 import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
 
 async function settleAuthorityFact(
@@ -29,6 +29,7 @@ export function buildLogGenesis(
   options: CreateDomainLogOptions,
   info: { readonly issuerPublicKeyHex?: string } = {},
 ): { readonly genesis: DomainLogGenesis; readonly facts: readonly SignedFact[] } {
+  assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const body: Omit<DomainLogGenesis, 'logId'> = {
     v: 1,

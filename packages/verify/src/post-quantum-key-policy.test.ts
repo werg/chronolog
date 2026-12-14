@@ -5,8 +5,8 @@ import { KEY_BOX_SUITE_MLKEM, hpkeOpenBase, hpkeSealBase } from '@chronolog/cryp
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  LogService, LogSession, createLog, createLogIdentity, createWrapKeyPair, importWrapPrivateKey, openGroupLockbox, sealGroupLockbox,
-  type GroupLockbox, type LogPrincipalIdentity,
+  LogService, LogSession, buildLogGenesis, computeGenesisLogId, createLog, createLogIdentity, createWrapKeyPair, importWrapPrivateKey, openGroupLockbox, sealGroupLockbox,
+  type GroupLockbox,
 } from '@chronolog/peer-session'
 
 describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-768', () => {
@@ -49,6 +49,19 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
       }), { seed: 20261203, numRuns: 12 })
   })
 
+  it('binds a group lockbox to its suite: a box moved to another suite is refused', async () => {
+    const recipient = createLogIdentity()
+    const sealed = await sealGroupLockbox({
+      logId: 'ab'.repeat(32), group: 'cd'.repeat(32), epoch: 3, epochKey: new Uint8Array(32).fill(7),
+      recipientPublicKeyHex: recipient.publicKeyHex, recipientWrapPublicKey: recipient.wrapPublicKey,
+    })
+    const open = (lockbox: GroupLockbox) => openGroupLockbox({ logId: 'ab'.repeat(32), lockbox, identity: recipient })
+    // The nearest accepted case: the box opens under the suite it was sealed for
+    expect((await open(sealed)).epochKey).toEqual(new Uint8Array(32).fill(7))
+    const moved = { ...sealed, suite: 'hpke-x25519-aes256gcm' } as unknown as GroupLockbox
+    await expect(open(moved)).rejects.toThrow('LOCKBOX_SUITE_UNSUPPORTED')
+  })
+
   it('rejects classical key sizes and PKCS#8 private material', async () => {
     const recipient = await createWrapKeyPair()
     const plaintext = new Uint8Array(32).fill(7)
@@ -61,18 +74,25 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     })).rejects.toBeDefined()
   })
 
-  it('refuses a classical creator key at boot authentication and admits a post-quantum one', async () => {
+  it('refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const domains = [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }]
-    const open = async (identity: LogPrincipalIdentity) => {
-      const genesis = await createLog(host, { creator: identity, domains })
-      const sandbox = new QuickJsSandbox()
-      const session = await LogSession.open({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox } })
-      try { await session.bootFromHost(); return session.bindings().length >= 0 } finally { sandbox.dispose() }
-    }
     const real = createLogIdentity()
-    // A 32-byte (classical-size) creator key can never prove its authority: the host refuses its boot
-    await expect(open({ ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) })).rejects.toThrow('BOOT_AUTH_PROOF_INVALID')
-    expect(await open(real)).toBe(true)
+    const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) }
+    // Refused while building the genesis, before anything reaches a service
+    await expect(createLog(host, { creator: classical, domains })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
+    // A genesis built by hand around the check is refused by the service that would open it
+    const built = buildLogGenesis({ creator: real, domains })
+    const { logId: _logId, ...body } = { ...built.genesis, creatorPublicKeyHex: classical.publicKeyHex }
+    const forged = { ...body, logId: computeGenesisLogId(body) }
+    await expect(host.openLog({ genesis: forged, facts: [] })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
+    // The nearest accepted case: a post-quantum creator creates and boots its log
+    const genesis = await createLog(host, { creator: real, domains })
+    const sandbox = new QuickJsSandbox()
+    const session = await LogSession.open({ logId: genesis.logId, identity: real, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox } })
+    try {
+      await session.bootFromHost()
+      expect(session.authority).not.toBeNull()
+    } finally { sandbox.dispose() }
   })
 })

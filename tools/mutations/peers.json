@@ -222,5 +222,29 @@
     "replace": "return entry.publicFact !== undefined ? [entry.publicFact] : []",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "folds a stored authority fact only under the id it is stored at: a corrupted record admits no one"
+  },
+  {
+    "id": "peers-lockbox-suite-unchecked",
+    "source": "packages/peer-session/src/log-session-identity.ts",
+    "find": "  if (params.lockbox.suite !== KEY_BOX_SUITE_MLKEM) throw new Error('LOCKBOX_SUITE_UNSUPPORTED')\n",
+    "replace": "",
+    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
+    "test": "binds a group lockbox to its suite: a box moved to another suite is refused"
+  },
+  {
+    "id": "peers-lockbox-suite-unbound",
+    "source": "packages/peer-session/src/log-session-identity.ts",
+    "find": "    suite: params.lockbox.suite,\n",
+    "replace": "",
+    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
+    "test": "binds a group lockbox to its suite: a box moved to another suite is refused"
+  },
+  {
+    "id": "peers-genesis-classical-creator",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw",
+    "replace": "  if (false) throw",
+    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
+    "test": "refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one"
   }
 ]

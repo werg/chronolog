@@ -9,6 +9,9 @@
 \* Assumptions: execution is deterministic; a run that observes the same values computes the same
 \* output (read-set completeness); a dishonest claim that holds for the drive is challenged by some
 \* executing replica before its challenge window closes.
+\*
+\* A challenged claim is never taken again as a claim's word: a trusting replica that rewinds it
+\* executes the command (a page log's verifier re-executes an overturned answer, `onOverturn`).
 EXTENDS Naturals
 VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing
 vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing>>
@@ -33,12 +36,12 @@ Init ==
   /\ released = [r \in Replicas |-> FALSE]
 Execute(r) ==
   /\ basis[r] = "none" /\ ~missing[r]
-  /\ (r = "paranoid" \/ ~Valid \/ ~decider)
+  /\ (r = "paranoid" \/ ~Valid \/ ~decider \/ challenged)
   /\ out' = [out EXCEPT ![r] = Truth(at)]
   /\ basis' = [basis EXCEPT ![r] = "executed"]
   /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
 FoldClaim(r) ==
-  /\ basis[r] = "none" /\ r = "truster" /\ Valid /\ decider
+  /\ basis[r] = "none" /\ r = "truster" /\ Valid /\ decider /\ ~challenged
   /\ out' = [out EXCEPT ![r] = Claimed]
   /\ basis' = [basis EXCEPT ![r] = "claimed"]
   /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
