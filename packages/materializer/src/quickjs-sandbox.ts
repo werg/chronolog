@@ -262,91 +262,10 @@ export function quickjsNestedStackBytes(sourceChars: number, enclosingBytes: num
 /** Matches QuickJS's own stack-limit errors (call recursion, parser, regexp compiler). */
 const QUICKJS_STACK_ERROR = /^(?:Maximum call stack size exceeded|stack overflow)$/u
 
-export interface SqliteDdlAllowlist {
-  readonly createTable?: boolean
-  readonly alterTable?: readonly string[]
-  readonly dropTable?: readonly string[]
-  readonly indexOn?: readonly string[]
-  readonly createView?: boolean
-  readonly dropView?: readonly string[]
-}
-
-export interface SqliteExecOptions {
-  readonly mode?: 'admin' | 'user' | 'readonly'
-  readonly ddl?: SqliteDdlAllowlist
-}
-
-export interface SqliteExecResult {
-  readonly changes: number
-  readonly lastInsertRowid: number
-  readonly createdTables: readonly string[]
-  readonly droppedTables: readonly string[]
-  readonly createdViews?: readonly string[]
-  readonly droppedViews?: readonly string[]
-}
-
-export interface SqliteQueryResult {
-  readonly columns: readonly string[]
-  readonly rows: readonly (readonly JsonValue[])[]
-}
-
-export interface SqliteDbHandle {
-  exec(sql: string, params?: readonly JsonValue[], options?: SqliteExecOptions): SqliteExecResult
-  query(sql: string, params?: readonly JsonValue[]): SqliteQueryResult
-  validateExpr(table: string, sqlOp: 'INSERT' | 'UPDATE' | 'DELETE', expr: string): void
-  commit(): string
-  close(): void
-}
-
-export interface SqliteIntrospectionHooks {
-  readonly operationId?: string
-  readonly visibility?: 'public' | 'encrypted'
-  readonly topicJson?: (name: string) => string | null
-  readonly topicLastOpId?: (name: string) => string | null
-  readonly opOutcome?: (opId: string) => 'accepted' | 'rejected' | null
-  readonly authorLastOpId?: (author: string) => string | null
-  readonly topicQueryJson?: (topic: string, inputJson: string) => string | null
-  readonly can?: (capability: string, actor: string) => boolean
-  readonly topics?: readonly { readonly topic: string; readonly lastOpId: string | null; readonly stateJson: string }[]
-  readonly history?: readonly {
-    readonly seq: number
-    readonly opId: string
-    readonly author: string
-    readonly operationId: string
-    readonly authorTimestampMs: number
-    readonly visibility: 'public' | 'encrypted'
-    readonly outcome: 'accepted' | 'rejected'
-    readonly rejectionCode: string | null
-  }[]
-}
-
-export interface SqliteBuiltinDriver {
-  readonly builtinId: string
-  /** The compiled SQLite-CAS module the driver runs: a reducer worker instantiates the same one (never a second download). */
-  readonly wasmModule?: WebAssembly.Module
-  openDb(options: {
-    readonly dbRoot: string | null
-    readonly cas: ContentAddressedStore
-    readonly partition: CasPartition
-    readonly actor: string
-    readonly opId: string
-    /**
-     * `chronolog_tx.fact_id`: the id the fold's last-write lookups name this write by (a page log's
-     * `tx.factId`). Defaults to `opId` when omitted.
-     */
-    readonly factId?: string
-    readonly opTimeMs: bigint
-    readonly readOnly: boolean
-    readonly onMissingCas: (hash: string, parent?: string) => never
-    readonly introspection?: SqliteIntrospectionHooks
-    /**
-     * Deterministic fuel budget of the calling invocation. When set, SQLite VM steps and page reads
-     * charge it and a statement that exhausts it aborts (the invocation ends `vm:fuel_exhausted`).
-     * Omitted only by local non-consensus tooling (e.g. SQL branches).
-     */
-    readonly fuel?: FuelMeter
-  }): SqliteDbHandle
-}
+import type { SqliteBuiltinDriver, SqliteDbHandle, SqliteExecOptions, SqliteIntrospectionHooks } from './sqlite-driver.js'
+export type {
+  SqliteBuiltinDriver, SqliteDbHandle, SqliteDdlAllowlist, SqliteExecOptions, SqliteExecResult, SqliteIntrospectionHooks, SqliteQueryResult,
+} from './sqlite-driver.js'
 
 export interface QuickJsSandboxOptions {
   /** Optional verifier profile: reject a larger/unmetered resolved invocation without executing it. */

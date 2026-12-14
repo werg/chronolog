@@ -85,6 +85,12 @@
       "@chronolog/materializer/pinned-wasm": [
         "packages/materializer/src/pinned-wasm.ts"
       ],
+      "@chronolog/materializer/fuel": [
+        "packages/materializer/src/fuel.ts"
+      ],
+      "@chronolog/materializer/sqlite-driver": [
+        "packages/materializer/src/sqlite-driver.ts"
+      ],
       "chronolog-db": [
         "packages/sqlite-cas/src/index.ts"
       ],
