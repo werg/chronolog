@@ -146,6 +146,8 @@ unless SHAKE256 collides.
 A single-key proof for checks under different keys therefore needs a SHAKE256 collision. Either the statement
 carries each check's own `tr`, and the one `tr` owner cannot balance two values, or it carries the leader's
 `tr` for all, and then `D` differs from the verifier's (`tests/prove.rs`, `forged_single_key_batch_does_not_prove`).
+This holds even when the member's signature verifies under the group's key: a group signature cannot be claimed
+in `D` under another key.
 
 Every other key-derived value a member consumes is the leader's by the bus: `Â` (§3) and `t̂1` (§5). So
 signature `s` is verified against `pk_{s0}`, which is its own key. `prover::batch_for` refuses a single-key batch
@@ -376,12 +378,17 @@ term over the 123-bit extension field. More queries do not raise it.
   cheating prover's witness) equals `ml-dsa`'s on 357 cases: 48 random keys, each valid and with flips in
   `c̃`, `z`, hint indices, hint cuts and the public key, plus another message; the ACVP external-µ set; the
   noble vectors. 57 are accepted and 300 refused.
-- `tests/prove.rs`, single-key shape: a batch of three signatures by one key proves and verifies (independent and
-  pinned verifiers); the proof does not verify as a distinct-key proof; a batch with a second signature under
-  another key is refused by `batch_for` and does not prove, whether the statement carries that key's `tr` or the
-  group's; the envelope refuses unknown shape kinds and sizes.
-- `tests/differential.rs`, single-key shape: 96 batches of three signatures by one key, one of them mutated as
-  above or replaced by another key's valid signature. The AIR's verdict equals the AND of the reference verdicts
-  and of "every check is under the group's key".
+- `tests/prove.rs`, single-key shape:
+  - a batch of three signatures by one key proves and verifies (independent and pinned verifiers), and the proof
+    does not verify as a distinct-key proof;
+  - a batch with a second signature under another key B is refused by `batch_for` and does not prove, whether
+    the statement carries B's `tr` or the group's;
+  - a group signature claimed under B (`(pk_B, µ, sig_A)`), verified against the group's key with B's `tr` in
+    the statement, does not prove: this is the case only §2a refuses;
+  - the envelope refuses unknown shape kinds and sizes.
+- `tests/differential.rs`, single-key shape: 108 batches of three signatures by one key, one of them mutated as
+  above, replaced by another key's valid signature, or claimed under another key. The cheating prover verifies
+  every signature under the group's key and states each check's own `tr`. The AIR's verdict equals the AND of
+  the reference verdicts and of "every check is under the group's key".
 - `tests/vk.rs`: every accepted parameter set has a pinned key for both shape kinds at n = 1..16 (one key at
   n = 1 is the distinct layout), and fresh setups reproduce a sample.

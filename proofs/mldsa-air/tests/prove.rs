@@ -190,37 +190,56 @@ fn single_key_batch_verifies_pinned() {
     assert!(prover::verify_pinned(&relabelled, &batch.digest).is_err(), "shape relabelled as distinct");
 }
 
-/// A single-key batch whose second signature is under another key: `batch_for` refuses it, and
-/// the traces a cheating prover builds from it do not prove, whether
-/// - the statement carries the other key's `tr` for that check (so `D` is the honest digest of
-///   the three triples): the group's one `tr` owner cannot balance two values; or
+/// Forged single-key batches do not prove. With a second signature under another key B,
+/// `batch_for` refuses the batch, and the traces a cheating prover builds do not prove, whether
+/// - the statement carries B's `tr` for that check (so `D` is the honest digest of the three
+///   triples): the group's one `tr` owner cannot balance two values; or
 /// - the statement carries the group's `tr` for every check, with the signature verified against
 ///   the group's key: `c̃' ≠ c̃`.
+///
+/// And a signature by the group's key claimed under B (`(pk_B, µ, sig_A)`, which FIPS 204
+/// rejects), verified against the group's key with B's `tr` in the statement, does not prove:
+/// only the `tr` binding (§2a of SOUNDNESS.md) refuses it.
 #[test]
 fn forged_single_key_batch_does_not_prove() {
-    let mut es = one_key_entries(3, 21);
-    es[1] = one_key_entries(2, 22).remove(1);
+    let a = one_key_entries(3, 21);
+    let b = one_key_entries(2, 22);
+    let pk_b = b[0].0.clone();
     let shape = Shape::single_key(3);
+    let mut es = a.clone();
+    es[1] = b[1].clone();
     assert_eq!(Shape::of(&es), Shape::distinct(3));
     assert!(matches!(prover::batch_for(shape, &es), Err((1, Reject::KeyMismatch))));
     // Each signature is valid under its own key, so the distinct-key batch is fine.
     assert!(prover::batch(&es).is_ok());
     let own_keys: Vec<_> = es.iter().map(|(pk, mu, sig)| mldsa::witness(pk, mu, sig).unwrap()).collect();
-    let leader_key: Vec<_> =
-        es.iter().map(|(_, mu, sig)| mldsa::witness_unchecked(&es[0].0, mu, sig).unwrap()).collect();
-    assert_ne!(leader_key[1].ct.output, es[1].2[..48], "the second signature does not verify under the first key");
+    let group_key: Vec<_> = es.iter().map(|(_, mu, sig)| mldsa::witness_unchecked(&a[0].0, mu, sig).unwrap()).collect();
+    assert_ne!(group_key[1].ct.output, es[1].2[..48], "the second signature does not verify under the first key");
+
+    let mut claimed = a.clone();
+    claimed[1].0 = pk_b.clone();
+    assert!(!mldsa::verify(&claimed[1].0, &claimed[1].1, &claimed[1].2));
+    assert!(matches!(prover::batch_for(shape, &claimed), Err((1, Reject::KeyMismatch))));
+    let mut relabelled: Vec<_> = a.iter().map(|(pk, mu, sig)| mldsa::witness(pk, mu, sig).unwrap()).collect();
+    relabelled[1].tr = mldsa::shake(mldsa::SHAKE256_RATE, &pk_b, 64);
+    relabelled[1].pk = pk_b.clone();
+
     let setup = Setup::new(shape, Params::TESTING);
-    for (name, wits) in [("own keys' tr", own_keys), ("the group's tr", leader_key)] {
+    for (name, wits, digest) in [
+        ("B's tr", own_keys, Some(statement_digest(&es))),
+        ("the group's tr", group_key, None),
+        ("a group signature claimed under B", relabelled, Some(statement_digest(&claimed))),
+    ] {
         let batch = Batch::new(wits);
-        if name == "own keys' tr" {
-            assert_eq!(batch.digest, statement_digest(&es));
+        if let Some(d) = digest {
+            assert_eq!(batch.digest, d, "{name}: the forged statement is the verifier's D");
         }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ts = prover::traces(&setup, &batch);
             let proof = prover::prove_traces(&setup, &batch, &ts);
             prover::verify(&setup, &proof, &batch.digest)
         }));
-        assert!(!matches!(r, Ok(Ok(()))), "forged single-key batch with {name} proves");
+        assert!(!matches!(r, Ok(Ok(()))), "forged single-key batch ({name}) proves");
     }
 }
 

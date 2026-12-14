@@ -7,12 +7,12 @@
 //! is the statement a proof establishes, minus FRI. That verdict must equal `ml-dsa`'s.
 //! `tests/prove.rs` and `tests/vectors.rs` cover the FRI side on accepted vectors.
 //!
-//! Single-key batches of three signatures, one of them mutated (or replaced by another key's
-//! signature), go through the single-key shape: the AIR's verdict must equal the AND of the
-//! reference verdicts and of "every check is under the group's key".
+//! Single-key batches of three signatures, one of them mutated, replaced by another key's
+//! signature, or claimed under another key, go through the single-key shape: the AIR's verdict
+//! must equal the AND of the reference verdicts and of "every check is under the group's key".
 
 use chronolog_mldsa_air::common::{EF, F};
-use chronolog_mldsa_air::layout::{Batch, Shape};
+use chronolog_mldsa_air::layout::{statement_digest, Batch, Shape};
 use chronolog_mldsa_air::mldsa;
 use chronolog_mldsa_air::prover::{self, SPONGE};
 use ml_dsa::{signature::Keypair, MlDsa65, Seed, SigningKey};
@@ -28,13 +28,24 @@ fn air_accepts(pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> bool {
     air_accepts_batch(Shape::distinct(1), &[(pk.to_vec(), *mu, sig.to_vec())])
 }
 
-/// The AIR's verdict on a batch of `shape` (no proof).
+/// The AIR's verdict on a batch of `shape` (no proof). The cheating prover verifies each
+/// signature under its key group's key (the leader's key-derived values, which is all the group's
+/// buses can carry) and puts the check's own claimed `tr` into the statement, so `D` is the
+/// verifier's digest of the triples.
 fn air_accepts_batch(shape: Shape, triples: &[(Vec<u8>, [u8; 64], Vec<u8>)]) -> bool {
-    let Ok(wits) = triples.iter().map(|(pk, mu, sig)| mldsa::witness_unchecked(pk, mu, sig)).collect::<Result<Vec<_>, _>>() else {
-        // Structurally unprovable (ExpandA or SampleInBall beyond the fixed budget).
-        return false;
-    };
+    let per_key = shape.per_key();
+    let mut wits = Vec::with_capacity(triples.len());
+    for (s, (pk, mu, sig)) in triples.iter().enumerate() {
+        let Ok(mut w) = mldsa::witness_unchecked(&triples[s - s % per_key].0, mu, sig) else {
+            // Structurally unprovable (ExpandA or SampleInBall beyond the fixed budget).
+            return false;
+        };
+        w.tr = mldsa::shake(mldsa::SHAKE256_RATE, pk, 64);
+        w.pk = pk.clone();
+        wits.push(w);
+    }
     let batch = Batch::new(wits);
+    assert_eq!(batch.digest, statement_digest(triples));
     let (layout, airs) = prover::tables_for(shape);
     let ts = prover::traces_for(&layout, &airs, &batch);
     let pv = prover::public_values(&batch.digest);
@@ -199,7 +210,8 @@ struct BatchCase {
 }
 
 /// Three signatures by one key per batch; one (the victim, at a random index) gets one of the
-/// mutations of [`random_cases`], or is replaced by a valid signature under another key.
+/// mutations of [`random_cases`], is replaced by a valid signature under another key, or is
+/// claimed under another key (`(pk', µ, sig)`, the group's signature).
 fn single_key_cases(keys: usize) -> Vec<BatchCase> {
     let mut rng = Rng(0xD1B54A32D192ED03);
     let signer = |rng: &mut Rng| {
@@ -253,6 +265,11 @@ fn single_key_cases(keys: usize) -> Vec<BatchCase> {
         let sig2 = sk2.expanded_key().sign_deterministic(&msgs[v], CTX).unwrap().encode().to_vec();
         let ok = reference(&vk2, &msgs[v], &sig2);
         mutated("foreign key".into(), v, (pk2.clone(), mldsa::mu_for(&pk2, CTX, &msgs[v]), sig2), ok);
+        // The group's signature, claimed under that other key: FIPS 204 rejects it; in the
+        // circuit only the tr binding does (for a member; a leader's key is the group's).
+        let v = 1 + rng.below(2);
+        let ok = reference(&vk2, &msgs[v], &sigs[v]);
+        mutated("claimed under another key".into(), v, (pk2.clone(), honest[v].1, sigs[v].clone()), ok);
     }
     out
 }
