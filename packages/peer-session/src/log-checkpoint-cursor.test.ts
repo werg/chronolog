@@ -6,7 +6,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, publishCheckpointClaim } from './log-session.js'
+import { reconcilePeerSessions } from './log-peer-facts.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, publishCheckpointClaim } from './log-session.js'
 
 /**
  * A checkpoint claim is a candidate, not verified state (docs/CRDT_CONTRACT.md section 4): a
@@ -186,5 +187,68 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect((await replaying.query<{ n: number }>('counter', null)).n).toBe(45)
     expect(replaying.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
     for (const s of [replaying, installing, app]) await s.close()
+  }, 120_000)
+
+  it('a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first', async () => {
+    const { host, now, settlement, settle } = anchoringService()
+    const owner = createLogIdentity()
+    const groupId = 'b2'.repeat(32)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, settlement, domains: [{ domain: 'app', label: groupId, isDefaultDomain: true, topics: ['counter'] }], initialGroups: [groupEpoch(groupId, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    app.session.setGroupKey(groupId, 1, key)
+    await app.sync()
+    for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { i })
+    await settle(() => app.sync())
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { after: i })
+    await settle(() => app.sync())
+
+    // A fresh device opens before it is a member (no key yet: nothing of the domain is readable),
+    // is admitted, and gets its key sealed by the owner's device. `peerFirst`: before its next
+    // boot, a peer holding the whole history offers it everything
+    const fresh = async (peerFirst: boolean) => {
+      const member = createLogIdentity()
+      clearMLDSA65Memo()
+      resetPerfCounters()
+      const device = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+      await device.sync()
+      expect(device.session.heldForCheckpoint('app')).toBe(true)
+      await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+      await device.sync()
+      await app.sync()
+      if (peerFirst) {
+        expect(await device.session.fetchGroupKeys()).toBe(1)
+        expect((await reconcilePeerSessions(app.session, device.session)).b.factsReceived).toBe(0)
+        expect(device.session.holdsFacts('app')).toBe(false)
+      }
+      // The key comes in this sync (or came above): the next boot starts the domain from the checkpoint
+      await device.sync()
+      expect([...device.checkpointNotes]).toEqual([])
+      expect(device.session.heldForCheckpoint('app')).toBe(false)
+      expect(device.session.checkpointBaseOf('app')?.entryCount).toBe(40)
+      expect((await device.query<{ n: number }>('counter', null)).n).toBe(45)
+      expect(device.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
+      const counted = perfCounters()
+      // Exactly the tail's work: five reductions; five envelopes and their inner facts checked,
+      // besides each authority fact and the one checkpoint claim (a replay: 45 reductions, and 45
+      // envelopes and inner facts)
+      expect(reduces()).toBe(5)
+      expect(counted['mldsa65.verify:chronolog/enc-fact-outer/v1']).toBe(5)
+      expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(device.session.authority!.size + 5)
+      expect(counted['mldsa65.verify:chronolog/log-checkpoint/v1']).toBe(1)
+      // Linked after the boot: the history behind the checkpoint is neither opened nor kept
+      expect((await reconcilePeerSessions(app.session, device.session)).b.factsReceived).toBe(0)
+      expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(perfCounters()['mldsa65.verify:chronolog/fact/v1'])
+      return device
+    }
+    const viaService = await fresh(false)
+    const viaPeer = await fresh(true)
+    for (const s of [viaService, viaPeer, app]) await s.close()
   }, 120_000)
 })

@@ -393,6 +393,12 @@ matches. A boot answer's delta past a claim is taken only by a device that insta
 and a sibling tab's cursor is taken only by a tab that stands on the same base (or none). Anything
 else reads the domain from the genesis or the last verified checkpoint.
 
+A device that holds nothing of a domain starts it from the checkpoint, never from whatever arrives
+first. The application holds each empty domain (`LogSession.holdForCheckpoint`): it takes no facts
+from peers and pulls nothing from the service until a boot tried the checkpoint with the domain
+readable. A member whose key arrives after its first sync boots again once it holds the key. A
+link offering a device the history behind the checkpoint it started from is not opened or kept.
+
 ### Service connection: one hibernating socket
 
 A page holds one socket to the service, used only to be woken: relayed signal frames for members

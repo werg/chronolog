@@ -398,5 +398,37 @@
     "replace": "    if (typeof stateRoot !== 'string' || typeof header !== 'string') return null",
     "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
     "test": "a verified checkpoint installs its state and folds only the tail, cold and warm; a stored base that no longer matches its root is dropped with its cursor"
+  },
+  {
+    "id": "peers-checkpoint-held-domain-pulled",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (this.#heldForCheckpoint.has(domain)) return 0",
+    "replace": "    void this.#heldForCheckpoint",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-checkpoint-held-envelopes-taken",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)\n    if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }",
+    "replace": "    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-checkpoint-key-arrival-no-boot",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    const boot = this.#needsBoot || this.#checkpointDue()",
+    "replace": "    const boot = this.#needsBoot",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-checkpoint-history-behind-opened",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) { if (named !== undefined) accepted.push(named); continue }",
+    "replace": "        void named",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
   }
 ]
