@@ -113,8 +113,38 @@ impl Params {
     };
     pub const TESTING_PUBLIC: Params = Params { id: 0xF1, name: "testing-public", zk: false, ..Params::TESTING };
 
+    /// High assurance, hiding: rate 1/4, 120 queries, 20 bits of grinding at every challenge.
+    /// About 100 *proven* bits (unique decoding), so no proximity-gap conjecture is needed.
+    pub const ZK_HA: Params = Params {
+        id: 5,
+        name: "zk-b2-ha",
+        num_queries: 120,
+        query_pow: 20,
+        lookup_pow: 20,
+        batch_pow: 20,
+        ood_pow: 20,
+        ..Params::ZK
+    };
+    /// High assurance for public data: [`Params::ZK_HA`] without hiding (about 101 proven bits).
+    pub const PUBLIC_HA: Params = Params { id: 6, name: "public-b2-ha", zk: false, ..Params::ZK_HA };
+
+    /// The default for hidden data: the fastest hiding set at about 100 conjectured bits.
+    pub const DEFAULT_HIDDEN: Params = Params::ZK;
+    /// The default for public data: the fastest set at about 100 conjectured bits.
+    pub const DEFAULT_PUBLIC: Params = Params::PUBLIC_B1;
+
     /// The sets a verifier accepts.
-    pub const ALL: &'static [Params] = &[Params::ZK, Params::ZK_COMPACT, Params::PUBLIC, Params::PUBLIC_B1];
+    pub const ALL: &'static [Params] =
+        &[Params::ZK, Params::ZK_COMPACT, Params::PUBLIC, Params::PUBLIC_B1, Params::ZK_HA, Params::PUBLIC_HA];
+
+    /// The id whose pinned key this set uses: the first accepted set with the same committed
+    /// preprocessed data (hiding, blowup and cap height). Queries and grinding do not change it.
+    pub fn key_id(&self) -> u8 {
+        Params::ALL
+            .iter()
+            .find(|p| p.zk == self.zk && p.log_blowup == self.log_blowup && p.cap_height == self.cap_height)
+            .map_or(self.id, |p| p.id)
+    }
 
     pub fn by_id(id: u8) -> Option<Params> {
         Params::ALL.iter().copied().find(|p| p.id == id)

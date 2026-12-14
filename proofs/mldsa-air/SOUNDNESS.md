@@ -276,18 +276,33 @@ this is exactly Verify_internal accepting `(pk, µ, sig)`. The lengths are fixed
    round-by-round soundness in the unique- or list-decoding regime (2024/1553, the Johnson MCA bound of
    2026/2056), as composed by `p3-security`.
 
-Bits per parameter set at n = 1 (`cargo run --release --example security -- 1 <log_blowup> <zk>`; each
-grinding site at 16 bits):
+### Security of each parameter set
 
-| set | blowup | queries | conjectured | proven | binding (proven) |
-|---|---|---|---|---|---|
-| zk-b2 (default) | 4 | 50 | 100.2 | 66.0 | FRI (list decoding) |
-| zk-b3 | 8 | 34 | 99.2 | 67.0 | FRI (list decoding) |
-| public-b2 | 4 | 50 | 101.2 | 66.0 | FRI (list decoding) |
-| public-b1 | 2 | 100 | 102.2 | 65.9 | FRI (list decoding) |
+Bits at n = 3, from `cargo run --release --example security -- 3 <log_blowup> <zk>`. The grinding column is
+the bits at each of the query, lookup, batch-combination and out-of-domain challenges.
 
-The conjectured level is capped near 100 bits by FRI's commit-phase term over the 123-bit extension field. The
-proven level needs about 120 queries at blowup 4, or 100 at blowup 8, to reach about 99 bits.
+| set | id | use | blowup | queries | grinding | conjectured | proven |
+|---|---|---|---|---|---|---|---|
+| zk-b2 | 1 | **default, hidden data** | 4 | 50 | 16 | 100.2 | 66.0 |
+| zk-b3 | 2 | hidden, smaller proofs | 8 | 34 | 16 | 99.2 | 67.0 |
+| public-b2 | 3 | public, smaller proofs | 4 | 50 | 16 | 101.2 | 66.0 |
+| public-b1 | 4 | **default, public data** | 2 | 100 | 16 | 102.2 | 65.9 |
+| zk-b2-ha | 5 | high assurance, hidden | 4 | 120 | 20 | 100.2 | 100.2 |
+| public-b2-ha | 6 | high assurance, public | 4 | 120 | 20 | 101.2 | 101.2 |
+
+**What the defaults rely on.**
+- The defaults are about 100 bits only under the conjecture in 3.: FRI's random-words (up-to-capacity
+  proximity gaps) conjecture.
+- What is proven for them, without that conjecture, is about 66 bits.
+- The high-assurance sets reach about 100 bits by proof alone (unique-decoding regime), at about 2.4 times
+  the queries.
+- The envelope records the set's id, so a verifier knows which guarantee a proof carries. Relabelling a
+  high-assurance proof as the default fails (`tests/prove.rs`).
+- Both sets with the same hiding mode and blowup share a pinned key, because queries and grinding do not
+  change the preprocessed data.
+
+**Why about 100 bits.** At every set the conjectured level is capped near 100 bits by FRI's commit-phase
+term over the 123-bit extension field. More queries do not raise it.
 
 ## 11. Tests that exercise this argument
 

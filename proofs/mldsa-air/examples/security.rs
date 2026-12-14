@@ -22,7 +22,7 @@ fn main() {
     let batch = prover::batch(&es).unwrap();
     let proof = prover::prove(&setup, &batch);
     println!("n={n} log_blowup={b} zk={zk}");
-    for q in [25, 34, 40, 50, 60, 75, 84, 100, 120] {
+    for q in [25, 34, 40, 50, 60, 75, 84, 100, 120, 140, 160, 200] {
         for pow in [0, 16, 20] {
             let p = Params { num_queries: q, query_pow: pow, batch_pow: pow, lookup_pow: pow, ood_pow: pow, commit_pow: 0, ..base };
             let r = report_for(&setup, &proof, &p);

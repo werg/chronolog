@@ -71,8 +71,9 @@ pub const KEYS: &[(u8, u16, &str)] = &[
     (4, 16, "019002625294690a118c4e5320a951683b576c49313fffab25f5f73c6dd603ae34"),
 ];
 
-/// The pinned commitment for `(id, n)`.
+/// The pinned commitment for `(id, n)` (sets sharing preprocessed data share a key).
 pub fn commitment(id: u8, n: usize) -> Option<Vec<u8>> {
+    let id = crate::prover::Params::by_id(id)?.key_id();
     KEYS.iter()
         .find(|k| k.0 == id && k.1 as usize == n)
         .map(|k| hex::decode(k.2).expect("hex"))

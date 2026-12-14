@@ -11,13 +11,13 @@ fn main() {
          pub const MAX_N: usize = ",
     );
     out += &format!("{MAX_N};\n\n/// (parameter-set id, batch size, commitment).\npub const KEYS: &[(u8, u16, &str)] = &[\n");
-    for p in Params::ALL {
+    for p in Params::ALL.iter().filter(|p| p.key_id() == p.id) {
         for n in 1..=MAX_N {
             let s = Setup::verifier(n, *p);
             out += &format!("    ({}, {n}, \"{}\"),\n", p.id, hex::encode(s.commitment_bytes()));
             eprintln!("{} n={n}", p.name);
         }
     }
-    out += "];\n\n/// The pinned commitment for `(id, n)`.\npub fn commitment(id: u8, n: usize) -> Option<Vec<u8>> {\n    KEYS.iter()\n        .find(|k| k.0 == id && k.1 as usize == n)\n        .map(|k| hex::decode(k.2).expect(\"hex\"))\n}\n";
+    out += "];\n\n/// The pinned commitment for `(id, n)` (sets sharing preprocessed data share a key).\npub fn commitment(id: u8, n: usize) -> Option<Vec<u8>> {\n    let id = crate::prover::Params::by_id(id)?.key_id();\n    KEYS.iter()\n        .find(|k| k.0 == id && k.1 as usize == n)\n        .map(|k| hex::decode(k.2).expect(\"hex\"))\n}\n";
     std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vk.rs"), out).unwrap();
 }

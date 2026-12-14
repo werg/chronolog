@@ -104,3 +104,21 @@ fn independent_verifier_accepts_envelope() {
         assert!(prover::verify_envelope(&bytes, &batch.digest).is_err());
     }
 }
+
+/// The high-assurance sets prove and verify against the pinned keys, and the envelope's set id is
+/// binding: relabelling a high-assurance proof as the default (same key, fewer queries) fails.
+#[test]
+fn high_assurance_sets_are_recorded_and_binding() {
+    let es = entries(1);
+    let batch = prover::batch(&es).unwrap();
+    for (params, default) in [(Params::ZK_HA, Params::DEFAULT_HIDDEN), (Params::PUBLIC_HA, Params::PUBLIC)] {
+        assert_eq!(params.key_id(), default.id, "{} shares {}'s key", params.name, default.name);
+        let setup = Setup::new(1, params);
+        let bytes = prover::proof_bytes(&setup, &prover::prove(&setup, &batch));
+        let v = prover::verify_pinned(&bytes, &batch.digest).expect("pinned verify");
+        assert_eq!((v.params.id, v.params.zk, v.n), (params.id, params.zk, 1));
+        let mut relabelled = bytes.clone();
+        relabelled[8] = default.id;
+        assert!(prover::verify_pinned(&relabelled, &batch.digest).is_err(), "{} relabelled as {}", params.name, default.name);
+    }
+}
