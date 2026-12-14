@@ -70,9 +70,6 @@
       "@chronolog/materializer/protocol-wasi": [
         "packages/materializer/src/protocol-wasi.ts"
       ],
-      "@chronolog/materializer/native-protocol": [
-        "packages/materializer/src/native-protocol.ts"
-      ],
       "@chronolog/materializer/protocol-step-controller": [
         "packages/materializer/src/protocol-step-controller.ts"
       ],

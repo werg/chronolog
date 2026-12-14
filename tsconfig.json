@@ -8,7 +8,6 @@
     "test/**/*.ts",
     "tools/**/*.ts",
     "bench/**/*.ts",
-    "vitest.config.ts",
-    "vitest.protocols.config.ts"
+    "vitest.config.ts"
   ]
 }

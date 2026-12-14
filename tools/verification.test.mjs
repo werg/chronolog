@@ -19,12 +19,14 @@ test('requires all applicable layers and distinguishes runnable variants from un
   assert.deepEqual(gaps([source], [evidence, 'specs/tla/KeyGroupsAndRewrap.tla', 'specs/crypto/group_recipient.pv']), [])
   assert.deepEqual(gaps(['packages/materializer/src/replay-sequence.ts'], [evidence, 'specs/tla/ReplaySequencePages.tla']),
     ['core laws'])
-  assert.deepEqual(gaps(['protocols/src/lib.rs'], [evidence, 'specs/tla/SettlementAndFreshReads.tla']),
-    ['native consensus'])
+  assert.deepEqual(gaps(['protocols/src/lib.rs'], [evidence, 'specs/tla/PageLogFold.tla']),
+    ['consensus engine'])
+  assert.deepEqual(gaps(['protocols/src/lib.rs'], [evidence, 'specs/tla/PageLogFold.tla', 'protocols/tests/step_abi.rs']), [])
   assert.deepEqual(gaps(['packages/verify/src/tla.ts', 'packages/verify/src/lean.ts'], [evidence]),
     ['Lean verifier', 'TLA verifier'])
-  assert.deepEqual(gaps(['packages/peer-session/src/consensus-driver.ts'], [evidence]),
-    ['state machine', 'native consensus'])
+  assert.deepEqual(gaps(['packages/materializer/src/protocol-step-journal.ts'], [evidence]), ['consensus engine'])
+  assert.deepEqual(gaps(['packages/materializer/src/protocol-step-journal.ts'],
+    [evidence, 'packages/materializer/src/protocol-runtime-journal.test.ts']), [])
   assert.deepEqual(gaps(['packages/materializer/src/std/programs/interpretation.mjs'], [evidence]),
     ['state machine', 'core laws'])
   assert.deepEqual(gaps(['specs/lean/wasi-checker/src/main.rs']), ['Lean verifier'])

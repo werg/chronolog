@@ -135,8 +135,4 @@ export async function openDisposableNativeDevice(options: {
   }
 }
 
-
-
-export { createNativeProtocolEngine } from '@chronolog/materializer/native-protocol'
-
 export { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
