@@ -53,7 +53,8 @@ commits the pre-state it committed before limits existed. A program's effective 
 from these and the descriptor's caps ([Program limits](WASI_PROCESSES.md#program-limits)): the
 reference engine meters each program with its own memory maximum and runs it within its own
 fuel budget, so a `SIGXCPU` status in a proven run is proven too. `fuel.used` counts the whole
-run's fuel, also when the root has a budget of its own.
+run's fuel, also when the root has a budget of its own, and what a child used before it trapped:
+the parent's counter is brought up to date however a child ends, as the runtime does.
 
 The drive is a committed prolly tree. Its pre-state is bound through the read set: each entry
 the run opened, stat'ed, listed or deleted, with the digest of what it saw (`vfsEntryDigest`:
@@ -128,7 +129,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
 `image` field is a claim and is never trusted by itself.
 
 **Equivalence.** The evidence is differential:
-- `proofs/wasi/fixtures/cases.json` pins 38 runs. Each case is a scenario (module, drive files,
+- `proofs/wasi/fixtures/cases.json` pins 45 runs. Each case is a scenario (module, drive files,
   packages, accounts, topic answers, invocation) with the witness and the journal the runtime
   produces. The scenarios include:
   - every outcome, an unprovable import and a `zk_verify` call;
@@ -138,6 +139,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
     inside a `chronolog_proc.spawn` child;
   - spawn environments;
   - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
+  - per-program limits: a child's own fuel budget and memory maximum (a child that traps under
+    it, through `chronolog_proc.spawn` and through `posix_spawn`), and the root's budget;
   - small `no_std` programs (`fixtures/pipeline`): `pipeline` (drive read, pipe, child,
     waitpid, drive write) and `notes` (drive read and write in one module, proved on both
     engines).
@@ -154,6 +157,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - a `zk_verify` call without its fixed charge;
   - adoption that does not bind the executables' tool environments or limits;
   - a pre-state that leaves out a program's limits, and a root budget's reserve counted as fuel used;
+  - a parent's fuel counter left as it was when a child traps (either spawn);
   - a jet build record accepted for a module it does not name;
   - a derivation table or log session that does not hand the verifier to `zk_verify`, and
     derive options that drop it.

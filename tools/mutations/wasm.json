@@ -976,6 +976,22 @@
     "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
   },
   {
+    "id": "wasm-spawn-child-trap-parent-fuel-stale",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))\n      } finally { syncFuelToWasm() }\n",
+    "replace": "        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))\n        syncFuelToWasm()\n      } finally { /* a child that ends the run leaves the parent's counter as it was */ }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-memory"
+  },
+  {
+    "id": "wasm-posix-spawn-child-trap-parent-fuel-stale",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        }, depth + 1, childBudget(shared, budget, child.maxFuel))\n      } finally { syncFuelToWasm() }\n",
+    "replace": "        }, depth + 1, childBudget(shared, budget, child.maxFuel))\n      } finally { /* a child that ends the run leaves the parent's counter as it was */ }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-memory-pipe"
+  },
+  {
     "id": "wasm-limits-grow-refusal-outcome",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
     "find": "        if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {\n",
