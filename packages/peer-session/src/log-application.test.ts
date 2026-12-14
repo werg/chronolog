@@ -1,13 +1,34 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, admitAs, deviceSubjectOf, signHostRequest, type DelegationGrant } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
+
+/**
+ * Every session a test opens is closed after it, also when an assertion stopped the test before its
+ * own closes: a session left open would keep its timers and signal stream into later tests.
+ */
+const openedSessions = new Set<LogApplicationSession>()
+beforeAll(() => {
+  const open = LogApplicationSession.open.bind(LogApplicationSession)
+  vi.spyOn(LogApplicationSession, 'open').mockImplementation(async options => {
+    const session = await open(options)
+    openedSessions.add(session)
+    return session
+  })
+})
+afterEach(async () => {
+  vi.useRealTimers()
+  const sessions = [...openedSessions]
+  openedSessions.clear()
+  // Isolation only: a test that checks its closes awaits them itself
+  await Promise.allSettled(sessions.map(s => s.close()))
+})
 
 /** The service anchors alone with a short window, so writes become final within a test. */
 const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
@@ -1700,12 +1721,13 @@ describe('delegation from a Home log', () => {
 
     const state = page.delegations()
     await page.close()
+    // The service no longer holds the subscription
+    expect(await held()).toBe(before)
     expect(page.session.closed).toBe(true)
     expect(() => page.session.getEngine('notes')).toThrow('SESSION_CLOSED')
     await expect(page.session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 1 })).rejects.toThrow('SESSION_CLOSED')
     await expect(page.session.unsubscribeForeignExport('home')).rejects.toThrow('SESSION_CLOSED')
-    // The service no longer holds the subscription nor queues for it, and a retried end is no change
-    expect(await held()).toBe(before)
+    // Nor queues for it, and a retried end is no change
     await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
     expect(await exportNotices()).toBe(0)
     expect(await host.unregisterSubscription(signed(person, 'unsubscribe', { subscriptionId: sub.subscriptionId }))).toEqual({ removed: false })

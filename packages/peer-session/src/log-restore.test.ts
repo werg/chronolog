@@ -6,6 +6,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { signHostRequest } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
+import { LogStoreKeys } from './log-session-storage.js'
 import { LOG_STORAGE_SCHEMA_SQL, connectLogService, createLogServiceHandler, createSqlLogStorage, openLogServiceHost } from './log-service.js'
 import {
   LOG_SERVICE_METHODS,
@@ -447,8 +448,8 @@ describe('restoring a log onto its service', () => {
   describe('refuses', () => {
     const logId = () => genesis.logId
     /** A fresh service with the sequencer's identity, a restore begun, and the authority staged. */
-    async function begun(stageAuthority = true) {
-      const service = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
+    async function begun(stageAuthority = true, store = new MemoryBytesStore()) {
+      const service = new LogService({ identity: sequencer, store, now })
       await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
       if (stageAuthority) {
         const auth = before.get('authority')!
@@ -494,9 +495,18 @@ describe('restoring a log onto its service', () => {
     }, 120_000)
 
     it('an incomplete restore, and drops it on abort', async () => {
-      const service = await begun()
+      const store = new MemoryBytesStore()
+      const service = await begun(true, store)
+      /** The log's records other than its meta row: what a restore must find gone before it begins. */
+      const left = async () => {
+        const keys: string[] = []
+        for await (const e of store.iteratePrefix(LogStoreKeys.log(logId()))) if (e.key !== LogStoreKeys.meta(logId())) keys.push(e.key)
+        return keys
+      }
+      expect((await left()).length).toBeGreaterThan(1)
       await expect(service.abortRestore(logId(), restoreRequest(logId(), 'abort', member))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
       while (!(await service.abortRestore(logId(), restoreRequest(logId(), 'abort'))).done) { /* next batch */ }
+      expect(await left()).toEqual([])
       // Begun again from nothing
       const progress = await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
       expect(progress['authority']).toBe(0)
