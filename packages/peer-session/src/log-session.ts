@@ -21,7 +21,7 @@ import { assertKnownOptions, bytesToHex, optionKeys, perfCount, perfTime, perfTi
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck } from '@chronolog/kernel'
+import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
@@ -323,7 +323,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'modules', 'onBindings', 'store',
+  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs'])
@@ -456,6 +456,7 @@ export class LogSession {
     this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
     this.#computePool = options.computePool ?? null
+    this.#finalityJets = options.finalityJets
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
@@ -2397,8 +2398,21 @@ export class LogSession {
   /** The finality verifier runtime: per domain and binding segment, the verifier state and decision record. */
   #verifierRuntime: SessionFinality | null = null
 
+  /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
+  readonly #finalityJets: JetRegistry | null | undefined
+
+  /**
+   * The finality runtime's own standard verifier jets: their hits, audits and divergences (null
+   * before its first decision, or with `finalityJets: null`). They answer from a registry of their
+   * own, never the shared one.
+   */
+  finalityJetDiagnostics(): ReturnType<JetRegistry['diagnostics']> | null {
+    return this.#verifierRuntime?.runtime.standardJets?.diagnostics() ?? null
+  }
+
   get #verifiers(): SessionFinality {
     return this.#verifierRuntime ??= new SessionFinality({
+      ...(this.#finalityJets !== undefined ? { jets: this.#finalityJets } : {}),
       // A program the sandbox needed has loaded: decide its domain again (nothing waited for it)
       onProgramReady: domain => { if (this.#closing === null) void this.#refold([domain]).catch(() => undefined) },
       loadBody: ref => this.#loadProgramBody(ref),

@@ -210,9 +210,12 @@ interface DomainEntry {
 }
 
 export interface FinalityRuntimeOptions {
-  /** The registry to ask for jets (default: the process default, else one with the standard jets). */
+  /** The registry to ask for jets first (default: the process default; null: no jets at all). */
   readonly jets?: JetRegistry | null
-  /** Jets standard programs bring, registered into the registry unless present. */
+  /**
+   * Jets standard programs bring: they answer for a program `jets` has none for, from a registry
+   * this runtime owns. They are never registered into `jets`, which other sessions share.
+   */
   readonly standardJets?: readonly VerifierJet[]
   /** Program bytes already at hand, by ref (tests, bundles that ship them). */
   readonly programBytes?: ReadonlyMap<string, Uint8Array>
@@ -256,6 +259,8 @@ const emptyRecord = (domain: string): DomainDecisionRecord => ({ domain, segment
 export class FinalityRuntime {
   readonly #domains = new Map<string, DomainEntry>()
   readonly #jets: JetRegistry | null
+  /** This runtime's own registry of the standard jets (null: `jets: null`, or none given). */
+  readonly #standard: JetRegistry | null
   readonly #options: FinalityRuntimeOptions
   readonly #reports: FinalityVerifierReport[] = []
   /** Domains waiting on a program's compile, notified once when it is ready. */
@@ -263,13 +268,26 @@ export class FinalityRuntime {
 
   constructor(options: FinalityRuntimeOptions = {}) {
     this.#options = options
-    // No registry configured: the standard jets still answer (one process-wide registry of them)
-    this.#jets = options.jets === undefined ? getDefaultJetRegistry() ?? standardRegistry() : options.jets
-    if (this.#jets !== null) for (const jet of options.standardJets ?? []) ensureJet(this.#jets, jet)
+    this.#jets = options.jets === undefined ? getDefaultJetRegistry() : options.jets
+    // Seeded here, once: what a shared registry lists never depends on whether this session decided.
+    // It audits at the configured registry's rate and reports divergences to its hook, as the
+    // standard jets did when they were registered there.
+    const configured = this.#jets
+    const standardJets = options.jets === null ? [] : options.standardJets ?? []
+    const owned = standardJets.length === 0 ? null : new JetRegistry({
+      auditSampleRate: configured?.auditSampleRate ?? 0,
+      ...(configured === null ? {} : { onDivergence: record => configured.notifyDivergence(record) }),
+    })
+    // The first jet given for a program and profile is the one kept
+    for (const jet of standardJets) if (!owned!.list().some(j => j.programHash === jet.programHash && j.profileId === jet.profileId)) owned!.register(jet)
+    this.#standard = owned
   }
 
-  /** The registry jets come from (null: every program runs in the sandbox). */
+  /** The registry asked first (null: none configured; the standard jets may still answer). */
   get jets(): JetRegistry | null { return this.#jets }
+
+  /** This runtime's own registry of the standard jets: their hits, audits and divergences. */
+  get standardJets(): JetRegistry | null { return this.#standard }
 
   /** Reports of dropped and undecided calls, oldest first (bounded). */
   reports(): readonly FinalityVerifierReport[] { return this.#reports.slice() }
@@ -436,13 +454,17 @@ export class FinalityRuntime {
     perfCount('finality.verifierCalls')
     if (call.decide) perfCount('finality.evaluations')
     const sampleKey = `${domain}|${inst.from}|${inst.bindingRef}|${inst.calls++}`
-    const jet = this.#jets?.resolve(programHashOf(program.ref), { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null
+    // The configured registry first (its own jet for a program wins), then the standard jets
+    const hash = programHashOf(program.ref)
+    const fromConfigured = this.#jets?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null
+    const jets = fromConfigured !== null ? this.#jets : this.#standard
+    const jet = fromConfigured ?? (this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null)
     const encodeInput = (state: Uint8Array) => encodeVerifierCall({ state, evidence, decide: call.decide, context: call.context, ceiling: call.ceiling, held: call.held, proposal: call.proposal })
     let result: { state: StateCell<unknown>; decision: VerifierDecision | null; instructions: number; undo: (() => void) | null }
     if (jet !== null) {
       perfCount('finality.jetHits')
       // An audit needs the compiled program: until it is ready the jet answers alone
-      const audit = this.#jets!.shouldAudit(sampleKey) && cachedPinnedWasm(program.ref, PINNED_OPTIONS) !== undefined
+      const audit = jets!.shouldAudit(sampleKey) && cachedPinnedWasm(program.ref, PINNED_OPTIONS) !== undefined
       const before = audit ? encodeInput(stateBytes(program, inst.state)) : null
       const obj = inst.state.obj ?? program.decodeState(inst.state.bytes!)
       const out = jet.invoke({ state: obj, evidence: call.evidence, decide: call.decide, context: call.contextObj, ceiling: call.ceiling, held: call.held, proposal: call.proposal }, undefined)
@@ -450,19 +472,19 @@ export class FinalityRuntime {
       const value = out.value
       result = { state: { obj: value.state, bytes: null }, decision: value.decision, instructions: value.instructions ?? 0, undo: value.undo }
       if (audit) {
-        this.#jets!.recordAudit()
+        jets!.recordAudit()
         const canonical = this.#sandbox(domain, inst, before!)
         if (canonical !== 'blocked' && canonical !== 'dropped') {
           const jetBytes = encodeVerifierOutput({ state: program.encodeState(value.state), decision: value.decision })
           const wasmBytes = encodeVerifierOutput({ state: canonical.state.bytes!, decision: canonical.decision })
           if (!equalBytes(jetBytes, wasmBytes)) {
-            this.#jets!.recordDivergence(jet, `audit: ${domain} ${sampleKey}: jet ${bytesToHex(sha256Sync(jetBytes))} != program ${bytesToHex(sha256Sync(wasmBytes))}`)
+            jets!.recordDivergence(jet, `audit: ${domain} ${sampleKey}: jet ${bytesToHex(sha256Sync(jetBytes))} != program ${bytesToHex(sha256Sync(wasmBytes))}`)
             value.undo?.()
             result = { ...canonical, undo: null }
           }
         } else if (canonical === 'dropped') {
           // The program decided nothing (out of fuel, trapped) where the jet answered: the jet is wrong
-          this.#jets!.recordDivergence(jet, `audit: ${domain} ${sampleKey}: the program decided nothing`)
+          jets!.recordDivergence(jet, `audit: ${domain} ${sampleKey}: the program decided nothing`)
           value.undo?.()
           return 'dropped'
         }
@@ -593,15 +615,6 @@ export class FinalityRuntime {
     if (!trial) e.record = record
     return record
   }
-}
-
-let STANDARD_REGISTRY: JetRegistry | null = null
-function standardRegistry(): JetRegistry {
-  return STANDARD_REGISTRY ??= new JetRegistry()
-}
-
-function ensureJet(registry: JetRegistry, jet: VerifierJet): void {
-  if (!registry.list().some(j => j.programHash === jet.programHash && j.profileId === jet.profileId)) registry.register(jet)
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set()

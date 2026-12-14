@@ -704,6 +704,20 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const proxied = await remote.jetDiagnostics()
     expect(proxied).toEqual(direct)
 
+    // The process default is shared: a session deciding finality (the standard verifier jets
+    // answer from its own registry) never changes what another session's registry lists or counts
+    const shared = { registered: direct.registry?.registered, hits: direct.registry?.hits, audits: direct.registry?.audits }
+    await app.sync()
+    // Its own finality jets are reported apart, audited at the shared registry's rate
+    expect(app.finalityJetDiagnostics()).toMatchObject({ auditSampleRate: 0.25, registered: [expect.objectContaining({ jetId: 'chronolog/finality/anchor-quorum:decideDomain' })] })
+    const second = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => second.close())
+    expect(second.jetDiagnostics().registry).toMatchObject(shared)
+    expect(second.finalityJetDiagnostics()).toBeNull()
+    await second.sync()
+    expect(second.jetDiagnostics().registry).toMatchObject(shared)
+    expect(app.jetDiagnostics().registry).toMatchObject(shared)
+
     // Explicit `jetRegistry: null` opts out of the process-wide default
     const optOut = await LogApplicationSession.open({
       genesis,

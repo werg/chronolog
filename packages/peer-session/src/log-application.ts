@@ -20,8 +20,8 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
-import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
+import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65 } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -1056,6 +1056,9 @@ export class LogApplicationSession {
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(computePool !== null ? { computePool } : {}),
+      // Finality asks the session's registry first; opted out of the process default, an empty one
+      // of its own (the standard verifier jets still answer, from the finality runtime's registry)
+      ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
     })
     const app = new LogApplicationSession(session, derive?.attest ?? false, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,
@@ -1186,6 +1189,11 @@ export class LogApplicationSession {
       auditMode: this.#openOptions.auditMode === true,
       registry: registry?.diagnostics() ?? null,
     }
+  }
+
+  /** The standard finality verifier jets this session's decisions use (`LogSession.finalityJetDiagnostics`). */
+  finalityJetDiagnostics(): ReturnType<JetRegistry['diagnostics']> | null {
+    return this.session.finalityJetDiagnostics()
   }
 
   get logId(): string {

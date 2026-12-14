@@ -1,7 +1,7 @@
 import type { LogCheckpointClaim, ExportedViewCut } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
-import type { ComputeRunner, DomainFoldEngine } from '@chronolog/kernel'
+import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
 import type { CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
@@ -517,6 +517,13 @@ export interface LogSessionOptions {
    * and the session's own checks find the receipts. Nothing it accepts or rejects changes.
    */
   readonly computePool?: ComputeRunner | null
+  /**
+   * The registry finality verifier jets are asked from first (default: the process default; null:
+   * no jets, every verifier program runs in the sandbox). Jets only accelerate: decisions are the
+   * same without them. The standard verifiers' jets answer from the finality runtime's own registry
+   * and are never registered here (`LogSession.finalityJetDiagnostics`).
+   */
+  readonly finalityJets?: JetRegistry | null
   /**
    * Run topics bound on-log (`bind` assertions) to pinned modules: the content store holding (and
    * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`

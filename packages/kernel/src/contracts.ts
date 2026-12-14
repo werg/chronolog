@@ -409,6 +409,15 @@ export class JetRegistry {
     return record
   }
 
+  /**
+   * Pass a divergence another registry recorded to this one's `onDivergence` (a registry that
+   * answers on this one's behalf, such as a finality runtime's own standard jets). Nothing here
+   * is quarantined: the jet is not registered here.
+   */
+  notifyDivergence(record: JetDivergenceRecord): void {
+    this.#onDivergence?.(record)
+  }
+
   divergences(): readonly JetDivergenceRecord[] {
     return this.#divergences.slice()
   }

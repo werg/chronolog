@@ -166,5 +166,21 @@
     "replace": "registryAt(registers, PAGE_PROOF_VERIFIER, Math.max(position, GENESIS_POSITION, Number.MAX_SAFE_INTEGER))",
     "suite": "packages/peer-session/src/page-observation-registry.test.ts",
     "test": "after a rotation an older certificate still verifies with its old ref; a newer one needs the rotated verifier"
+  },
+  {
+    "id": "verifiers-standard-jets-seeded-into-shared-registry",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "    const owned = standardJets.length === 0 ? null : new JetRegistry({\n",
+    "replace": "    const owned = standardJets.length === 0 ? null : configured ?? new JetRegistry({\n",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "lists them at construction, answers from them, audits at the configured rate and reports divergences to its hook; the process default stays as it was"
+  },
+  {
+    "id": "verifiers-standard-jets-ahead-of-configured",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "    const jets = fromConfigured !== null ? this.#jets : this.#standard\n    const jet = fromConfigured ?? (this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null)\n",
+    "replace": "    const fromStandard = this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null\n    const jets = fromStandard !== null ? this.#standard : this.#jets\n    const jet = fromStandard ?? fromConfigured\n",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a jet the configured registry holds for the same program answers instead of the standard one"
   }
 ]
