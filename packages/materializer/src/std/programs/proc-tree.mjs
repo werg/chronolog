@@ -9,7 +9,10 @@ import { componentProgram } from 'chronolog/reducer';
  * (no per-child authority `bindTopic` required!), with:
  * - Declarative `spawn` specifying `lifecycle` (`ephemeral` | `resident`), deterministic `halt`
  *   policy (`runToCompletion` | `quantum` with `quantumFuel`, `maxFuel`, `fuelPolicy`, `onSuspend`),
- *   and fine-grained per-process `permissions` (`compute`, `deliver`, `signal`, `fork`).
+ *   and fine-grained per-process `permissions` (`compute`, `deliver`, `signal`, `fork`), each one
+ *   of `owner`, `writers` (members and guests that may write), `members` (members only, never a
+ *   guest), `admins`, `anyone` or `{ principals }`; the process owner or an administrator changes
+ *   them on a running process (`setPermissions`), for its child processes too.
  * - Deterministic `deliver` inbox (`stdin` | `message`) driving incoming information into a
  *   suspended continuation (with optional immediate `step: true` in the same fact).
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`).
@@ -35,6 +38,7 @@ const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
 // Quanta one fact may run beyond its first: children started and parents woken by a child's end.
 const MAX_CHAINED_QUANTA = 8;
 const SIGXCPU = 24;
+const PERMISSION_KINDS = ['compute', 'deliver', 'signal', 'fork'];
 
 const SIGNAL_NUMBERS = {
   SIGHUP: 1,
@@ -99,7 +103,7 @@ function canWrite(ctx, tx) {
 
 function parseRule(raw, fallback) {
   if (raw === undefined || raw === null) return fallback;
-  if (raw === 'owner' || raw === 'writers' || raw === 'admins' || raw === 'anyone') return raw;
+  if (raw === 'owner' || raw === 'writers' || raw === 'members' || raw === 'admins' || raw === 'anyone') return raw;
   if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.principals)) {
     const list = raw.principals.filter(p => typeof p === 'string' && p.length > 0).slice(0, 64);
     return { principals: list };
@@ -113,6 +117,8 @@ function checkPermission(rule, proc, tx, ctx) {
   if (rule === 'anyone') return true;
   if (rule === 'owner') return who === proc.owner || tx.author === proc.ownerKey;
   if (rule === 'writers') return canWrite(ctx, tx);
+  // A member that may write: never a guest, whatever the log lets guests write
+  if (rule === 'members') return tx.guest === undefined && ctx.can('writer', tx.author);
   if (rule === 'admins') return false;
   if (rule && typeof rule === 'object' && Array.isArray(rule.principals)) {
     return rule.principals.includes(who) || rule.principals.includes(String(tx.author));
@@ -890,6 +896,30 @@ export const procTreeComponent = {
     const existing = Object.hasOwn(cur.procs, pid) ? cur.procs[pid] : null;
     if (!existing) return { ok: false, code: 'proc:unknown_pid' };
 
+    if (action === 'setPermissions') {
+      // The owner or an administrator, on a process that has not ended; its child processes follow
+      if (!checkPermission('owner', existing, tx, ctx)) {
+        return { ok: false, code: 'proc:permissions_denied' };
+      }
+      if (ended(existing)) return { ok: false, code: 'proc:terminated' };
+      const raw = input.permissions && typeof input.permissions === 'object' && !Array.isArray(input.permissions) ? input.permissions : null;
+      if (raw === null || Object.keys(raw).some(k => !PERMISSION_KINDS.includes(k))) return { ok: false, code: 'proc:invalid_permissions' };
+      const permissions = { ...existing.permissions };
+      for (const k of Object.keys(raw)) {
+        const rule = parseRule(raw[k], null);
+        if (!rule) return { ok: false, code: 'proc:invalid_permissions' };
+        permissions[k] = rule;
+      }
+      const events = [];
+      const apply = p => {
+        cur.procs[p.pid] = { ...p, permissions };
+        events.push({ type: 'proc.permissions', payload: { pid: p.pid, permissions } });
+        for (const c of p.children) if (cur.procs[c] && cur.procs[c].command && !ended(cur.procs[c])) apply(cur.procs[c]);
+      };
+      apply(existing);
+      return { ok: true, state: cur, events };
+    }
+
     if (action === 'step') {
       if (!checkPermission(existing.permissions.compute, existing, tx, ctx)) {
         return { ok: false, code: 'proc:compute_denied' };
@@ -1133,7 +1163,7 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'vfs', 'tty', 'canvas-frame', 'await_http', 'timers'],
+        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'await_http', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,
@@ -1145,6 +1175,7 @@ export const procTreeComponent = {
           resize: { description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH + step' },
           signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP/SIGWINCH)' },
           fork: { description: 'O(1) CoW fork a live process into a child PID sharing checkpointRoot and ramRoot' },
+          setPermissions: { description: 'Change a running process\'s permissions (its owner or an administrator), its child processes too' },
         },
       };
     }
@@ -1166,6 +1197,7 @@ export const procTreeComponent = {
         { name: 'resize', description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH', input: anyObj },
         { name: 'signal', description: 'Deliver SIGKILL or catchable interrupt signal', input: anyObj },
         { name: 'fork', description: 'O(1) CoW fork a live process into a child PID', input: anyObj },
+        { name: 'setPermissions', description: 'Change a running process\'s permissions (owner or administrator)', input: anyObj },
       ],
       queries: [
         { name: 'list', description: 'List all processes in the tree', input: anyObj },

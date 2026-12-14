@@ -581,6 +581,23 @@ that the reservation covers a running child and is released when it ends, that a
 waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
 that used a shared budget ends the job. Test: `proc-tree-children.test.ts`.
 
+### Who may use a process
+
+Each proc-tree process has four permissions, set at `spawn`: `compute` (step it, default
+`writers`), `deliver` (type into it or send it messages, default `owner`), `signal` (default
+`owner`) and `fork` (default `owner`). Each is one of `owner` (the account or key that spawned
+it), `writers` (whoever may write the topic: members with the writer role and, where the log
+takes guest writes, guests), `members` (members with the writer role only, never a guest),
+`admins`, `anyone`, or `{ principals: [...] }`. An administrator may always. A child process
+takes its job's permissions when it starts.
+
+`setPermissions { pid, permissions }` changes some of them on a process that has not ended: only
+its owner or an administrator may (`proc:permissions_denied`), only with those four names and
+rules (`proc:invalid_permissions`), and the change reaches the child processes it runs. So a
+shared terminal spawned with `deliver: 'writers'` becomes read-only for guests with
+`setPermissions { pid, permissions: { deliver: 'members', signal: 'members' } }`, while members go
+on typing. Test: `proc-tree-history.test.ts`.
+
 ## Optional execution engines for wasi-proc-v3
 
 An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.
