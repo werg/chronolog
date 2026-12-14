@@ -338,9 +338,17 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     expect(await seen(reader, { atMs: second!.throughMs })).toEqual({ ...atSecond, cost: { reused: 0, folded: 0 } })
     await expect(reader.readViewAt({ atMs: first!.throughMs })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
     await expect(reader.readViewAt({ atMs: second!.throughMs - 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
-    const forged = { ...first!, claim: { ...first!.claim, throughMs: first!.throughMs + 1 } }
-    expect(await reader.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }] })
-    expect(await reader.keepPastCheckpoints([first!])).toEqual({ kept: ['app'], refused: [] })
+    // A page keeps the older checkpoint through its owner port
+    const [serverPort, clientPort] = portPair()
+    const stop = serveLogApplication(reader, serverPort)
+    const remote = await connectLogApplication(clientPort)
+    try {
+      const forged = { ...first!, claim: { ...first!.claim, throughMs: first!.throughMs + 1 } }
+      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }] })
+      expect(await remote.keepPastCheckpoints([first!])).toEqual({ kept: ['app'], refused: [] })
+      const view = await remote.readViewAt({ atMs: first!.throughMs })
+      try { expect({ n: view.topic('counter'), root: view.stateRoot, cost: view.cost }).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } }) } finally { view.release() }
+    } finally { remote.close(); stop() }
     expect(await seen(reader, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
     if (first!.throughMs + 1 < second!.throughMs) {
       await expect(reader.readViewAt({ atMs: first!.throughMs + 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })

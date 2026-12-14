@@ -40,7 +40,7 @@ import type {
   LogBranchRebaseResult,
   LogBranchSubmitResult,
 } from './log-branch.js'
-import type { DomainLogGenesis, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
+import type { BootCheckpoint, DomainLogGenesis, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
@@ -113,7 +113,7 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'readView.open', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
+  'snapshot', 'query', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
@@ -214,6 +214,8 @@ export function serveLogApplication(
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
     jetDiagnostics: () => session.jetDiagnostics(),
+    // Starting points for reads of the past: kept on this device only, the newest few per domain
+    'pastCheckpoints.keep': (checkpoints: readonly BootCheckpoint[]) => session.keepPastCheckpoints(checkpoints),
     // A past moment (`readViewAt`) when `target` names one
     'readView.open': async (target?: LogMomentTarget) => {
       const view: LogReadView & Partial<Pick<LogMomentView, 'at' | 'cost' | 'grants'>> = target === undefined ? await session.readView() : await session.readViewAt(target)
@@ -483,6 +485,8 @@ export interface RemoteLogApplication {
   readView(): Promise<LogReadView>
   /** `LogApplicationSession.readViewAt`, served by the owner. */
   readViewAt(target: LogMomentTarget): Promise<LogMomentView>
+  /** `LogApplicationSession.keepPastCheckpoints`, on the owner's device. */
+  keepPastCheckpoints(checkpoints: readonly BootCheckpoint[]): ReturnType<LogApplicationSession['keepPastCheckpoints']>
   onChange(listener: (change: LogChange) => void): () => void
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
   write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
@@ -845,6 +849,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
     readView: () => openView(),
     readViewAt: target => openView(target) as Promise<LogMomentView>,
+    keepPastCheckpoints: checkpoints => call<Awaited<ReturnType<LogApplicationSession['keepPastCheckpoints']>>>('pastCheckpoints.keep', checkpoints),
     onChange,
     submit: async submission => operation(await call('submit', submission))!,
     write: async (topic, command, input, writeOptions) =>
