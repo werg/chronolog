@@ -502,7 +502,6 @@ pnpm test:protocols   # pinned Rust cores, Stateright/native boundary tests, rea
 Standalone tarballs:
 
 ```sh
-pnpm package:authority   # @chronolog/authority
 pnpm package:session     # @chronolog/peer-session (zero native builds)
 pnpm package:signals     # @chronolog/signals
 pnpm package:pack        # @chronolog/pack

@@ -40,7 +40,6 @@ jobs:
             package.json
             packages/peer-session/package.json
             packages/pack/package.json
-            packages/authority/package.json
             packages/signals/package.json
             packages/protocol/package.json
             packages/crypto/package.json
@@ -120,7 +119,6 @@ jobs:
           if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
           node tools/package-signals.mjs "${flags[@]}" --output artifacts/signals
           pnpm test:signals-package
-          node tools/package-authority.mjs "${flags[@]}" --output artifacts/authority
           node tools/package-pack.mjs "${flags[@]}" --output artifacts/pack
           node tools/package-consensus-engines.mjs "${flags[@]}" --output artifacts/consensus-engines
           node tools/package-standalone.mjs --all "${flags[@]}" --output artifacts/standalone
@@ -139,7 +137,6 @@ jobs:
           subject-path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
-            artifacts/authority/*.tgz
             artifacts/pack/*.tgz
             artifacts/signals/*.tgz
             artifacts/consensus-engines/*.tgz
@@ -150,7 +147,6 @@ jobs:
           path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
-            artifacts/authority/*.tgz
             artifacts/pack/*.tgz
             artifacts/signals/*.tgz
             artifacts/signals/*.consumer.json
@@ -254,7 +250,6 @@ jobs:
             'evidence/standalone/datalog/*.tgz' \
             'evidence/standalone/kernel/*.tgz' \
             'evidence/signals/chronolog-signals-*.tgz' \
-            'evidence/authority/chronolog-authority-*.tgz' \
             'evidence/consensus-engines/chronolog-consensus-engines-*.tgz' \
             'evidence/standalone/sqlite-cas/*.tgz' \
             'evidence/standalone/materializer/*.tgz' \

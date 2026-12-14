@@ -40,7 +40,6 @@ pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
 pnpm test:fast            # Serial full zero-native-build suite
 pnpm test:strict          # Account for every discovered file and test result
-pnpm package:authority    # Portable @chronolog/authority tarball
 pnpm package:session      # Universal zero-native-build @chronolog/peer-session tarball
 pnpm package:all          # All 14 modular packages (umbrella + standalone)
 pnpm test:external-dx     # External consumer smoke tests (CLI, TS types, harnesses)
