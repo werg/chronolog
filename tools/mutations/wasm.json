@@ -286,5 +286,61 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "resumes a process with a 30 MiB memory image from a cold store"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-query-without-permission",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-query-without-permission",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-exec-without-permission",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-request-free",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    chargeHost(req.bytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-request-free",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    chargeCall(req.bytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-answer-dropped-at-checkpoint",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "          dirty: entry.dirty, dataBase64: bytesToBase64(entry.data),\n",
+    "replace": "          dirty: entry.dirty, dataBase64: entry.kind === 'chronolog' ? '' : bytesToBase64(entry.data),\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-query-unrecorded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it"
   }
 ]

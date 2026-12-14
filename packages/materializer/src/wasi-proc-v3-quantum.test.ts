@@ -1,13 +1,15 @@
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
-import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
+import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import { bytesToBase64, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
+import { digestStr } from './wasi-proc-v3-vfs.js'
+import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
@@ -424,6 +426,172 @@ it('resumes a process with a 30 MiB memory image from a cold store', async () =>
   expect(first.status).toBe('suspended')
   // A cold store holds the image but has none of its 7,680 pages in memory.
   const cold = new ContentAddressedStore({ store })
+  // A failed resume is an outcome the assertion sees, not an error that ends the test.
   const resumed = await run(cold, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
-  expect(resumed.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+    .then(res => res.output, (error: unknown) => ({ failed: error instanceof Error ? error.message : String(error) }))
+  expect(resumed).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
 }, 120_000)
+
+// `/dev/chronolog`: a program writes one JSON request (here in two pieces), reads the whole answer,
+// and finds end of file after it. `pause` waits for input between the write and the read, so a
+// resident process holds the answer across a checkpoint.
+function deviceGuest(request: string, options: { readonly repeat?: number; readonly pause?: boolean } = {}): Uint8Array {
+  const bytes = utf8(request)
+  const wat = Array.from(bytes, b => `\\${b.toString(16).padStart(2, '0')}`).join('')
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    ${options.pause === true ? '(import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))' : ''}
+    (memory (export "memory") 1)
+    (data (i32.const 100) "dev/chronolog")
+    (data (i32.const 1024) "${wat}")
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func (export "_start") (local $i i32) (local $n i32)
+      (call $ok ${openAt(100, 13, 0, 0)})
+      (loop $again
+        (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const 10))
+        (i32.store (i32.const 16) (i32.const 1034)) (i32.store (i32.const 20) (i32.const ${bytes.byteLength - 10}))
+        (call $ok (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 2) (i32.const 24)))
+        ${options.pause === true ? '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))' : ''}
+        (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (i32.const 2048))
+        (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+        (local.set $n (i32.load (i32.const 24)))
+        (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+        (if (i32.load (i32.const 24)) (then (unreachable)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $again (i32.lt_u (local.get $i) (i32.const ${options.repeat ?? 1}))))
+      (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (local.get $n))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24))))
+  )`)
+  const out = wasm.emitBinary()
+  wasm.dispose()
+  return out
+}
+
+async function deviceDescriptors(cas: ContentAddressedStore, guestBytes: Uint8Array, extra: { readonly queriesLog?: true; readonly maxFuel?: number } = {}) {
+  const base = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxFuel: 100_000, ...extra } as const
+  return {
+    oneShot: { ...base, program: casRef(await cas.put(guestBytes, [], 'public')), maxMemoryBytes: 65_536 },
+    resident: {
+      ...base, maxMemoryBytes: 256 * 1024,
+      program: await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(guestBytes, {
+        allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+      }), 'public'),
+    },
+  }
+}
+
+const sqlRequest = `${JSON.stringify({ call: 'sql_query', topic: 'db', request: { sql: 'select 42 as n' } })}\n`
+const sqlQuery = { query: 'sql', arguments: { sql: 'select 42 as n', params: [] } }
+
+it('answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const asked: JsonValue[] = []
+  const view = (n: number) => async (topic: string, query: JsonValue) => {
+    asked.push([topic, query])
+    return { value: [{ n }] as JsonValue }
+  }
+  const answer = `${JSON.stringify({ value: [{ n: 42 }] })}\n`
+  const logRead = { topic: 'db', query: sqlQuery, answer: digestStr(canonicalJson({ value: [{ n: 42 }] })) }
+
+  const once = await deviceDescriptors(cas, deviceGuest(sqlRequest), { queriesLog: true })
+  const oneShot = () => executeWasiProcV3({ cas, descriptor: once.oneShot, inputs: {}, context: {}, partition: 'public', queryTopic: view(42) })
+  const first = await oneShot()
+  expect(first.output).toMatchObject({ exitCode: 0, stdout: answer })
+  expect(first.reads).toEqual({ entries: {}, dirs: {}, log: [logRead], pure: false })
+  expect(asked).toEqual([['db', sqlQuery]])
+  // A trusting replica holds the run in the same view and refuses it in a view that answers otherwise.
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, first.reads as never, view(42))).toBe(true)
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, first.reads as never, view(43))).toBe(false)
+  expect(await oneShot()).toEqual(first)
+
+  // A resident process: the answer waits in the descriptor across the checkpoint.
+  const paused = await deviceDescriptors(cas, deviceGuest(sqlRequest, { pause: true }), { queriesLog: true })
+  const step = (quantum: Record<string, unknown>, queryTopic = view(42)) => executeWasiProcV3({
+    cas, descriptor: paused.resident, context: {}, partition: 'public', queryTopic,
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+  })
+  const asks = asked.length
+  const written = await step({})
+  expect(written.output).toMatchObject({ status: 'suspended', stdout: '' })
+  expect(written.reads).toEqual({ entries: {}, dirs: {}, log: [logRead], pure: false })
+  expect(asked.length).toBe(asks + 1)
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, written.reads as never, view(42))).toBe(true)
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, written.reads as never, view(43))).toBe(false)
+  // Replayed, the step makes the same checkpoint.
+  expect((await step({})).output).toEqual(written.output)
+  const checkpointRoot = (written.output as { checkpointRoot: string }).checkpointRoot
+  // Resumed in a view that would answer otherwise, it reads the answer its own step recorded.
+  const read = await step({ checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] }, view(43))
+  expect(read.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: answer })
+  expect(read.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  // Nearest interruption: a step with nothing to answer the query cannot run.
+  await expect(executeWasiProcV3({
+    cas, descriptor: paused.resident, context: {}, partition: 'public', inputs: { quantum: { entry: '_start', quantumFuel: 50_000 } },
+  })).rejects.toThrow('PROC_TOPIC_QUERY_UNAVAILABLE:db')
+})
+
+it('refuses /dev/chronolog calls a program may not make, and charges each request as its import', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const unauthorized = `${JSON.stringify({ error: 'chronolog:unauthorized' })}\n`
+  // A view that would answer: a refused call never asks it.
+  const asked: JsonValue[] = []
+  const queryTopic = async (topic: string, query: JsonValue) => {
+    asked.push([topic, query])
+    return { value: 'answered' as JsonValue }
+  }
+  const refused = await deviceDescriptors(cas, deviceGuest(sqlRequest))
+  const once = await executeWasiProcV3({ cas, descriptor: refused.oneShot, inputs: {}, context: {}, partition: 'public', queryTopic })
+  expect(once.output).toMatchObject({ exitCode: 0, stdout: unauthorized })
+  expect(once.reads.log).toEqual([])
+  const resident = await executeWasiProcV3({
+    cas, descriptor: refused.resident, context: {}, partition: 'public', queryTopic,
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000 } },
+  })
+  expect(resident.output).toMatchObject({ status: 'exited', stdout: unauthorized })
+  expect(resident.reads.log).toEqual([])
+  expect(asked).toEqual([])
+
+  // A SQL write is staged only on a topic the run may write.
+  const exec = { call: 'sql_exec', request: { sql: 'insert into t values (1)' } }
+  const execs = await deviceDescriptors(cas, deviceGuest(`${JSON.stringify(exec)}\n`))
+  const write = (writes: string[]) => executeWasiProcV3({ cas, descriptor: execs.oneShot, inputs: { writes }, context: {}, partition: 'public' })
+  expect((await write(['db'])).output).toMatchObject({ stdout: '{"value":null}\n', writes: { db: [{ command: 'exec', arguments: exec.request }] } })
+  expect((await write(['db/other'])).output).toMatchObject({ stdout: unauthorized, writes: {} })
+  const stage = (topicWrites: string[]) => executeWasiProcV3({
+    cas, descriptor: execs.resident, context: {}, partition: 'public',
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000, topicWrites } },
+  })
+  expect((await stage(['db'])).output).toMatchObject({ stdout: '{"value":null}\n', writes: { db: [{ command: 'exec', arguments: exec.request }] } })
+  expect((await stage([])).output).toMatchObject({ stdout: unauthorized })
+
+  // A request costs one host call and its bytes, refused or not; one that is no request costs
+  // nothing. Two programs that differ only in that each make 200 requests of the same length.
+  const garbled = `[${sqlRequest.slice(1, -2)}]\n`
+  expect(garbled.length).toBe(sqlRequest.length)
+  const costs = async (request: string, maxFuel: number) => {
+    const d = await deviceDescriptors(cas, deviceGuest(request, { repeat: 200 }), { maxFuel })
+    const one = (await executeWasiProcV3({ cas, descriptor: d.oneShot, inputs: {}, context: {}, partition: 'public' })).output
+    const res = (await executeWasiProcV3({
+      cas, descriptor: d.resident, context: {}, partition: 'public', inputs: { quantum: { entry: '_start', quantumFuel: maxFuel } },
+    })).output as { cumulativeFuelUsed?: string; rejected?: string }
+    return { one, resident: res }
+  }
+  const charged = await costs(sqlRequest, 100_000)
+  const free = await costs(garbled, 100_000)
+  expect(free.one).toMatchObject({ stdout: `${JSON.stringify({ error: 'chronolog:invalid_request' })}\n` })
+  expect(BigInt(charged.resident.cumulativeFuelUsed!) - BigInt(free.resident.cumulativeFuelUsed!))
+    .toBe(BigInt(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1))))
+  // A one-shot run reports no fuel used: the least fuel each program runs on differs by as much.
+  const least = async (request: string) => {
+    let lo = 1, hi = 100_000
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      if ('rejected' in ((await costs(request, mid)).one as object)) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
+  expect(await least(sqlRequest) - await least(garbled)).toBe(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1)))
+})

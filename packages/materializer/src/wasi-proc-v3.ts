@@ -27,6 +27,7 @@ import {
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
+import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -163,7 +164,8 @@ const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
 
 // Per-invocation character devices. No host device paths or ambient entropy.
-const DEVICE_NAMES = ['full', 'null', 'stderr', 'stdin', 'stdout', 'zero']
+const DEVICE_INODES: Readonly<Record<string, number>> = { chronolog: 27, full: 21, null: 22, stderr: 23, stdin: 24, stdout: 25, zero: 26 }
+const DEVICE_NAMES = Object.keys(DEVICE_INODES).sort()
 const STDIO_DEVICE_FDS = new Map([['/dev/stdin', 0], ['/dev/stdout', 1], ['/dev/stderr', 2]])
 
 const FILETYPE_CHARACTER_DEVICE = 2
@@ -474,8 +476,8 @@ class DemandVfs {
     if (s.ns === 'root') return { kind: 'dir', ino: 1, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
     if (s.ns === 'dev') {
       if (s.sub === '/') return { kind: 'dir', ino: 20, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-      const index = DEVICE_NAMES.indexOf(s.sub.slice(1))
-      return index < 0 ? null : { kind: 'device', ino: 21 + index, size: 0, mode: 0o666, updatedAtMs: 0, readOnly: false }
+      const name = s.sub.slice(1)
+      return !Object.hasOwn(DEVICE_INODES, name) ? null : { kind: 'device', ino: DEVICE_INODES[name]!, size: 0, mode: 0o666, updatedAtMs: 0, readOnly: false }
     }
     if (s.ns === 'tmp') {
       const n = this.tmpNodes.get(s.sub)
@@ -517,7 +519,7 @@ class DemandVfs {
       ]
     }
     if (s.ns === 'dev') {
-      return s.sub === '/' ? DEVICE_NAMES.map((name, i) => ({ name, kind: 'device' as const, ino: 21 + i })) : null
+      return s.sub === '/' ? DEVICE_NAMES.map(name => ({ name, kind: 'device' as const, ino: DEVICE_INODES[name]! })) : null
     }
     if (s.ns === 'tmp') {
       const dir = this.tmpNodes.get(s.sub)
@@ -804,16 +806,6 @@ function trapInterruptedWasm(): never {
   return trapHostInterrupt()
 }
 
-class PendingProcQueryError extends Error {
-  readonly topic: string
-  readonly query: JsonValue
-  constructor(topic: string, query: JsonValue) {
-    super(`PENDING_PROC_QUERY:${topic}`)
-    this.topic = topic
-    this.query = query
-  }
-}
-
 interface OpenFd {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
   readonly path: string
@@ -823,6 +815,8 @@ interface OpenFd {
   data: Uint8Array
   reader?: BlobDagReader | MerklePageFile
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
+  /** `/dev/chronolog`: the request written so far (its answer is `data`). */
+  request?: Uint8Array
 }
 
 function fdSize(entry: OpenFd): number {
@@ -1030,6 +1024,19 @@ function runSingleWasmInstance(
     }
     return ans
   }
+  // A `/dev/chronolog` request makes the call its import makes, at the same charge.
+  const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
+    chargeHost(req.bytes)
+    if (!SQL_TOPIC_RE.test(req.topic) && req.call !== 'log_query') return { error: 'db:invalid_topic' }
+    if (req.call === 'sql_exec') {
+      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+      ;(shared.stagedWrites[req.topic] ??= []).push({ command: 'exec', arguments: req.request })
+      return { value: null }
+    }
+    const ans = askTopic(req.topic, req.call === 'sql_query' ? sqlTopicQuery(req.request as { sql?: string }) : req.request)
+    if (ans.error === 'PROC_LOG_QUERY_DISABLED') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    return ans.error !== undefined ? { error: ans.error } : { value: ans.value ?? null }
+  }
 
   const envList = Object.entries({ PWD: invocation.cwd, ...invocation.env })
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -1206,6 +1213,11 @@ function runSingleWasmInstance(
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        if (entry.path === CHRONOLOG_DEVICE && entry.kind === 'device') {
+          if (base + len > mem.byteLength) return ERRNO_INVAL
+          total += chronologDeviceRead(entry, mem.subarray(base, base + len))
+          continue
+        }
         const avail = entry.kind === 'device' && entry.path !== '/dev/null' ? len : Math.max(0, fdSize(entry) - entry.offset)
         const take = Math.min(len, avail)
         if (take > 0) {
@@ -1259,6 +1271,8 @@ function runSingleWasmInstance(
         const chunk = mem.subarray(base, base + len)
         if (entry.kind === 'stdout' || entry.kind === 'stderr') {
           output(entry.kind, chunk)
+        } else if (entry.kind === 'device' && entry.path === CHRONOLOG_DEVICE) {
+          chronologDeviceWrite(entry, chunk, deviceAnswer)
         } else if (entry.kind === 'file') {
           const pos = entry.append ? fdSize(entry) : entry.offset
           const end = pos + chunk.byteLength
@@ -1600,7 +1614,7 @@ function runSingleWasmInstance(
       if (!SQL_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'db:invalid_topic' })), outPtr, outCap)
       const req = JSON.parse(readStr(reqPtr, reqLen)) as { sql?: string; params?: JsonValue[] }
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      const ans = askTopic(topic, { query: 'sql', arguments: { sql: String(req.sql ?? ''), params: Array.isArray(req.params) ? req.params : [] } })
+      const ans = askTopic(topic, sqlTopicQuery(req))
       const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
       return writeOut(bytes, outPtr, outCap)
     },
@@ -1787,6 +1801,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       quantum: inputs.quantum,
       packages: effectivePackages,
       context,
+      ...(descriptor.queriesLog === true ? { queriesLog: true } : {}),
+      ...(queryTopic !== undefined ? { queryTopic } : {}),
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
       partition,

@@ -35,6 +35,10 @@ import {
 } from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {
+  CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery,
+  type ChronologDeviceAnswer, type ChronologDeviceRequest,
+} from './wasi-chronolog-device.js'
+import {
   runWasmContinuationQuantum,
   WASM_CONTINUATION_CHECKPOINT,
   WasmContinuationExitSignal,
@@ -88,7 +92,7 @@ export interface ProcInboxDelivery {
   readonly timestampMs?: number
 }
 
-type BuiltinFd = 'stdin' | 'stdout' | 'stderr' | 'preopen'
+type BuiltinFd = 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'chronolog'
 interface StoredOpenFd {
   readonly builtin?: BuiltinFd
   readonly fd: number
@@ -100,6 +104,8 @@ interface StoredOpenFd {
   readonly dataBase64: string
   readonly directory?: true
   readonly detached?: true
+  /** `/dev/chronolog`: a request written in part (its answer is `dataBase64`, read up to `offset`). */
+  readonly requestBase64?: string
 }
 
 export interface ProcTtySpec {
@@ -403,10 +409,19 @@ function normVfsPath(raw: string): string | null {
   return '/' + segs.join('/')
 }
 
+/** A topic answer a step read, by digest: a trusting replica asks its own view the same. */
+interface QuantumLogRead {
+  readonly topic: string
+  readonly query: JsonValue
+  readonly answer: string
+}
+
+type TopicAnswer = { readonly value?: JsonValue; readonly error?: string }
+
 interface QuantumVfsReads {
   readonly entries: Record<string, string | null>
   readonly dirs: Record<string, string>
-  readonly log: readonly []
+  readonly log: QuantumLogRead[]
   users?: Record<string, string>
   pure: boolean
 }
@@ -429,12 +444,15 @@ interface QuantumFd {
   readonly append: boolean
   dirty: boolean
   detached?: boolean
+  /** `/dev/chronolog`: the request written so far (its answer is `data`). */
+  request?: Uint8Array
 }
 
 const isStdio = (entry?: QuantumFd) => entry?.kind === 'stdin' || entry?.kind === 'stdout' || entry?.kind === 'stderr'
 const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.data.byteLength
 
 const ERRNO_NOTCAPABLE = 76
+const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 
 function mountPath(sub: string): string {
   return sub === '/' ? '/mnt' : '/mnt' + sub
@@ -450,6 +468,8 @@ function buildQuantumWasiHost(init: {
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
   readonly topicWrites: readonly string[]
+  /** Topic queries: whether the descriptor may make them, and the answers fetched for this step. */
+  readonly queries: { readonly allowed: boolean; readonly answers: ReadonlyMap<string, TopicAnswer> }
   /** The read-only `/pkg` view, fixed by the run's descriptor and input packages. */
   readonly packages: PackageMounts
   readonly timeMs: number
@@ -681,6 +701,7 @@ function buildQuantumWasiHost(init: {
           append: saved.append,
           dirty: saved.dirty,
           ...(saved.detached ? { detached: true } : {}),
+          ...(saved.requestBase64 !== undefined ? { request: base64ToBytes(saved.requestBase64) } : {}),
         })
         if (saved.fd >= nextFd) nextFd = saved.fd + 1
       }
@@ -748,6 +769,11 @@ function buildQuantumWasiHost(init: {
   const charge = (bytes = 0): void => {
     extUsed = true
     fuel.value = (fuel.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+    if ((fuel.value as bigint) < 0n) throw new Error('WASM_CONTINUATION_FUEL_EXHAUSTED')
+  }
+  // A host call made through `/dev/chronolog` costs what it costs in a one-shot run.
+  const chargeCall = (bytes: number): void => {
+    fuel.value = (fuel.value as bigint) - BigInt(HOST_CALL_FUEL + hostBytesFuel(bytes))
     if ((fuel.value as bigint) < 0n) throw new Error('WASM_CONTINUATION_FUEL_EXHAUSTED')
   }
   // cposix/v1 clocks, as in a one-shot run: CLOCK_REALTIME (0) is the operation's time. The CPU
@@ -909,7 +935,7 @@ function buildQuantumWasiHost(init: {
         return 0
       }
       if (entry === undefined) return 8
-      view.setUint8(p, entry.kind === 'file' ? 4 : 3)
+      view.setUint8(p, entry.kind === 'file' ? 4 : entry.kind === 'chronolog' ? 2 : 3)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
       view.setBigUint64(p + 8, 0x1fff_ffffn, true)
       view.setBigUint64(p + 16, 0x1fff_ffffn, true)
@@ -965,6 +991,16 @@ function buildQuantumWasiHost(init: {
         return 0
       }
       const entry = fds.get(fd)
+      if (entry?.kind === 'chronolog') {
+        for (let i = 0; i < (iovsLen >>> 0); i++) {
+          const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+          const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+          if (base + len > mem.byteLength) return 28
+          total += chronologDeviceRead(entry, mem.subarray(base, base + len))
+        }
+        view.setUint32(nreadPtr >>> 0, total, true)
+        return 0
+      }
       if (entry === undefined || entry.kind !== 'file') return 8
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
@@ -993,6 +1029,7 @@ function buildQuantumWasiHost(init: {
         const kind = fds.get(fd)?.kind
         if (kind === 'stdout' || kind === 'stderr') emit(kind, chunk)
         else if (kind === 'stdin' && fds.get(fd)!.writable) emit('stdout', chunk) // /dev/tty
+        else if (kind === 'chronolog') chronologDeviceWrite(fds.get(fd)!, chunk, deviceAnswer)
         else {
           const entry = fds.get(fd)
           if (entry === undefined || entry.kind !== 'file' || !entry.writable) return 8
@@ -1068,7 +1105,7 @@ function buildQuantumWasiHost(init: {
     },
     fd_filestat_get: (fd: number, outPtr: number) => {
       if (ext.table.handles.has(fd)) return ext.filestat(fd, outPtr)
-      if (isStdio(fds.get(fd))) {
+      if (isStdio(fds.get(fd)) || fds.get(fd)?.kind === 'chronolog') {
         const p = outPtr >>> 0
         u8().fill(0, p, p + 64)
         dv().setUint8(p + 16, 2)
@@ -1095,6 +1132,17 @@ function buildQuantumWasiHost(init: {
         const fd = ext.table.openSlot(nextFd)
         if (fd < 0) return 33
         fds.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
+        nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return 0
+      }
+      if (full === CHRONOLOG_DEVICE) {
+        // A character device: every open is a new description, with nothing to create or truncate.
+        if (oflags & 2) return 54 // ENOTDIR
+        if ((oflags & 5) === 5) return 20 // EEXIST
+        const fd = ext.table.openSlot(nextFd)
+        if (fd < 0) return 33
+        fds.set(fd, { kind: 'chronolog', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
         nextFd = fd + 1
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
@@ -1154,6 +1202,11 @@ function buildQuantumWasiHost(init: {
     path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
+      if (full === CHRONOLOG_DEVICE) {
+        u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
+        dv().setUint8((outPtr >>> 0) + 16, 2)
+        return 0
+      }
       const pkg = pkgSub(full)
       if (pkg !== null) {
         const node = init.packages.stat(pkg)
@@ -1314,15 +1367,13 @@ function buildQuantumWasiHost(init: {
     },
   }
 
-  const stage = (kind: 'db' | 'source') => (tp: number, tl: number, rp: number, rl: number) => {
-    if ((tl >>> 0) > 128 || (rl >>> 0) > 8192 || (tp >>> 0) + tl > u8().length || (rp >>> 0) + rl > u8().length) return -1
-    const topic = readStr(tp, tl) || kind
-    const pattern = kind === 'db' ? /^db(\/[A-Za-z0-9_.-]+)?$/u : /^source(\/[A-Za-z0-9_.-]+)?$/u
+  const stageWrite = (kind: 'db' | 'source', topic: string, request: () => unknown): number => {
+    const pattern = kind === 'db' ? SQL_TOPIC_RE : /^source(\/[A-Za-z0-9_.-]+)?$/u
     if (!pattern.test(topic)) return -2
     if (!init.topicWrites.includes(topic)) return -3
     if (writeCount >= 64) return -4
     try {
-      const args = JSON.parse(readStr(rp, rl)) as Record<string, JsonValue>
+      const args = request() as Record<string, JsonValue>
       if (!args || Array.isArray(args) || typeof args !== 'object') return -1
       canonicalJson(args)
       const command = kind === 'db' ? 'exec' : args.action === 'deleteRef' ? 'deleteRef' : 'push'
@@ -1331,6 +1382,41 @@ function buildQuantumWasiHost(init: {
       writeCount++
       return 0
     } catch { return -1 }
+  }
+  const stage = (kind: 'db' | 'source') => (tp: number, tl: number, rp: number, rl: number) => {
+    if ((tl >>> 0) > 128 || (rl >>> 0) > 8192 || (tp >>> 0) + tl > u8().length || (rp >>> 0) + rl > u8().length) return -1
+    return stageWrite(kind, readStr(tp, tl) || kind, () => JSON.parse(readStr(rp, rl)))
+  }
+  // Topic reads, as in a one-shot run. An answer this step has not fetched yet runs the attempt
+  // again once it has, so a call completes within its step and its answer is in the step's reads.
+  const logSeen = new Set<string>()
+  const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
+    if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
+    const key = canonicalJson([topic, query])
+    const answer = init.queries.answers.get(key)
+    if (answer === undefined) throw new PendingProcQueryError(topic, query)
+    reads.pure = false
+    if (!logSeen.has(key)) {
+      logSeen.add(key)
+      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
+    }
+    return answer
+  }
+  const STAGE_ERRORS: Readonly<Record<number, string>> = {
+    [-1]: 'chronolog:invalid_request', [-2]: 'db:invalid_topic', [-3]: CHRONOLOG_DEVICE_UNAUTHORIZED, [-4]: 'chronolog:too_many_writes',
+  }
+  const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
+    chargeCall(req.bytes)
+    if (req.call === 'sql_exec') {
+      // The bounds of the `sql_exec` import.
+      if (utf8(req.topic).byteLength > 128 || utf8(JSON.stringify(req.request)).byteLength > 8192) return { error: STAGE_ERRORS[-1]! }
+      const rc = stageWrite('db', req.topic, () => ({ ...(req.request as Record<string, JsonValue>) }))
+      return rc === 0 ? { value: null } : { error: STAGE_ERRORS[rc]! }
+    }
+    if (req.call === 'sql_query' && !SQL_TOPIC_RE.test(req.topic)) return { error: 'db:invalid_topic' }
+    const answer = askTopic(req.topic, req.call === 'sql_query' ? sqlTopicQuery(req.request as { sql?: string }) : req.request)
+    return answer.error !== undefined ? { error: answer.error } : { value: answer.value ?? null }
   }
   const lookupUser = wasiProcUsers(init.context)
   const chronologProc: Record<string, (...a: never[]) => unknown> = {
@@ -1447,6 +1533,7 @@ function buildQuantumWasiHost(init: {
           dirty: entry.dirty, dataBase64: bytesToBase64(entry.data),
           ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'file' ? {} : { builtin: entry.kind }),
           ...(entry.detached ? { detached: true } : {}),
+          ...(entry.request !== undefined ? { requestBase64: bytesToBase64(entry.request) } : {}),
         })
         return fd
       }
@@ -1517,6 +1604,10 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly timeMs?: number
   readonly intentId?: string
   readonly partition: CasPartition
+  /** Whether the descriptor may query topics (`queriesLog`). */
+  readonly queriesLog?: boolean
+  /** Answers a topic query in the view the step runs in, as for a one-shot run. */
+  readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
 }
 
 interface QuantumResult {
@@ -1528,11 +1619,17 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   const { cas, partition } = options
   const treeRoot = wasiDriveRoot(options.context)
   const release = cas.retainReads()
+  const answers = new Map<string, TopicAnswer>()
   try {
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
-        return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } })
+        return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers)
       } catch (error) {
+        if (error instanceof PendingProcQueryError) {
+          if (options.queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
+          answers.set(canonicalJson([error.topic, error.query]), await options.queryTopic(error.topic, error.query))
+          continue
+        }
         if (!(error instanceof MissingDependencyError) || !await cas.ensureLoaded(error.hash, partition)) throw error
       }
     }
@@ -1542,7 +1639,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   }
 }
 
-async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs): Promise<QuantumResult> {
+async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, answers: ReadonlyMap<string, TopicAnswer>): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
   const { reads } = vfs
   const timeMs = options.timeMs ?? 0
@@ -1655,6 +1752,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
+      queries: { allowed: options.queriesLog === true, answers },
       state: {
         ...baseState,
         inbox: nextInbox,
@@ -1687,7 +1785,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevCheckpointCbor,
     )
   } catch (err) {
-    if (err instanceof MissingDependencyError) throw err
+    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError) throw err
     const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
     return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads }
   }
