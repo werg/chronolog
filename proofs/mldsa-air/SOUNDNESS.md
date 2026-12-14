@@ -1,13 +1,16 @@
 # Soundness of the ML-DSA-65 batch AIR
 
 This note argues, table by table and constraint by constraint, that an accepting proof for a public digest `D`
-and batch size `n` implies `n` triples `(pk, µ, sig)` exist, each accepted by FIPS 204 ML-DSA.Verify_internal
-(Algorithm 8, with µ supplied), such that
+and batch shape (size `n`, distinct keys or one key) implies `n` triples `(pk, µ, sig)` exist, each accepted by
+FIPS 204 ML-DSA.Verify_internal (Algorithm 8, with µ supplied), such that
 
 ```
 D = SHAKE256("chronolog/mldsa65-batch/v1" ‖ u32le(n) ‖ 00 00 ‖ (tr ‖ µ ‖ sd) for each triple, 64)
 tr = SHAKE256(pk, 64),   sd = SHAKE256(sig, 64)
 ```
+
+Under the single-key shape the `n` triples moreover share one `pk` (§2a). The statement, and so `D`, is the same
+for both shapes.
 
 It covers the algebraic statement only, that is, what the constraints force. The probability that a false
 statement still produces an accepting proof comes from `src/security.rs` (FRI, DEEP-ALI and composition,
@@ -25,6 +28,8 @@ end.
   and `M` (SampleInBall memory). A bus balances iff, for every tuple, the signed multiplicities sum to zero in
   the field. `Count::bounded(e, w)` lets `p3-lookup` enforce a per-row weight bound, and the batch height check
   keeps the total weight below `p`. So "sums to zero in the field" means "sums to zero over ℤ".
+  - The weights bound each count's magnitude: 64 for sponge counts, raised to the key group size `g` for the
+    sponge outputs (a `tr` byte has `g` uses); `max(K, g)` for butterfly outputs; `g` for ExpandA's owner.
 - **Lookup tables.**
   - `range` holds `(v, b)` for `b ≤ 16`, `v < 2^b`.
   - `xor` holds `(a, b, a⊕b)` for bytes.
@@ -41,13 +46,32 @@ end.
   - Bus balance at `(key, x)` for each `x` then forces every use to carry the owner's value, and forces all
     `u` uses to exist.
 
-  Key ranges are disjoint by construction (`common::keys`; `MAX_SIGS = 4095` keeps every key below `2^30`):
+  Key ranges are disjoint by construction (`common::keys`; `MAX_SIGS = 4095` keeps every key below `2^30`).
+  Key-derived keys (`pk`, `ea`, `ahat`, the forward NTT of `t1`, and the `tr` part of the statement entry) are
+  named by the key group's leader `s0`; a non-leader's keys of those kinds are never touched:
   - per-signature byte blocks `s·2^16 + {pk, sig, ea, sib, w1e, sign, hint}`;
   - statement bytes `2^28 + 192s + o`;
   - constants `2^29 + v`;
   - on `V`: `s·2^17 + {fwd, inv, ahat}`.
 - **Padding.** Padding rows have `REAL = 0`, every preprocessed count 0, and they start no chain
   (`FIRST = 1`). Their unconditional lookups (`xor`, `range`) are satisfied by zeros.
+
+## 0a. Key groups (`layout.rs`)
+
+A shape fixes key groups of `g` consecutive signatures: `g = 1` for distinct keys, `g = n` for one key. Signature
+`s` belongs to the group led by `lead(s) = s − (s mod g)`. The grouping is preprocessed: every key and count
+below that depends on it is fixed by the setup.
+
+Per group, the leader carries the key-derived work once:
+- the `tr` run over `pk(s0, ·)`;
+- the K·L ExpandA runs from `ρ = pk(s0, 0..32)` and their rejection-sampling rows;
+- the `t1_decode` rows over `pk(s0, 32..)`;
+- the forward NTTs of `t1·2^d`.
+
+Per signature: SampleInBall, `c̃'`, `sd`, `z_decode`, the forward NTTs of `z` and `−c`, the pointwise rows,
+the inverse NTTs, the hint and UseHint rows.
+
+At `g = 1` the layout, and so every preprocessed column, is the one of the ungrouped design.
 
 ## 1. Keccak-f[1600] (`tables/keccak.rs`)
 
@@ -97,23 +121,40 @@ through the counts:
 Together these make each run a correct SHAKE128/256 evaluation on the byte memory it reads.
 
 **Ownership in the layout.**
-- `pk` bytes: owned by the `tr` run's message, with count −30 for ρ (used by the 30 ExpandA runs) and −1 for the
-  rest (used by `t1_decode`).
+- `pk` bytes (per group): owned by the leader's `tr` run's message, with count −30 for ρ (used by the group's 30
+  ExpandA runs) and −1 for the rest (used by the group's `t1_decode`).
 - `sig` bytes: owned by the `sd` run, with count −2 for `c̃` (used by SampleInBall's input and by the `c̃'`
   output) and −1 otherwise (used by `z_decode` and `hint_unpack`).
 
 So the bytes hashed into `tr` and `sd` are exactly the bytes decoded.
 
 **Statement.**
-- `tr` is owned by the `tr` run's output and used by the statement run.
+- `tr` is owned by the leader's `tr` run's output with count `−g`, and used by the statement run once in each of
+  the group's `g` entries (the key `stmt(s0, o)` in entry `s`, for every `s` of the group).
 - `µ` is owned by the statement run's message and used by the `c̃'` run.
 - `sd` is owned by the `sd` run's output and used by the statement run.
 - The header `"chronolog/mldsa65-batch/v1" ‖ u32le(n) ‖ 00 00` is `const` keys fixed per `n`.
 
+## 2a. Binding each check to its group's key
+
+Balance on `stmt(s0, o)` forces every entry of the group to carry, as its `tr`, the bytes the leader's `tr` run
+squeezed: `tr_s = SHAKE256(pk_{s0}, 64)` for every `s` in the group. `D` hashes every entry's `tr` (the statement
+format is unchanged). A verifier recomputes `D` from its triples, with `tr_s = SHAKE256(pk_s, 64)`. So an accepting
+proof for that `D` gives `SHAKE256(pk_s, 64) = SHAKE256(pk_{s0}, 64)` for every member, hence `pk_s = pk_{s0}`
+unless SHAKE256 collides.
+
+A single-key proof for checks under different keys therefore needs a SHAKE256 collision. Either the statement
+carries each check's own `tr`, and the one `tr` owner cannot balance two values, or it carries the leader's
+`tr` for all, and then `D` differs from the verifier's (`tests/prove.rs`, `forged_single_key_batch_does_not_prove`).
+
+Every other key-derived value a member consumes is the leader's by the bus: `Â` (§3) and `t̂1` (§5). So
+signature `s` is verified against `pk_{s0}`, which is its own key. `prover::batch_for` refuses a single-key batch
+whose keys differ before any witness is built.
+
 ## 3. ExpandA (`tables/sample.rs`)
 
-There is one row per 3-byte candidate, 280 per polynomial (five SHAKE128 blocks). The bytes `b0..b2` are uses
-of the ExpandA stream.
+There is one row per 3-byte candidate, 280 per polynomial (five SHAKE128 blocks), and one set of K·L
+polynomials per key group. The bytes `b0..b2` are uses of the group's ExpandA stream.
 - `b1 = lo4 + 16·hi4` and `b2 = lo7 + 128·top`, with ranges 4, 4, 7 and `top` boolean.
 - So `cand = b0 + 2^8·b1 + 2^16·lo7` is FIPS 204 CoeffFromThreeBytes.
 - `d = acc·(q−1−cand) + (1−acc)·(cand−q) = D0 + 4096·D1`, with `D0 < 2^12` and `D1 < 2^11`. This gives
@@ -121,17 +162,21 @@ of the ExpandA stream.
 - `FIRST ⇒ cnt = 0` and `cnt' = cnt + acc` within a polynomial, so `cnt` counts the earlier accepted
   candidates.
 - `act ⇒ 255 − cnt ≥ 0` and `¬act ⇒ cnt − 256 ≥ 0` (9-bit ranges, gated by `REAL`).
-- `send = acc·act` owns `V(VBASE + cnt, lo, hi)` with count `−send`.
+- `send = acc·act` owns `V(VBASE + cnt, lo, hi)` with count `−g·send`, `g` the key group size (a table
+  constant: every group of a shape has the same size).
 
-The owned keys are therefore exactly `VBASE + 0..cnt_final ∩ [0, 255]`, each at most once. The pointwise rows
-use each of the 256 keys once, so all 256 must be owned. That holds iff the first 256 accepted candidates fall
+`cnt` increases by `acc` from row to row, and `send = 1` needs `acc = 1`, so at most one row of a polynomial
+sends with a given `cnt`. The owned keys are therefore exactly `VBASE + 0..cnt_final ∩ [0, 255]`, each with
+multiplicity `−g` or 0. The pointwise rows of the group's `g` signatures use each of the 256 keys `g` times, so
+all 256 must be owned, and every use carries the owner's value. That holds iff the first 256 accepted candidates fall
 within the 280, and then `Â_ij[k]` is the `k`-th accepted candidate, which is RejNTTPoly. A signature whose
 ExpandA needs more than 280 candidates cannot be proven: completeness loss below 2^-100, no soundness impact.
 
 ## 4. Decoding `t1` and `z` (`tables/unpack.rs`)
 
-- **`t1_decode`.** Five `pk` bytes are split 2/6, 4/4 and 6/2 with range checks, giving four 10-bit
-  coefficients `t`. The row owns `V(key, 0, 2t)`, i.e. `t·2^13 = 2t·4096 ≤ q − 1`, canonical.
+- **`t1_decode`** (one set of rows per key group, over the leader's `pk` keys). Five `pk` bytes are split 2/6,
+  4/4 and 6/2 with range checks, giving four 10-bit coefficients `t`. The row owns `V(key, 0, 2t)`, i.e.
+  `t·2^13 = 2t·4096 ≤ q − 1`, canonical.
 - **`z_decode`.** Five `sig` bytes give two 20-bit `u` (`b2 = lo4 + 16·hi4`). For `REAL` rows:
   - `u − 197 = x` and `1048379 − u = y`, with `x, y` as 12+8-bit limbs (so in `[0, 2^20)`). This gives
     `197 ≤ u ≤ 1048379`, i.e. `|γ1 − u| ≤ γ1 − β − 1`, which is **`‖z‖∞ < γ1 − β`**.
@@ -169,15 +214,16 @@ The constants and keys are preprocessed per FIPS 204 Algorithms 41/42:
 
 Stage-0 inputs:
 - forward `z` from `z_decode`;
-- forward `t1·2^13` from `t1_decode`;
+- forward `t1·2^13` from `t1_decode` (once per key group, on the leader's keys);
 - forward `−c` from `sib_mem`;
 - inverse inputs from pointwise rows.
 
 Each stage value is owned once, with count minus its uses: 6 for forward `ẑ_j` and `−ĉ` (the six rows `i`),
-1 otherwise. So every stage carries the true NTT values mod q.
+`g` for forward `t̂1_i` (row `i` of each of the group's `g` signatures), 1 otherwise. So every stage carries the
+true NTT values mod q.
 
-**Pointwise.** Row `(i, k)` uses `Â_ij[k], ẑ_j[k]` (j < 5) and `−ĉ[k], t̂1_i[k]`, and owns
-`ŵ_i[k] = Σ_j Â_ij ẑ_j − ĉ·t̂1_i mod q`. After the inverse NTT this is
+**Pointwise.** Row `(i, k)` of signature `s` uses its group's `Â_ij[k]` (j < 5) and `t̂1_i[k]` (keys of the leader
+`s0`), its own `ẑ_j[k]` and `−ĉ[k]`, and owns `ŵ_i[k] = Σ_j Â_ij ẑ_j − ĉ·t̂1_i mod q`. After the inverse NTT this is
 `w'_approx = A·z − c·t1·2^d` (Algorithm 8, line 9).
 
 ## 6. SampleInBall (`tables/sib.rs`)
@@ -300,6 +346,11 @@ the bits at each of the query, lookup, batch-combination and out-of-domain chall
   high-assurance proof as the default fails (`tests/prove.rs`).
 - Both sets with the same hiding mode and blowup share a pinned key, because queries and grinding do not
   change the preprocessed data.
+- The envelope (`CLMLDSA\x02 ‖ set id ‖ shape kind ‖ u16le n ‖ proof`) also records the shape kind: 0 for
+  distinct keys, 1 for one key. The verifier takes the pinned key for (set, kind, n). At n = 1 both kinds are the
+  same layout and share a key. Either kind proves the statement about `D` above, so the kind adds nothing a
+  verifier must trust. Relabelling a single-key proof as distinct selects other preprocessed data and fails
+  (`tests/prove.rs`).
 
 **Why about 100 bits.** At every set the conjectured level is capped near 100 bits by FRI's commit-phase
 term over the 123-bit extension field. More queries do not raise it.
@@ -325,4 +376,12 @@ term over the 123-bit extension field. More queries do not raise it.
   cheating prover's witness) equals `ml-dsa`'s on 357 cases: 48 random keys, each valid and with flips in
   `c̃`, `z`, hint indices, hint cuts and the public key, plus another message; the ACVP external-µ set; the
   noble vectors. 57 are accepted and 300 refused.
-- `tests/vk.rs`: every accepted parameter set has a pinned key for n = 1..16, and fresh setups reproduce it.
+- `tests/prove.rs`, single-key shape: a batch of three signatures by one key proves and verifies (independent and
+  pinned verifiers); the proof does not verify as a distinct-key proof; a batch with a second signature under
+  another key is refused by `batch_for` and does not prove, whether the statement carries that key's `tr` or the
+  group's; the envelope refuses unknown shape kinds and sizes.
+- `tests/differential.rs`, single-key shape: 96 batches of three signatures by one key, one of them mutated as
+  above or replaced by another key's valid signature. The AIR's verdict equals the AND of the reference verdicts
+  and of "every check is under the group's key".
+- `tests/vk.rs`: every accepted parameter set has a pinned key for both shape kinds at n = 1..16 (one key at
+  n = 1 is the distinct layout), and fresh setups reproduce a sample.
