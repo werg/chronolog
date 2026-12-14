@@ -5,9 +5,8 @@
   "target": "wasm32-unknown-unknown",
   "maxMemoryBytes": 536870912,
   "sources": [
-    "proofs/sequence/core/Cargo.toml",
-    "proofs/sequence/core/src/bin/replay.rs",
-    "proofs/sequence/core/src/lib.rs",
+    "proofs/mldsa-air/plan/Cargo.toml",
+    "proofs/mldsa-air/plan/src/lib.rs",
     "proofs/sequence/page/core/Cargo.toml",
     "proofs/sequence/page/core/src/lib.rs",
     "proofs/sequence/page/core/src/mldsa65.rs",
@@ -17,7 +16,7 @@
     "rust/page-replay/Cargo.toml",
     "rust/page-replay/src/lib.rs"
   ],
-  "sourceSha256": "1541d6548c9e60354f3932e1d916f97e0d4fb044624c8b8468158699f0940c65",
-  "wasmSha256": "12c210d1a59a60c4a39a14c4b55d983a16f188dade3a1a62a279bd06f4d72988",
-  "casRef": "cas:sha256-0cf8512af091d214c6860c1eb6546346c1962753ca1cc6014eef065e52b309c3"
+  "sourceSha256": "3c9f703c02e493479e245a39081b7e3e750ace87b994121ae018035217ab305b",
+  "wasmSha256": "13f903d08d491e76a36ce3b8ecb625b398c180a59370bac0839b63cf39ae928d",
+  "casRef": "cas:sha256-a28355e8d5918e68dc08eb1ad990ecc5a0418e991388c324e80abda4073cdd9c"
 }
