@@ -5,7 +5,7 @@ import {
   decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
   type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
 } from '@chronolog/records'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
@@ -113,21 +113,29 @@ export function readCommittedVfsFile(file: CommittedVfsFile): Uint8Array {
   return out
 }
 
+/** A fault inside the content tree under `root`: the run loads that tree whole before it restarts. */
+export function missingInTree(root: string): (hash: string) => never {
+  return hash => { throw new MissingContentTreeError(hash, root) }
+}
+
+/** A committed file's content; a missing node of it loads the whole file (`MissingContentTreeError`). */
 export function openCommittedVfsFile(
-  cas: ContentAddressedStore, entry: VfsEntry | null,
-  partition: CasPartition | 'any', onMissingCas: (hash: string) => never,
+  cas: ContentAddressedStore, entry: VfsEntry | null, partition: CasPartition | 'any',
 ): CommittedVfsFile | undefined {
   if (entry?.kind !== 'file' || !entry.size) return undefined
   const ref = contentRef(entry)
   if (ref !== null) {
     if (!CAS_REF_RE.test(ref)) throw new Error('WASI_PROC_V3_REF_FILE_INVALID')
-    const blob = openBlobDagSync(cas, parseCasRef(ref), partition, onMissingCas)
+    const root = parseCasRef(ref)
+    const blob = openBlobDagSync(cas, root, partition, missingInTree(root))
     if (blob.byteLength !== entry.size) throw new Error('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
     return blob
   }
   if (!entry.pageRoot) return undefined
+  const root = parseCasRef(entry.pageRoot)
+  const onMissingCas = missingInTree(root)
   const file = new MerklePageFile({
-    dbRoot: parseCasRef(entry.pageRoot),
+    dbRoot: root,
     cas,
     partition: partition === 'any' ? 'public' : partition,
     allowedReadPartitions: partition === 'any' ? ['public', 'private'] : [partition],
@@ -142,9 +150,26 @@ export function isWasmMagic(bytes: Uint8Array): boolean {
   return bytes.byteLength >= 4 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d
 }
 
-// A package index can link an entire language distribution. Hydrate only the index on a fault.
-export function missingPackageIndex(hash: string): never {
-  throw new MissingDependencyError(hash, 'cas', undefined, 'wasi-package-index')
+/**
+ * Load what a WASI run faulted on before it runs again. A fault inside a content tree a run reads
+ * as a whole (a mounted package, a drive file, a program) loads that tree breadth first in
+ * batches (`hydrateTree`), once per run attempt loop (`hydrated` remembers the roots), into the
+ * nodes the run retains (`retainReads({ wholeTrees: true })`, bounded by the store's
+ * `maxRetainedBytes`): a cold run restarts once per tree instead of once per node. A tree larger
+ * than the bound is loaded up to it, and a later fault in it loads that node and its read-ahead.
+ * Any other fault loads the node and its read-ahead. Loading never changes what a run reads, so
+ * its output and read set are the same however warm the store is.
+ */
+export async function loadWasiFault(
+  cas: ContentAddressedStore, error: MissingDependencyError, partition: CasPartition | 'any', hydrated: Set<string>,
+): Promise<boolean> {
+  if (error instanceof MissingContentTreeError && !hydrated.has(error.treeRoot)) {
+    hydrated.add(error.treeRoot)
+    await cas.hydrateTree(error.treeRoot, partition)
+  }
+  // A tree too large to hold whole still loads its root's other links with each fault.
+  const siblingsOf = error.parent ?? (error instanceof MissingContentTreeError ? error.treeRoot : undefined)
+  return cas.ensureLoaded(error.hash, partition, siblingsOf === undefined ? {} : { siblingsOf })
 }
 
 function parentDir(p: string): string {
@@ -154,6 +179,8 @@ function parentDir(p: string): string {
 }
 
 interface PkgFileIndex {
+  /** The mounted ref's hash: every node a read of this package faults on is in its tree. */
+  readonly root: string
   readonly files: Map<string, string>
   readonly dirs: Set<string>
   libRoot?: string
@@ -218,8 +245,8 @@ export class PackageMounts {
       if (!Object.hasOwn(this.#packages, name)) return null
       const hash = parseCasRef(this.#packages[name]!)
       const node = this.#cas.getSyncView(hash, this.#partition)
-      if (node === null) return missingPackageIndex(hash)
-      idx = { files: new Map(), dirs: new Set(['/']) }
+      if (node === null) return missingInTree(hash)(hash)
+      idx = { root: hash, files: new Map(), dirs: new Set(['/']) }
       const pkg = tryDecodePackageNode(node.bytes)
       if (pkg !== null) {
         indexFiles(idx, pkg.files)
@@ -241,7 +268,7 @@ export class PackageMounts {
     }
     if (idx.libRoot !== undefined && (rel === '/lib' || rel.startsWith('/lib/'))) {
       const lib = this.#cas.getSyncView(idx.libRoot, this.#partition)
-      if (lib === null) return missingPackageIndex(idx.libRoot)
+      if (lib === null) return missingInTree(idx.root)(idx.libRoot)
       indexFiles(idx, decodeTreeNode(lib.bytes).entries, '/lib')
       delete idx.libRoot
     }
@@ -258,7 +285,7 @@ export class PackageMounts {
     if (idx.dirs.has(rel)) return { kind: 'dir', ino: this.#inode(sub, 4) }
     const hash = idx.files.get(rel)
     if (hash === undefined) return null
-    return { kind: 'file', ino: this.#inode(sub, 5), reader: openBlobDagSync(this.#cas, hash, this.#partition, missingPackageIndex) }
+    return { kind: 'file', ino: this.#inode(sub, 5), reader: openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.root)) }
   }
 
   /** The sorted entries of the directory `sub`, or null when it is not one. */

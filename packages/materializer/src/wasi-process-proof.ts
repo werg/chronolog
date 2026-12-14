@@ -9,7 +9,6 @@ import { readProofBlob } from './proof-blobs.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
-import { MissingDependencyError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
   isInlineWasiProcV3Output,
@@ -23,6 +22,7 @@ import {
 } from './wasi-proc-v3.js'
 import { wasiProcUsers } from './wasi-proc-v3-users.js'
 import { getCommittedVfsChildren, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
+import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 import { FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { getProllyEntrySync } from '@chronolog/prolly'
 
@@ -146,7 +146,7 @@ function domainHash(domain: string, ...parts: Uint8Array[]): string {
   return bytesToHex(sha256Sync(concatBytes(prefix, ...parts)))
 }
 
-const PKG_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u
+const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** Mirror `executeWasiProcV3`'s input normalization for a run (not a quantum). */
@@ -720,9 +720,8 @@ export async function adoptWasiProcessProof(
   if (descriptor.exceptions !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions')
   if (proof.outputRef === undefined || proof.readsRef === undefined) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
   const executables = parseExecutables(proof.executables)
-  const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
   for (const e of executables) {
-    const exec = resolveExecutableWasm(cas, e.package, partition, onMissing, e.bin === '' ? undefined : e.bin)
+    const exec = resolveExecutableWasm(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
     if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
   }
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''

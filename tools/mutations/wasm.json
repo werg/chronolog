@@ -430,5 +430,45 @@
     "replace": "instrumentWasmModule(bytes, {\n    allowExceptions,",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run"
+  },
+  {
+    "id": "wasm-run-io-tree-fault-one-node",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "await cas.hydrateTree(error.treeRoot, partition)",
+    "replace": "void error.treeRoot",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "loads a package and a drive file larger than the cache in batches, and a package past the retained bound file by file, with the warm run's output and reads"
+  },
+  {
+    "id": "wasm-run-io-missing-outside-erofs",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (full !== '/') return creat ? 69 : 44",
+    "replace": "if (full !== '/') return 69",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "answers ENOENT for a missing path a program probes, EROFS only for a create, in both hosts"
+  },
+  {
+    "id": "wasm-run-io-drive-spawn-unscoped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (!allowed(path)) return ERRNO_NOTCAPABLE",
+    "replace": "if (path === '') return ERRNO_NOTCAPABLE",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "runs the same programs in a resident process, and refuses a drive file outside its scope"
+  },
+  {
+    "id": "wasm-run-io-package-name-plus",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._+-]{1,64}$/u",
+    "replace": "export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "refuses a package name or command outside the name grammar"
+  },
+  {
+    "id": "wasm-run-io-read-ahead-fills-retained",
+    "source": "packages/records/src/cas.ts",
+    "find": "if (this.#retainedBytes + node.bytes.byteLength <= this.#retainLimit() / 2) this.#retain(hash, node, partition)",
+    "replace": "this.#retain(hash, node, partition)",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "loads a package and a drive file larger than the cache in batches, and a package past the retained bound file by file, with the warm run's output and reads"
   }
 ]

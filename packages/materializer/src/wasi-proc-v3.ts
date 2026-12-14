@@ -21,11 +21,11 @@ import {
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, missingPackageIndex, openCommittedVfsFile, PackageMounts,
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
   readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { ExtDescriptors, WasiExt } from './wasi-ext.js'
+import { ExtDescriptors, packageCommand, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
@@ -137,7 +137,7 @@ export interface WasiProcV3JetInput {
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 const HEX64_RE = /^[0-9a-f]{64}$/u
-const PKG_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u
+const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
 const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
 const MAX_SPAWN_DEPTH = 16
@@ -158,6 +158,7 @@ const ERRNO_FBIG = 22
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
+const ERRNO_NOEXEC = 45
 const ERRNO_NOSPC = 51
 const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
@@ -320,17 +321,21 @@ function compileV3Module(
   return mod
 }
 
+/**
+ * The program a package (or a raw Wasm blob) runs as `binName`. A missing node of it is a fault in
+ * the package's tree (`MissingContentTreeError`), which a run loads whole before it restarts.
+ */
 export function resolveExecutableWasm(
   cas: ContentAddressedStore,
   refOrHash: string,
   partition: CasPartition | 'any',
-  onMissing: (hash: string, parent?: string) => never,
   binName?: string,
 ): { readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv?: Readonly<Record<string, string>> } {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
+  const onMissing = missingInTree(hash)
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return missingPackageIndex(hash)
+  if (node === null) return onMissing(hash)
   if (isWasmMagic(node.bytes)) {
     return { wasmHash: hash, bytes: node.bytes }
   }
@@ -446,7 +451,7 @@ class DemandVfs {
     const path = this.#split(rawPath)
     if (path?.ns !== 'mnt' || this.mntOverlay.has(path.sub) || this.#mntDeletedAnc(path.sub)) return undefined
     const entry = this.#recordMntRead(path.sub)
-    return openCommittedVfsFile(this.#cas, entry, this.#partition, this.#onMissing)
+    return openCommittedVfsFile(this.#cas, entry, this.#partition)
   }
 
   #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev'; readonly sub: string } | null {
@@ -746,17 +751,14 @@ export async function validateWasiProcV3Reads(
       }
       return true
     }
+    const hydrated = new Set<string>()
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
         if (!checkSync()) return false
         break
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          const loaded = await cas.ensureLoaded(err.hash, partition, {
-              prefetch: err.source !== 'wasi-package-index',
-              ...(err.parent === undefined ? {} : { siblingsOf: err.parent }),
-            })
-          if (!loaded) throw err
+          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
           continue
         }
         throw err
@@ -1033,6 +1035,24 @@ function runSingleWasmInstance(
   const argBytes = invocation.args.map(a => utf8(a))
   const envBytes = envList.map(e => utf8(e))
 
+  // A program file run by its path (`./hello` on the drive): whoever may read the file may run it,
+  // with no execute bit (a WASI program cannot set one). The bytes are the file's now: on the
+  // drive the read set binds them by content, so a replay runs the same program. Reading them
+  // costs what reading the file costs.
+  const fileProgram = (path: string): ResolvedProgram | number => {
+    const st = shared.vfs.stat(path)
+    if (st === null) return ERRNO_NOENT
+    if (st.kind !== 'file') return ERRNO_ACCES
+    const committed = st.reader ?? shared.vfs.openCommitted(path)
+    const bytes = committed !== undefined ? readCommittedVfsFile(committed) : shared.vfs.readOverlay(path)
+    chargeHost(bytes.byteLength)
+    if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
+    return {
+      mod: compileV3Module(computeBlobDagHash(bytes), bytes, shared.descriptor.maxMemoryBytes, shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1),
+      defaults: {},
+    }
+  }
+
   const ext = new WasiExt(table, {
     memory: u8, charge: chargeHost,
     write(file, offset, bytes) {
@@ -1042,10 +1062,12 @@ function runSingleWasmInstance(
       file.data.set(bytes, offset)
       return shared.vfs.writeFile(file.path, file.data)
     },
-    spawn(name, args, inherited, options) {
+    spawn(path, args, inherited, options) {
       if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) return 6
-      if (!Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
-      const child = shared.resolveProgram(shared.packages[name]!, name)
+      const name = packageCommand(path)
+      if (name !== null && !Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
+      const child = name !== null ? shared.resolveProgram(shared.packages[name]!, name) : fileProgram(path)
+      if (typeof child === 'number') return child
       shared.spawnCount++
       const result = runSingleWasmInstance(shared, child.mod, {
         args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
@@ -1762,13 +1784,15 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       descriptorMaxFuel: descriptor.maxFuel,
       resolveChild(name) {
         if (!Object.hasOwn(effectivePackages, name)) return undefined
-        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, (hash, parent) => {
-          throw new MissingDependencyError(hash, 'cas', parent)
-        }, name)
+        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, name)
         const mod = compileV3Module(
           exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
         )
         return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {} }
+      },
+      compileChild(bytes) {
+        const mod = compileV3Module(computeBlobDagHash(bytes), bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1)
+        return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: {} }
       },
       quantum: inputs.quantum,
       packages: effectivePackages,
@@ -1801,7 +1825,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
     const treeRoot = wasiDriveRoot(context)
 
-    const release = cas.retainReads()
+    const release = cas.retainReads({ wholeTrees: true })
+    const hydrated = new Set<string>()
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
     const programs = new Map<string, ResolvedProgram>()
@@ -1810,7 +1835,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       const key = ref + '\0' + (bin ?? '')
       const cached = programs.get(key)
       if (cached !== undefined) return cached
-      const exec = resolveExecutableWasm(cas, ref, partition, onMissing, bin)
+      const exec = resolveExecutableWasm(cas, ref, partition, bin)
       options.observer?.program?.({ ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.bytes, toolEnv: exec.toolEnv ?? {} })
       const resolved = {
         mod: compileV3Module(
@@ -1904,11 +1929,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           return result
         } catch (err) {
           if (err instanceof MissingDependencyError) {
-            const loaded = await cas.ensureLoaded(err.hash, partition, {
-              prefetch: err.source !== 'wasi-package-index',
-              ...(err.parent === undefined ? {} : { siblingsOf: err.parent }),
-            })
-            if (!loaded) throw err
+            if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
             continue
           }
           if (err instanceof PendingProcQueryError) {

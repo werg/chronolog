@@ -123,6 +123,15 @@ export class ExtDescriptors<F extends FileDescription> {
   }
 }
 
+/** A package name: also the command `/pkg/<name>` runs (`c++` and `clang++` included). */
+export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._+-]{1,64}$/u
+
+/** The package `path` names as a command (`/pkg/<name>`), or null for any other path. */
+export function packageCommand(path: string): string | null {
+  const name = path.startsWith('/pkg/') ? path.slice(5) : ''
+  return WASI_PACKAGE_NAME_RE.test(name) && name !== '.' && name !== '..' ? name : null
+}
+
 /** Launch options a spawn's file actions may set: replaced environment and working directory. */
 export interface ExtSpawnOptions {
   readonly env?: Readonly<Record<string, string>>
@@ -141,7 +150,8 @@ export interface ExtTerminal {
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
   readonly charge: (bytes?: number) => void
-  readonly spawn: (name: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => { exitCode: number } | number
+  /** Run `path`: a package's command (`packageCommand`) or the program file at that absolute path. */
+  readonly spawn: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => { exitCode: number } | number
   readonly write: (file: F, offset: number, bytes: Uint8Array) => number
   readonly flush?: (file: F) => void
   /** The terminal an open description refers to, if any. Without it every descriptor answers ENOTTY. */
@@ -330,13 +340,14 @@ export class WasiExt<F extends FileDescription> {
 
   private spawn(pathPtr: number, pathLen: number, argv: number, len: number, actions: number, count: number, out: number): number {
     this.host.charge()
-    if (pathLen < 1 || pathLen > 69 || len < 0 || len > 65536 || count < 0 || count > 256) return INVAL
+    if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > 65536 || count < 0 || count > 256) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
     if (this.net.nextPid > 129) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
-    if (!/^\/pkg\/[A-Za-z0-9._-]{1,64}$/u.test(path) || path === '/pkg/.' || path === '/pkg/..') return NOENT
+    // An absolute path, as the caller resolved it against its own working directory.
+    if (!path.startsWith('/') || path.includes('\0')) return NOENT
     const argText = this.text(argv, len)
     if (argText === undefined) return INVAL
     const args = len ? argText.split('\0') : [path]
@@ -360,7 +371,7 @@ export class WasiExt<F extends FileDescription> {
         if (rc) return rc
       }
       this.net.nextPid++
-      const result = this.host.spawn(path.slice(5), args, child, options)
+      const result = this.host.spawn(path, args, child, options)
       if (typeof result === 'number') { this.net.nextPid--; return result }
       this.children.set(pid, (result.exitCode & 255) << 8)
       this.put(out, pid)

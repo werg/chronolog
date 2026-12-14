@@ -897,7 +897,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     if (raw.bin !== undefined) {
       bin = {}
       for (const [cmdName, relPath] of Object.entries(raw.bin).sort(compareEntryKeys)) {
-        if (!/^[A-Za-z0-9._-]{1,64}$/u.test(cmdName)) throw new Error(`PKG_TOOL_BIN_INVALID:${cmdName}`)
+        if (!/^[A-Za-z0-9._+-]{1,64}$/u.test(cmdName)) throw new Error(`PKG_TOOL_BIN_INVALID:${cmdName}`)
         const normTarget = normalizePosixPath(relPath)
         if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_TOOL_BIN_MISSING_FILE:${cmdName}:${normTarget}`)
         bin[cmdName] = normTarget
