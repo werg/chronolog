@@ -61,6 +61,11 @@ const WAIT_IMPORTS: ReadonlyMap<string, 'eagain' | 'zero' | 'always'> = new Map(
   ['wasi_snapshot_preview1.fd_read', 'eagain'], ['wasi_snapshot_preview1.poll_oneoff', 'eagain'],
   ['wasi_snapshot_preview1.sched_yield', 'always'], ['chronolog_proc.await_input', 'zero'],
 ])
+/**
+ * Under `polls: 'io+fuel'`, also where it waits for a child: a sliced job's child may run as a
+ * process of its own, and `waitpid` would block until it ends.
+ */
+const SLICED_WAIT_IMPORTS: ReadonlyMap<string, 'eagain'> = new Map([['wasi_ext.waitpid', 'eagain']])
 const EAGAIN = 6
 const EINTR = 27
 /**
@@ -280,7 +285,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         module.addFunctionExport(WASM_CONTINUATION_SIGNALS, WASM_CONTINUATION_SIGNALS)
       }
       for (const info of infos) {
-        const kind = WAIT_IMPORTS.get(`${info.module}.${info.base}`)
+        const kind = WAIT_IMPORTS.get(`${info.module}.${info.base}`) ?? (sliced ? SLICED_WAIT_IMPORTS.get(`${info.module}.${info.base}`) : undefined)
         if (kind === undefined || info.results !== binaryen.i32) continue
         const params = binaryen.expandType(info.params)
         const result = params.length

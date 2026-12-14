@@ -19,6 +19,11 @@ import { componentProgram } from 'chronolog/reducer';
  * - Optional `spawn` `packages` (name -> content ref): mounted read-only at `/pkg/<name>` over the
  *   descriptor's own, as for a one-shot run. They are part of the process (`stateRoot`) and of
  *   every step's inputs, and a fork keeps them.
+ * - Child processes: a job compiled with `polls: 'io+fuel'` that spawns a package command with a
+ *   stoppable build gets a process `<pid>.<child pid>` of its own (`command`), which runs in fuel
+ *   slices like its parent. Its budget comes out of what the parent has left, its parent's
+ *   `waitpid` waits for it, and its parent goes on in the fact where it ends. Input and signals
+ *   sent to a job reach its foreground chain: the children it waits for.
  */
 
 export const PROC_TREE_FORMAT = 'chronolog-proc-tree/v1';
@@ -27,6 +32,9 @@ const MAX_PROCS = 256;
 const MAX_INBOX = 128;
 const MAX_REMEMBERED = 128;
 const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
+// Quanta one fact may run beyond its first: children started and parents woken by a child's end.
+const MAX_CHAINED_QUANTA = 8;
+const SIGXCPU = 24;
 
 const SIGNAL_NUMBERS = {
   SIGHUP: 1,
@@ -213,10 +221,17 @@ function canStageDriveCommand(c, allowed) {
 
 function stageWrites(cur, ran, tx) {
   const topics = ran.proc.capabilities?.topicWrites;
+  // Several processes may run in one fact (a job and its children): their writes apply in order.
   if (ran.driveCommands.length > 0) {
-    cur.driveOutput = { opId: tx.opId, commands: ran.driveCommands, ...(topics ? { topics } : {}) };
+    const before = cur.driveOutput?.opId === tx.opId ? cur.driveOutput.commands : [];
+    cur.driveOutput = { opId: tx.opId, commands: [...before, ...ran.driveCommands], ...(topics ? { topics } : {}) };
   }
-  if (ran.writes) cur.staged = { opId: tx.opId, topics: ran.writes };
+  if (ran.writes) {
+    const before = cur.staged?.opId === tx.opId ? cur.staged.topics : {};
+    const merged = { ...before };
+    for (const [topic, list] of Object.entries(ran.writes)) merged[topic] = [...(merged[topic] ?? []), ...list];
+    cur.staged = { opId: tx.opId, topics: merged };
+  }
 }
 
 function computeProcRoot(p) {
@@ -296,6 +311,308 @@ function receiptData(input, request, tx, ctx) {
   } catch { return null; }
 }
 
+function ended(proc) {
+  return proc.status === 'exited' || proc.status === 'killed';
+}
+
+function reservedFuel(proc) {
+  return BigInt(proc.reserved ?? '0');
+}
+
+// The fuel a process may use over its life, or null when each step renews it (`per-transition`).
+function lifetimeLimit(proc) {
+  const budget = proc.capabilities?.fuelBudget;
+  if (budget !== undefined) return BigInt(budget);
+  return proc.halt.fuelPolicy === 'lifetime' && reservedFuel(proc) > 0n ? BigInt(proc.halt.maxFuel) : null;
+}
+
+function stderrDelta(proc, out) {
+  const before = typeof proc.stderr === 'string' ? proc.stderr : '';
+  return typeof out.stderr === 'string' && out.stderr.startsWith(before) ? out.stderr.slice(before.length) : '';
+}
+
+// A process and the children it waits for, down to the one that runs: the foreground chain that
+// terminal input and signals sent to a job reach.
+function foreground(cur, proc) {
+  const chain = [proc];
+  let p = proc;
+  for (let i = 0; i < 16 && p.status === 'waiting' && p.waitReason === 'child' && Number.isSafeInteger(p.waitPid); i++) {
+    const child = cur.procs[p.pid + '.' + p.waitPid];
+    if (!child || ended(child)) break;
+    chain.push(child);
+    p = child;
+  }
+  return chain;
+}
+
+function queueSignal(proc, sig, signo, tx, nowMs) {
+  const next = {
+    ...proc,
+    lastSignal: sig,
+    inbox: [{ kind: 'signal', signal: sig, signo, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }, ...proc.inbox].slice(0, MAX_INBOX),
+    lastTimeMs: nowMs,
+  };
+  next.stateRoot = computeProcRoot(next);
+  return next;
+}
+
+function killProc(existing, sig, signo, nowMs) {
+  const killed = {
+    ...existing,
+    status: 'killed',
+    waitReason: null,
+    waitPid: null,
+    httpRequest: null,
+    openFds: [],
+    lastSignal: sig,
+    signal: signo,
+    exitCode: 128 + signo,
+    pendingContinuation: null,
+    nextDeadlineMs: null,
+    checkpointRoot: null,
+    ...(existing.lifecycle === 'ephemeral' ? { stepHistory: [] } : {}),
+    lastTimeMs: nowMs,
+    step: existing.step + 1,
+  };
+  killed.stateRoot = computeProcRoot(killed);
+  return killed;
+}
+
+// Kill a process and the child processes below it; its parent, if it waits, learns how it ended.
+function killGroup(cur, pid, sig, signo, tx, ctx, events, chain) {
+  const nowMs = Number(tx.authorTimestampMs || 0);
+  const kill = p => {
+    cur.procs[p.pid] = killProc(p, sig, signo, nowMs);
+    events.push({ type: 'proc.killed', payload: { pid: p.pid, signal: sig, exitCode: 128 + signo } });
+    for (const c of p.children) {
+      const child = cur.procs[c];
+      if (child && child.command && !ended(child)) kill(child);
+    }
+  };
+  kill(cur.procs[pid]);
+  return reap(cur, cur.procs[pid], tx, ctx, events, chain);
+}
+
+// Run a quantum of a process the fact did not name (a child it started, a parent it woke) and
+// what follows from it. A child that used its budget ends with SIGXCPU, as an inline child does.
+function runChained(cur, proc, tx, ctx, events, chain) {
+  if (chain.left <= 0) return { ok: true };
+  chain.left--;
+  return runAndSettle(cur, proc, tx, ctx, {}, events, chain);
+}
+
+// Run a quantum of a stored process and settle what follows from it in the same fact.
+function runAndSettle(cur, proc, tx, ctx, opts, events, chain) {
+  const ran = runOneQuantum(cur, proc, tx, ctx, opts);
+  if (!ran.ok) {
+    if (proc.command && (ran.code === 'proc:fuel_budget' || ran.code === 'proc:wasi:wasm_continuation_fuel_exhausted')) {
+      return killGroup(cur, proc.pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
+    }
+    return ran;
+  }
+  cur.procs[proc.pid] = ran.proc;
+  events.push(ran.event);
+  stageWrites(cur, ran, tx);
+  return afterQuantum(cur, ran, tx, ctx, events, chain);
+}
+
+// What a process's quantum leads to in the same fact: its output reaches its parent, terminal
+// signals reach the chain that waits on it, the children it started run, and its end wakes the
+// parent waiting for it.
+function afterQuantum(cur, ran, tx, ctx, events, chain) {
+  const self = ran.proc;
+  const out = ran.out;
+  const nowMs = Number(tx.authorTimestampMs || 0);
+  if (self.command && self.parentPid !== null && cur.procs[self.parentPid] && !ended(cur.procs[self.parentPid])) {
+    const shown = typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '';
+    if (shown || ran.stderrDelta) forwardOutput(cur, self, shown, ran.stderrDelta, tx);
+  }
+  const signals = Array.isArray(out.ttySignals) ? out.ttySignals.filter(n => Number.isSafeInteger(n) && n > 0 && n < 65) : [];
+  for (let p = self, i = 0; signals.length > 0 && p.command && p.parentPid !== null && i < 16; i++) {
+    const parent = cur.procs[p.parentPid];
+    if (!parent || ended(parent) || parent.waitReason !== 'child' || parent.waitPid !== p.guestPid) break;
+    let next = parent;
+    for (const signo of signals) next = queueSignal(next, signalName(signo), signo, tx, nowMs);
+    cur.procs[parent.pid] = next;
+    p = next;
+  }
+  for (const spawn of Array.isArray(out.spawned) ? out.spawned : []) {
+    const started = startChild(cur, cur.procs[self.pid], spawn, tx, ctx, events, chain);
+    if (!started.ok) return started;
+  }
+  if (ended(cur.procs[self.pid])) return reap(cur, cur.procs[self.pid], tx, ctx, events, chain);
+  return { ok: true };
+}
+
+function signalName(signo) {
+  return Object.keys(SIGNAL_NUMBERS).find(name => SIGNAL_NUMBERS[name] === signo) ?? 'SIG' + signo;
+}
+
+// A child's output joins its parent's streams: shown at once, and kept when the parent next runs.
+function forwardOutput(cur, child, shown, err, tx) {
+  const p = cur.procs[child.parentPid];
+  const inbox = p.inbox.slice();
+  for (const [fd, data] of [[1, shown], [2, err]]) {
+    if (!data) continue;
+    const last = inbox.length > 0 ? inbox[inbox.length - 1] : null;
+    if (last && last.kind === 'output' && last.fd === fd) inbox[inbox.length - 1] = { ...last, data: last.data + data };
+    else inbox.push({ kind: 'output', fd, data });
+  }
+  const parent = { ...p, inbox };
+  parent.stateRoot = computeProcRoot(parent);
+  cur.procs[p.pid] = parent;
+  // Every process above it that waits shows it too: a terminal follows the job it started.
+  for (let c = child, i = 0; shown && c.parentPid !== null && i < 16; i++) {
+    const a = cur.procs[c.parentPid];
+    if (!a || ended(a)) break;
+    cur.procs[a.pid] = { ...a, stdoutDelta: (a.deltaOp === tx.opId ? a.stdoutDelta : '') + shown, deltaOp: tx.opId };
+    c = cur.procs[a.pid];
+  }
+}
+
+// Start a child a quantum spawned as a process. Its budget is its package's when less than what
+// the parent has left, else the rest; a parent with a lifetime budget sets it aside until the
+// child ends and then pays what the child used.
+function startChild(cur, parent, spawn, tx, ctx, events, chain) {
+  if (!spawn || typeof spawn !== 'object' || !Number.isSafeInteger(spawn.pid) || spawn.pid < 2 ||
+      typeof spawn.command !== 'string' || !PKG_NAME_RE.test(spawn.command) || !Array.isArray(spawn.argv) ||
+      typeof spawn.cwd !== 'string' || !spawn.env || typeof spawn.env !== 'object' ||
+      (spawn.maxFuel !== undefined && !(Number.isSafeInteger(spawn.maxFuel) && spawn.maxFuel > 0))) {
+    return { ok: false, code: 'proc:invalid_spawn' };
+  }
+  const pid = parent.pid + '.' + spawn.pid;
+  if (!PID_RE.test(pid)) return { ok: false, code: 'proc:invalid_pid' };
+  if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
+  const nowMs = Number(tx.authorTimestampMs || 0);
+  const limit = lifetimeLimit(parent) ?? (parent.halt.fuelPolicy === 'lifetime' ? BigInt(parent.halt.maxFuel) : null);
+  const left = limit === null ? BigInt(parent.halt.maxFuel) : limit - BigInt(parent.fuelUsed) - reservedFuel(parent);
+  const own = spawn.maxFuel !== undefined && BigInt(spawn.maxFuel) < left;
+  const budget = own ? BigInt(spawn.maxFuel) : left;
+  let child = {
+    specFormat: PROC_SPEC_FORMAT,
+    pid,
+    parentPid: parent.pid,
+    children: [],
+    owner: parent.owner,
+    ownerKey: parent.ownerKey,
+    descriptorRef: parent.descriptorRef,
+    programRef: null,
+    command: spawn.command,
+    guestPid: spawn.pid,
+    group: parent.group ?? parent.pid,
+    ownBudget: own,
+    // What the parent sets aside for it: nothing when the parent's budget renews each step.
+    reservation: limit === null || budget <= 0n ? '0' : budget.toString(),
+    reserved: '0',
+    lifecycle: parent.lifecycle,
+    halt: { mode: 'quantum', fuelPolicy: 'lifetime', maxFuel: Math.max(1, Number(budget)),
+      quantumFuel: Math.max(1, Math.min(parent.halt.quantumFuel, Number(budget))), onSuspend: 'checkpoint' },
+    capabilities: { ...(parent.capabilities ?? {}), fuelBudget: Math.max(0, Number(budget)) },
+    ...(parent.packages ? { packages: parent.packages } : {}),
+    permissions: parent.permissions,
+    entry: '_start',
+    wasi: true,
+    args: [],
+    argv: spawn.argv.map(String),
+    env: Object.fromEntries(Object.entries(spawn.env).map(([k, v]) => [k, String(v)])),
+    cwd: spawn.cwd.startsWith('/') ? spawn.cwd : '/mnt',
+    tty: parent.tty,
+    initialStdin: '',
+    status: 'running',
+    waitReason: null,
+    waitPid: null,
+    httpRequest: null,
+    fuelUsed: '0',
+    openFds: [],
+    incarnation: 1,
+    step: 0,
+    checkpointRoot: null,
+    ramRoot: null,
+    stepHistory: [],
+    pendingContinuation: null,
+    consumedSteps: {},
+    inbox: [],
+    stdout: '',
+    stdoutDelta: '',
+    stderr: '',
+    frame: null,
+    resultValue: null,
+    exitCode: null,
+    signal: null,
+    lastSignal: null,
+    nextDeadlineMs: null,
+    vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
+    createdAtMs: nowMs,
+    lastTimeMs: nowMs,
+    stateRoot: null,
+  };
+  rememberStep(child, tx);
+  child.stateRoot = computeProcRoot(child);
+  cur.procs[parent.pid] = { ...parent, children: [...parent.children, pid],
+    reserved: (reservedFuel(parent) + BigInt(child.reservation)).toString() };
+  cur.procs[pid] = child;
+  cur.order.push(pid);
+  events.push({ type: 'proc.spawned', payload: { pid, parentPid: parent.pid, lifecycle: child.lifecycle, haltMode: 'quantum', command: spawn.command } });
+  // Nothing left for it: it ends before it starts, as a program over its budget does.
+  if (budget <= 0n) return killGroup(cur, pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
+  return runChained(cur, child, tx, ctx, events, chain);
+}
+
+// A child process ended: its parent learns how (a wait status, as `waitpid` reports it), gets
+// back what it set aside and pays what the child used. A child that used a budget it shared with
+// its parent leaves the parent none: the parent ends with it. A parent waiting for it goes on.
+function reap(cur, child, tx, ctx, events, chain) {
+  if (!child.command || child.parentPid === null) return { ok: true };
+  const parent = cur.procs[child.parentPid];
+  if (!parent || ended(parent)) return { ok: true };
+  const nowMs = Number(tx.authorTimestampMs || 0);
+  const signo = Number.isSafeInteger(child.signal) && child.signal > 0 ? child.signal : 0;
+  const status = signo > 0 ? signo & 0x7f : ((child.exitCode ?? 0) & 255) << 8;
+  let next = {
+    ...parent,
+    inbox: [...parent.inbox, { kind: 'child', pid: child.guestPid, status, opId: tx.opId, timestampMs: nowMs }],
+    reserved: (reservedFuel(parent) - BigInt(child.reservation ?? '0')).toString(),
+    fuelUsed: (BigInt(parent.fuelUsed) + BigInt(child.fuelUsed)).toString(),
+    lastTimeMs: nowMs,
+  };
+  next.stateRoot = computeProcRoot(next);
+  cur.procs[parent.pid] = next;
+  if (signo === SIGXCPU && !child.ownBudget) return killGroup(cur, parent.pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
+  if (next.status === 'waiting' && next.waitReason === 'child' && next.waitPid === child.guestPid) {
+    return runChained(cur, next, tx, ctx, events, chain);
+  }
+  return { ok: true };
+}
+
+// Store a process changed by an action, and with `step: true` run its quantum in the same fact.
+function stepIf(cur, proc, input, tx, ctx, events) {
+  if (input.step === true) {
+    if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
+      return { ok: false, code: 'proc:compute_denied' };
+    }
+    cur.procs[proc.pid] = proc;
+    const ran = runAndSettle(cur, proc, tx, ctx, input, events, { left: MAX_CHAINED_QUANTA });
+    if (!ran.ok) return ran;
+    return { ok: true, state: cur, events };
+  }
+  cur.procs[proc.pid] = proc;
+  return { ok: true, state: cur, events };
+}
+
+// Terminal input or a message for a job, delivered to the child process in its foreground.
+function deliverTo(cur, target, kind, input, tx, ctx, nowMs) {
+  if (target.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
+  if (target.inbox.length >= MAX_INBOX) return { ok: false, code: 'proc:inbox_full' };
+  const data = typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
+  const proc = {
+    ...target,
+    inbox: [...target.inbox, { kind, data, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
+    lastTimeMs: nowMs,
+  };
+  proc.stateRoot = computeProcRoot(proc);
+  return stepIf(cur, proc, input, tx, ctx, [{ type: 'proc.delivered', payload: { pid: target.pid, kind, bytes: data.length } }]);
+}
+
 function runOneQuantum(cur, proc, tx, ctx, opts) {
   const nowMs = Number(tx.authorTimestampMs || 0);
   const requestedFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
@@ -303,7 +620,9 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     : proc.halt.quantumFuel;
   const capabilities = proc.capabilities ?? {};
   const budget = capabilities.fuelBudget;
-  const quantumFuel = budget === undefined ? requestedFuel : Math.min(requestedFuel, budget - Number(proc.fuelUsed));
+  // Fuel set aside for running child processes is not this process's to use.
+  const limit = lifetimeLimit(proc);
+  const quantumFuel = limit === null ? requestedFuel : Math.min(requestedFuel, Number(limit - BigInt(proc.fuelUsed) - reservedFuel(proc)));
   if (!(quantumFuel > 0)) return { ok: false, code: 'proc:fuel_budget' };
   const deliveries = proc.inbox.slice();
   const driveState = typeof ctx.topic === 'function' ? ctx.topic(cur.drive) : undefined;
@@ -316,6 +635,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
         ...capabilities,
         entry: proc.entry,
         args: proc.args,
+        ...(proc.command ? { command: proc.command } : {}),
         ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
         fuelPolicy: proc.halt.fuelPolicy,
         maxFuel: proc.halt.maxFuel,
@@ -350,7 +670,9 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     lastTimeMs: nowMs,
     ramRoot: typeof out.memoryRoot === 'string' ? out.memoryRoot : proc.ramRoot,
     stdout: typeof out.stdout === 'string' ? out.stdout : proc.stdout,
-    stdoutDelta: typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '',
+    // What a terminal shows of this fact: also what processes before it in the fact showed here.
+    stdoutDelta: (proc.deltaOp === tx.opId ? proc.stdoutDelta : '') + (typeof out.stdoutDelta === 'string' ? out.stdoutDelta : ''),
+    deltaOp: tx.opId,
     stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
     frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
     tty: withMode(proc.tty, out.tty),
@@ -369,7 +691,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
     const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
-    const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' ? out.waitReason : 'quantum';
+    const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' ||
+      (out.waitReason === 'child' && Number.isSafeInteger(out.waitPid)) ? out.waitReason : 'quantum';
     const wakeAtMs = http ? null : Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
       : (Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null);
@@ -377,6 +700,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     next.status = waitReason === 'quantum' ? 'yielded' : 'waiting';
     next.httpRequest = http ? out.httpRequest : null;
     next.waitReason = waitReason;
+    next.waitPid = waitReason === 'child' ? out.waitPid : null;
     next.checkpointRoot = out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
     next.pendingContinuation = {
@@ -391,6 +715,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     return {
       ok: true,
       proc: next,
+      out,
+      stderrDelta: stderrDelta(proc, out),
       driveCommands,
       event: { type: 'proc.suspended', payload: { pid: next.pid, status: next.status, waitReason, stepId: tx.opId, checkpointRoot: next.checkpointRoot, ramRoot: next.ramRoot } },
     };
@@ -398,7 +724,10 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
 
   next.status = 'exited';
   next.waitReason = null;
+  next.waitPid = null;
   next.exitCode = Number.isSafeInteger(out.exitCode) ? out.exitCode : 0;
+  // Ended by a signal's default action (WIFSIGNALED), with `exitCode` 128 + it.
+  next.signal = Number.isSafeInteger(out.signal) ? out.signal : null;
   next.resultValue = out.value ?? null;
   next.pendingContinuation = null;
   next.nextDeadlineMs = null;
@@ -414,6 +743,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   return {
     ok: true,
     proc: next,
+    out,
+    stderrDelta: stderrDelta(proc, out),
     driveCommands,
     writes: out.writes,
     event: { type: 'proc.exited', payload: { pid: next.pid, exitCode: next.exitCode, value: next.resultValue, ramRoot: next.ramRoot } },
@@ -529,8 +860,9 @@ export const procTreeComponent = {
 
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
       const runFirst = input.runFirstQuantum !== false;
+      let ran = null;
       if (runFirst) {
-        const ran = runOneQuantum(cur, proc, tx, ctx, input);
+        ran = runOneQuantum(cur, proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
@@ -543,6 +875,10 @@ export const procTreeComponent = {
       }
       cur.procs[pid] = proc;
       cur.order.push(pid);
+      if (ran !== null) {
+        const after = afterQuantum(cur, ran, tx, ctx, events, { left: MAX_CHAINED_QUANTA });
+        if (!after.ok) return after;
+      }
       while (cur.order.length > MAX_PROCS) {
         const oldest = cur.order.shift();
         if (oldest && cur.procs[oldest]?.status === 'exited') delete cur.procs[oldest];
@@ -583,11 +919,11 @@ export const procTreeComponent = {
         const keys = Object.keys(proc.consumedSteps);
         for (let i = 0; i < keys.length - MAX_REMEMBERED; i++) delete proc.consumedSteps[keys[i]];
       }
-      const ran = runOneQuantum(cur, proc, tx, ctx, input);
+      const events = [];
+      cur.procs[pid] = proc;
+      const ran = runAndSettle(cur, proc, tx, ctx, input, events, { left: MAX_CHAINED_QUANTA });
       if (!ran.ok) return ran;
-      cur.procs[pid] = ran.proc;
-      stageWrites(cur, ran, tx);
-      return { ok: true, state: cur, events: [ran.event] };
+      return { ok: true, state: cur, events };
     }
 
     if (action === 'deliver') {
@@ -599,6 +935,11 @@ export const procTreeComponent = {
       }
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
+      }
+      // Input to a job reaches the process in its foreground: the child it waits for, if any.
+      if (kind !== 'http') {
+        const target = foreground(cur, existing).at(-1);
+        if (target !== existing) return deliverTo(cur, target, kind, input, tx, ctx, nowMs);
       }
       if (kind === 'http') {
         if (!matchesFence(existing, input.fence) || !existing.httpRequest ||
@@ -612,7 +953,7 @@ export const procTreeComponent = {
       const data = kind === 'http' ? receiptData(input, existing.httpRequest, tx, ctx) :
         typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
       if (data === null) return { ok: false, code: 'proc:invalid_receipt' };
-      let proc = {
+      const proc = {
         ...existing,
         inbox: [...existing.inbox, { kind, data, ...(kind === 'http' ? { requestId: input.requestId } : {}),
           author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
@@ -620,18 +961,7 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.delivered', payload: { pid, kind, bytes: data.length } }];
-      if (input.step === true) {
-        if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
-          return { ok: false, code: 'proc:compute_denied' };
-        }
-        const ran = runOneQuantum(cur, proc, tx, ctx, input);
-        if (!ran.ok) return ran;
-        proc = ran.proc;
-        events.push(ran.event);
-        stageWrites(cur, ran, tx);
-      }
-      cur.procs[pid] = proc;
-      return { ok: true, state: cur, events };
+      return stepIf(cur, proc, input, tx, ctx, events);
     }
 
     if (action === 'resize') {
@@ -645,7 +975,7 @@ export const procTreeComponent = {
       const nextTty = parseTty({ ...(existing.tty ?? {}), cols: input.cols, rows: input.rows });
       if (!nextTty) return { ok: false, code: 'proc:invalid_tty' };
       const sendSig = input.signal !== false;
-      let proc = {
+      const proc = {
         ...existing,
         tty: nextTty,
         inbox: sendSig
@@ -655,18 +985,7 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.resized', payload: { pid, cols: nextTty.cols, rows: nextTty.rows } }];
-      if (input.step === true) {
-        if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
-          return { ok: false, code: 'proc:compute_denied' };
-        }
-        const ran = runOneQuantum(cur, proc, tx, ctx, input);
-        if (!ran.ok) return ran;
-        proc = ran.proc;
-        events.push(ran.event);
-        stageWrites(cur, ran, tx);
-      }
-      cur.procs[pid] = proc;
-      return { ok: true, state: cur, events };
+      return stepIf(cur, proc, input, tx, ctx, events);
     }
 
     if (action === 'signal') {
@@ -679,47 +998,20 @@ export const procTreeComponent = {
       const sig = typeof input.signal === 'string' && Object.hasOwn(SIGNAL_NUMBERS, input.signal) ? input.signal : 'SIGTERM';
       const signo = SIGNAL_NUMBERS[sig];
       if (sig === 'SIGKILL' || input.immediate === true) {
-        const killed = {
-          ...existing,
-          status: 'killed',
-          waitReason: null,
-          httpRequest: null,
-          openFds: [],
-          lastSignal: sig,
-          exitCode: 128 + signo,
-          pendingContinuation: null,
-          nextDeadlineMs: null,
-          checkpointRoot: null,
-          ...(existing.lifecycle === 'ephemeral' ? { stepHistory: [] } : {}),
-          lastTimeMs: nowMs,
-          step: existing.step + 1,
-        };
-        killed.stateRoot = computeProcRoot(killed);
-        cur.procs[pid] = killed;
-        return { ok: true, state: cur, events: [{ type: 'proc.killed', payload: { pid, signal: sig, exitCode: killed.exitCode } }] };
+        // Its child processes end with it; a parent waiting for it goes on.
+        const events = [];
+        const killed = killGroup(cur, pid, sig, signo, tx, ctx, events, { left: MAX_CHAINED_QUANTA });
+        if (!killed.ok) return killed;
+        return { ok: true, state: cur, events };
       }
-      // Catchable interrupt: prepend to inbox and optionally wake & deliver in the exact same fact!
-      if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
-      let proc = {
-        ...existing,
-        lastSignal: sig,
-        inbox: [{ kind: 'signal', signal: sig, signo, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }, ...existing.inbox].slice(0, MAX_INBOX),
-        lastTimeMs: nowMs,
-      };
-      proc.stateRoot = computeProcRoot(proc);
-      const events = [{ type: 'proc.signaled', payload: { pid, signal: sig, signo } }];
-      if (input.step === true) {
-        if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
-          return { ok: false, code: 'proc:compute_denied' };
-        }
-        const ran = runOneQuantum(cur, proc, tx, ctx, input);
-        if (!ran.ok) return ran;
-        proc = ran.proc;
-        events.push(ran.event);
-        stageWrites(cur, ran, tx);
-      }
-      cur.procs[pid] = proc;
-      return { ok: true, state: cur, events };
+      // Catchable interrupt: queued for the job's whole foreground chain, each process taking it
+      // at its next quantum boundary; `step` runs the one in front in the same fact.
+      const chain = foreground(cur, existing);
+      const front = chain[chain.length - 1];
+      if (front.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
+      for (const p of chain) cur.procs[p.pid] = queueSignal(cur.procs[p.pid], sig, signo, tx, nowMs);
+      const events = chain.map(p => ({ type: 'proc.signaled', payload: { pid: p.pid, signal: sig, signo } }));
+      return stepIf(cur, cur.procs[front.pid], input, tx, ctx, events);
     }
 
     if (action === 'fork') {
@@ -819,6 +1111,9 @@ export const procTreeComponent = {
         status: p.status,
         lifecycle: p.lifecycle,
         waitReason: p.waitReason,
+        ...(p.command ? { command: p.command, group: p.group } : {}),
+        ...(p.waitPid != null ? { waitPid: p.waitPid } : {}),
+        ...(p.signal != null ? { signal: p.signal } : {}),
         step: p.step,
         exitCode: p.exitCode,
         nextDeadlineMs: p.nextDeadlineMs,

@@ -392,6 +392,33 @@ export function resolveExecutableWasm(
 }
 
 /**
+ * A package command's stoppable build (`tool.continuation`): the command named `binName`, or the
+ * package's first command when it has none by that name, as `resolveExecutableWasm` picks it.
+ */
+export function resolveCommandBuild(
+  cas: ContentAddressedStore,
+  refOrHash: string,
+  partition: CasPartition | 'any',
+  binName: string,
+): { readonly programRef: string; readonly defaults: Readonly<Record<string, string>>; readonly maxFuel?: number } | undefined {
+  const hash = tryParseCasRef(refOrHash) ?? refOrHash
+  if (!HEX64_RE.test(hash)) return undefined
+  const node = cas.getSyncView(hash, partition)
+  if (node === null) return missingInTree(hash)(hash)
+  const pkg = isWasmMagic(node.bytes) ? null : tryDecodePackageNode(node.bytes)
+  const builds = pkg?.tool?.continuation
+  if (pkg === null || builds === undefined) return undefined
+  const bin = pkg.tool?.bin ?? {}
+  const key = Object.hasOwn(bin, binName) ? binName : pkg.wasm?.entry === undefined ? Object.keys(bin)[0] : undefined
+  const programRef = key !== undefined && Object.hasOwn(builds, key) ? builds[key] : undefined
+  if (programRef === undefined) return undefined
+  return {
+    programRef, defaults: pkg.tool?.env ?? {},
+    ...(pkg.tool?.limits?.maxFuel !== undefined ? { maxFuel: pkg.tool.limits.maxFuel } : {}),
+  }
+}
+
+/**
  * A program's memory maximum: its package's `tool.limits.maxMemoryBytes`, at most the descriptor's
  * cap. A larger request runs with the cap: a maximum is a ceiling, not a reservation, so the same
  * package runs in every tree, and the module compiled for it declares exactly this maximum.
@@ -1939,6 +1966,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         return child(exec.wasmHash, exec.bytes, exec.toolEnv ?? {}, exec.limits)
       },
       compileChild: bytes => child(computeBlobDagHash(bytes), bytes, {}),
+      commandBuild: name => Object.hasOwn(effectivePackages, name)
+        ? resolveCommandBuild(cas, effectivePackages[name]!, partition, name) : undefined,
       quantum: inputs.quantum,
       packages: effectivePackages,
       context,

@@ -92,7 +92,14 @@ interface StoredContinuationManifest {
 }
 
 export interface ProcInboxDelivery {
-  readonly kind: 'stdin' | 'message' | 'signal' | 'http' | 'timer'
+  /**
+   * `child`: a child process ended (`pid`, its wait `status`); `output`: what child processes wrote
+   * to the standard output (`fd` 1) or error (`fd` 2) they share with this one.
+   */
+  readonly kind: 'stdin' | 'message' | 'signal' | 'http' | 'timer' | 'child' | 'output'
+  readonly pid?: number
+  readonly status?: number
+  readonly fd?: number
   readonly requestId?: string
   readonly data?: string
   readonly signal?: string
@@ -193,9 +200,28 @@ interface StoredMerkleCheckpoint {
   readonly wasiState?: StoredWasiHostState
 }
 
+/** A child a sliced job started as a process of its own: the process tree runs it. */
+export interface WasiProcV3QuantumSpawn {
+  /** Its PID in the parent's namespace, which `waitpid` names. */
+  readonly pid: number
+  /** The package command it runs (`/pkg/<command>`), by its stoppable build. */
+  readonly command: string
+  readonly argv: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+  readonly cwd: string
+  /** Its package's `tool.limits.maxFuel`: its budget when less than what the parent has left. */
+  readonly maxFuel?: number
+}
+
 export interface WasiProcV3QuantumOutput {
   readonly status: 'suspended' | 'exited'
-  readonly waitReason?: 'quantum' | 'input' | 'stdin' | `http:${string}`
+  readonly waitReason?: 'quantum' | 'input' | 'stdin' | 'child' | `http:${string}`
+  /** With waitReason `child`: the child process `waitpid` waits for. */
+  readonly waitPid?: number
+  /** Children this quantum started as processes. */
+  readonly spawned?: readonly WasiProcV3QuantumSpawn[]
+  /** Signals this quantum's terminal input raised (Ctrl-C): the whole foreground group gets them. */
+  readonly ttySignals?: readonly number[]
   readonly httpRequest?: Readonly<Record<string, JsonValue>>
   readonly openFds?: readonly number[]
   readonly writes?: TopicWrites
@@ -568,6 +594,12 @@ interface QuantumFd {
 }
 
 const isStdio = (entry?: QuantumFd) => entry?.kind === 'stdin' || entry?.kind === 'stdout' || entry?.kind === 'stderr'
+const STDIO_KINDS = ['stdin', 'stdout', 'stderr'] as const
+/** Whether a child's descriptors 0 to 2 are the process's own standard streams, each in its place, or closed. */
+const sharesStdio = (child: ExtDescriptors<QuantumFd>): boolean =>
+  STDIO_KINDS.every((kind, fd) => !child.handles.has(fd) && (!child.files.has(fd) || child.files.get(fd)!.kind === kind))
+/** Children one quantum may start as processes (each is a proc-tree process of its own). */
+const MAX_SPAWNS_PER_QUANTUM = 16
 const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.data.byteLength
 
 const ERRNO_NOTCAPABLE = 76
@@ -620,6 +652,13 @@ function buildQuantumWasiHost(init: {
     readonly used: bigint
   }
   readonly intentId: string
+  /**
+   * A sliced job's package commands that run as processes of their own: the stoppable build of
+   * one, or undefined (it then runs inside the step).
+   */
+  readonly processes?: (name: string) => QuantumCommand | undefined
+  /** Output child processes wrote to the streams they share with this process since its last quantum. */
+  readonly childOutput?: { readonly stdout: Uint8Array; readonly stderr: Uint8Array }
 }): {
   readonly imports: WebAssembly.Imports
   readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global) => void
@@ -628,7 +667,10 @@ function buildQuantumWasiHost(init: {
   readonly readFile: (path: string) => Uint8Array | null
   readonly cwd: () => string
   readonly libraryPath: () => readonly string[]
-  readonly waitReason: () => 'quantum' | 'input' | 'stdin' | `http:${string}`
+  readonly waitReason: () => 'quantum' | 'input' | 'stdin' | 'child' | `http:${string}`
+  readonly waitPid: () => number | undefined
+  readonly spawned: readonly WasiProcV3QuantumSpawn[]
+  readonly ttySignals: readonly number[]
   readonly request: () => Readonly<Record<string, JsonValue>> | null
   readonly openFds: () => readonly number[]
   readonly writes: TopicWrites
@@ -651,9 +693,10 @@ function buildQuantumWasiHost(init: {
 
   let stdinBuf = base64ToBytes(init.state.stdinBase64)
   let stdinOff = init.state.stdinOffset
-  const stdoutChunks: Uint8Array[] = [base64ToBytes(init.state.stdoutBase64)]
+  // Children's output joins what came before this quantum: a terminal showed it as they wrote it.
+  const stdoutChunks: Uint8Array[] = [concatBytes(base64ToBytes(init.state.stdoutBase64), init.childOutput?.stdout ?? new Uint8Array(0))]
   let stdoutTotal = stdoutChunks[0]!.byteLength
-  const stderrChunks: Uint8Array[] = [base64ToBytes(init.state.stderrBase64)]
+  const stderrChunks: Uint8Array[] = [concatBytes(base64ToBytes(init.state.stderrBase64), init.childOutput?.stderr ?? new Uint8Array(0))]
   let stderrTotal = stderrChunks[0]!.byteLength
   let rngCounter = init.state.rngCounter
   const inbox: ProcInboxDelivery[] = [...init.state.inbox]
@@ -713,7 +756,10 @@ function buildQuantumWasiHost(init: {
   let lastOut: Uint8Array = base64ToBytes(init.state.httpResultBase64 ?? '')
   let httpRequest: (Record<string, JsonValue> & { id: string }) | null = null
   let wantInputYield = false
-  let wantYieldReason: 'quantum' | 'input' | 'stdin' = 'quantum'
+  let wantYieldReason: 'quantum' | 'input' | 'stdin' | 'child' = 'quantum'
+  let waitPid: number | undefined
+  const spawned: WasiProcV3QuantumSpawn[] = []
+  let ttySignals: readonly number[] = []
   let waitTimeout: number | null = null
   let latestFrame: JsonValue | null = init.state.frame ?? null
   const tty = init.state.tty
@@ -764,6 +810,7 @@ function buildQuantumWasiHost(init: {
     }
     // Terminal-generated signals are interrupts, ahead of queued events like proc-tree signals.
     inbox.unshift(...result.signals.map(signo => ({ kind: 'signal' as const, signo })))
+    ttySignals = result.signals
   }
   // Bytes a terminal read may return now: a canonical read ends at a line end or an EOF mark.
   const terminalReadable = (): { readonly count: number; readonly eof: boolean } => {
@@ -985,6 +1032,17 @@ function buildQuantumWasiHost(init: {
     return new WasiExt(table, {
       memory: u8, charge, flush, nextSignal,
       terminal: file => tty !== undefined && isStdio(file) ? terminal : undefined,
+      childEnded(pid) {
+        const i = inbox.findIndex(d => d.kind === 'child' && d.pid === pid)
+        if (i < 0) return undefined
+        const [ended] = inbox.splice(i, 1)
+        return Number.isSafeInteger(ended!.status) ? ended!.status! : 0
+      },
+      waitChild(pid) {
+        wantInputYield = true
+        wantYieldReason = 'child'
+        waitPid = pid
+      },
       write(file, offset, bytes) {
         if (!allowed(file.path)) return ERRNO_NOTCAPABLE
         file.data.set(bytes, offset)
@@ -995,6 +1053,20 @@ function buildQuantumWasiHost(init: {
       spawn(path, args, child, options) {
         if (depth >= 16) return 6
         const name = packageCommand(path)
+        // A sliced job's child runs as a process of its own when its command has a stoppable build
+        // and it writes and reads only the streams it shares with the job (a pipe or socket
+        // between the two is local to this step). A child's own children run inside its step.
+        const command = name !== null && depth === 0 && init.processes !== undefined && sharesStdio(child)
+          ? init.processes(name) : undefined
+        if (command !== undefined) {
+          if (spawned.length >= MAX_SPAWNS_PER_QUANTUM) return 6
+          spawned.push({
+            pid: child.pid, command: name!, argv: args,
+            env: { ...command.defaults, ...(options.env ?? init.state.env) }, cwd: options.cwd ?? init.state.cwd,
+            ...(command.maxFuel !== undefined ? { maxFuel: command.maxFuel } : {}),
+          })
+          return { exitCode: 0, running: true }
+        }
         const program = name !== null ? init.resolveChild(name) : fileProgram(path)
         if (typeof program === 'number') return program
         if (!program) return 44
@@ -1785,6 +1857,9 @@ function buildQuantumWasiHost(init: {
     cwd: () => init.state.cwd,
     libraryPath: () => (init.state.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
     waitReason: () => httpRequest !== null ? `http:${httpRequest.id}` : wantInputYield ? wantYieldReason : 'quantum',
+    waitPid: () => httpRequest === null && wantInputYield && wantYieldReason === 'child' ? waitPid : undefined,
+    spawned,
+    ttySignals,
     request: () => httpRequest,
     openFds: () => [...fds.keys(), ...ext.table.handles.keys()].sort((a, b) => a - b),
     writes,
@@ -1878,11 +1953,22 @@ interface QuantumChild {
   readonly maxFuel?: number
 }
 
+/** A package command's stoppable build (`tool.continuation`), which runs as a process of its own. */
+export interface QuantumCommand {
+  /** The stored continuation program (`polls: 'io+fuel'`). */
+  readonly programRef: string
+  readonly defaults: Readonly<Record<string, string>>
+  /** Its package's `tool.limits.maxFuel`. */
+  readonly maxFuel?: number
+}
+
 interface ExecuteWasiProcV3QuantumOptions {
   /** A child program; a dynamic main also gets the one-shot compiler of its side modules. */
   readonly resolveChild: (name: string) => QuantumChild | undefined
   /** The child a program file's bytes run as (`posix_spawn` of a path outside `/pkg/<name>`). */
   readonly compileChild: (bytes: Uint8Array) => QuantumChild
+  /** A package command's stoppable build, if its package has one (see `QuantumCommand`). */
+  readonly commandBuild?: (name: string) => QuantumCommand | undefined
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
@@ -1931,12 +2017,25 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   }
 }
 
+/** The children a quantum started as processes and the signals its terminal input raised. */
+function processOutput(host: { readonly spawned: readonly WasiProcV3QuantumSpawn[]; readonly ttySignals: readonly number[] } | null): Pick<WasiProcV3QuantumOutput, 'spawned' | 'ttySignals'> {
+  if (host === null) return {}
+  return {
+    ...(host.spawned.length > 0 ? { spawned: host.spawned } : {}),
+    ...(host.ttySignals.length > 0 ? { ttySignals: host.ttySignals } : {}),
+  }
+}
+
 async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, answers: ReadonlyMap<string, TopicAnswer>): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
   const { reads } = vfs
   const timeMs = options.timeMs ?? 0
   const intentId = options.intentId ?? '0'.repeat(64)
-  const program = await readContinuationProgram(cas, programRef, partition)
+  // A child process of a sliced job runs its command's stoppable build, under the job's descriptor.
+  const command = typeof quantum.command === 'string' ? options.commandBuild?.(quantum.command) : undefined
+  if (typeof quantum.command === 'string' && command === undefined) return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
+  const program = await readContinuationProgram(cas, command?.programRef ?? programRef, partition)
+  if (command !== undefined && program.profile?.polls !== 'io+fuel') return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
   // Before any step: a program over the descriptor's cap is never run, nor its refusal recorded.
   assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)
   const entryName = typeof quantum.entry === 'string' && quantum.entry.length > 0 ? quantum.entry : 'run'
@@ -2046,9 +2145,12 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     const extraStdin: Uint8Array[] = prevWasiState !== undefined ? [] : [typeof quantum.stdinBase64 === 'string'
       ? base64ToBytes(quantum.stdinBase64) : typeof quantum.stdin === 'string' ? utf8(quantum.stdin) : new Uint8Array(0)]
     const nextInbox: ProcInboxDelivery[] = [...baseState.inbox]
+    const childOutput = { stdout: [] as Uint8Array[], stderr: [] as Uint8Array[] }
     for (const d of deliveries) {
       if (d.kind === 'stdin' && typeof d.data === 'string') {
         extraStdin.push(utf8(d.data))
+      } else if (d.kind === 'output') {
+        if (typeof d.data === 'string') (d.fd === 2 ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))
       } else if (d.kind === 'signal') {
         // Signals are high priority interrupts at the front of the inbox
         nextInbox.unshift(d)
@@ -2083,6 +2185,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       timeMs,
       fuel: { policy: fuelPolicy, maxFuel, used: prevFuelUsed },
       intentId,
+      ...(program.profile?.polls === 'io+fuel' && options.commandBuild !== undefined ? { processes: options.commandBuild } : {}),
+      childOutput: { stdout: concatBytes(...childOutput.stdout), stderr: concatBytes(...childOutput.stderr) },
     })
   }
 
@@ -2181,6 +2285,8 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       ...(wasiHost?.request() ? { httpRequest: wasiHost.request()! } : {}),
       ...(quantum.inspect === true && wasiHost !== null ? { openFds: wasiHost.openFds() } : {}),
       waitReason: wasiHost !== null ? wasiHost.waitReason() : 'quantum',
+      ...(wasiHost?.waitPid() !== undefined ? { waitPid: wasiHost.waitPid()! } : {}),
+      ...processOutput(wasiHost),
       waitTimeoutMs: wasiHost !== null ? wasiHost.waitTimeoutMs() : null,
       checkpointRoot: casRef(ckptHash),
       memoryRoot,
@@ -2209,6 +2315,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     status: 'exited',
     exitCode,
     ...(res.signal !== undefined ? { signal: res.signal } : {}),
+    ...processOutput(wasiHost),
     value: serializeQuantumReturn(res.value),
     memoryRoot,
     stepIndex: prevStepIndex + 1,

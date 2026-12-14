@@ -72,6 +72,86 @@
     "test": "rejects malformed or out-of-scope drive writes even without a vfsAllow ceiling"
   },
   {
+    "id": "ecosystem-children-input-to-job",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (target !== existing) return deliverTo(",
+    "replace": "if (false) return deliverTo(",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-signal-leader-only",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "for (const p of chain) cur.procs[p.pid] = queueSignal(cur.procs[p.pid], sig, signo, tx, nowMs);",
+    "replace": "cur.procs[existing.pid] = queueSignal(cur.procs[existing.pid], sig, signo, tx, nowMs);",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-tty-signal-dropped",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "for (const signo of signals) next = queueSignal(next, signalName(signo), signo, tx, nowMs);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-orphaned-on-kill",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (child && child.command && !ended(child)) kill(child);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-parent-not-woken",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "    return runChained(cur, next, tx, ctx, events, chain);",
+    "replace": "    return { ok: true };",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "ecosystem-children-reservation-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "reserved: (reservedFuel(parent) - BigInt(child.reservation ?? '0')).toString(),",
+    "replace": "reserved: parent.reserved ?? '0',",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-unpaid",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "fuelUsed: (BigInt(parent.fuelUsed) + BigInt(child.fuelUsed)).toString(),",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-package-budget-ignored",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const own = spawn.maxFuel !== undefined && BigInt(spawn.maxFuel) < left;",
+    "replace": "const own = false;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-shared-budget-spares-parent",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (signo === SIGXCPU && !child.ownBudget) return killGroup(",
+    "replace": "if (false) return killGroup(",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-budget-fails-fact",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (proc.command && (ran.code === 'proc:fuel_budget'",
+    "replace": "if (false && (ran.code === 'proc:fuel_budget'",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",

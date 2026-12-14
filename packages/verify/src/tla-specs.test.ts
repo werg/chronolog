@@ -276,6 +276,15 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // A quorum naming a role that day-to-day admission grants (QUORUM_APPROVER_ROLES refuses it)
     ['an approver role below admin', 'ApproverRoles == {"admin"}', 'ApproverRoles == {"admin", "writer"}', 'NoUnilateralGovernance'],
   ],
+  ChildProcesses: [
+    ['a child budget past what the job has left', "/\\ cBudget' = IF pkg < Left THEN pkg ELSE Left\n  /\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ cBudget' = pkg\n  /\\ reserved' = pkg", 'WithinBudget'],
+    ['a child run without a reservation', "/\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ reserved' = 0", 'ReservedCoversChild'],
+    ['a job that never pays what its child used', "/\\ pUsed' = pUsed + cUsed'", "/\\ pUsed' = pUsed", 'WithinBudget'],
+    ['a reservation kept after the child ended', "  /\\ reserved' = 0\n  /\\ pUsed' = pUsed + cUsed'", "  /\\ UNCHANGED reserved\n  /\\ pUsed' = pUsed + cUsed'", 'Released'],
+    ['a job left waiting for a child that ended', 'ELSE IF pStatus = "waiting" THEN IF pQueued > 0', 'ELSE IF FALSE THEN IF pQueued > 0', 'NoWaitOnEnded'],
+    ['Ctrl-C that reaches only the job', "/\\ cQueued' = IF pStatus = \"waiting\" /\\ cStatus = \"running\" THEN cQueued + 1 ELSE cQueued", "/\\ cQueued' = cQueued", 'ChainGetsCtrlC'],
+    ['a shared budget used up that spares the job', "/\\ pStatus' = IF how = \"xcpu\" /\\ ~own THEN \"ended\"", "/\\ pStatus' = IF FALSE THEN \"ended\"", 'SharedEndsBoth'],
+  ],
   QuantumSignals: [
     ['a signal delivered while a slice runs', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "running"} /\\ queued < MaxSignals', 'NothingWaitsBehindWork'],
     ['a step past its slice', '/\\ status = "running" /\\ work < Limit /\\ since < Slice', '/\\ status = "running" /\\ work < Limit', 'BoundedStep'],
@@ -329,6 +338,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  ChildProcesses: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   QuantumSignals: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
 }

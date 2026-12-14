@@ -147,11 +147,18 @@ export interface ExtTerminal {
   set(termios: Termios, flush: boolean): void
 }
 
-/** How a spawned child ended: its exit code, or the signal that stopped it. */
+/**
+ * How a spawned child ended: its exit code, or the signal that stopped it. `running`: it started
+ * as a process of its own (docs/WASI_PROCESSES.md), and `waitpid` waits for it.
+ */
 export interface ExtSpawnResult {
   readonly exitCode: number
   readonly signal?: number
+  readonly running?: true
 }
+
+/** A child that started as a process of its own and has not been reaped (its stored wait status). */
+const RUNNING = -1
 
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
 export const SIGXCPU = 24
@@ -170,6 +177,10 @@ interface ExtHost<F extends FileDescription> {
   readonly terminal?: (file: F) => ExtTerminal | undefined
   /** Remove and return the oldest pending catchable signal, or 0. */
   readonly nextSignal?: () => number
+  /** A running child's wait status once it has ended, else undefined. */
+  readonly childEnded?: (pid: number) => number | undefined
+  /** Wait for a running child: the process stops at its next poll until the child ends. */
+  readonly waitChild?: (pid: number) => void
 }
 
 const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : PIPE_CAPACITY
@@ -386,7 +397,7 @@ export class WasiExt<F extends FileDescription> {
       const result = this.host.spawn(path, args, child, options)
       if (typeof result === 'number') { this.net.nextPid--; return result }
       // A wait status as POSIX encodes it: the exit code in the second byte, or the signal.
-      this.children.set(pid, result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8)
+      this.children.set(pid, result.running ? RUNNING : result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8)
       this.put(out, pid)
       return 0
     } finally {
@@ -571,8 +582,17 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (options & ~1) return INVAL
       if (!this.valid(out, 4)) return FAULT
-      const status = this.children.get(pid)
+      let status = this.children.get(pid)
       if (status === undefined) return CHILD
+      if (status === RUNNING) {
+        const ended = this.host.childEnded?.(pid)
+        if (ended === undefined) {
+          // WNOHANG answers AGAIN while it runs; a blocking wait stops here until it ends.
+          if (!(options & 1)) this.host.waitChild?.(pid)
+          return AGAIN
+        }
+        status = ended
+      }
       this.put(out, status)
       this.children.delete(pid)
       return 0

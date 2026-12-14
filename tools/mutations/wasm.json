@@ -344,6 +344,38 @@
     "test": "leaves a sliced step out of process proofs, which prove a whole run"
   },
   {
+    "id": "wasm-children-waitpid-not-a-wait",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": " ?? (sliced ? SLICED_WAIT_IMPORTS.get(`${info.module}.${info.base}`) : undefined)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-always-inline",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "init.processes !== undefined && sharesStdio(child)",
+    "replace": "init.processes !== undefined && false",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-wait-does-not-stop",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (!(options & 1)) this.host.waitChild?.(pid)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-output-dropped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (typeof d.data === 'string') (d.fd === 2 ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",
