@@ -33,8 +33,8 @@ A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoin
 | `enabled` | Whether the session runs the mesh (`peers` option) |
 | `list()` | Linked peers: `{ peer, since, reasons, facts }`. `reasons` holds `neighbour`, `group:<topic>`, `requested` or `accepted`; `facts` holds the link's fact-protocol counters |
 | `onChange(listener)` | Called with the list whenever a link opens or closes or its reasons change |
-| `connection(peer)` | The open link: a `LogPeerConnection` (its `session` carries `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection` |
-| `connect(peer, { signal })` | Link `peer` beside the neighbourhood until `signal` aborts, for example the members of a call. Both members ask for each other. Resolves once the link is open |
+| `connection(peer, session?)` | The open link (to that session of `peer`, else to the one linked longest): a `LogPeerConnection` (its `session` carries `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection` |
+| `connect(peer, { signal, session })` | Link `peer` beside the neighbourhood until `signal` aborts, for example the members of a call. With `session`, only that session of `peer` (the tab in the call, as its presence member names it); without, each of its online sessions. Both members ask for each other. Resolves once the link is open (its `peerSession` names the session) |
 | `settled()` | Resolves once every link's fact exchange is idle |
 | `diagnostics()` | `{ dials, answered, failed }`: dials this device started, dials in answer to a peer's hello, dials that failed |
 | `setIce(ice)` | Replace the ICE input for the dials from now on (renewed TURN credentials) |
@@ -68,7 +68,9 @@ Topics are groups. A frame without `to` goes only to the members that joined its
 | `onChange(listener)` | Called when an entry arrives, changes or expires |
 | `ttlMs` | Lifetime of a published entry |
 
-Presence is one signed frame per device on the reserved topic `chronolog:presence`: online, the state, the topics joined and digests of the device's links. It lives `ttlMs` and is republished every third of it, at once when the joins or state change, and when the links change once they have settled for `PRESENCE_LINKS_COALESCE_MS` (2 s): a forming mesh opens several links within seconds, and each presence frame reaches every member. The latest entry per device wins, by issue time and sequence. A link sends its current set of frames when it opens. Entries expire by TTL. A closing session publishes a short-lived offline entry. The mesh uses presence to find online readers. The signal router uses the declared links to find members no link reaches. There are no other heartbeats.
+Presence is one signed frame per device on the reserved topic `chronolog:presence`: online, the state, the topics joined and digests of the device's links. It lives `ttlMs` and is republished every third of it, at once when the joins or state change, and when the links change once they have settled for `PRESENCE_LINKS_COALESCE_MS` (2 s): a forming mesh opens several links within seconds, and each presence frame reaches every member. The latest entry per session wins, by issue time and sequence. A link sends its current set of frames when it opens. Entries expire by TTL. A closing session publishes a short-lived offline entry. The mesh uses presence to find online readers. The signal router uses the declared links to find members no link reaches. There are no other heartbeats.
+
+A device can run several sessions at once: browser tabs of one profile, or CLI processes of one workspace, each with its own Worker, connections and signal session (`app.signals.session`, signed into every frame) under the device's one key. The fabric's members are sessions, not devices. `presence.list()`, `online()` and `get(device)` show one entry per device, merged over its sessions (online while any is; the topics and links of its online sessions); `presence.members()` lists the sessions. The mesh orders sessions in its ring and links each one; a rendezvous hello names the session it dials (`peerSession` in the `v: 3` message; a message without it, from an earlier release, may go to any session). A link digest is the first 16 hex characters of SHA-256 of the key and session, and a session counts as reached only through a link to it. The relay hands a frame addressed to a device to each of its sessions, so a session no link reaches gets it there. A device's own sessions never link each other: the relay never hands a device its own frames, so they could not meet.
 
 A device's own presence frame goes through the relay only when it announces itself (its first frame in a session, and again when its relay stream comes back after a drop) or while an online member is out of every link's reach. A member that hears, through the relay, a device new to it (or newly online, or in a new session) answers with its own presence at once. So a newcomer learns of the members at once, and a member alone, or one linked to everyone online, sends the relay nothing between.
 
@@ -98,16 +100,37 @@ The signature is ML-DSA-65 over the array without its last element. A frame is a
 | `envelopes` | `d`, `envelopes` | Encrypted envelopes of a private domain |
 | `anchors` | `d`, `statements` | Signed anchor statements ([order and finality](FINALITY.md)) |
 | `presence` | `frames` | Signed presence frames, on link open |
+| `body-want` | `ref` | A program body by its `cas:sha256-` ref (at most 4 asked of a peer at once) |
+| `body` | `ref`, `at`, `total`, `bytes` | A chunk of that body: at most 512 KiB, in order, at most 16 MiB in all |
+| `body-none` | `ref` | The peer has no body to give: it holds none, its registry names none, or its budget is spent |
 
 When a link opens, the lower key starts two reconciliations of every domain both ends read, the authority domain included: one over facts (items `(authorTime, fact id)`; time 0 under hardened metadata) and one over anchor statements (`(atMs, statement hash)`). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
 
 Then each new fact and statement is pushed as it appears, in parallel with the service: this device's own writes and statements when made, and every fact or statement a peer gave this device, to every other link, once (deduplicated per link). A link never sends an item to a peer that is known to hold it.
 
+**Program bodies** ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). Some programs a registry entry names are not embedded in the client and not inline in their entry, such as a rotated finality verifier. A device looks for such a body in this order:
+1. its own copy: inline in the entry, or in its CAS;
+2. each linked peer in turn, with `body-want`;
+3. the host's content fetch, as a fallback only.
+
+When none of them has the body, the program is `FINALITY_PROGRAM_UNAVAILABLE` at once, and its segment decides nothing. Nothing waits for a peer to appear, and no write waits for the body.
+
+A peer serves a body only under these conditions:
+- the log's registry names it, in any entry and at any position;
+- it holds the body itself, never by fetching it, so a link is never a relay for other content;
+- it is within `PEER_BODY_BUDGET_BYTES` (32 MiB) per link per minute. Past that the asker gets `body-none`.
+
+A peer that stays silent for `PEER_BODY_TIMEOUT_MS` (10 s) counts as `body-none`. The asker checks the assembled bytes against the ref before anything uses them, and the finality runtime checks them again before compiling. These are protocol violations that close the link:
+- a body whose bytes do not hash to the ref;
+- a chunk out of order;
+- a body larger than 16 MiB;
+- a body nobody asked for.
+
 ## Trust
 
 | From | Trusted with | Checked by the receiver |
 | --- | --- | --- |
-| A linked peer | Nothing | Each public fact by its author's signature, label, target and write policy. Each anchor statement by its signature, chain link and whether the domain's settlement policy names its signer. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Anything invalid closes the link |
+| A linked peer | Nothing | Each public fact by its author's signature, label, target and write policy. Each anchor statement by its signature, chain link and whether the domain's settlement policy names its signer. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Each program body by its ref. Anything invalid closes the link |
 | The service relay | Delivery only | Every signal frame's signature, log id, recipient digest, expiry and skew, and the sender's right to signal. The rendezvous binds both nonces and the sequence inside signed frames |
 | The service as storage | Nothing; at most availability | Everything it returns is checked like a peer's. Its cursors are opaque positions in its own storage. If the log's policy names the service's key, its anchor statements count as one signer's |
 | A signal's author | Its own frames | The signature binds the author, session, sequence and time |
@@ -127,7 +150,9 @@ Then each new fact and statement is pushed as it appears, in parallel with the s
 
 ## The service connection
 
-Each session holds one pushed stream to the service (`watchSignals`; a hibernating WebSocket in Tendriller) and uses it only to be woken: relayed signal frames addressed to it or its groups (offers, answers, signals for members no link reaches, announcements) and the log's change notices. Facts, statements, presence and further rendezvous go over links. The stream reconnects with backoff (1 s after a clean end; 5 s doubling to 5 min when it will not open). Meanwhile the session reads the relay with `readSignals`, a plain request answered at once: every 10 s while it listens with no link, every 30 s otherwise, at least every minute in a hidden tab, and, from a read right after it relays a frame, every second for 30 s after that or after a read brings signals (a rendezvous). Nothing polls in the normal case. A session hands the relay one frame at a time, so a burst never takes the connections its syncs need (a browser opens about six per host over HTTP/1.1).
+Each session holds one signal stream to the service (`watchSignals`; a hibernating WebSocket in Tendriller), its only signal channel. It hears on it the relayed signal frames addressed to it or its groups (offers, answers, signals for members no link reaches, announcements) and the log's change notices, and sends its own frames on it (`{ relay, args }`, one at a time, in order). Facts, statements, presence and further rendezvous go over links. Neither signals nor frames go by request: the service takes no `relaySignalFrame` or `readSignals` call. When the stream drops or will not open, the session opens another after 250 ms, doubling with each failure in a row up to 4 s, a quarter more at random (`SIGNAL_STREAM_RETRY_MS`, `SIGNAL_STREAM_RETRY_MAX_MS`); a frame sent meanwhile waits up to 5 s for the stream, then fails, and the links carry signals among members. A listener the relay refuses waits 10 s, doubling to a minute, or until the authority changes.
+
+A device that may not send signals (a visitor on a page it only reads: no reader, and no guest writes for anyone) hears signals and sends none. `app.signals.canSend` is false, `send` fails with `SIGNAL_UNAUTHORIZED` at once, its presence publishes nothing and its mesh dials and answers no one, so the relay never refuses its frames. A connection opened with `connectLogService(url, { signals: false })` carries no signals at all: its sessions sync facts only (no stream, no relay; for short-lived connections).
 
 A signer of anchor statements keeps one timer for the next statement it owes (`LogSession.nextAnchorDueAt`): the closing statement of a window comes when the window passes, though nothing is written after it.
 
@@ -160,7 +185,7 @@ for await (const s of app.signals.subscribe({ topics: ['cursor'], signal })) dra
 await app.presence.set({ name, colour })
 ```
 
-Here `cachedIce` stands for the page's own cache: it returns `{ iceServers, iceTransportPolicy }` from the last answer until its credentials expire. In a Worker, the Worker opens the session with `peers: { endpoint: port1, ice }` and the page calls `serveWorkerWebRtcConnections(port2)`; the page lists the links (`onPeer`, `getPeer`) with their streams and media. A page connected to a session served over a port (`connectLogApplication`) gets the owner's `signals.join`, `presence` and `peers`, kept current by events.
+Here `cachedIce` stands for the page's own cache: it returns `{ iceServers, iceTransportPolicy }` from the last answer until its credentials expire. In a Worker, the Worker opens the session with `peers: { endpoint: port1, ice }` and the page calls `serveWorkerWebRtcConnections(port2)`; the page lists the links (`onPeer`, `getPeer(peerId, peerSession?)`) with their streams and media, one per linked session of a device (`PagePeerHandle.peerSession`). A page connected to a session served over a port (`connectLogApplication`) gets the owner's `signals.join`, `presence` (with `members()`) and `peers`, kept current by events.
 
 The ICE configuration is the page's input. Chronolog does not choose STUN or TURN servers: the page passes the `RTCConfiguration` its host provides, through `peers.ice` (and `app.peers.setIce`). A page that opens a direct connection itself (`connectLogPeer`, `connectWorkerLogPeer`) passes the same configuration as their `configuration` option.
 
@@ -168,8 +193,8 @@ The ICE configuration is the page's input. Chronolog does not choose STUN or TUR
 
 | File | What it covers |
 | --- | --- |
-| [log-peer-mesh.test.ts](../packages/peer-session/src/log-peer-mesh.test.ts) | Five members get facts over links while the service pull is paused, then agree with the service and after reopening; a Worker member; a member no link reaches gets facts from the service; a private domain never reaches a non-reader; redial after a dropped link with a stable operation id; a removed member's link closes at once; dials to a peer that can never be reached grow with the log of the time, and relayed bytes with them |
-| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged fact and a forged anchor statement from a peer are rejected; a private domain is sent only to a peer that may read it |
+| [log-peer-mesh.test.ts](../packages/peer-session/src/log-peer-mesh.test.ts) | Five members get facts over links while the service pull is paused, then agree with the service and after reopening; a Worker member; a member no link reaches gets facts from the service; a private domain never reaches a non-reader; redial after a dropped link with a stable operation id; a removed member's link closes at once; dials to a peer that can never be reached grow with the log of the time, and relayed bytes with them; two sessions sharing one device key are each linked and each receive a third member's signals, and one no link reaches gets them over the relay though the other is linked; a page holding a Worker's connections lists each session of a device, and a link can be asked for one session |
+| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged fact and a forged anchor statement from a peer are rejected; a private domain is sent only to a peer that may read it; a peer serves a program body its registry names within its budget, and nothing past it; a wrong or oversized body is a violation; a peer without the body is unavailable at once |
 | [log-signals.test.ts](../packages/peer-session/src/log-signals.test.ts) | Relay-forged and altered frames are rejected; group frames reach only group members, over links and over the relay; presence join, expiry and leave; a member alone sends the relay nothing after announcing and answers a newcomer at once; a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh; a relay burst goes one request at a time; a signer closes a window though nothing is written after it; with no pushed stream, a relayed frame turns on second-by-second reads; a burst of opening links is one presence frame, and in a full mesh nobody forwards presence; presence reaches every member over a partial mesh's links |
 | [log-server-load.test.ts](../packages/peer-session/src/log-server-load.test.ts) | Requests, sockets, mesh formation, a returning member's first link (at most 2 s) and the cost model for an idle page and a page of six |
 | [log-peer-mesh-scale.test.ts](../packages/verify/src/log-peer-mesh-scale.test.ts) | Twelve members, at most eight links each, and a fact crossing the ring in several hops |

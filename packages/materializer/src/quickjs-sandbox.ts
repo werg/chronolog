@@ -19,7 +19,6 @@ import {
   applicationEffectId,
   commandRequestKey,
   checkRuntimeManifestCompatibility,
-  assertValidReducersConfig,
   canonicalEventPayload,
   canonicalJson,
   DEFAULT_RUNTIME_MANIFEST,
@@ -203,7 +202,7 @@ const MAX_HOST_READS_PER_INVOCATION = 1024
 
 /**
  * Deterministic QuickJS stack budget (bytes) of a top-level invocation, and of each nested
- * `ctx.query()` / `ctx.mountQuery()` runtime (at most 4 deep).
+ * `ctx.query()` runtime (at most 4 deep).
  *
  * QuickJS checks this limit against the Emscripten shadow stack inside its own linear memory, whose
  * consumption is a pure function of the pinned `quickjs-ng` binary and the executed code (176 bytes
@@ -242,7 +241,7 @@ export const QUICKJS_NESTED_STACK_MAX_BYTES = QUICKJS_CHAIN_STACK_BYTES - QUICKJ
 export const QUICKJS_SOURCE_CHARS_PER_STACK_BYTE = 8
 
 /**
- * The stack of a nested `ctx.query()` / `ctx.mountQuery()` runtime whose entry module has
+ * The stack of a nested `ctx.query()` runtime whose entry module has
  * `sourceChars` characters, under runtimes holding `enclosingBytes` of stack: one stack byte per
  * `QUICKJS_SOURCE_CHARS_PER_STACK_BYTE` source characters, at least `QUICKJS_NESTED_STACK_BYTES`
  * and at most `QUICKJS_NESTED_STACK_MAX_BYTES`, within what the chain has left. A function of the
@@ -461,7 +460,7 @@ export interface ReducerInvocationInput {
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
   readonly exportName: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'orderKey' | 'orderBatch'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive'
   /**
    * Lowercase-hex log id exposed read-only as `ctx.logId` on every reduce/query/describe/onConflict
    * invocation. `null` only for log-independent derivations (`derive`).
@@ -706,7 +705,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
+  (topic, query, can, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -778,13 +777,10 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
     : `import { ${exportName} as __target } from ${JSON.stringify(moduleSpecifier)};\nexport default __target;`
 }
 
-/** `ctx.mount(name)` body of the former in-VM stub; compiled lazily on first use only. */
-const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
-
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -931,8 +927,6 @@ export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promis
 interface StackLatch {
   exhausted: boolean
   corrupted: boolean
-  /** Shared with nested queries: catching a forbidden dependency cannot turn it into a result. */
-  forbiddenDependency: string | undefined
   /**
    * The device failed under the invocation (storage, memory growth, a host allocation): latched by
    * every host bridge and by the guarded CAS at the fault's source, shared with nested queries, and
@@ -946,7 +940,7 @@ interface StackLatch {
 }
 
 function newStackLatch(): StackLatch {
-  return { exhausted: false, corrupted: false, forbiddenDependency: undefined, hostFault: null, undeclaredContent: undefined, stackBytes: 0 }
+  return { exhausted: false, corrupted: false, hostFault: null, undeclaredContent: undefined, stackBytes: 0 }
 }
 
 /** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
@@ -1234,7 +1228,7 @@ export class QuickJsSandbox {
             ? input.moduleSpecifier
             : input.imports[input.moduleSpecifier]
           const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
-          if (targetHash !== null && input.method !== 'derive' && input.method !== 'orderKey' && input.method !== 'orderBatch') {
+          if (targetHash !== null && input.method !== 'derive') {
             const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
             const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
             if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
@@ -1661,7 +1655,7 @@ export class QuickJsSandbox {
       const interrupt = onLogOnly
         ? (): boolean => {
           settleGrowth()
-          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.forbiddenDependency !== undefined || stack.undeclaredContent !== undefined) return true
+          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
           const n = ++ticks
           if ((n <= MEMORY_CHECK_TICKS ? (n & (n - 1)) === 0 : n % MEMORY_CHECK_TICKS === 0) &&
@@ -1985,94 +1979,6 @@ export class QuickJsSandbox {
             latchInterruption(err)
             throw err
           }
-        }
-
-        const requireExternalDependency = (capability: string): void => {
-          if (input.executionEnvironment === 'on-log') {
-            stack.forbiddenDependency ??= capability
-            throw new Error('EXECUTION_EXTERNAL_DEPENDENCY_FORBIDDEN')
-          }
-        }
-        // Explicit foreign snapshot queries are unavailable in an on-log execution environment.
-        const queryMount = (mountName: string, topicName: string, inputJson: string): JsonValue => {
-          requireExternalDependency('ctx.mountQuery')
-          if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
-          const rawQueryInput = JSON.parse(inputJson) as unknown
-          const mountsTopic = input.topics.$mounts
-          if (mountsTopic === null || typeof mountsTopic !== 'object' || Array.isArray(mountsTopic)) {
-            return null
-          }
-          const mountsMap = (mountsTopic as Readonly<Record<string, JsonValue>>).mounts
-          if (mountsMap === null || typeof mountsMap !== 'object' || Array.isArray(mountsMap)) {
-            return null
-          }
-          const mountRec = (mountsMap as Readonly<Record<string, JsonValue>>)[mountName]
-          if (mountRec === null || typeof mountRec !== 'object' || Array.isArray(mountRec)) {
-            return null
-          }
-          const mounted = mountRec as Readonly<Record<string, JsonValue>>
-          if (mounted.stateRoot === null) return null
-          const roots = mounted.executionState
-          if (typeof mounted.logId !== 'string' || !/^[0-9a-f]{64}$/u.test(mounted.logId) || typeof mounted.privateLog !== 'boolean' ||
-              roots === null || typeof roots !== 'object' || Array.isArray(roots) ||
-              Object.entries(roots).some(([id, ref]) => id !== 'public' || typeof ref !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(ref))) {
-            throw new Error('MOUNT_SNAPSHOT_INVALID')
-          }
-          const mountedTopics = mounted.topics
-          if (mountedTopics === null || typeof mountedTopics !== 'object' || Array.isArray(mountedTopics)) {
-            return null
-          }
-          const mt = mountedTopics as Readonly<Record<string, JsonValue>>
-          if (mounted.privateLog && Object.keys(mt).some(name => !isControlTopic(name))) throw new Error('MOUNT_SNAPSHOT_INVALID')
-          if (mounted.privateLog && !isControlTopic(topicName)) return null
-          const targetState: JsonValue = Object.hasOwn(mt, topicName) ? mt[topicName]! : null
-          const mountedReducersRaw = mt.$reducers
-          if (mountedReducersRaw === undefined) {
-            return targetState
-          }
-          const mountedReducers = assertValidReducersConfig(mountedReducersRaw)
-          const binding = mountedReducers.topics[topicName]
-          if (binding === undefined) {
-            return targetState
-          }
-          let nestedRes: ReducerInvocationResult
-          try {
-            nestedRes = this.#invokeSync(qjs, {
-              executionEnvironment: input.executionEnvironment,
-              imports: mountedReducers.imports,
-              builtins: mountedReducers.runtime.builtins,
-              topicBindings: mountedReducers.topics,
-              moduleSpecifier: binding.module,
-              exportName: binding.export ?? 'default',
-              ...(binding.closedImports === true ? { closedImports: true } : {}),
-              method: 'query',
-              logId: mounted.logId,
-              state: targetState,
-              payload: normalizeJsonValue(rawQueryInput),
-              topics: mt,
-              // A mounted snapshot supplies topics only. Never inherit the caller's history.
-              executionState: null,
-              publicOnly: mounted.privateLog,
-              ...(binding.config === undefined ? {} : { config: binding.config }),
-              cas: input.cas,
-              casPartition: 'public',
-              readOnly: true,
-              maxMemoryBytes: input.maxMemoryBytes,
-              maxFuel: input.maxFuel,
-              ...(local ? { local } : {}),
-            }, depth + 1, fuel, stack)
-          } catch (err) {
-            latchInterruption(err)
-            throw err
-          }
-          if (fuel.exhausted) throw new FuelExhaustedError()
-          if (!nestedRes.ok) {
-            if (nestedRes.code === 'vm:missing_method:query') {
-              return targetState
-            }
-            throw new Error(`MOUNT_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
-          }
-          return nestedRes.value
         }
 
         const registerBuiltin = (builtin: HostBuiltin): void => {
@@ -2733,8 +2639,9 @@ export class QuickJsSandbox {
                 log.calls.push({ name, key, result, charges: list })
                 return result
               } catch (error) {
-                // Only a clean stop installs a pending call. A legacy reactor unwinds
-                // through Wasm and may already have mutated RAM and advanced its clock.
+                // Only a clean stop installs a pending call. A non-resumable reactor (one without
+                // `cm_resume`, such as assets/machine/riscv-reactor.wasm) unwinds through Wasm on a
+                // missing page and may already have mutated RAM and advanced its clock: replay it all.
                 if (error instanceof MissingDependencyError && log.pending === null) log.reset()
                 throw error
               }
@@ -2995,7 +2902,6 @@ export class QuickJsSandbox {
           }
           return cached
         }
-        let mountHelperH: QuickJSHandle | null = null
 
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
@@ -3034,21 +2940,6 @@ export class QuickJsSandbox {
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               const grants = input.authorityGrants
               return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability) ? ctx.true : ctx.false
-            }
-            case 'mount': {
-              const mountsH = readTopicCached('$mounts')
-              if (mountHelperH === null) {
-                // Rarely used: compiled only on first call, with the exact former semantics.
-                const res = ctx.evalCode(MOUNT_HELPER_SOURCE, '__chronolog_mount__.js')
-                if (res.error) return { error: res.error }
-                mountHelperH = own(res.value)
-              }
-              return ctx.callFunction(mountHelperH, ctx.undefined, mountsH, args[0] ?? ctx.undefined)
-            }
-            case 'mountQuery': {
-              const mName = vmString(args[0])
-              const topic = vmString(args[1])
-              return vmView(queryMount(mName, topic, vmStringifyInput(args[2])))
             }
             case 'opOutcome': {
               const outcome = opOutcome(vmString(args[0]))
@@ -3216,7 +3107,7 @@ export class QuickJsSandbox {
           const argsJson = input.method === 'reduce' ? [input.state, txJson(input)]
             : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
               : input.method === 'query' ? [input.state, input.payload]
-                : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' ? [input.payload]
+                : input.method === 'derive' ? [input.payload]
                   : [input.state]
           const args: QuickJSHandle[] = []
           for (const value of argsJson) {
@@ -3224,8 +3115,8 @@ export class QuickJsSandbox {
             if (argRes.error) return { kind: 'error', error: argRes.error }
             args.push(own(argRes.value))
           }
-          // ctx position: 1 for derive/orderKey/orderBatch/describe, 2 for reduce/onConflict/query.
-          const ctxIndex = input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'describe' ? 1 : 2
+          // ctx position: 1 for derive/describe, 2 for reduce/onConflict/query.
+          const ctxIndex = input.method === 'derive' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)
           if (callRes.error) return { kind: 'error', error: callRes.error }
@@ -3236,10 +3127,6 @@ export class QuickJsSandbox {
           strRes.value.dispose()
           return { kind: 'ok', json }
         })()
-        if (stack.forbiddenDependency !== undefined) {
-          if (runResult.kind === 'error') runResult.error.dispose()
-          return { ok: false, code: 'execution:external_dependency', detail: `${stack.forbiddenDependency} is unavailable in the on-log execution environment` }
-        }
         if (stack.undeclaredContent !== undefined) {
           if (runResult.kind === 'error') runResult.error.dispose()
           // A node missing before it was reached for, the program may have caught: that decides first
@@ -3265,7 +3152,7 @@ export class QuickJsSandbox {
             const rej = dumped as { readonly code?: unknown; readonly detail?: unknown }
             const code = typeof rej.code === 'string' && rej.code.length > 0 ? rej.code : 'rejected'
             const detail = typeof rej.detail === 'string' && rej.detail.length > 0 ? rej.detail : undefined
-            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch') {
+            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive') {
               return { ok: false, code, ...(detail === undefined ? {} : { detail }) }
             }
             return {
@@ -3337,7 +3224,7 @@ export class QuickJsSandbox {
       throw err
     } finally {
       cell.call = UNBOUND_CALL
-      if (timedOut || fuel.exhausted || interruption !== null || stack.hostFault !== null || stack.exhausted || stack.forbiddenDependency !== undefined || stack.undeclaredContent !== undefined || memoryExceeded) healthy = false
+      if (timedOut || fuel.exhausted || interruption !== null || stack.hostFault !== null || stack.exhausted || stack.undeclaredContent !== undefined || memoryExceeded) healthy = false
       if (slot !== undefined) {
         slot.busy = false
         if (stack.corrupted) retireVmImageSlot(slot)

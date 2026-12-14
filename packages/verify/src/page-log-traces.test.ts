@@ -8,7 +8,7 @@
  *   rotation, and an offline write rewrapped and applied once.
  * - SnapshotTrust: a signed checkpoint adopted only from an owner, a tampered one refused and
  *   replaced by replay, and a checkpoint signed only from a replayed fold.
- * - DerivedCommands (the page-log counterpart of the v2 BuildersAndSpecSeals governance): a
+ * - DerivedCommands (the page-log counterpart of the deleted v2 builders governance): a
  *   trusting replica folds a dishonest derivation claim, an executing replica does not, and the
  *   claim is overturned by re-execution before anything is released.
  */

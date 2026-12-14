@@ -152,7 +152,7 @@ describe('TLA+ verifier evidence', () => {
       })
       const result = await evaluateDerivation({
         cas, drvRefOrHash: drv.ref, saltKeys: () => key.epochKey,
-        wasiRunners: { [ref]: createTlaTsDerivationRunner() },
+        runners: { 'wasi-cas-v1': { [ref]: createTlaTsDerivationRunner() } },
       })
       const evidence = decodeVerifyResultNode((await cas.get(result.outputHash, 'public'))!.bytes)
       expect(evidence.kind).toBe('tla-trace')

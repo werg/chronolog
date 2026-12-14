@@ -63,10 +63,6 @@ export async function sha256(payload: Uint8Array): Promise<Uint8Array> {
   finally { if (start >= 0) perfCount('sha256Async.ms', perfNow() - start) }
 }
 
-export async function hashDomain(domain: HashDomainKey, payload: Uint8Array): Promise<Uint8Array> {
-  return sha256(domainSeparatedBytes(domain, payload))
-}
-
 export function hashDomainSync(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
   return sha256TwoSync(DOMAIN_PREFIXES[domain], payload)
 }

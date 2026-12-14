@@ -30,7 +30,7 @@ const DO_METHODS = new Set(['relaySignalFrame'])
 /** Calls that may store facts (each such commit has the page DO push a change notice to the sockets). */
 const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'putAnchors', 'storeLockboxes'])
 /** Requests that serve nothing the member did itself: pulls of others' facts and anchors, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'getEntriesByFactIds', 'info', 'readSignals'])
+const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'getEntriesByFactIds', 'info'])
 
 /**
  * Cloudflare Workers Paid list prices (developers.cloudflare.com, Durable Objects and Workers
@@ -117,6 +117,12 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
       if (held) hold(m, now, -1)
     }
   }]))
+  // A frame is a message on the member's socket, counted here as a request (an upper bound: a
+  // Durable Object bills incoming socket messages at a twentieth of a request)
+  methods.relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null) => {
+    m.requests.set('relaySignalFrame', (m.requests.get('relaySignalFrame') ?? 0) + 1)
+    return service.relaySignalFrame(logId, frame, to)
+  }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     m.upgrades += 1
     const first = await service.authorizeSignalWatch(request)

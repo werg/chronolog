@@ -152,11 +152,48 @@ position.
 
 Let `S(t)` be the signers for time `t` (see [Policies](#policies)), `n = |S(t)|` and `q` the quorum.
 `f` is **accepted** when at least `q` signers of `S(t)` accept it, and **refused** (`late`) when at least
-`v = n - q + 1` vetoes it. Since `q + v > n`, no fact can be both. Each decision is a function of the
-signed statements, so it is the same on every replica that holds them, and it never changes.
+`v = n - q + 1 + e` veto it, where `e` is the number of equivocating signers the policy tolerates
+(see [Equivocating signers](#equivocating-signers)). Since `q + v > n + e`, an accepting and a refusing
+quorum share at least `e + 1` signers, so no fact can be both, even on two replicas that `e` signers
+showed different chains. Each decision is a function of the signed statements, so it is the same on
+every replica that holds them, and it never changes.
+
+A fact authored before the genesis (`authorTime < genesis.createdAtMs`, a missing time counting as 0)
+is **refused** (`before_genesis`) with no vote at all: it is no fact of this log, every replica
+refuses it the moment it holds it, and a listing of it holds nothing back. The anchor-quorum
+verifier applies this rule from its context's `genesisMs`, which a session passes from its genesis.
+A session will not author one (`AUTHOR_TIME_BEFORE_GENESIS`, and its own clock is clamped up to the
+genesis), and a service refuses to store one (`BEFORE_GENESIS`). A family import of a parent's
+fact dated before a copy was created is refused the same way: the copy's signers could only have
+vetoed it as late.
 
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
+
+### Equivocating signers
+
+A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains
+meet and ignore that signer from the fork on, but until then each replica decides from the chain it
+holds. With `v = n - q + 1`, an accepting and a refusing quorum overlap in one signer, so a single
+equivocator could have one replica accept a fact (it listed it in time there) and another refuse it
+(it passed the window without it there). TLC found this (`specs/tla/VerifierFinality.tla`,
+`DecisionAgreement`); each tolerated equivocator therefore adds one veto to the refusal quorum.
+
+| Policy | Tolerated `e` (default) |
+| --- | --- |
+| `notaryPolicy(key)` | 0. One signer: equivocating would only fork its own chain |
+| default (owners and admins) | 0. The signers are the log's own admin devices, which can already change its authority |
+| `committeePolicy(keys, q)` | `floor((n - 1) / 3)`, as for a consensus engine's validators |
+| any policy | `equivocators: e`, capped at `q - 1` so that a fact no signer listed can still be refused |
+
+**The liveness cost.** Refusal takes `e` more vetoes, and the cut takes `e` more signers past each
+window (condition 1 below). So once every signer has voted, a fact with fewer than `q` accepts and fewer
+than `v` vetoes stays undecided for good: with four committee members (`q = 3`, `e = 1`, `v = 3`), a
+fact two list in time and two pass without it. Votes never change, so the cut stays before it until
+the signer set changes after it (a new segment decides later facts). With `e = 0` such a fact would
+be refused, at the price of the unsafety above. Apps never wait for it: the fact folds provisionally
+(`factStatus` is `provisional`), writes, reads and replication go on, and `finality(domain)` shows the
+cut and the signers it waits on. Only `whenFinal` waits, as it always may for a cut.
 
 ### The final cut
 
@@ -165,14 +202,19 @@ Domain `d` is **final through `F`** when:
 1. for every `t <= F`, at least `v(t)` signers of `S(t)` have a statement dated `>= t + slackMs`, so any
    fact dated `<= F` that those signers didn't list is refused;
 2. every fact dated `<= F` that any statement lists, or that this replica holds, is decided, and the
-   replica holds every accepted one (it fetches a listed id it lacks from peers or the service; a
-   listing with time `null` blocks `F` until fetched);
+   replica holds every accepted one. It fetches a listed id it lacks from peers or the service, and the
+   listing blocks `F` at its time until then, unless the fact is refused already: a late minority
+   listing of a refused fact (one signer's, after the others passed its window) blocks nothing. A
+   listing with time `null` blocks `F` only past the times at which the fact is refused whatever its
+   time (`v` signers passed them without listing it, `AnchorBook.vetoesThrough`);
 3. for an application domain, `F <=` the authority domain's final cut, so that permissions, bindings
    and signer sets are final at every `t <= F`.
 
 The final prefix is the accepted facts with `t <= F`, in authored order. Its state is the same on
-every replica, and no later fact or statement can change it unless a signer whose vote decided it
-equivocates. A fact can be accepted before it is final: its inclusion is then certain, but an
+every replica, and no later fact or statement can change it unless more signers equivocate than the
+policy tolerates. `F` never moves back: decided facts never change, and the rules above only ever
+add to what blocks nothing (`CutMonotone` in the model). A session also keeps the highest cut it
+reached per domain and never reports a lower one. A fact can be accepted before it is final: its inclusion is then certain, but an
 earlier fact can still be decided before it.
 
 `v` signers must have moved `slackMs` past `t`, so finality lags the signers' clocks by at least
@@ -184,16 +226,66 @@ fast finality. A domain that needs fast finality, for example process timers, se
 | A signer can | It cannot |
 | --- | --- |
 | Stall finality by going silent, if it is needed for `v` or `q` | Change the order: that is authored |
-| Help refuse a fact by not listing it (one veto of `v`) | Make two replicas decide a fact differently |
+| Help refuse a fact by not listing it (one veto of `v`) | Make two replicas decide a fact differently, while at most `e` equivocate |
 | Help accept any validly signed fact (one vote of `q`) | Make a fact final that a quorum didn't accept |
 | Stall finality by listing an id nobody can produce | Change a fact or its author time: the listing must match |
 | Equivocate. This is detected, and that signer's later votes are ignored | Speed up finality past `slackMs` behind the quorum's clocks |
 
 With `q` of `n` signers, finality stays live while at least `max(q, v)` of them are online and
-honest. It stays safe unless enough of them equivocate to swing a decision. A single notary
+honest. It stays safe while at most `e` of them equivocate; a fact whose votes split short of both
+quorums stays pending (see [Equivocating signers](#equivocating-signers)). A single notary
 (`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
 time. This is the trust the old notary had over inclusion, minus order and authority positions. A
 log that doesn't want that names its admins, or its admins and the notary.
+
+### Guest limits
+
+A log that takes guest writes (`guest_writes`) limits them per window of `limits.windowMs`: each
+guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
+(`perLog`), and each fact's size (`maxFactBytes`). Every replica and the service count the same way
+([`log-guest-quota.ts`](../packages/peer-session/src/log-guest-quota.ts)):
+
+- the guest facts of the log's public domains are counted in windows of their **author time**, in
+  authored order `(authorTime, factId)`;
+- a fact counts when its key, its account and the log's guests are all under their limits among the
+  facts counted before it in its window, and it is not too large; a fact that does not count is
+  **refused as `quota`**, for good, and counts toward nothing;
+- a fact refused for another reason (late, withdrawn, unauthorized) is not counted.
+
+So a fact past a limit is refused on every replica whether it came from the service, over a peer
+link or by restore. A quota refusal is a decision like `late`: the fact does not fold, does not block
+the cut (a signer listing it does not hold the cut back), and a member signing anchor statements
+does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
+so while a log takes guest writes its public domains share one final cut: the least of theirs.
+
+The quota decision is made before any fold and only removes facts from what folds, so every way a
+device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
+past a limit is shown at once, then folded out and written again), a fold again from an engine kept
+at most 64 facts back (a late, earlier-authored guest fact that displaces a later one changes the
+facts from its place on), and a fold kept across reopen (restored only while the facts held begin
+with exactly those it folded).
+
+A checkpoint carries the counted guest facts at or before its cut whose window reaches past it
+(`LogCheckpointHeader.guestQuota`, covered by the state root), so a device booted from the
+checkpoint counts them too.
+
+The service applies the rule before it stores a fact, over an index of the guest facts it holds by
+author time (`gq/`, rebuilt by `completeRestore`), so a restart or a restore does not reset it. It
+stores at most twice each limit of a window. A guest's fact authored earlier but delivered later can
+still displace one the service already stored: the replicas then refuse the later-authored one as
+`quota`. Content uploads (`putContent`) are no part of the log: the service counts a guest's uploads
+together with the guest facts of the current window, but uploads never count against facts. A
+guest's deferred claims-only fact is not counted (each claim names one of the guest's commands).
+
+A device whose write is refused as `quota`, by the service or by the fold, writes it again as a new
+fact with the same command id, dated at the start of the next window (or now, if later), and the
+app sees it as a revision of the same operation: `op.inspect().revisions` lists the refused fact and
+its code, `opId` names the new fact, and the local view shows the write provisionally throughout. It
+never waits for finality to do so. A service refusal is recorded in the device store before the
+write leaves the outbox (`StoredQuotaRefusal`), so a restart before the new fact is signed reads it
+back and signs it then, once, under the same operation and command id (it reuses the write's own
+sign-in credential if the device has not signed in again). A fold refusal needs no record: the
+refused fact stays in the store.
 
 ## Policies
 
@@ -213,6 +305,7 @@ type SettlementPolicy =
       readonly slackMs?: number                               // default 600_000
       readonly intervalMs?: number                            // default 60_000
       readonly maxFutureSkewMs?: number                       // default 60_000
+      readonly equivocators?: number                          // default 0 (committeePolicy: floor((n - 1) / 3))
     }
 ```
 
@@ -348,6 +441,19 @@ had sent it. A service that reorders, drops, delays or duplicates facts can dela
 another path delivers them. It can't change the order (authored) or finality (signed statements),
 unless it is a signer, and then only within its votes.
 
+A checkpoint claim is a candidate, not verified state. A domain's cursor moves past a cut only
+from that cut's installed state, whose header hashes to the claimed root: the device stores the
+header text itself, so reopening hashes it again and drops a base (with its cursor) that no longer
+matches. A boot answer's delta past a claim is taken only by a device that installed that claim,
+and a sibling tab's cursor is taken only by a tab that stands on the same base (or none). Anything
+else reads the domain from the genesis or the last verified checkpoint.
+
+A device that holds nothing of a domain starts it from the checkpoint, never from whatever arrives
+first. The application holds each empty domain (`LogSession.holdForCheckpoint`): it takes no facts
+from peers and pulls nothing from the service until a boot tried the checkpoint with the domain
+readable. A member whose key arrives after its first sync boots again once it holds the key. A
+link offering a device the history behind the checkpoint it started from is not opened or kept.
+
 ### Service connection: one hibernating socket
 
 A page holds one socket to the service, used only to be woken: relayed signal frames for members
@@ -355,9 +461,9 @@ no link reaches, announcements, rendezvous until a first link, and the log's cha
 socket hibernates between messages, so an idle page costs the service nothing but the held socket.
 Facts, anchor statements, presence and further rendezvous travel over links. A member with links
 skips the sync a change notice asks for when its links carried the change, so the service sees
-the writer's pulls and the signers' syncs, not every member's. When the socket cannot open, the page
-reads the relay by plain request now and then (`readSignals`). See
-[the service connection](PAGE_PEERS.md#the-service-connection).
+the writer's pulls and the signers' syncs, not every member's. The socket is the page's only signal
+channel: when it drops or cannot open, the page opens another within seconds, and its links carry
+signals meanwhile. See [the service connection](PAGE_PEERS.md#the-service-connection).
 
 Nothing in finality needs a push channel. Statements are small, immutable and content-addressed by
 `(signer, seq)`. They travel with facts over links and come back in any fact pull. A page that needs
@@ -392,7 +498,9 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
 | Notices `receivedAtMs` | `log-session-notices.ts` | Service clock | Local | Unsigned hint |
 | Request freshness, boot proofs, signal nonces | `log-service-runtime.ts`, `log-session-identity.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
-| Ingress rate limit, guest buckets | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
+| Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
+| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
+| Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Unchanged |
 | `serviceNowMs` / skew correction | `log-session.ts` | Service clock | Local | Removed. Authors use their own clock with the anchor clamp |
 | `watermarkLagMs` | genesis | | | Removed. `slackMs` and `intervalMs` replace it |
@@ -488,29 +596,65 @@ Chronolog OS and Tendriller migrate as follows.
   segment that may propose anything, an authority cut that moves up, and a rotation that applies once
   that cut reaches it. The guard keeps each cut monotone and behind the authority cut. A refused
   fact stays refused, only held facts are decided, and every decision stands in the segment whose
-  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier, a refinement check.
-  It models signers' chains, facts with author times, delivery in any order and late injection. A
-  replica evaluates the verifier on each delivery through the guard, and the guard never drops its
-  proposal. Decisions agree with every view of the chains and never change. A fact injected after
-  `v` signers passed its window is never accepted. No fact is both accepted and refused.
+  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier (the former
+  `AnchorFinality.tla`, whole), a refinement check. It models signers' chains, facts with author
+  times, delivery in any order to a replica and late injection. One signer equivocates (`Byz`,
+  tolerated with `E = 1`): the replica sees one chain of it, and any other replica may see that
+  signer vote either way. The replica evaluates the verifier on each delivery through the guard.
+  Decisions agree with what any other replica may decide, final prefixes never change and are held,
+  a fact injected after `v` signers passed its window is accepted nowhere, no fact is both accepted
+  and refused, and the cut never moves back (`CutMonotone`). The guard never drops the proposal and
+  the record is the replica's view (`RecordIsView`).
   - Named mutations of the anchor-quorum instance: coverage counted after the deadline, refusal with
-    fewer than `v` vetoes, a final cut past an undecided fact, a cut sealed by fewer than `v` signers,
-    and a late listing of a refused fact not held moving the cut back.
+    fewer than `v` vetoes, a refusal quorum without the tolerated equivocators (`DecisionAgreement`),
+    a final cut past an undecided fact, a cut sealed by fewer than `v` signers, a refused fact's late
+    listing holding the cut (`CutMonotone`), and an evaluation that applies no acceptance
+    (`RecordIsView`).
   - Named mutations of the guard: a cut moving back or passing the authority cut, an accepted fact
     refused, a fact not held decided, the old binding deciding past a rotation not final yet, and a
     rotation applied ahead of the authority cut.
-  - Bound: the `aq` mode checks one replica against the signers' global chains with 1 fact,
-    3 signers and quorum 2 (2 facts would exceed the checker's state bound). `PeerFactDelivery.tla` has no notary or watermark:
+  - Bound: the `aq` mode checks one replica against what the chains allow elsewhere with 1 fact,
+    3 signers and quorum 2 (2 facts would exceed the checker's state bound); at least 100,000
+    states. `before_genesis` is a function of the fact alone and adds no transition. `PeerFactDelivery.tla` has no notary or watermark:
   peers carry facts and statements, and a member's final cut comes from the statements it holds.
+  [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer: three
+  facts of one account in one window, two of them in one millisecond, submitted to the service in any
+  order, pulled by two replicas or handed to them over links. No replica folds more than the limit,
+  every final prefix is the service log's counted facts, and the service stores only facts that count
+  unless an earlier-authored one reached it later. Its mutations: a fold that ignores the limits, a
+  refused fact counted over a link, and a service that stores past the limit.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
   batch in program order, finality kept across a reopen from the device store, and a committee
-  policy. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  policy. A late minority listing of a refused fact keeps the cut, warm and after a reopen; with four
+  committee members (one equivocator tolerated), a fact whose votes split two and two stays
+  provisional and the cut waits before it; facts dated before the genesis are refused
+  (`before_genesis`) at once on every replica and after a reopen, and a service refuses to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
-  `log-anchors.test.ts` unit-tests chains, votes, quorums and cuts. `log-peer-facts.test.ts` rejects
-  forged facts and statements from a peer.
+  `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
+  in more than `e` signers), one equivocator of four, cuts with late and hidden listings, and facts
+  before the genesis. Each decision there is checked against the same call over the verifier's state
+  (`AnchorChains`). `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
+  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in the fold` tests in
+  `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
+  owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
+  a third write is re-authored and lands in the next window, also when the device restarts between
+  the refusal and the re-author; the service keeps refusing after a
+  reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
+  writing offline at once converge on the account's earliest facts. `on every fold path` compares
+  the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
+  write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
+  device booted from a checkpoint reopening from its kept fold.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
-  refused fact being folded, a signer back from offline vetoing what reached it meanwhile, and a
-  write dated ahead of the service dropped instead of kept queued.
+  refused fact being folded, a signer back from offline vetoing what reached it meanwhile, a write
+  dated ahead of the service dropped instead of kept queued, a refused fact's listing or a hidden
+  listing holding the cut, a refusal quorum without the tolerated equivocators, a fact dated before
+  the genesis voted on or stored, and the jet's cut moving back. The session's cut ratchet has no
+  mutation: with the rules above the cut is already monotone (`CutMonotone`), so removing it changes
+  no outcome. The `guests` group covers the fold ignoring the limits, counting in arrival order, the
+  service not checking or not rebuilding its index on restore, a signer listing a refused fact, a
+  listing blocking the cut, a checkpoint not carrying counted facts, a dropped refusal, a service
+  refusal not recorded or not read back after a restart, a write re-authored twice, and a
+  re-authored write in the same window.

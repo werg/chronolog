@@ -467,7 +467,7 @@ describe('one pool: scheduling', () => {
     const peer = 'e'.repeat(64)
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
     const spec = { domain: 'app', topic: 'list', module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null }
-    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec) })
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0 })
     const fold = (authorHex: string) => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, foldHeads: () => undefined,
       importLocalView: () => undefined, intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,

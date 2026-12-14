@@ -115,6 +115,7 @@ export {
 } from './datalog-authority.js'
 export { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { retryAfterMs } from './retry-after.js'
 
 // ---------------------------------------------------------------------------
 // Host
@@ -124,8 +125,14 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 export interface LogServiceHost extends LogServiceApi {
   /** The service itself, for its operator methods (`issueJoinAttestation`, `exportLog`, `adoptLog`, retention). */
   readonly service: LogService
-  /** Run one of `LOG_SERVICE_METHODS`. */
-  call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown>
+  /**
+   * Run one of `LOG_SERVICE_METHODS`, or `relaySignalFrame` (a host serving signal streams relays
+   * the frames its streams carry).
+   */
+  call(method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown>
+  readonly relaySignalFrame: NonNullable<LogServiceApi['relaySignalFrame']>
+  /** In process: the service's own signal stream (`LogService.watchSignals`). */
+  readonly watchSignals: NonNullable<LogServiceApi['watchSignals']>
 }
 
 /**
@@ -158,13 +165,16 @@ export function openLogServiceHost(options: {
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
   })
-  const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
-    if (!LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
+  const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
+    if (method !== 'relaySignalFrame' && !LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
     const fn = service[method] as (...a: unknown[]) => unknown
     return await fn.apply(service, [...args])
   }
   const api = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)])) as unknown as LogServiceApi
-  return Object.assign(api, { service, call })
+  // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)
+  const watchSignals: LogServiceHost['watchSignals'] = (request, onSignals, signal) => service.watchSignals(request, onSignals, signal)
+  const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to = null) => service.relaySignalFrame(logId, frame, to)
+  return Object.assign(api, { service, call, relaySignalFrame, watchSignals })
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +414,9 @@ export function createLogServiceHandler(
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
+    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {
+      return reply(406, { error: 'LOG_CONTENT_CBOR_REQUIRED: getContent answers in CBOR only; send Accept: application/cbor' })
+    }
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
     if (request.method === 'GET' && method === 'getContent') return contentByGet(host, request)
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
@@ -426,7 +439,7 @@ export function createLogServiceHandler(
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
       const result = await host.call(method as LogServiceMethod, args)
-      return method === 'getContent' ? contentReply(request, result) : reply(200, { result })
+      return method === 'getContent' ? contentReply(result) : reply(200, { result })
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -460,10 +473,10 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
     (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
 }
 
-function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
-  const binary = request.headers.get('accept')?.includes('application/cbor')
-  return new Response(binary ? encodeKernelCbor({ result }) as BodyInit : encodeLogWire({ result }), {
-    headers: { 'content-type': binary ? 'application/cbor' : 'application/json', 'cache-control': cache, vary: 'Accept' },
+/** A `getContent` answer: CBOR, the only encoding it has (a request without `Accept: application/cbor` is refused first). */
+function contentReply(result: unknown, cache = 'no-store'): Response {
+  return new Response(encodeKernelCbor({ result }) as BodyInit, {
+    headers: { 'content-type': 'application/cbor', 'cache-control': cache, vary: 'Accept' },
   })
 }
 
@@ -475,7 +488,7 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return contentReply(request, result, cache)
+    return contentReply(result, cache)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -507,20 +520,42 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   }
 }
 
+/** A response body, calling `alive` as each part arrives (the call's deadline counts silence, not size). */
+async function readBody(response: Response, alive: () => void): Promise<Uint8Array> {
+  if (response.body === null) return new Uint8Array(await response.arrayBuffer())
+  const reader = response.body.getReader()
+  const parts: Uint8Array[] = []
+  let length = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    alive()
+    parts.push(value)
+    length += value.length
+  }
+  if (parts.length === 1) return parts[0]!
+  const out = new Uint8Array(length)
+  let at = 0
+  for (const part of parts) { out.set(part, at); at += part.length }
+  return out
+}
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
   options?: {
     readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
     /**
-     * Open pushed signal streams at `<base>/signals` (a WebSocket; the default when the realm has
-     * one). `false`: sessions read `readSignals` now and then instead (a request answered at once).
+     * Signals: a stream at `<base>/signals` (a WebSocket: the realm's, or this constructor) that a
+     * session hears its signals on and sends its frames over. `false`, or a realm without
+     * WebSockets: no signals at all, a session that syncs facts only (no stream, no relay).
      */
-    readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
+    readonly signals?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
     /**
-     * How long one call may take before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A
-     * dropped connection then fails the sync that made it, and the next sync tries again, instead
-     * of stalling every later one behind it.
+     * How long one call may wait in silence (for the answer to start, then between parts of its
+     * body) before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A dropped connection then
+     * fails the sync that made it, and the next sync tries again, instead of stalling every later
+     * one behind it; a large answer on a slow link finishes while it keeps arriving.
      */
     readonly timeoutMs?: number
     /**
@@ -558,7 +593,8 @@ export function connectLogService(
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timer = setTimeout(() => controller.abort(), timeoutMs)
+    const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
     let response: Response
     let payload: string | Uint8Array
     try {
@@ -566,7 +602,7 @@ export function connectLogService(
       const encoded = encodeLogWire(wireArgs)
       const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
       const headers: Record<string, string> = {}
-      if (method === 'getContent') headers.accept = 'application/cbor, application/json'
+      if (method === 'getContent') headers.accept = 'application/cbor'
       response = options?.pullByGet === true && (publicPull || publicContent) && encoded.length <= 2048
         ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', headers, signal: controller.signal })
         : await doFetch(`${base}/${method}`, {
@@ -575,18 +611,18 @@ export function connectLogService(
           body: encoded,
           signal: controller.signal,
         })
-      payload = response.headers.get('content-type')?.startsWith('application/cbor')
-        ? new Uint8Array(await response.arrayBuffer()) : await response.text()
+      alive()
+      const bytes = await readBody(response, alive)
+      payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
     } catch (err) {
-      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} took over ${timeoutMs} ms`, { cause: err })
+      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
       throw err
     } finally {
       clearTimeout(timer)
     }
     if (response.status === 429) {
-      const header = response.headers.get('retry-after')?.trim() ?? ''
-      const ms = /^\d+$/u.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now()
-      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: Number.isFinite(ms) ? Math.max(0, ms) : 0 })
+      // Capped: the wait holds every sync and signal of the session (`#retryAt`)
+      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
     }
     let body: { readonly result?: unknown; readonly error?: string }
     try {
@@ -596,18 +632,74 @@ export function connectLogService(
       throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
     }
     if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
-    if (method === 'readSignals') heard(body.result as { ring?: unknown; cursor?: unknown } | undefined)
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
-  const Socket = options?.webSocket === false ? undefined : (options?.webSocket ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
+  const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return methods as unknown as LogServiceApi
+  // The open signal streams. One the service answered (its first batch) carries this connection's
+  // frames too (`{ relay, args }`, answered `{ relayed, result | error }`). There is no other way
+  // to send one: a frame waits briefly for a stream (opening, or reopening after a drop), else fails
+  const streams = new Set<SignalStream>()
+  const answeredWaiters = new Set<() => void>()
+  let relays = 0
+  /** An answered stream of `logId`, waited for up to `SIGNAL_STREAM_WAIT_MS` (null: none came). */
+  const streamFor = (logId: string): Promise<SignalStream | null> => {
+    const find = () => [...streams].find(s => s.logId === logId && s.answered && s.ws.readyState === SOCKET_OPEN)
+    const now = find()
+    if (now !== undefined) return Promise.resolve(now)
+    return new Promise(resolve => {
+      const check = () => {
+        const got = find()
+        if (got === undefined) return
+        clearTimeout(timer)
+        answeredWaiters.delete(check)
+        resolve(got)
+      }
+      const timer = setTimeout(() => { answeredWaiters.delete(check); resolve(null) }, Math.min(timeoutMs, SIGNAL_STREAM_WAIT_MS))
+      answeredWaiters.add(check)
+    })
+  }
+  const relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null): Promise<RelayReceipt> => {
+    const args = [logId, frame, to] as const
+    const stream = await streamFor(logId)
+    if (stream === null) throw new Error('SIGNAL_STREAM_UNAVAILABLE: no signal stream is open to send the frame on')
+    return new Promise<RelayReceipt>((resolve, reject) => {
+      const id = ++relays
+      const timer = setTimeout(() => {
+        stream.pending.delete(id)
+        reject(new Error(`LOG_SERVICE_TIMEOUT: relaySignalFrame took over ${timeoutMs} ms`))
+      }, timeoutMs)
+      const done = (settle: () => void) => {
+        clearTimeout(timer)
+        stream.pending.delete(id)
+        settle()
+      }
+      stream.pending.set(id, {
+        answer: body => done(() => body.error !== undefined ? reject(new Error(body.error)) : resolve(body.result as RelayReceipt)),
+        // The stream closed before it answered: the frame may or may not have gone
+        lost: () => done(() => reject(new Error('SIGNAL_STREAM_CLOSED: the signal stream closed before it answered the frame'))),
+      })
+      try {
+        stream.ws.send(encodeLogWire({ relay: id, args }))
+      } catch {
+        stream.pending.get(id)?.lost()
+      }
+    })
+  }
   const watchSignals: NonNullable<LogServiceApi['watchSignals']> = (request, onSignals, signal) =>
     new Promise<void>((resolve, reject) => {
       if (signal.aborted) return resolve()
       const ws = new Socket(`${base.replace(/^http/u, 'ws')}/signals`, LOG_SIGNAL_PROTOCOL)
       let opened = false
+      const stream: SignalStream = { logId: request.logId, ws, answered: false, pending: new Map() }
+      streams.add(stream)
+      const ended = () => {
+        streams.delete(stream)
+        for (const relay of [...stream.pending.values()]) relay.lost()
+      }
       const stop = () => {
+        ended()
         try {
           ws.close(1000, 'done')
         } catch {
@@ -622,13 +714,20 @@ export function connectLogService(
       })
       ws.addEventListener('message', event => {
         try {
-          const frame = decodeLogWire(String(event.data)) as { readonly error?: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }
+          const frame = decodeLogWire(String(event.data)) as { readonly error?: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[]; readonly relayed?: unknown; readonly result?: unknown }
+          if (typeof frame.relayed === 'number') {
+            stream.pending.get(frame.relayed)?.answer(frame)
+            return
+          }
           if (frame.error !== undefined) {
             signal.removeEventListener('abort', stop)
+            ended()
             ws.close(1000, 'refused')
             reject(new Error(frame.error))
             return
           }
+          stream.answered = true
+          for (const waiter of [...answeredWaiters]) waiter()
           heard(frame)
           onSignals(frame)
         } catch {
@@ -637,6 +736,7 @@ export function connectLogService(
       })
       ws.addEventListener('close', () => {
         signal.removeEventListener('abort', stop)
+        ended()
         if (opened) resolve()
         else reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
       })
@@ -644,8 +744,21 @@ export function connectLogService(
         // `close` follows
       })
     })
-  return { ...methods, watchSignals } as unknown as LogServiceApi
+  return { ...methods, relaySignalFrame, watchSignals } as unknown as LogServiceApi
 }
+
+type RelayReceipt = { readonly ring: string; readonly seq: number }
+interface SignalStream {
+  readonly logId: string
+  readonly ws: WebSocket
+  /** The service answered the stream's signed request: it carries frames. */
+  answered: boolean
+  /** Frames sent on the stream and not answered yet, by relay id. */
+  readonly pending: Map<number, { readonly answer: (body: { readonly result?: unknown; readonly error?: string }) => void; readonly lost: () => void }>
+}
+const SOCKET_OPEN = 1
+/** How long a frame waits for an answered stream (one opening, as on a reload, or reopening after a drop) before it fails. */
+const SIGNAL_STREAM_WAIT_MS = 5_000
 
 /** The WebSocket subprotocol of a log service's pushed signal stream (`<base>/signals`). */
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
@@ -658,7 +771,7 @@ export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
-export { logTimeKey, type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, validLogEntry, entryFactId, evaluateLogAuthority } from './log-entries.js'
+export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
 export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, DEFAULT_SETTLEMENT, notaryPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 export { verifyPageObservation, createPageObservation, createPageProofObservation, pageProofWitnesses, decodePageProofBundle, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, normalizeExportProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,

@@ -296,19 +296,123 @@
     "test": "enrolls an owner keyring only for an enroller who could grant owner, or whose scope's keyrings own the page"
   },
   {
-    "id": "authority-keyring-migrate-without-admit",
+    "id": "authority-rebind-ignores-stale-from",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "          const refused = need('admit', PAGE, 'moving keyrings off their accounts')",
-    "replace": "          const refused = null",
-    "suite": "packages/peer-session/src/datalog-authority.test.ts",
-    "test": "keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact"
+    "find": "          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {\n",
+    "replace": "          if (bound.programHash === undefined) {\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
   },
   {
-    "id": "authority-keyring-migrate-drops-grants",
+    "id": "authority-rebind-repeat-not-noop",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "            next.grants.set(grantKey(to, g.role, g.target), { ...g, subject: to })\n",
+    "find": "          if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break\n",
     "replace": "",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
+  },
+  {
+    "id": "authority-rebind-drops-initial-state",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            initialState: a.initialState === undefined ? bound.initialState : a.initialState,\n",
+    "replace": "            initialState: a.initialState === undefined ? null : a.initialState,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "keeps the state and initial state, runs the new program from its position, and is a no-op the second time"
+  },
+  {
+    "id": "authority-rebind-past-seal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)\n          if (refused !== null) return refused\n          if (next.isSealed('bind', a.topic)) return reject",
+    "replace": "          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)\n          if (refused !== null) return refused\n          if (next.isSealed('bind', `${a.topic}/`)) return reject",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a writer, an unbound topic and a sealed binding"
+  },
+  {
+    "id": "authority-rebind-without-bind",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)",
+    "replace": "          const refused = need('read', `topic:${a.topic}`, `rebinding ${a.topic}`)",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a writer, an unbound topic and a sealed binding"
+  },
+  {
+    "id": "authority-bind-replaces-bound",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS"
+  },
+  {
+    "id": "authority-bind-identical-refused",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (bound.programHash === bindingProgramHash(a) && sameInitialState(bound.initialState, a.initialState)) break\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS"
+  },
+  {
+    "id": "authority-rebind-ignores-initial-state",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            initialState: a.initialState === undefined ? bound.initialState : a.initialState,\n",
+    "replace": "            initialState: bound.initialState,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "folds a fork copy as before: seed bind, write, the parent program, then its initial state, all keeping the seeded state"
+  },
+  {
+    "id": "authority-bind-topic-sends-raw-bind",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (bound !== undefined && bound.domain === params.domain) {\n      const { domain: _domain, ...rebind } = params\n",
+    "replace": "    if (bound !== undefined && bound.domain === params.domain && bound.topic === '') {\n      const { domain: _domain, ...rebind } = params\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again"
+  },
+  {
+    "id": "authority-keyring-account-form-admitted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.accountId?.startsWith('keyring:') === true) {",
+    "replace": "          if (false) {",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
-    "test": "keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact"
+    "test": "refuses keyrings in the account form: no keyring:<scope> account, and no keyring_migrate relation"
+  },
+  {
+    "id": "authority-admit-noncanonical-decodes",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      if (t.length !== 3 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || !(t[2] === null || isKeyringScope(t[2])) || (t[1] !== null && t[2] !== null)) return null",
+    "replace": "      if (t.length < 2 || !isStr(t[0]) || !(t[1] === null || isStr(t[1])) || (t[1] !== null && isKeyringScope(t[2]))) return null",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "encodes admit in one form, [key, account | null, keyring scope | null], and decodes no other"
+  },
+  {
+    "id": "authority-register-map-omitted-when-empty",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      keyringScopes: this.keyringScopes,\n",
+    "replace": "      ...(this.keyringScopes.size > 0 ? { keyringScopes: this.keyringScopes } : {}),\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "commits every register, empty or not: one record shape and one row set per state"
+  },
+  {
+    "id": "authority-register-scalar-omitted-when-unset",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      quorum: this.quorum,\n",
+    "replace": "      ...(this.quorum !== null ? { quorum: this.quorum } : {}),\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "commits every register, empty or not: one record shape and one row set per state"
+  },
+  {
+    "id": "authority-rebind-ignores-revision",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {\n",
+    "replace": "          if (bound.programHash !== a.from.programHash) {\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
+  },
+  {
+    "id": "authority-rebind-revision-not-incremented",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            revision: bound.revision + 1,\n",
+    "replace": "            revision: bound.revision,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
   }
 ]

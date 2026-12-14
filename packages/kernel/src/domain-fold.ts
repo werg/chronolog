@@ -241,7 +241,7 @@ export interface GuestStanding {
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
 export type ForkLifetime = 'in-memory' | 'local' | 'ephemeral' | 'persistent'
-export type ForkBaseCut = 'local' | 'settled'
+export type ForkBaseCut = 'local' | 'current'
 
 export interface ForkDescriptor {
   readonly scope: ForkScope
@@ -652,6 +652,14 @@ export class DomainFoldEngine {
       const h = this.#authorLastOps.get(a)!
       return [a, h.opId, h.authorTimestampMs] as const
     })
+  }
+
+  /**
+   * Put back the outcomes recorded with an exported state: a device keeping its own fold across
+   * reopen (after `importState`), so the facts before it read as folded here.
+   */
+  restoreHistory(history: { readonly outcomes: readonly CommandOutcomeRecord[] }): void {
+    for (const r of history.outcomes) this.#outcomes.set(`${r.factId}:${r.partIndex}`, r)
   }
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */

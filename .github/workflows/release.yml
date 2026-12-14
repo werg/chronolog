@@ -40,7 +40,6 @@ jobs:
             package.json
             packages/peer-session/package.json
             packages/pack/package.json
-            packages/authority/package.json
             packages/protocol/package.json
             packages/crypto/package.json
             packages/records/package.json
@@ -117,7 +116,6 @@ jobs:
         run: |
           flags=()
           if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
-          node tools/package-authority.mjs "${flags[@]}" --output artifacts/authority
           node tools/package-pack.mjs "${flags[@]}" --output artifacts/pack
           node tools/package-standalone.mjs --all "${flags[@]}" --output artifacts/standalone
           node tools/package-peer-session.mjs "${flags[@]}" --output artifacts/peer-session
@@ -135,7 +133,6 @@ jobs:
           subject-path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
-            artifacts/authority/*.tgz
             artifacts/pack/*.tgz
             artifacts/standalone/*/*.tgz
       - uses: actions/upload-artifact@v6
@@ -144,7 +141,6 @@ jobs:
           path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
-            artifacts/authority/*.tgz
             artifacts/pack/*.tgz
             artifacts/standalone/*/*.tgz
           if-no-files-found: error
@@ -244,7 +240,6 @@ jobs:
             'evidence/standalone/prolly/*.tgz' \
             'evidence/standalone/datalog/*.tgz' \
             'evidence/standalone/kernel/*.tgz' \
-            'evidence/authority/chronolog-authority-*.tgz' \
             'evidence/standalone/sqlite-cas/*.tgz' \
             'evidence/standalone/materializer/*.tgz' \
             'evidence/standalone/derivations/*.tgz' \

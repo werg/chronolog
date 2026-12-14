@@ -76,8 +76,8 @@ This profile conservatively records the complete supplied `context` as its
 read set. A claim is reusable only when that context is canonically equal; use
 `null` when the entire input cut already appears in `inputs`. The actual
 execution runtime, `wasi-proc-v2`, is recorded on the execution claim. A claim
-tagged for another runtime is ineligible. Existing untagged machine claims
-remain compatible with the original machine profile only.
+tagged for another runtime is ineligible, and so is a claim that names no
+runtime (as Chronolog wrote before b8781dde).
 
 The recorded context wrapper has its own bounded allowance, so every context
 accepted by the request boundary can also be stored and claimed. Oversized or
@@ -187,7 +187,7 @@ const check = await verifyDerivationOutput({
 if (!check.valid) throw new Error('process result mismatch')
 ```
 
-The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. The legacy `wasiRunners` registry remains scoped to `wasi-cas-v1`; its wildcard never executes a `wasi-proc-v2` descriptor. Explicit profile maps replace the legacy mapping rather than merging with it.
+The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. A profile's registrations never execute another profile's descriptor.
 
 ## Complete inputs
 
@@ -245,12 +245,10 @@ results. A formerly successful invalid-pointer result must be recomputed under
 the upgraded pinned runtime; neither an old memo nor an old execution claim
 establishes its v2 result. Preserve old signed v1 facts and receipts as history.
 
-Old v1 derivation records still decode and can be inspected. Reproducing their
-historical computation requires a separately pinned legacy runtime registered
-explicitly under `wasi-proc-v1`. The current `createWasiProcessRunner()` refuses
-v1 even if registered under that name, the reducer table reports
-`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor, and a v1 claim
-or profile-specific jet cannot satisfy a v2 computation. The separate
+`wasi-proc-v1` is no derivation profile any more: a v1 derivation node is
+refused when it is stored or decoded (`DRV_PROFILE_INVALID:wasi-proc-v1`), no
+runner or jet can be registered for it, and the reducer table reports
+`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor. A v1 claim cannot satisfy a v2 computation. The separate
 `wasi-cas-v1` runner is unchanged.
 
 ### Execution bounds

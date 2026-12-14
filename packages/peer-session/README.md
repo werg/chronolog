@@ -50,6 +50,7 @@ its domain's final prefix.
 | --- | --- |
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
+| `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers and native protocol engines |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |

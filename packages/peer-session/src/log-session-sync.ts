@@ -32,7 +32,9 @@ export interface LogSessionSyncAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly online: boolean
   readonly pendingOutbox: PendingOutboxItem[]
-  readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string }>
+  readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string; readonly commandId?: string }>
+  /** A write of this device the service refused as past the guest limits: written again in a later window. */
+  requeueQuota(domain: string, factId: string, fact: SignedFact): void
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly store: LogSessionStore | null
   readonly getGroupKey: LogSession['getGroupKey']
@@ -72,7 +74,9 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
-    session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}) })
+    session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: item.fact.commandId ?? item.factId })
+    // Past the guest limits: recorded (before the outbox forgets it) and written again later
+    if (code === 'quota') session.requeueQuota(domain, item.factId, item.fact)
     session.knownFacts.get(domain)?.delete(item.factId)
     session.store?.deleteFact(domain, item.factId)
     refusedDomains.add(domain)
@@ -190,7 +194,11 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
     }
     await session.pullAuthority()
     let pulledCount = 0
-    await Promise.all([...session.domainSpecs.keys()].map(async domain => {
+    // A key-group domain is a read of the log's readers: a device the authority names no reader
+    // (a visitor, a device still joining) would only be refused it, on every sync.
+    const reader = session.authorityView === null || session.authorityAllowsMe('read')
+    const readable = [...session.domainSpecs].filter(([, spec]) => reader || domainLabel(spec) === 'public').map(([domain]) => domain)
+    await Promise.all(readable.map(async domain => {
       try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
         if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })

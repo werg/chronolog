@@ -89,7 +89,9 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
   instead of queuing ahead of it (`own` can always run there). With a cap of 2 or more, `own` and
   `ingest` never take the last worker a queued `long` call needs: a freed worker goes to the oldest
   `long` call when no other worker runs long work, so long work always makes progress on one
-  worker while urgent work has the rest.
+  worker while urgent work has the rest. An `own` call queued while the kept worker serves long
+  work waits for the next free worker, or moves in process through the long fallback once every
+  counted worker is long.
 - **Re-checked, not only timed**: whenever what made a call wait changes (a starting worker fails,
   a call becomes a derivation job, a worker's capacity changes), queued `own` and `ingest` calls go
   through the long fallback again. A worker that failed to start is not counted on for it: until

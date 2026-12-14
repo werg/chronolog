@@ -436,7 +436,12 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const owner = createLogIdentity()
   const group = 'd'.repeat(64)
   const key = generateEpochKey()
-  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+  // Keys go out on the final authority only (log-application.ts #recipients): the service anchors
+  // alone with a short window, so the admissions become final within the check
+  const genesis = await createLog(service, {
+    creator: owner, finality: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
+  })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
   admin.session.setGroupKey(group, 1, key)
@@ -453,7 +458,10 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
     assert(res.ok, `bench admission at ${members} rejected`)
   }
   take()
+  // Delivery waits for the admissions to be final, then goes out in the sync after (counted together)
   const start = performance.now()
+  await admin.sync()
+  await admin.whenFinal('authority')
   await admin.sync()
   const deliverMs = performance.now() - start
   const deliver = take()
@@ -462,6 +470,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   again.session.setGroupKey(group, 1, key)
   await again.sync()
   const fresh = take()
+  // The removal's rotation seals to every remaining member once their admissions are final (they are)
   await again.removeMember(device(0))
   const rotate = take()
   await again.close()
@@ -481,7 +490,7 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   assert(n(at1000.deliver, 'storeLockboxes') <= 6, `delivering 1,000 lockboxes took ${n(at1000.deliver, 'storeLockboxes')} uploads`)
   assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
   assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
-  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
+  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates (with the 1 s settlement window)
   assert(at1000.deliverMs <= 15_000, `delivering keys to 1,000 members took ${Math.round(at1000.deliverMs)} ms (> 15 s)`)
   return {
     deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),

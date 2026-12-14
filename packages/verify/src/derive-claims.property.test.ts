@@ -55,7 +55,7 @@ describe('Layer 3 — chronolog:derive claim selection', () => {
         for (const c of raw) {
           const honestRun = run(a, c.sawB)
           const output = c.honest ? honestRun.output : { v: honestRun.output.v + c.lie }
-          claims.push({ signerHex: SIGNERS[c.signer]!, outputRoot: await ref(output), readsRoot: await ref(honestRun.reads), factId: 'f'.repeat(64) })
+          claims.push({ runtime: MACHINE_PROFILE, signerHex: SIGNERS[c.signer]!, outputRoot: await ref(output), readsRoot: await ref(honestRun.reads), factId: 'f'.repeat(64) })
         }
         const request = { fn, inputs: { a }, context: { b } }
         const answer = async (policy: ConstructorParameters<typeof DerivationTable>[0]['policy']) => {

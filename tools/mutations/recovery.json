@@ -142,5 +142,29 @@
     "replace": "`device-subscription:${subscriberHex}:${logId}:${group}`",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
+  },
+  {
+    "id": "recovery-service-deadline-counts-total-time",
+    "source": "packages/peer-session/src/log-service.ts",
+    "find": "    if (done) break\n    alive()\n    parts.push(value)",
+    "replace": "    if (done) break\n    parts.push(value)",
+    "suite": "packages/peer-session/src/log-service-deadline.test.ts",
+    "test": "finishes an answer that keeps arriving for longer than the deadline"
+  },
+  {
+    "id": "recovery-signal-stream-drop-resets-backoff",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (openedAt !== 0 && Date.now() - openedAt >= SIGNAL_STREAM_STABLE_MS) streamFailures = 0",
+    "replace": "      if (openedAt !== 0) streamFailures = 0",
+    "suite": "packages/peer-session/src/log-signal-reconnect.test.ts",
+    "test": "reconnects later and later while the service keeps closing streams right after they open"
+  },
+  {
+    "id": "recovery-service-old-layout-overwritten",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "(await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#firstPosition(logId))",
+    "replace": "(await this.#get<number>(LogStoreKeys.seq)) ?? 0",
+    "suite": "packages/peer-session/src/log-service-legacy-positions.test.ts",
+    "test": "refuses a store whose entries were numbered per domain, writing nothing and losing no entry"
   }
 ]

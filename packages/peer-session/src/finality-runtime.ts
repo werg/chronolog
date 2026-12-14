@@ -108,13 +108,17 @@ export function verifierJet<S, E, C>(program: VerifierProgram<S, E, C>, jetId: s
 export type FinalityViolationRule = 'cut-monotone' | 'cut-ceiling' | 'past-ceiling' | 'decided-changed' | 'not-held' | 'fuel' | 'evidence-size' | 'malformed'
 
 export interface FinalityVerifierReport {
-  readonly code: 'FINALITY_VERIFIER_VIOLATION' | 'FINALITY_VERIFIER_NO_DECISION'
+  /**
+   * `FINALITY_PROGRAM_UNAVAILABLE`: the program's bytes could not be had or do not hash to its ref
+   * (rule `load`); the segment decides nothing until they can, and nothing else waits on it.
+   */
+  readonly code: 'FINALITY_VERIFIER_VIOLATION' | 'FINALITY_VERIFIER_NO_DECISION' | 'FINALITY_PROGRAM_UNAVAILABLE'
   readonly domain: string
   /** The binding segment's start. */
   readonly from: number
   readonly program: string
-  /** For a violation: the guard rule it broke; for no decision: `fuel`, `trap`, `output`. */
-  readonly rule: FinalityViolationRule | 'trap' | 'output'
+  /** For a violation: the guard rule it broke; for no decision: `fuel`, `trap`, `output`; `load` for an unavailable program. */
+  readonly rule: FinalityViolationRule | 'trap' | 'output' | 'load'
   readonly detail: string
 }
 
@@ -163,6 +167,11 @@ export interface EvaluateInput {
   readonly seed: () => Iterable<unknown>
   /** False: decide without applying (`commit` applies the last trial). Default true. */
   readonly commit?: boolean
+  /**
+   * Held facts decided before the verifier (refused as `quota` by the guest limits): never proposed,
+   * so the verifier counts them decided elsewhere (their listings hold nothing).
+   */
+  readonly excluded?: ReadonlySet<string>
 }
 
 interface StateCell<S> {
@@ -187,6 +196,8 @@ interface Instance {
   context: Uint8Array | null
   calls: number
   trial: { state: StateCell<unknown>; decision: VerifierDecision; context: Uint8Array } | null
+  /** The excluded ids of the last run, sorted and joined. */
+  excludedKey: string
 }
 
 interface DomainEntry {
@@ -315,16 +326,21 @@ export class FinalityRuntime {
     let fresh = false
     for (const id of heldIds) if (!e.known.has(id) && !e.quiet.has(id)) { fresh = true; break }
     const ceilingMoved = input.ceiling !== e.ceiling
+    const excluded = input.excluded ?? EMPTY_SET
+    const excludedKey = [...excluded].sort().join(',')
     for (const inst of e.instances) {
       if (inst.program === null) continue
       const range = { from: inst.from, until: inst.until }
       const ceiling = Math.min(input.ceiling, inst.until)
       const contextObj = inst.input.context(range)
       const context = inst.program.encodeContext(contextObj)
-      const changed = ceilingMoved || fresh || inst.context === null || !equalBytes(context, inst.context)
+      // A trial left behind (its evidence absorbed) is decided again when committing
+      const changed = ceilingMoved || fresh || inst.context === null || !equalBytes(context, inst.context) ||
+        excludedKey !== inst.excludedKey || (commit && inst.trial !== null)
       if (inst.pending.length === 0 && !changed) continue
       const held = input.held.filter(f => f.t >= inst.from && f.t <= inst.until)
-      this.#run(domain, inst, { context, contextObj, ceiling, held, commit })
+      inst.excludedKey = excludedKey
+      this.#run(domain, inst, { context, contextObj, ceiling, held, commit, excluded })
     }
     if (commit) {
       e.known = heldIds
@@ -364,7 +380,7 @@ export class FinalityRuntime {
         from, until, bindingRef: b.bindingRef, program, input: b,
         state: { obj: program === null ? null : program.newState(), bytes: null },
         cut: null, accepted: new Set(), refused: new Set(), quietAboveMs: Number.NEGATIVE_INFINITY, waitingOn: [],
-        pending: program === null ? [] : [...input.seed()], context: null, calls: 0, trial: null,
+        pending: program === null ? [] : [...input.seed()], context: null, calls: 0, trial: null, excludedKey: '',
       }
       // The compile starts as soon as a domain binds the program; a jet answers meanwhile
       if (program !== null) void prepareProgram(program, this.#options.programBytes?.get(program.ref)).catch(() => undefined)
@@ -373,9 +389,10 @@ export class FinalityRuntime {
     e.instances = next
   }
 
-  #run(domain: string, inst: Instance, call: { readonly context: Uint8Array; readonly contextObj: unknown; readonly ceiling: number; readonly held: readonly VerifierHeldFact[]; readonly commit: boolean }): void {
+  #run(domain: string, inst: Instance, call: { readonly context: Uint8Array; readonly contextObj: unknown; readonly ceiling: number; readonly held: readonly VerifierHeldFact[]; readonly commit: boolean; readonly excluded: ReadonlySet<string> }): void {
     const program = inst.program!
-    const proposal = call.held.filter(f => !inst.accepted.has(f.id) && !inst.refused.has(f.id)).map(f => f.id).sort()
+    const proposal = call.held.filter(f => !inst.accepted.has(f.id) && !inst.refused.has(f.id) && !call.excluded.has(f.id)).map(f => f.id).sort()
+    if (call.commit) inst.trial = null
     const items = inst.pending
     // A trial absorbs its evidence for good, then decides without evidence; a committing batch decides on its last item
     const steps: { evidence: unknown; decide: boolean }[] = call.commit
@@ -503,7 +520,7 @@ export class FinalityRuntime {
   /** Run the pinned program on `input`; 'blocked' while its bytes load, 'dropped' when it decides nothing. */
   #sandbox(domain: string, inst: Instance, input: Uint8Array): { state: StateCell<unknown>; decision: VerifierDecision | null; instructions: number } | 'dropped' | 'blocked' {
     const program = inst.program!
-    const compiled = this.#compiledFor(domain, program)
+    const compiled = this.#compiledFor(domain, inst.from, program)
     if (compiled === null) return 'blocked'
     const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: this.#budget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
     perfCount('finality.fuel', out.instructions)
@@ -526,7 +543,7 @@ export class FinalityRuntime {
    * `WebAssembly.compile`, never a synchronous compile a browser's main thread refuses). When it is
    * ready, `onProgramReady(domain)` asks for the domain to be decided again.
    */
-  #compiledFor(domain: string, program: VerifierProgram): PinnedWasm | null {
+  #compiledFor(domain: string, from: number, program: VerifierProgram): PinnedWasm | null {
     const ready = cachedPinnedWasm(program.ref, PINNED_OPTIONS)
     if (ready !== undefined) return ready
     const waiting = `${domain}\u0000${program.ref}`
@@ -534,7 +551,10 @@ export class FinalityRuntime {
       this.#waiting.add(waiting)
       void prepareProgram(program, this.#options.programBytes?.get(program.ref)).then(
         () => { this.#waiting.delete(waiting); this.#options.onProgramReady?.(domain) },
-        () => { this.#waiting.delete(waiting) },
+        (err: unknown) => {
+          this.#waiting.delete(waiting)
+          this.#report({ code: 'FINALITY_PROGRAM_UNAVAILABLE', domain, from, program: program.ref, rule: 'load', detail: err instanceof Error ? err.message : String(err) })
+        },
       )
     }
     return null
@@ -584,6 +604,8 @@ function standardRegistry(): JetRegistry {
 function ensureJet(registry: JetRegistry, jet: VerifierJet): void {
   if (!registry.list().some(j => j.programHash === jet.programHash && j.profileId === jet.profileId)) registry.register(jet)
 }
+
+const EMPTY_SET: ReadonlySet<string> = new Set()
 
 function stateBytes(program: VerifierProgram, cell: StateCell<unknown>): Uint8Array {
   if (cell.bytes === null) cell.bytes = program.encodeState(cell.obj)

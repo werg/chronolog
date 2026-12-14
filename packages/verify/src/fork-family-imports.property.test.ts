@@ -47,7 +47,8 @@ describe('fork-family command imports (Layer 3)', () => {
         : target.kind === 'lineage' ? target.logId === log.logId || target.logId === log.origin?.parentLogId
           : target.rootLogId === familyRootOf(log)
 
-    let t = 1_000
+    // Facts are dated after every log of the test began (a fact dated before its log's genesis is refused)
+    let t = Math.max(...logs.map(log => log.createdAtMs))
     await fc.assert(fc.asyncProperty(
       fc.constantFrom('log', 'lineage', 'family'),
       fc.nat({ max: logs.length - 1 }),

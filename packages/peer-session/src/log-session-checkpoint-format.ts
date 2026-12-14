@@ -21,6 +21,21 @@ export interface LogCheckpointHeader {
   readonly state: Omit<DomainFoldState, 'settledHeight'>
   readonly nodes: readonly string[]
   readonly withdrawn?: number
+  /**
+   * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
+   * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
+   * after the cut.
+   */
+  readonly guestQuota?: readonly GuestQuotaCarried[]
+}
+
+/** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */
+export interface GuestQuotaCarried {
+  readonly id: string
+  readonly t: number
+  readonly key: string
+  readonly account: string | null
+  readonly bytes: number
 }
 
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
@@ -46,6 +61,38 @@ export function encodeCheckpointHeader(header: LogCheckpointHeader): string {
 /** The root a checkpoint claim signs: the hash of its encoded header (which names its content by hash). */
 export function checkpointStateRoot(header: LogCheckpointHeader | string): string {
   return bytesToHex(sha256Sync(utf8(typeof header === 'string' ? header : encodeCheckpointHeader(header))))
+}
+
+/**
+ * A base as a device stores it: the exact header text its root is the hash of, so reading it back
+ * verifies the state against the root again (`readCheckpointBaseRecord`).
+ */
+export interface CheckpointBaseRecord {
+  readonly stateRoot: string
+  readonly header: string
+}
+
+export function checkpointBaseRecord(stateRoot: string, headerText: string): CheckpointBaseRecord {
+  return { stateRoot, header: headerText }
+}
+
+/**
+ * The base a stored record holds, or `null` when its header no longer hashes to its root (or is
+ * not a record this version writes): such a base is not the checkpoint that was verified, and the
+ * cursor standing on it goes with it.
+ */
+export function readCheckpointBaseRecord(record: unknown): LogCheckpointBase | null {
+  try {
+    const { stateRoot, header } = record as Partial<CheckpointBaseRecord>
+    if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null
+    const decoded = decodeLogWire(header) as LogCheckpointHeader | null
+    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot } : null
+  } catch { return null }
+}
+
+/** Whether two devices' starting points for a domain are the same checkpoint, or both the genesis. */
+export function sameCheckpointBase(a: { readonly throughMs: number; readonly stateRoot: string } | undefined, b: { readonly throughMs: number; readonly stateRoot: string } | undefined): boolean {
+  return a === undefined || b === undefined ? a === b : a.throughMs === b.throughMs && a.stateRoot === b.stateRoot
 }
 
 /** A checkpoint bundle's bytes (what is stored as content and fetched by readers). */

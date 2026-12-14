@@ -27,37 +27,23 @@ describe('derivation execution profile dispatch', () => {
       return casRef(await store.put(utf8('result'), [], partition))
     })
     const wildcard = vi.fn<DerivationRunner>()
-    const legacy = vi.fn<DerivationRunner>()
     const result = await evaluateDerivation({
       cas, drvRefOrHash: drv.ref,
       runners: { 'wasi-proc-v2': { [fn]: runner, '*': wildcard } },
-      wasiRunners: { [fn]: legacy, '*': legacy },
     })
     expect(result.fromCache).toBe(false)
     expect(runner).toHaveBeenCalledOnce()
     expect(wildcard).not.toHaveBeenCalled()
-    expect(legacy).not.toHaveBeenCalled()
   })
 
-  it('never applies another profile\'s wildcard or the legacy CAS lane to a process derivation', async () => {
+  it('never applies another profile\'s wildcard to a process derivation', async () => {
     const { cas, fn, drv } = await fixture()
     const wrong = vi.fn<DerivationRunner>()
     await expect(evaluateDerivation({
       cas, drvRefOrHash: drv.ref,
       runners: { 'wasi-cas-v1': { [fn]: wrong, '*': wrong } },
-      wasiRunners: { [fn]: wrong, '*': wrong },
     })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v2')
     expect(wrong).not.toHaveBeenCalled()
-  })
-
-  it('an explicit CAS profile registry replaces its legacy registration map', async () => {
-    const { cas, fn, drv } = await fixture('wasi-cas-v1')
-    const legacy = vi.fn<DerivationRunner>()
-    await expect(evaluateDerivation({
-      cas, drvRefOrHash: drv.ref, runners: { 'wasi-cas-v1': {} },
-      wasiRunners: { [fn]: legacy, '*': legacy },
-    })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-cas-v1')
-    expect(legacy).not.toHaveBeenCalled()
   })
 
   it('memo reuse stays bound to the exact registered implementation and runner availability', async () => {

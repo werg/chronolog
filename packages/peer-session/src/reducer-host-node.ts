@@ -1,8 +1,9 @@
 /** The Node reducer host (docs/KERNEL_WORKER.md): reducer workers on `worker_threads`. */
 import { Worker } from 'node:worker_threads'
-import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 
-export interface NodeReducerHostOptions {
+/** The pool's size and timing (`WorkerReducerHostOptions`) pass through unchanged. */
+export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'maxWorkers' | 'nestedWorkers' | 'agingMs' | 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
   /** The reducer worker module (`@chronolog/peer-session/reducer-worker`), or with `eval`, script source starting it. */
   readonly workerUrl: URL | string
   readonly eval?: boolean
@@ -15,14 +16,6 @@ export interface NodeReducerHostOptions {
    * runs reducer calls in process until then instead of compiling two workers at once.
    */
   readonly deferStart?: boolean
-  /** See `WorkerReducerHostOptions.maxWorkers` (default hardwareConcurrency − 1, 1 on a phone). */
-  readonly maxWorkers?: number
-  /** See `WorkerReducerHostOptions.nestedWorkers`. */
-  readonly nestedWorkers?: number
-  /** See `WorkerReducerHostOptions.agingMs`. */
-  readonly agingMs?: number
-  /** See `WorkerReducerHostOptions.spareAfterMs`. */
-  readonly spareAfterMs?: number
 }
 
 /** The parts of a Node `worker_threads` Worker a reducer endpoint uses. */
@@ -63,6 +56,8 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
     ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
     ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
+    ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
+    ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
     ...(options.spareAfterMs === undefined ? {} : { spareAfterMs: options.spareAfterMs }),
   })
 }

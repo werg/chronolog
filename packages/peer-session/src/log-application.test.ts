@@ -63,6 +63,12 @@ describe('the application session over a log service', () => {
     const facts = a.operations.subscribe({operationId:insert.operationId,signal:stop.signal})[Symbol.asyncIterator]()
     expect((await facts.next()).value).toMatchObject({finalized:false, opId:insert.id})
     expect(await insert.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    // Opt-in final reads on the app itself
+    expect(a.factStatus(insert.id)).toBe('final')
+    expect(a.factStatus('f'.repeat(64))).toBe('unknown')
+    const finalRows = await a.queryFinal('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })
+    expect(finalRows).toMatchObject({ kind: 'final', value: { rows: [{ id: 'a1' }] } })
+    expect(await a.queryFinal('no-such-topic')).toEqual({ kind: 'pending', reason: 'topic-not-bound' })
     // The consumer was paused across settlement. No more writes or syncs are needed.
     const final = facts.next()
     const timer = setTimeout(() => stop.abort(), 200)
@@ -182,7 +188,7 @@ describe('the application session over a log service', () => {
     expect((await second.finalized()).outcome).toBe('accepted')
     expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
     // A time behind a window the signer closed: refused as late (the time was signed as asked)
-    const old = await app.write('notes', 'add', 'old', { authorTimeMs: Date.now() - 60_000 })
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: genesis.createdAtMs + 1 })
     await app.sync()
     expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
     expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
@@ -211,6 +217,47 @@ describe('the application session over a log service', () => {
     const done = await write.finalized()
     expect(done.outcome).toBe('rejected')
     expect(done.rejectionCode).toBe('CONTENT_UNAVAILABLE')
+    // Its local outcome is the refusal too: it left this device's fold
+    expect(await write.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
+    await app.close()
+  }, 60_000)
+
+  it('materialized() answers with the local fold once it holds the write, and never waits for finality', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host),
+      creator: owner,
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    // Offline: nothing this device writes can turn final
+    app.setOnline(false)
+    // The live fold does not hold the write yet when materialized() is asked (as while a rebuild
+    // replaces the engine): its outcomes read as absent until the next change
+    let hidden = true
+    const engineOf = app.session.getEngine.bind(app.session)
+    app.session.getEngine = (domain: string) => {
+      const engine = engineOf(domain)
+      return !hidden ? engine : new Proxy(engine, { get: (target, key) => key === 'getOutcome' ? () => undefined
+        : typeof Reflect.get(target, key) === 'function' ? (...args: unknown[]) => (Reflect.get(target, key) as (...a: unknown[]) => unknown).apply(target, args) : Reflect.get(target, key) })
+    }
+    const write = await app.write('notes', 'add', 'first')
+    const answer = write.materialized()
+    hidden = false
+    await app.write('notes', 'add', 'second') // a change: the fold now holds both
+    const pending = Symbol('pending')
+    expect(await Promise.race([answer, new Promise(resolve => setTimeout(() => resolve(pending), 2_000))]))
+      .toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    expect((await write.inspect()).finalized).toBe(false)
+    expect(app.session.factStatus('notes', write.id)).not.toBe('final')
     await app.close()
   }, 60_000)
 
@@ -341,7 +388,9 @@ describe('final outcomes', () => {
 
 describe('background sync scheduling', () => {
   it('backs off idle polls and respects Retry-After even when visibility kicks a sync', async () => {
-    const host = new LogService(), owner = createLogIdentity()
+    // A connection without signals (no stream of change notices): the session syncs on its timer
+    const service = new LogService(), owner = createLogIdentity()
+    const host = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])) as unknown as LogServiceApi
     // No signers: nothing here waits on finality, and the device signs nothing between polls
     const genesis = await createLog(host, { finality: 'none', creator: owner })
     const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
@@ -377,14 +426,14 @@ describe('background sync scheduling', () => {
     } finally { await app.close(); vi.useRealTimers(); vi.unstubAllGlobals() }
   })
 
-  it('waits out a signal rate limit before either retrying the read or syncing', async () => {
+  it('waits out a signal rate limit before either opening the stream again or syncing', async () => {
     const host = new LogService(), owner = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
     vi.useFakeTimers()
     const times: number[] = []
-    vi.spyOn(app.session, 'readSignals').mockImplementation(async () => {
+    vi.spyOn(app.session, 'watchSignals').mockImplementation(async () => {
       times.push(Date.now())
       throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 20_000 })
     })
@@ -745,17 +794,16 @@ describe('keyrings', () => {
     expect(await d.unlockWith(createLogIdentity())).toBe(0)
     await d.close()
   }, 60_000)
-  // TODO(keyring-migrate): delete with the `keyring_migrate` relation
   // Home recovery as Tendriller runs it (session/log-home.mjs): on an open Home the owner's new device
   // joins on its sign-in and takes the keys sealed to the code's keyring; on an approval-required Home
   // (every device waits, the owner's too) the keyring, an owner there, approves the device first. The
-  // keyring signs nothing but that approval, through its own owner grant: it never needed what its
-  // old account or @signed-in gave it.
+  // keyring signs nothing but that approval, through its own owner grant (a keyring holds nothing
+  // through an account or @signed-in).
   for (const mode of ['open', 'approval'] as const) {
-    it(`brings a new device of the owner into a Home ${mode === 'open' ? 'open to its account' : 'requiring approval'} with a recovery code after its keyring moved to its scope, and the device writes`, async () => {
+    it(`brings a new device of the owner into a Home ${mode === 'open' ? 'open to its account' : 'requiring approval'} with a recovery code, and the device writes`, async () => {
       const { QuickJsSandbox } = await import('@chronolog/materializer')
       const { utf8, hexToBytes } = await import('@chronolog/canonical')
-      const { generateEpochKey, groupEpoch, sealGroupLockbox, deriveLogPrincipal } = await import('./log-session.js')
+      const { generateEpochKey, groupEpoch, deriveLogPrincipal } = await import('./log-session.js')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity({ accountId: 'acct:owner' })
       const group = 'f'.repeat(64)
@@ -769,18 +817,14 @@ describe('keyrings', () => {
       await setup.bootFromHost()
       const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
       expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-      const recovery = () => deriveLogPrincipal(new Uint8Array(32).fill(mode === 'open' ? 4 : 5), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId), accountId: 'keyring:recovery' })
+      const recovery = () => deriveLogPrincipal(new Uint8Array(32).fill(mode === 'open' ? 4 : 5), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId) })
       const k = recovery()
-      // Enrolled the old way: a device of account keyring:recovery, an owner on an approval-required Home
-      expect((await setup.submitAuthority([
-        ...admitAs(k.publicKeyHex, mode === 'approval' ? 'owner' : 'reader', 'keyring:recovery'),
-        { relation: 'member_wrap_key', principalHex: k.publicKeyHex, wrapKeyHex: bytesToHex(k.wrapPublicKey) },
-      ])).ok).toBe(true)
-      await setup.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: k.publicKeyHex, recipientWrapPublicKey: k.wrapPublicKey })])
       const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       const a = await open(owner)
       a.session.setGroupKey(group, 1, key)
       await a.sync()
+      // As session/log-home.mjs enrolls it: an owner on an approval-required Home
+      await a.enrollKeyring(k, { scope: 'recovery', ...(mode === 'approval' ? { role: 'owner' } : {}) })
       expect(a.keyrings({ scope: 'recovery' })).toMatchObject([{ principalHex: k.publicKeyHex, role: mode === 'approval' ? 'owner' : 'reader' }])
       if (mode === 'approval') {
         await a.setAdmissionMode('approval')
@@ -809,63 +853,6 @@ describe('keyrings', () => {
     }, 60_000)
   }
 
-  // TODO(keyring-migrate): delete with the `keyring_migrate` relation
-  it('keeps a keyring enrolled under a keyring:recovery account opening the page, and moves it to its scope when an owner opens the page', async () => {
-    const { QuickJsSandbox } = await import('@chronolog/materializer')
-    const { utf8, hexToBytes } = await import('@chronolog/canonical')
-    const { generateEpochKey, groupEpoch, sealGroupLockbox, deriveLogPrincipal } = await import('./log-session.js')
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity(), dave = createLogIdentity(), erin = createLogIdentity()
-    const group = 'e'.repeat(64)
-    const key = generateEpochKey()
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    await setup.bootFromHost()
-    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-    // A recovery code's keyring, as Tendriller derives it (the account label does not change its keys)
-    const code = new Uint8Array(32).fill(3)
-    const recovery = () => deriveLogPrincipal(code, 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId), accountId: 'keyring:recovery' })
-    const k = recovery()
-    // The old enrollment, as a client before keyring scopes wrote it: a device of account
-    // keyring:recovery, with its wrap key and a lockbox of the epoch
-    expect((await setup.submitAuthority([
-      ...admitAs(k.publicKeyHex, 'reader', 'keyring:recovery'),
-      { relation: 'member_wrap_key', principalHex: k.publicKeyHex, wrapKeyHex: bytesToHex(k.wrapPublicKey) },
-      ...admitAs(dave.publicKeyHex, 'reader'),
-      ...admitAs(erin.publicKeyHex, 'reader'),
-    ])).ok).toBe(true)
-    await setup.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: k.publicKeyHex, recipientWrapPublicKey: k.wrapPublicKey })])
-    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    // A device that cannot admit leaves it as it is, and the code opens the page there
-    const d = await open(dave)
-    await d.sync()
-    expect(d.members().find(m => m.principalHex === k.publicKeyHex)?.accountId).toBe('keyring:recovery')
-    expect(d.keyrings()).toEqual([])
-    expect(await d.unlockWith(recovery())).toBe(1)
-    await d.close()
-    // The owner opens the page: one fact moves it to its scope, with nothing for the owner to do
-    const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
-    await a.sync()
-    expect(a.keyrings({ scope: 'recovery' }).map(m => m.principalHex)).toEqual([k.publicKeyHex])
-    expect(a.members().find(m => m.principalHex === k.publicKeyHex)).toMatchObject({ role: 'reader', keyringScope: 'recovery', wrapKey: true })
-    expect(a.members().find(m => m.principalHex === k.publicKeyHex)?.accountId).toBeUndefined()
-    // Opening again changes nothing more
-    const facts = a.session.authority!.latest().registers.timeMs
-    await a.sync()
-    expect(a.session.authority!.latest().registers.timeMs).toBe(facts)
-    await (await a.write('notes', 'add', { text: 'after the move' })).finalized()
-    await a.close()
-    // The recovery code still opens the page on another device
-    const e = await open(erin)
-    await e.sync()
-    expect(e.keyrings({ scope: 'recovery' }).map(m => m.principalHex)).toEqual([k.publicKeyHex])
-    expect(await e.unlockWith(recovery())).toBe(1)
-    expect(e.topic('notes')).toEqual([{ text: 'after the move' }])
-    await e.close()
-  }, 60_000)
 })
 
 describe('enrolling a keyring again', () => {
@@ -997,6 +984,11 @@ describe('enrolling a keyring again', () => {
     await a.admitMember({ principalHex: k5.publicKeyHex, role: 'reader' })
     await expect(a.enrollKeyring(k5, { scope: 'recovery' })).rejects.toMatchObject({ code: 'KEYRING_SCOPE_CONFLICT' })
     await expect(a.enrollKeyring(k5, { scope: 'Not A Scope' })).rejects.toMatchObject({ code: 'KEYRING_SCOPE_INVALID' })
+    // The account form keyrings once had is refused, by the call and by the log
+    const k6 = createLogIdentity(seeds(19))
+    await expect(a.enrollKeyring(k6, 'keyring:recovery' as never)).rejects.toMatchObject({ code: 'KEYRING_SCOPE_REQUIRED' })
+    await expect(a.admitMember({ principalHex: k6.publicKeyHex, role: 'reader', accountId: 'keyring:recovery' })).rejects.toMatchObject({ code: 'AUTHORITY_KEYRING_ACCOUNT' })
+    expect(a.members().some(m => m.principalHex === k6.publicKeyHex)).toBe(false)
     // A key that is a member signed in as an account is a device of that account, not a keyring
     const k3 = createLogIdentity(seeds(15))
     await a.admitMember({ principalHex: k3.publicKeyHex, role: 'reader', accountId: 'acct:someone' })
@@ -1793,6 +1785,7 @@ describe('a session served over a message port', () => {
     await remote.presence.set({ name: 'port' })
     expect(app.presence.state).toEqual({ name: 'port' })
     expect(remote.presence.list()).toEqual(app.presence.list())
+    expect(remote.presence.members()).toEqual(app.presence.members())
     leaveRoom()
     await vi.waitFor(() => expect(app.signals.joined()).not.toContain('room'))
     // Content calls take an AbortSignal (honored on this side; it cannot cross the port)
@@ -1977,10 +1970,13 @@ describe('live signals over the log service', () => {
     ])
     expect(await atC).toEqual([{ topic: 'ping', payload: { hello: 'everyone' }, authorId: owner.publicKeyHex }])
 
-    // The relay holds only ciphertext on a private log
-    const relayed = await b.session.readSignals({})
-    expect(relayed.signals.length).toBeGreaterThanOrEqual(3)
-    for (const s of relayed.signals) expect(JSON.stringify(s.payload)).not.toContain('everyone')
+    // The relay holds only ciphertext on a private log: a new stream of b's is answered with what it holds
+    const relayed: RelayedSignal[] = []
+    const held = new AbortController()
+    void b.session.watchSignals({}, batch => { relayed.push(...batch.signals); held.abort() }, held.signal)
+    await vi.waitFor(() => expect(held.signal.aborted).toBe(true))
+    expect(relayed.length).toBeGreaterThanOrEqual(3)
+    for (const s of relayed) expect(JSON.stringify(s.payload)).not.toContain('everyone')
 
     // Someone who is not a reader cannot send or listen
     const o = await open(outsider)
@@ -1990,24 +1986,23 @@ describe('live signals over the log service', () => {
       topic: 'ping', to: null, body: { kind: 'clear', text: '"x"' },
     }).bytes
     await expect(o.session.relaySignalFrame(forged)).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
-    await expect(o.session.readSignals({})).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
+    await expect(o.session.watchSignals({}, () => {}, new AbortController().signal)).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
     stop.abort()
     for (const s of [a, b, c, o]) await s.close()
   }, 60_000)
 })
 
 describe('live signals pushed by the host', () => {
-  it('receives over a pushed stream without polling, and still reads only its own', async () => {
+  it('receives over a pushed stream, and still reads only its own', async () => {
     const { LOG_SERVICE_METHODS } = await import('./log-session.js')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const watchers = new Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>()
     service.signalListener = (logId, signal) => {
       for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
     }
-    let reads = 0
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      readSignals: (...args: unknown[]) => { reads += 1; return (service.readSignals as (...a: unknown[]) => unknown)(...args) },
+      relaySignalFrame: (logId: string, frame: Uint8Array, to: string | null = null) => service.relaySignalFrame(logId, frame, to),
       watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
         const first = await service.authorizeSignalWatch(request)
         onSignals(first)
@@ -2039,7 +2034,6 @@ describe('live signals pushed by the host', () => {
     await a.signals.send('feed', 'first')
     await a.signals.send('feed', 'second')
     expect(await got).toEqual(['first', 'second'])
-    expect(reads).toBe(0)
     stop.abort()
     await a.close()
     await b.close()

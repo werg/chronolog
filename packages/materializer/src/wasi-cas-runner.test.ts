@@ -197,7 +197,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { '*': createWasiCasRunner() },
+        runners: { 'wasi-cas-v1': { '*': createWasiCasRunner() } },
       })
       expect(res.fromCache).toBe(false)
       const outNode = await cas.get(res.outputHash, 'public')
@@ -230,7 +230,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { '*': createWasiCasRunner() },
+        runners: { 'wasi-cas-v1': { '*': createWasiCasRunner() } },
       })).rejects.toThrow(/WASI_NONDETERMINISTIC_RANDOM/u)
     } finally {
       sandbox.dispose()
@@ -272,7 +272,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { '*': createWasiCasRunner() },
+        runners: { 'wasi-cas-v1': { '*': createWasiCasRunner() } },
       })).rejects.toThrow(/WASI_FUEL_EXHAUSTED/u)
     } finally {
       sandbox.dispose()
@@ -303,7 +303,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: rawMod } }) },
+        runners: { 'wasi-cas-v1': { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: rawMod } }) } },
       })).rejects.toThrow(/WASI_UNINSTRUMENTED_PRECOMPILED_MODULE/u)
 
       // Properly instrumented precompiled module succeeds identically!
@@ -312,7 +312,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: precompiled } }) },
+        runners: { 'wasi-cas-v1': { '*': createWasiCasRunner({ precompiledModules: { [wasmRef]: precompiled } }) } },
       })
       const outTree = decodeTreeNode((await cas.get(res.outputHash, 'public'))!.bytes)
       const copiedBytes = await readBlobDag(cas, parseCasRef(outTree.entries['copied.txt']!), 'public')

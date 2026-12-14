@@ -25,6 +25,7 @@ import type {
   LogRevision,
   LogPeerInfo,
   LogPresenceEntry,
+  LogPresenceMember,
   LogSignal,
   LogSignalSendOptions,
   LogOperation,
@@ -94,7 +95,7 @@ type OwnerMessage =
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'signal'; readonly subscription: number; readonly signal: LogSignal }
-  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[] }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[]; readonly members: readonly LogPresenceMember[] }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'peers'; readonly enabled: boolean; readonly peers: readonly LogPeerInfo[] }
 
 /**
@@ -114,7 +115,7 @@ const READ_METHODS = new Set([
   'snapshot', 'query', 'readView.open', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
-  'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'peers.list',
+  'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
   'releases', 'routes', 'history', 'exportHistory', 'simulate',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
@@ -328,6 +329,7 @@ export function serveLogApplication(
     removeMember: (principalHex: string) => session.removeMember(principalHex),
     setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
     bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
+    rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
     sync: () => session.sync(),
     setOnline: (online: boolean) => session.setOnline(online),
     'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
@@ -384,6 +386,7 @@ export function serveLogApplication(
     },
     'presence.set': (state: unknown) => session.presence.set(state),
     'presence.list': () => session.presence.list(),
+    'presence.members': () => session.presence.members(),
     'peers.list': () => ({ enabled: session.peers.enabled, peers: session.peers.list() }),
   }
   const onMessage = (event: MessageEvent) => {
@@ -412,7 +415,7 @@ export function serveLogApplication(
     post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), lastOps: lastOpsOf(session, change.changedTopics), grants: grantsOf(session) }))
   const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status, grants: grantsOf(session) }))
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
-  const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries }))
+  const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries, members: session.presence.members() }))
   const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
   return () => {
     port.removeEventListener('message', onMessage)
@@ -510,6 +513,8 @@ export interface RemoteLogApplication {
   setDisplayName(displayName: string | null): Promise<void>
   /** Bind a topic to a pinned module on-log (`LogApplicationSession.bindTopic`). */
   bindTopic(params: Parameters<LogApplicationSession['bindTopic']>[0]): Promise<void>
+  /** Rebind a bound topic to another pinned program, keeping its state (`LogApplicationSession.rebindTopic`). */
+  rebindTopic(params: Parameters<LogApplicationSession['rebindTopic']>[0]): ReturnType<LogApplicationSession['rebindTopic']>
   /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
   forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
   /** A live branch the owner holds (`LogApplicationSession.branch`): local in-memory or shared child log. */
@@ -540,6 +545,8 @@ export interface RemoteLogApplication {
     list(): readonly LogPresenceEntry[]
     online(): readonly LogPresenceEntry[]
     get(device: string): LogPresenceEntry | undefined
+    /** Each session's presence (`list` merges them per device). */
+    members(): readonly LogPresenceMember[]
     onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void
   }
   /** The owner's peer links (`LogApplicationSession.peers`), kept current here. */
@@ -596,6 +603,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   const signalListeners = new Map<number, (signal: LogSignal) => void>()
   let nextSubscription = 1
   let presenceEntries: readonly LogPresenceEntry[] = []
+  let presenceMembers: readonly LogPresenceMember[] = []
   let peerList: readonly LogPeerInfo[] = []
   let peersEnabled = false
   const presenceListeners = new Set<(entries: readonly LogPresenceEntry[]) => void>()
@@ -626,6 +634,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         signalListeners.get(m.subscription)?.(m.signal)
       } else if (m.event === 'presence') {
         presenceEntries = m.entries
+        presenceMembers = m.members
         each(presenceListeners, presenceEntries)
       } else if (m.event === 'peers') {
         peersEnabled = m.enabled
@@ -671,11 +680,13 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   revision = first.revision
   status = first.status
   // Presence and links as they are now; events keep them current
-  const [presenceNow, peersNow] = await Promise.all([
+  const [presenceNow, membersNow, peersNow] = await Promise.all([
     call<readonly LogPresenceEntry[]>('presence.list'),
+    call<readonly LogPresenceMember[]>('presence.members'),
     call<{ enabled: boolean; peers: readonly LogPeerInfo[] }>('peers.list'),
   ])
   presenceEntries = presenceNow
+  presenceMembers = membersNow
   peersEnabled = peersNow.enabled
   peerList = peersNow.peers
 
@@ -886,6 +897,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     removeMember: principalHex => call('removeMember', principalHex),
     setDisplayName: displayName => call('setDisplayName', displayName),
     bindTopic: params => call('bindTopic', params),
+    rebindTopic: params => call('rebindTopic', params),
     async forkSql(topic) {
       const opened = await call<{ id: number; topic: string; baseRoot: string | null; baseLastOpId: string | null; root: string | null }>('sqlBranch.open', topic)
       let root = opened.root
@@ -940,6 +952,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       list: () => presenceEntries,
       online: () => presenceEntries.filter(e => e.online && e.device !== first.publicKeyHex),
       get: device => presenceEntries.find(e => e.device === device),
+      members: () => presenceMembers,
       onChange(listener) {
         presenceListeners.add(listener)
         return () => { presenceListeners.delete(listener) }

@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, parseCargoTests, theoremLines } from './lib/mutations.mjs'
+import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 test('the checked-in inventory contains every group and only unique, applicable edits', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mutation-inventory-'))
@@ -98,4 +98,26 @@ test('a Rust case kills a mutant only through an assertion panic in its named ca
     { stdout: caughtOut.replace('test other ... ok', 'test other ... ignored') },
     { stdout: caughtOut.replace('test other ... ok', 'test renamed ... ok') },
   ]) assert.throws(() => check(run))
+})
+
+test('a mutant may take three times its baseline, never under two minutes, or the configured cap', () => {
+  assert.equal(mutationCapMs(undefined, {}), 600_000)
+  assert.equal(mutationCapMs(10_000, {}), 120_000)
+  assert.equal(mutationCapMs(137_000, {}), 411_000)
+  assert.equal(mutationCapMs(40_000.2, {}), 120_003)
+  assert.equal(mutationCapMs(137_000, { CHRONOLOG_MUTATION_TIMEOUT_MS: '90000' }), 90_000)
+  assert.equal(mutationCapMs(undefined, { CHRONOLOG_MUTATION_TIMEOUT_MS: '' }), 600_000)
+  for (const bad of ['0', '-5', '1.5', 'soon']) {
+    assert.throws(() => mutationCapMs(1, { CHRONOLOG_MUTATION_TIMEOUT_MS: bad }), /positive integer/u)
+  }
+})
+
+test('a timed-out process is reported with its cap, apart from crashes and verdicts', () => {
+  const timedOut = Object.assign(new Error('spawnSync node ETIMEDOUT'), { code: 'ETIMEDOUT' })
+  assert.equal(spawnFailure({ error: timedOut, signal: 'SIGKILL', status: null }, 411_000), 'Timed out after the 411000 ms cap')
+  assert.equal(spawnFailure({ error: new Error('spawn lean ENOENT'), status: null }, 1), 'spawn lean ENOENT')
+  assert.equal(spawnFailure({ signal: 'SIGSEGV', status: null }, 1), 'Abnormal exit: SIGSEGV')
+  assert.equal(spawnFailure({ status: 2 }, 1), 'Abnormal exit: 2')
+  assert.equal(spawnFailure({ status: 0 }, 1), null)
+  assert.equal(spawnFailure({ status: 1 }, 1), null)
 })

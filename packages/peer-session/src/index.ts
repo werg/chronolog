@@ -8,6 +8,18 @@ export {
 export * from './definition.js'
 export * from './device.js'
 export * from '@chronolog/authority'
+// The fact kernel, Prolly trees and Datalog, from this one entry (the portable authority codec carries none of them).
+export * from '@chronolog/prolly'
+export * from '@chronolog/datalog'
+export * from '@chronolog/kernel'
+
+// Explicitly disambiguate shared fuel & crypto-size symbols across @chronolog/protocol, @chronolog/kernel, and @chronolog/datalog.
+export { DEFAULT_COST_SCHEDULE, computeTotalFuel } from '@chronolog/kernel'
+export type { CostSchedule, UsageVector } from '@chronolog/kernel'
+export {
+  DEFAULT_COST_SCHEDULE as DATALOG_DEFAULT_COST_SCHEDULE,
+  computeTotalFuel as computeDatalogFuel,
+} from '@chronolog/datalog'
 /**
  * Process-wide Chronolog performance counters (`vm.*` invocations and verify memo hits,
  * `session.open.*`, `kernel.*` timings, `envelope.decrypt`, ...) for diagnostics and benches.
@@ -108,14 +120,14 @@ export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_S
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
 export * from './application-binding.js'
 
-// Unified LogService, LogSession, Datalog authority registers, and Derivations (Prolly/Datalog/Kernel re-exported via @chronolog/authority).
+// Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
-export { LogSignals, LogPresence, linkDigestOf, type LogSignalsHost, type LogSignalRoute } from './log-signals.js'
+export { LogSignals, LogPresence, linkDigestOf, signalMember, signalMemberDevice, type LogSignalsHost, type LogSignalRoute, type LogPresenceMember } from './log-signals.js'
 export { signLogSignalFrame, verifyLogSignalFrame, signalRecipientDigest, LogSignalFrameError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody } from './log-signal-frame.js'
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
 export { reconcilePeerSessions, PeerFactLink, PEER_FACT_PROTOCOL_VERSION, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
@@ -124,7 +136,6 @@ export * from './log-sql-branch.js'
 export * from './log-recovery.js'
 export {
   createSessionEffects,
-  isVerifiedEffectRelease,
   type EffectReleasePage,
   type EffectReleaseRequest,
   type EffectReleaseResult,
@@ -136,7 +147,6 @@ export {
 export {
   createEffectDeliverySupervisor,
   createTransactionalEffectSink,
-  deliverLogEffects,
   type LogEffectDeliveryPass,
   type EffectDeliveryRecord,
   type EffectDispatchRequest,
@@ -151,6 +161,6 @@ export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
-export { logTimeKey, type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, validLogEntry, entryFactId, evaluateLogAuthority, compareAuthored } from './log-entries.js'
+export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority, compareAuthored } from './log-entries.js'
 export * from './log-anchors.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
