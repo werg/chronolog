@@ -27,6 +27,8 @@ export interface LogSessionPersistenceAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
+  /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
+  readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
   restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
   rebuildDomainEngine(domain: string): Promise<void>
@@ -60,6 +62,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     if (!byEpoch) session.groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
     byEpoch.set(k.epoch, k.key)
   }
+  // Before any fold: a claim disproved in an earlier session is never shown again
+  for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)

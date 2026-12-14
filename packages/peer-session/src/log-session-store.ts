@@ -31,6 +31,15 @@ export interface StoredQuotaRefusal {
   readonly requeued: boolean
 }
 
+/** A claim this device disproved by running it: never taken again, also after a reopen. */
+export interface StoredDisproof {
+  readonly disproof: string
+  readonly domain: string
+  readonly drvHash: string
+  readonly claimedOutputRoot: string
+  readonly claimers: readonly string[]
+}
+
 export type { LogCheckpointBase }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
@@ -46,6 +55,7 @@ export interface LoadedSessionState {
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
+  readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
 }
 
@@ -147,6 +157,11 @@ export class LogSessionStore {
     this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
   }
 
+  /** Keep a claim this device disproved by running it (`DerivationOverturn.disproof`). */
+  putDisproof(record: StoredDisproof): void {
+    this.#put(`dc/${seg(record.disproof)}`, record)
+  }
+
   deleteOutbox(factId: string): void {
     this.#del(`o/${factId}`)
   }
@@ -167,6 +182,7 @@ export class LogSessionStore {
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
+    const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
@@ -191,6 +207,9 @@ export class LogSessionStore {
         case 'q':
           quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
+        case 'dc':
+          disproofs.push(value as StoredDisproof)
+          break
         case 'k':
           groupKeys.push(value as LoadedSessionState['groupKeys'][number])
           break
@@ -206,6 +225,7 @@ export class LogSessionStore {
       facts,
       outbox,
       quotaRefusals,
+      disproofs,
       groupKeys,
     }
   }

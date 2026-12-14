@@ -75,6 +75,11 @@ export interface DerivationDispute {
 export interface DerivationOverturn {
   readonly request: DeriveRequest
   readonly drvHash: string
+  /**
+   * The disproved claim's key (its run, read set and output): kept by the session
+   * (`isDisproved`), so a replica that reopens never takes that claim again.
+   */
+  readonly disproof: string
   readonly claimedOutputRoot: string
   readonly executedOutputRoot: string
   readonly claimers: readonly string[]
@@ -161,6 +166,8 @@ export interface DerivationTableOptions {
   readonly onDispute?: (dispute: DerivationDispute) => void
   /** Signers that claimed two outputs for one run; none of their claims count. */
   readonly onEquivocation?: (signerHex: string, drvHash: string, readsRoot: string) => void
+  /** A claim this replica disproved before, here or in an earlier session (`DerivationOverturn.disproof`). */
+  readonly isDisproved?: (disproof: string) => boolean
   /** A claimed answer `verifyClaimed` contradicted. */
   readonly onOverturn?: (overturn: DerivationOverturn) => void
   /** A claimed answer was run here to check it (`verifyClaimed`, `verifyRequest`), matching or not. */
@@ -658,8 +665,9 @@ export class DerivationTable implements DeriveHost {
       return null
     }
     this.#overturned++
-    if (a.view !== undefined) this.#disproved.add(claimKey(a.keys, a.readsRoot, a.outputRoot))
-    const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
+    const disproof = claimKey(a.keys, a.readsRoot, a.outputRoot)
+    this.#disproved.add(disproof)
+    const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, disproof, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
     this.#options.onOverturn?.(overturn)
     return overturn
   }
@@ -754,7 +762,8 @@ export class DerivationTable implements DeriveHost {
       const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads, view))) continue
       for (const [outputRoot, signers] of enough) {
-        if (this.#disproved.has(claimKey(keys, readsRoot, outputRoot))) continue
+        const key = claimKey(keys, readsRoot, outputRoot)
+        if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue
         qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
       }
     }

@@ -587,6 +587,8 @@ export class LogSession {
    */
   readonly #liveFold = new Map<string, Omit<FoldedCut, 'engine'>>()
   readonly #pendingOutbox: PendingOutboxItem[] = []
+  /** Claims this device disproved by running them, kept in the store: never taken again. */
+  readonly #disproved = new Set<string>()
   readonly #notificationViews = new Map<string, NotificationViewSpec>()
   #activeNotificationView: NotificationViewSpec | null = null
   readonly #subscriptionsByGroup = new Map<string, { subscriptionId: string; selectors: readonly string[]; layer1Wakeups: boolean }>()
@@ -685,8 +687,12 @@ export class LogSession {
           },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
+          isDisproved: key => this.#disproved.has(key),
           onOverturn: o => {
             this.#costs.add('overturnedSteps')
+            // Kept, so a reopened replica never shows the false answer again before verifying
+            this.#disproved.add(o.disproof)
+            this.#store?.putDisproof({ disproof: o.disproof, domain: binding.domain, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, claimers: o.claimers })
             // Verification can stop on the next answer. Invalidate now, before that await.
             this.#settledEngines.delete(binding.domain)
             this.#liveFolds.delete(binding.domain)
@@ -4570,6 +4576,7 @@ export class LogSession {
       ingestClaims: (...args) => this.#ingestClaims(...args),
       restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
       pendingOutbox: this.#pendingOutbox,
+      disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       setGroupKey: (...args) => this.setGroupKey(...args),
       get changeSource() { return session.#changeSource },

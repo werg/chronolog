@@ -158,6 +158,45 @@ describe('lazy against eager replicas', () => {
     expect(JSON.parse(run.lazy.domains['os']!)).toMatchObject({ topics: [['process', expect.any(String), [1, 2]]] })
   }, 60_000)
 
+  it('a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again', async context => {
+    const lying = new QuickJsSandbox()
+    context.onTestFinished(() => lying.dispose?.())
+    const honest = lying.invoke.bind(lying)
+    let derives = 0
+    // The owner's device answers its first derivation falsely and claims that answer
+    vi.spyOn(lying, 'invoke').mockImplementation(async input =>
+      input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
+    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
+      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
+      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+      host: { module: casRef(await a.cas.put(utf8(`export default {
+        derive({ inputs }) { return { output: inputs.n, reads: {} }; },
+        query() { return true; }
+      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+    }), lying)
+    for (const n of [1, 2]) {
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+    }
+    await app.sync()
+    expect(await app.query('process', null)).toEqual([99, 2])
+
+    const store = new MemoryBytesStore()
+    const lazy = await open(TRUST)(store)
+    expect(await lazy.query('process', null)).toEqual([99, 2])
+    expect(await lazy.session.verify()).toEqual({ verified: 2, overturned: 1 })
+    expect(await lazy.query('process', null)).toEqual([1, 2])
+    await lazy.close()
+    // Reopened from its store: the disproved claim is not taken again, so the step runs here
+    const reopened = await open(TRUST)(store)
+    context.onTestFinished(() => reopened.close())
+    expect(await reopened.query('process', null)).toEqual([1, 2])
+    expect(reopened.attestation()).toMatchObject({ claimed: 1, executed: 1 })
+    // A replica with another store still takes the claim until it verifies
+    const fresh = await open(TRUST)(new MemoryBytesStore())
+    context.onTestFinished(() => fresh.close())
+    expect(await fresh.query('process', null)).toEqual([99, 2])
+  }, 60_000)
+
   it('a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
