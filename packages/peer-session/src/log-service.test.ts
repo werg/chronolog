@@ -609,6 +609,81 @@ describe('hosted log service', () => {
     await expect(client.info()).rejects.toThrow('LOG_SERVICE_TIMEOUT')
   })
 
+  it('relays frames over an open signal stream with no request, waits for one opening, and goes by request otherwise', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner })
+    let seq = 0
+    const frame = () => {
+      const issuedAtMs = Date.now()
+      return signLogSignalFrame(owner.signingSeed, {
+        logId, author: owner.publicKeyHex, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
+      }).bytes
+    }
+    // The service's side of each stream: it answers the signed request (when `answer` lets it), then
+    // relays the frames sent on it; `refuse` answers relays with an error, `drop` closes unanswered
+    const handler = createLogServiceHandler(host)
+    const posts: string[] = []
+    const fetch = async (input: string, init: RequestInit): Promise<Response> => {
+      posts.push(new URL(input).pathname)
+      return (await handler(new Request(input, init)))!
+    }
+    let answer = Promise.resolve()
+    let mode: 'relay' | 'refuse' | 'drop' = 'relay'
+    const sockets: FakeSocket[] = []
+    class FakeSocket extends EventTarget {
+      readyState = 0
+      sent: unknown[] = []
+      constructor(readonly url: string, readonly protocol: string) {
+        super()
+        sockets.push(this)
+        queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')) })
+      }
+      reply(body: unknown) { const event = new Event('message') as Event & { data?: string }; event.data = encodeLogWire(body); this.dispatchEvent(event) }
+      send(text: string) {
+        const message = decodeLogWire(text) as { relay?: number; args?: [string, Uint8Array, string | null]; logId?: string }
+        this.sent.push(message)
+        if (message.relay === undefined) { void answer.then(() => this.reply({ ring: 'r', cursor: 0, signals: [] })); return }
+        if (mode === 'drop') { this.close(); return }
+        if (mode === 'refuse') { this.reply({ relayed: message.relay, error: 'SIGNAL_UNAUTHORIZED' }); return }
+        void host.relaySignalFrame(...message.args!).then(result => this.reply({ relayed: message.relay, result }), err => this.reply({ relayed: message.relay, error: String(err.message) }))
+      }
+      close() { if (this.readyState > 1) return; this.readyState = 3; queueMicrotask(() => this.dispatchEvent(new Event('close'))) }
+    }
+    const client = connectLogService('http://service.test/log', { fetch, webSocket: FakeSocket as unknown as typeof WebSocket })
+    const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: owner, issuedAtMs: Date.now(), body: {} })
+    // No stream: by request
+    await expect(client.relaySignalFrame(logId, frame(), null)).resolves.toMatchObject({ seq: 1 })
+    expect(posts).toEqual(['/log/relaySignalFrame'])
+    // A stream opening and not answered yet: the frame waits for it, then goes over it
+    let release = () => {}
+    answer = new Promise<void>(resolve => { release = resolve })
+    const stop = new AbortController()
+    const watching = client.watchSignals!(poll(), () => {}, stop.signal)
+    const early = client.relaySignalFrame(logId, frame(), null)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    release()
+    await expect(early).resolves.toMatchObject({ seq: 2 })
+    // Open: each frame goes over the stream, none by request
+    await expect(client.relaySignalFrame(logId, frame(), null)).resolves.toMatchObject({ seq: 3 })
+    expect(posts).toEqual(['/log/relaySignalFrame'])
+    expect(sockets[0]!.sent).toMatchObject([{ logId }, { relay: 1 }, { relay: 2 }])
+    // The service's refusal is the call's
+    mode = 'refuse'
+    await expect(client.relaySignalFrame(logId, frame(), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    // A stream that closes before it answers a frame: the frame goes by request
+    mode = 'drop'
+    await expect(client.relaySignalFrame(logId, frame(), null)).resolves.toMatchObject({ seq: 4 })
+    expect(posts).toEqual(['/log/relaySignalFrame', '/log/relaySignalFrame'])
+    await watching
+    // Closed: by request again
+    mode = 'relay'
+    await expect(client.relaySignalFrame(logId, frame(), null)).resolves.toMatchObject({ seq: 5 })
+    expect(posts).toHaveLength(3)
+    stop.abort()
+  })
+
   it('lets an anonymous guest send, read and watch signals when anyone can write', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

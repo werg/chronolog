@@ -520,7 +520,8 @@ export function connectLogService(
     readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
     /**
      * Open pushed signal streams at `<base>/signals` (a WebSocket; the default when the realm has
-     * one). `false`: sessions read `readSignals` now and then instead (a request answered at once).
+     * one), and send relayed signal frames over one while it is open. `false`: sessions read
+     * `readSignals` now and then and relay frames by request instead.
      */
     readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
     /**
@@ -608,12 +609,68 @@ export function connectLogService(
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
   const Socket = options?.webSocket === false ? undefined : (options?.webSocket ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return methods as unknown as LogServiceApi
+  // The open signal streams. One the service answered (its first batch) also carries this
+  // connection's relayed frames (`{ relay, args }`, answered `{ relayed, result | error }`): a
+  // frame costs no request while a stream is open
+  const streams = new Set<SignalStream>()
+  let relays = 0
+  const relayByRequest = (args: readonly [string, Uint8Array, string | null]) => call('relaySignalFrame', args) as Promise<RelayReceipt>
+  /** A stream of `logId` that carries frames: an answered one, or one still opening (waited for, briefly). */
+  const streamFor = async (logId: string): Promise<SignalStream | null> => {
+    const all = [...streams].filter(s => s.logId === logId && s.ws.readyState <= SOCKET_OPEN)
+    const answered = all.find(s => s.answered && s.ws.readyState === SOCKET_OPEN)
+    if (answered !== undefined || all.length === 0) return answered ?? null
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), Math.min(timeoutMs, SIGNAL_STREAM_WAIT_MS)) })
+    try {
+      const opened = await Promise.race([...all.map(s => s.ready.then(ok => ok ? s : false)), late])
+      return opened === false || opened.ws.readyState !== SOCKET_OPEN ? null : opened
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null): Promise<RelayReceipt> => {
+    const args = [logId, frame, to] as const
+    const stream = await streamFor(logId)
+    if (stream === null) return relayByRequest(args)
+    return new Promise<RelayReceipt>((resolve, reject) => {
+      const id = ++relays
+      const timer = setTimeout(() => {
+        stream.pending.delete(id)
+        reject(new Error(`LOG_SERVICE_TIMEOUT: relaySignalFrame took over ${timeoutMs} ms`))
+      }, timeoutMs)
+      const done = (settle: () => void) => {
+        clearTimeout(timer)
+        stream.pending.delete(id)
+        settle()
+      }
+      stream.pending.set(id, {
+        answer: body => done(() => body.error !== undefined ? reject(new Error(body.error)) : resolve(body.result as RelayReceipt)),
+        // The stream closed before it answered: by request instead
+        lost: () => done(() => { relayByRequest(args).then(resolve, reject) }),
+      })
+      try {
+        stream.ws.send(encodeLogWire({ relay: id, args }))
+      } catch {
+        stream.pending.get(id)?.lost()
+      }
+    })
+  }
   const watchSignals: NonNullable<LogServiceApi['watchSignals']> = (request, onSignals, signal) =>
     new Promise<void>((resolve, reject) => {
       if (signal.aborted) return resolve()
       const ws = new Socket(`${base.replace(/^http/u, 'ws')}/signals`, LOG_SIGNAL_PROTOCOL)
       let opened = false
+      let answer: (ok: boolean) => void = () => {}
+      const stream: SignalStream = { logId: request.logId, ws, answered: false, ready: new Promise<boolean>(resolve => { answer = resolve }), pending: new Map() }
+      streams.add(stream)
+      const ended = () => {
+        streams.delete(stream)
+        answer(false)
+        for (const relay of [...stream.pending.values()]) relay.lost()
+      }
       const stop = () => {
+        ended()
         try {
           ws.close(1000, 'done')
         } catch {
@@ -628,13 +685,20 @@ export function connectLogService(
       })
       ws.addEventListener('message', event => {
         try {
-          const frame = decodeLogWire(String(event.data)) as { readonly error?: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }
+          const frame = decodeLogWire(String(event.data)) as { readonly error?: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[]; readonly relayed?: unknown; readonly result?: unknown }
+          if (typeof frame.relayed === 'number') {
+            stream.pending.get(frame.relayed)?.answer(frame)
+            return
+          }
           if (frame.error !== undefined) {
             signal.removeEventListener('abort', stop)
+            ended()
             ws.close(1000, 'refused')
             reject(new Error(frame.error))
             return
           }
+          stream.answered = true
+          answer(true)
           heard(frame)
           onSignals(frame)
         } catch {
@@ -643,6 +707,7 @@ export function connectLogService(
       })
       ws.addEventListener('close', () => {
         signal.removeEventListener('abort', stop)
+        ended()
         if (opened) resolve()
         else reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
       })
@@ -650,8 +715,23 @@ export function connectLogService(
         // `close` follows
       })
     })
-  return { ...methods, watchSignals } as unknown as LogServiceApi
+  return { ...methods, relaySignalFrame, watchSignals } as unknown as LogServiceApi
 }
+
+type RelayReceipt = { readonly ring: string; readonly seq: number }
+interface SignalStream {
+  readonly logId: string
+  readonly ws: WebSocket
+  /** The service answered the stream's signed request: it carries frames. */
+  answered: boolean
+  /** Whether the service answers the signed request (false: refused, or closed first). */
+  readonly ready: Promise<boolean>
+  /** Frames sent on the stream and not answered yet, by relay id. */
+  readonly pending: Map<number, { readonly answer: (body: { readonly result?: unknown; readonly error?: string }) => void; readonly lost: () => void }>
+}
+const SOCKET_OPEN = 1
+/** How long a frame waits for a stream that is opening (a reload's first frames) before it goes by request. */
+const SIGNAL_STREAM_WAIT_MS = 5_000
 
 /** The WebSocket subprotocol of a log service's pushed signal stream (`<base>/signals`). */
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
