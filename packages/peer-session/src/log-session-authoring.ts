@@ -8,8 +8,10 @@ import {
   computeIntentId,
   decodeSignedFact,
   MAX_FACT_CONTENT,
+  MAX_FACT_BATCH,
   encodeSignedFact,
   signFact,
+  signFactBatch,
   type ApplyBatchParams,
   type ApplyBatchResult,
   type AuthorityOracle,
@@ -184,6 +186,47 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   })
 }
 
+interface PendingSignature {
+  readonly fact: UnsignedFact
+  readonly resolve: (fact: SignedFact) => void
+  readonly reject: (error: unknown) => void
+}
+/** Per session, the facts waiting for the end of this microtask turn's writes, by label. */
+const pendingSignatures = new WeakMap<LogSessionAuthoringAccess, Map<string, PendingSignature[]>>()
+
+/**
+ * Sign an authored fact together with the session's other writes of this turn (docs/
+ * PQC_AT_SCALE.md, item 6). Nothing waits for more writes: the facts already queued when the
+ * current microtasks have run are signed then, with one signature over their Merkle root
+ * (`signFactBatch`); a lone write gets a plain signature. A batch holds one label's facts, so no
+ * reader of one label sees the shape of another's writes.
+ */
+function signAuthored(session: LogSessionAuthoringAccess, fact: UnsignedFact): Promise<SignedFact> {
+  return new Promise((resolve, reject) => {
+    let labels = pendingSignatures.get(session)
+    if (labels === undefined) {
+      pendingSignatures.set(session, labels = new Map<string, PendingSignature[]>())
+      queueMicrotask(() => {
+        pendingSignatures.delete(session)
+        for (const group of labels!.values()) {
+          for (let i = 0; i < group.length; i += MAX_FACT_BATCH) {
+            const part = group.slice(i, i + MAX_FACT_BATCH)
+            let signed: SignedFact[]
+            try { signed = signFactBatch(part.map(p => p.fact), session.identity.signingSeed) } catch (error) {
+              for (const p of part) p.reject(error)
+              continue
+            }
+            part.forEach((p, n) => p.resolve(signed[n]!))
+          }
+        }
+      })
+    }
+    const group = labels.get(fact.label)
+    if (group === undefined) labels.set(fact.label, [{ fact, resolve, reject }])
+    else group.push({ fact, resolve, reject })
+  })
+}
+
 /** Sign, fold, store and queue one authored fact (`authorCommand`, `publishAttestations`). */
 export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: {
   readonly nowMs: number
@@ -218,7 +261,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
       candidate = { ...authored, nonce: simulated }
     }
   }
-  let fact = decodeSignedFact(encodeSignedFact(signFact(candidate, session.identity.signingSeed)))
+  let fact = decodeSignedFact(encodeSignedFact(await signAuthored(session, candidate)))
   const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
     let separateClaims: FactPart[] | null = null
     // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted

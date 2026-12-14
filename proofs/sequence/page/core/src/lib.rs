@@ -277,6 +277,63 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
 pub const FACT_DOMAIN: &[u8] = b"chronolog/fact/v1";
 /// The FIPS 204 context string of every fact signature.
 pub const SIGNATURE_CONTEXT: &[u8] = b"chronolog/ML-DSA-65/v1";
+/// The domain prefix of a batch root's signed message: `FACT_BATCH_DOMAIN ‖ u32be(count) ‖ root`
+/// (`fact-batch.ts`).
+pub const FACT_BATCH_DOMAIN: &[u8] = b"chronolog/fact-batch/v1";
+/// Facts one batch signature covers at most, and the path a fact carries at most.
+const MAX_FACT_BATCH: usize = 1024;
+const MAX_BATCH_PATH: usize = 10;
+
+fn tree_node(left: &[u8], right: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([1u8]);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// The signed message of a fact's `signature` field, after its domain: a plain signature signs the
+/// payload; a batch proof `[1, count, index, path, signature]` (canonical CBOR, `fact-batch.ts`)
+/// signs `u32be(count) ‖ root`, the root its RFC 6962 path takes the payload's leaf to. Returns the
+/// domain, the message after it and the ML-DSA-65 signature.
+fn fact_signature<'a>(payload: &'a [u8], field: &'a [u8]) -> Result<(&'static [u8], Cow<'a, [u8]>, Cow<'a, [u8]>)> {
+    if field.len() == SIGNATURE_BYTES {
+        return Ok((FACT_DOMAIN, Cow::Borrowed(payload), Cow::Borrowed(field)));
+    }
+    need(field.len() < SIGNATURE_BYTES + 32 + 34 * MAX_BATCH_PATH, "signature_length")?;
+    let Ok(Cbor::Array(a)) = decode_canonical(field) else { return Err("signature_length".into()) };
+    let [Cbor::Integer(1), Cbor::Integer(count), Cbor::Integer(index), Cbor::Array(path), Cbor::Bytes(signature)] = a.as_slice() else {
+        return Err("signature_length".into());
+    };
+    need((2..=MAX_FACT_BATCH as i128).contains(count) && (0..*count).contains(index), "batch_proof_invalid")?;
+    need(signature.len() == SIGNATURE_BYTES && path.len() <= MAX_BATCH_PATH, "signature_length")?;
+    let mut leaf = Sha256::new();
+    leaf.update([0u8]);
+    leaf.update(FACT_DOMAIN);
+    leaf.update(payload);
+    let mut r: [u8; 32] = leaf.finalize().into();
+    // RFC 9162 §2.1.3.2
+    let (mut fn_, mut sn) = (*index as u64, (*count - 1) as u64);
+    for p in path {
+        let Cbor::Bytes(p) = p else { return Err("batch_proof_invalid".into()) };
+        need(p.len() == 32 && sn != 0, "batch_proof_invalid")?;
+        if fn_ & 1 == 1 || fn_ == sn {
+            r = tree_node(p, &r);
+            while fn_ & 1 == 0 && fn_ != 0 {
+                fn_ >>= 1;
+                sn >>= 1;
+            }
+        } else {
+            r = tree_node(&r, p);
+        }
+        fn_ >>= 1;
+        sn >>= 1;
+    }
+    need(sn == 0, "batch_proof_invalid")?;
+    let mut message = (*count as u32).to_be_bytes().to_vec();
+    message.extend_from_slice(&r);
+    Ok((FACT_BATCH_DOMAIN, Cow::Owned(message), Cow::Owned(signature.clone())))
+}
 
 /// One signature a batch's facts carry, after the fact parsed: the whole input of the signature
 /// step. `verify_signatures` is the only place a signature is checked, so a split proof can commit
@@ -285,10 +342,13 @@ pub const SIGNATURE_CONTEXT: &[u8] = b"chronolog/ML-DSA-65/v1";
 pub struct SignatureCheck<'a> {
     /// The encoded ML-DSA-65 key (`KEY_BYTES`); the fact's `author` is its SHA-256.
     pub key: Vec<u8>,
-    /// The signed payload; the message is `FACT_DOMAIN ‖ payload`, under `SIGNATURE_CONTEXT`. An
-    /// imported fact's is rebuilt from the import's payload (`encodeUnsignedFactPayload`).
+    /// `FACT_DOMAIN`, or `FACT_BATCH_DOMAIN` for a batch-signed fact.
+    pub domain: &'static [u8],
+    /// The signed message after `domain`, under `SIGNATURE_CONTEXT`: a fact's payload (an imported
+    /// fact's rebuilt from the import, `encodeUnsignedFactPayload`), or a batch's count and root.
     pub payload: Cow<'a, [u8]>,
-    /// `SIGNATURE_BYTES`; the fact id is SHA-256 of `payload ‖ signature`.
+    /// `SIGNATURE_BYTES`: the fact's signature, or its batch root's. The fact id is SHA-256 of the
+    /// payload and the whole `signature` field.
     pub signature: Cow<'a, [u8]>,
 }
 
@@ -297,14 +357,14 @@ pub struct SignatureCheck<'a> {
 const MAX_CACHED_KEYS: usize = 64;
 
 /// The statement entry of each check, in order: `tr ‖ µ ‖ SHAKE256(sig)`, µ over
-/// `FACT_DOMAIN ‖ payload` under `SIGNATURE_CONTEXT`. No signature is checked here.
+/// `domain ‖ payload` under `SIGNATURE_CONTEXT`. No signature is checked here.
 pub fn signature_entries(checks: &[SignatureCheck]) -> Result<Vec<StatementEntry>> {
     let mut trs: BTreeMap<&[u8], [u8; 64]> = BTreeMap::new();
     checks
         .iter()
         .map(|c| {
             let tr = *trs.entry(c.key.as_slice()).or_insert_with(|| mldsa65::h64(&[&c.key]));
-            let mu = mldsa65::message_representative(&tr, SIGNATURE_CONTEXT, &[FACT_DOMAIN, &c.payload]).ok_or("signature_context")?;
+            let mu = mldsa65::message_representative(&tr, SIGNATURE_CONTEXT, &[c.domain, &c.payload]).ok_or("signature_context")?;
             Ok(mldsa65::statement_entry(&tr, &mu, &c.signature))
         })
         .collect()
@@ -489,7 +549,6 @@ fn imported<'a>(outer: &Body, part: &'a Cbor, source: &str, family: Option<&Fami
     // No other field (an outer notice header) and no import in an import
     let b = body(p["fact"], true).map_err(|e| if e == "unsupported_fact_fields" { "import_invalid".to_string() } else { e })?;
     let signature = bytes_of(b.m["signature"])?;
-    need(signature.len() == SIGNATURE_BYTES, "signature_length")?;
     // Its signed payload: the same fields without the signature (an empty `crossLinks` is no part
     // of a payload, `encodeUnsignedFactPayload`), canonical as the import's payload is
     let Cbor::Map(inner) = p["fact"] else { return Err("import_invalid".into()) };
@@ -516,14 +575,14 @@ fn imported<'a>(outer: &Body, part: &'a Cbor, source: &str, family: Option<&Fami
 /// left to `verify_signatures`.
 fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str, family: Option<&Family>) -> Result<(Fact, Vec<SignatureCheck<'a>>)> {
     need(f.payload.len() <= MAX_PAYLOAD_BYTES, "payload_limit")?;
-    need(f.signature.len() == SIGNATURE_BYTES, "signature_length")?;
     let c = decode_canonical(&f.payload)?;
     let b = body(&c, false)?;
     admit(&b.target, source, family)?;
     need(b.label == label, "label_mismatch")?;
     // `computeFactId`: SHA-256 of the signed payload and the signature
     let id = sha256_hex(&[&f.payload, &f.signature]);
-    let mut checks = vec![SignatureCheck { key: b.key.to_vec(), payload: Cow::Borrowed(&f.payload), signature: Cow::Borrowed(&f.signature) }];
+    let (domain, payload, signature) = fact_signature(&f.payload, &f.signature)?;
+    let mut checks = vec![SignatureCheck { key: b.key.to_vec(), domain, payload, signature }];
     let import = b.parts.iter().map(part_kind).collect::<Result<Vec<_>>>()?.into_iter().any(|k| k == "import");
     let fact = if import {
         let (inner, payload, signature) = imported(&b, &b.parts[0], source, family)?;
@@ -537,7 +596,8 @@ fn parse_fact<'a>(f: &'a PageFact, source: &str, label: &str, family: Option<&Fa
             import: Some(Import { id: sha256_hex(&[&payload, signature]), importer: sha256_hex(&[b.key]), time: inner.time }),
         };
         // An import vouches for no one: the imported fact holds by its own author's signature
-        checks.push(SignatureCheck { key: inner.key.to_vec(), payload: Cow::Owned(payload), signature: Cow::Owned(signature.to_vec()) });
+        let (domain, message, root_signature) = fact_signature(&payload, signature)?;
+        checks.push(SignatureCheck { key: inner.key.to_vec(), domain, payload: Cow::Owned(message.into_owned()), signature: Cow::Owned(root_signature.into_owned()) });
         fact
     } else {
         Fact {
@@ -561,8 +621,14 @@ fn batch(b: &PageBatch, source: &str, label: &str, family: Option<&Family>, auth
     need(b.salt.len() == 32 && b.facts.len() <= limits.facts, "batch_limit")?;
     caps_of(&b.caps)?;
     let (mut facts, checks): (Vec<_>, Vec<Vec<_>>) = b.facts.iter().map(|f| parse_fact(f, source, label, family)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
-    // A batch states at most as many signature checks as it may hold facts: an import is two
-    let checks: Vec<SignatureCheck> = checks.into_iter().flatten().collect();
+    // A batch states at most as many signature checks as it may hold facts: an import is two. Facts
+    // of one signed batch share their root's check: it is stated, and checked, once
+    let mut stated = BTreeSet::new();
+    let checks: Vec<SignatureCheck> = checks
+        .into_iter()
+        .flatten()
+        .filter(|c| stated.insert((c.key.clone(), c.domain, c.payload.to_vec(), c.signature.to_vec())))
+        .collect();
     need(checks.len() <= limits.facts, "batch_limit")?;
     let entries = signature_entries(&checks)?;
     if authenticate {
@@ -1054,7 +1120,7 @@ mod tests {
     #[test]
     fn imported_commands_fold_as_the_reference_states() {
         let v = vectors();
-        assert_eq!(v.cases.len(), 21);
+        assert_eq!(v.cases.len(), 26);
         for c in &v.cases {
             let w = witness_of(&v, c, "replay");
             assert_eq!(statement(&w), c.expected, "{}", c.name);
@@ -1095,6 +1161,50 @@ mod tests {
         assert_eq!(authenticate(&witness_of(&v, forged, "authenticate")).unwrap_err(), "invalid_signature");
         let p: PageProjection = serde_json::from_slice(&projection(&witness_of(&v, c, "project")).unwrap()).unwrap();
         assert_eq!(p.authentication, vec![a]);
+    }
+    #[test]
+    fn a_signed_batch_is_one_signature_check_and_each_fact_holds_alone() {
+        let v = vectors();
+        let c = vector(&v, "batch-signed");
+        let w = witness_of(&v, c, "authenticate");
+        // Author 0's three facts share one root signature; author 1's lone fact is signed plainly
+        let a: PageAuthentication = serde_json::from_slice(&authenticate(&w).unwrap()).unwrap();
+        assert_eq!((a.coverage.len(), a.signatures.count), (4, 2));
+        // Each fact of the batch verifies alone, under its own id
+        for f in &w.batches[0].facts[..3] {
+            assert!(f.signature.len() > SIGNATURE_BYTES);
+            let mut alone = w.clone();
+            alone.batches[0].facts = vec![f.clone()];
+            let a: PageAuthentication = serde_json::from_slice(&authenticate(&alone).unwrap()).unwrap();
+            assert_eq!((a.coverage, a.signatures.count), (vec![sha256_hex(&[&f.payload, &f.signature])], 1));
+        }
+        // Imported commands of one batch: one check for the root, one per import
+        let imported = vector(&v, "batch-signed, imported");
+        let a: PageAuthentication = serde_json::from_slice(&authenticate(&witness_of(&v, imported, "authenticate")).unwrap()).unwrap();
+        assert_eq!((a.coverage.len(), a.signatures.count), (2, 3));
+        // Another fact's payload under a fact's proof, a proof's index, count or path changed, a
+        // proof in other bytes: refused
+        let f = &w.batches[0].facts[0];
+        let Cbor::Array(proof) = decode_canonical(&f.signature).unwrap() else { panic!() };
+        let refused = |signature: Vec<u8>, payload: &[u8]| {
+            let mut x = w.clone();
+            x.batches[0].facts = vec![PageFact { payload: payload.to_vec(), signature }];
+            authenticate(&x).unwrap_err()
+        };
+        assert_eq!(refused(f.signature.clone(), &w.batches[0].facts[1].payload), "invalid_signature");
+        let with = |i: usize, value: Cbor| {
+            let mut p = proof.clone();
+            p[i] = value;
+            serde_cbor::to_vec(&Cbor::Array(p)).unwrap()
+        };
+        assert_eq!(refused(with(2, Cbor::Integer(1)), &f.payload), "invalid_signature");
+        assert_eq!(refused(with(1, Cbor::Integer(4)), &f.payload), "invalid_signature");
+        assert_eq!(refused(with(1, Cbor::Integer(1)), &f.payload), "batch_proof_invalid");
+        assert_eq!(refused(with(3, Cbor::Array(vec![])), &f.payload), "batch_proof_invalid");
+        assert_eq!(refused(with(0, Cbor::Integer(2)), &f.payload), "signature_length");
+        let mut loose = f.signature.clone();
+        loose.splice(2..3, [0x18, loose[2]]);
+        assert_eq!(refused(loose, &f.payload), "signature_length");
     }
     #[test]
     fn the_genesis_node_must_be_the_sources() {

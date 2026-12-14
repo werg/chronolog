@@ -151,14 +151,14 @@ export function normalizePageSequenceProgram(raw: unknown): PageSequenceProgram 
 const DIGEST = /^[0-9a-f]{128}$/u
 /**
  * A batch's signature statement: chunks tiling its `count` checks, a digest each. Each covered fact
- * is one check, an import two (its own and the imported command's): `facts` to `2 × facts`, and
- * at most 256, as a batch holds.
+ * is one check, an import two (its own and the imported command's), and facts of one signed batch
+ * share their root's check: one to `2 × facts` for facts, and at most 256, as a batch holds.
  */
 function signatureStatement(value: unknown, facts: number): boolean {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const s = value as Record<string, unknown>
   if (Object.keys(s).sort().join() !== 'caps,chunks,count,digests' || (s.caps !== 'zk' && s.caps !== 'public') ||
-      !Number.isSafeInteger(s.count) || (s.count as number) < facts || (s.count as number) > Math.min(2 * facts, 256)) return false
+      !Number.isSafeInteger(s.count) || (s.count as number) < Math.min(facts, 1) || (s.count as number) > Math.min(2 * facts, 256)) return false
   const count = s.count as number
   const { chunks, digests } = s
   if (!Array.isArray(chunks) || !Array.isArray(digests) || digests.length !== chunks.length || !digests.every(d => typeof d === 'string' && DIGEST.test(d))) return false

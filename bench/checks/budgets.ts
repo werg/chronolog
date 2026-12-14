@@ -25,12 +25,20 @@ export const BUDGET = {
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
     admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
     admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
+    // A burst of N writes in one turn, uploaded and received by a reader (2026-12-14, batch-signed
+    // facts): one root signature and one verification for the burst, besides the requests' two.
+    // Signed one by one, N = 8 took 10 signs and 18 verifications; N = 64 took 66 and 130. A
+    // fact's proof adds 30 to 210 bytes on the wire.
+    writeBurst1: { signs: 3, verifiesDeployed: 4, wireSent: 31_500, wireReceived: 23_500 },
+    writeBurst8: { signs: 3, verifiesDeployed: 4, wireSent: 66_500, wireReceived: 131_500 },
+    writeBurst64: { signs: 3, verifiesDeployed: 4, wireSent: 354_000, wireReceived: 1_020_000 },
     // An unchanged presence refresh through the relay, three members refreshing (2026-12-14, hash
     // chains): unsigned ticks, 0 signs and 0 verifications measured; the slack allows one re-anchor.
     // Before, each refresh was a signed frame: 2.5 signs, 608 signed bytes, 4.75 verifications.
     presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
-    // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 14900, noticeTags: 3 },
+    // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before.
+    // The window also carries whatever presence the link sends meanwhile: 9,800 to 14,900 measured
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 16500, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
     presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },

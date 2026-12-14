@@ -203,8 +203,8 @@ The 30-member census reproduced what looked like track R's failure: 44 of the 10
 ## Implementation status
 
 Phase 2 implemented items 1 and 2 on `pqc-scale`. The owner approved items 3–6 on 2026-12-14
-(link keys and MACs, key ids, presence hash chains, batch-signed facts). Items 3, 5 (key ids) and
-4's presence hash chain are implemented below, and item 6 follows.
+(link keys and MACs, key ids, presence hash chains, batch-signed facts). Items 3, 5 (key ids), 4's
+presence hash chain and 6 are implemented below.
 
 ### Item 1: one wasm ML-DSA-65 implementation (done)
 
@@ -358,8 +358,11 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
 - MAC vectors for group frames on relay paths were not built. Links already carry signals unsigned
   (item 3), and the remaining relayed signals are one signature per frame, not per receiver.
 - `op-costs` `presenceRefresh` (three members, TTL 1.5 s, per refresh): 2.5 signs, 608 signed
-  bytes, 4.75 verifications and 44,030 pushed bytes before, against 0, 0, 0 and 23,727 after. Most
-  of the pushed bytes left are the relay's `from` field (the whole sender key), not the tick.
+  bytes, 4.75 verifications and 44,030 pushed bytes before, against 0, 0, 0 and 23,727 after.
+  Most of those 23,727 bytes were the relay's `from` and `to` fields, which held whole keys. Pushed
+  signals now name both by key id (`RelayedSignal`), which brings the refresh to 2,607 pushed
+  bytes. The same change takes `presenceUpdate` from 17,636 to 10,057 and `signalFrame` from
+  17,416 to 9,736.
 - Tests: `log-presence-chain.test.ts` covers:
   - chain checks;
   - ticks keeping presence for four TTLs on one signature;
@@ -370,6 +373,66 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   - the relay's checks.
 
   Mutations: 8 in `tools/mutations/peers.json` (`peers-chain-*`).
+
+### Item 6: batch-signed facts (done, a simpler form than designed)
+
+- The design below gives a batch its own header, a v2 fact id and a header fetch. What shipped
+  keeps the fact format and the fact id. A fact's `signature` field holds either a plain ML-DSA-65
+  signature or a batch proof (`kernel/src/fact-batch.ts`), canonical kernel CBOR:
+  `[1, count, index, path, rootSignature]`.
+  - Leaves: `H(0x00 ‖ 'chronolog/fact/v1' ‖ payload)`. Nodes: `H(0x01 ‖ l ‖ r)`, RFC 6962 tree
+    hashing.
+  - The root signature covers `'chronolog/fact-batch/v1' ‖ u32be(count) ‖ root`.
+  - A batch holds 2 to 1,024 facts of one author.
+  - The id is still `SHA-256(payload ‖ signature field)`. Every fact travels, verifies, imports and
+    is re-shared alone, with no header to fetch, so no peer, service or storage format changes.
+- `verifySignedFact` rebuilds the root from the path and checks the root signature. Every fact of a
+  batch carries the same root signature, so the process-wide verification memo answers all but the
+  first fact: the memo keys on (author, root message, signature). Checkpoints and warm restores
+  skip verified facts as before.
+- **When an author batches.** `log-session-authoring.ts` (`signAuthored`) signs the writes already
+  queued when the current microtasks have run: one batch per session and label. There are no
+  timers and no waiting for more writes, and a lone write gets a plain signature. Writes that
+  `await` one another are signed one by one. Offline queues and envelopes were not batched.
+- **Proof core.** `proofs/sequence/page/core` accepts batch proofs (`fact_signature`) and states
+  each distinct signature check once, so a batch's facts are one ML-DSA statement entry, under the
+  domain `chronolog/fact-batch/v1`. `page-signature-rows.ts` discloses one row per root, and a
+  statement may hold fewer checks than facts. The TS reference uses `verifySignedFact`. Five new
+  differential vectors (`page-imports.json`) cover:
+  - own batches;
+  - family batches;
+  - imported batches;
+  - a changed path;
+  - a changed imported path.
+- Threat model:
+  - ML-DSA-65 over the root, SHA-256 for the tree, both post-quantum.
+  - The count is signed, and with the index fixes the path's shape, so a fact cannot move within
+    a batch or into another one.
+  - Leaves and nodes are domain-separated.
+  - Proof bytes are canonical, so one fact has one id.
+  - A batch reveals its size and its siblings' leaf hashes to a fact's readers. That is why it
+    never mixes labels: each payload's random nonce keeps those hashes from being guessed.
+- `op-costs` `writeBurst{1,8,64}`: N writes in one turn, uploaded, and received by a reader. A burst
+  costs 2 request signatures besides its facts.
+
+  | N | signs before → after | verifications before → after | wire sent + received before → after |
+  |---|---|---|---|
+  | 1 | 3 → 3 | 4 → 4 | 53,658 → 53,658 B |
+  | 8 | 10 → 3 | 18 → 4 | 189,150 → 193,886 B (+2.5 %) |
+  | 64 | 66 → 3 | 130 → 4 | 1,273,558 → 1,346,902 B (+5.8 %) |
+
+  A proof costs about 30 bytes plus 34 per tree level, on each fact's way up and down. The bytes
+  the design hoped to save came from key ids in facts and a shared header. Neither was taken: the
+  owner asked for signatures, and a header would change every fact store.
+- Tests:
+  - `fact-batch.test.ts`: RFC 6962 paths; one sign and one verification for 8 facts, each alone;
+    every changed field refused; the canonical shape.
+  - `log-batching.test.ts`: one turn's writes share a signature; lone and awaited writes are plain;
+    a cold reader and a reopened store fold alike.
+  - The page core's `a_signed_batch_is_one_signature_check_and_each_fact_holds_alone`.
+- Mutations: 7 `signatures-batch-*` cases in `tools/mutations/signatures.json`. Two in the page
+  core were checked by hand, since the mutation runner's cargo cases cover `protocols/` only: the
+  check dedup removed, and a short path taken.
 
 ### Census after items 1 and 2
 

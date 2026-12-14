@@ -218,6 +218,27 @@ describe('signatures and bytes per page-log operation', () => {
     }
   })
 
+  it('write bursts: N writes in one turn, uploaded and received, under one batch signature', async () => {
+    const page = await makePage(3)
+    const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    try {
+      await owner.write('feed', 'add', 'warm')
+      for (const app of page.apps) await app.sync()
+      for (const n of [1, 8, 64]) {
+        // The whole burst: written in one turn, uploaded, received by a reader
+        record(`writeBurst${n}`, await page.measure(1, async () => {
+          await Promise.all(Array.from({ length: n }, (_, i) => writer.write('feed', 'add', `burst ${n}.${i}`)))
+          await writer.sync()
+          await reader.sync()
+        }))
+        gate(`writeBurst${n}`)
+      }
+      expect((await reader.query<unknown[]>('feed', null)).length).toBe(1 + 1 + 8 + 64)
+    } finally {
+      await page.close()
+    }
+  })
+
   it('presence refreshes through the relay: hash-chain ticks, not signatures', async () => {
     // A short time to live so refreshes come every 500 ms; nothing changes between them
     const page = await makePage(3, { presenceTtlMs: 1_500 })

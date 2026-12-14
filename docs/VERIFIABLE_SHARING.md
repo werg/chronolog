@@ -247,7 +247,10 @@ volunteer prover, a GPU host. The existing code is its starting point and stays 
   size up to 16. This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
   its vectors are checked here). `verify_signatures` is the one function that checks signatures,
   so the circuit can replace it without changing what is committed. Computing the entries costs
-  about 0.1 M cycles per fact, in both guests.
+  about 0.1 M cycles per fact, in both guests. A batch-signed fact (docs/PQC_AT_SCALE.md, item 6)
+  carries its path to a Merkle root that one signature signs: its entry's µ is over
+  `chronolog/fact-batch/v1 ‖ count ‖ root`, and the facts of one signed batch share that one
+  entry, since each distinct check is stated once.
 - **Authentication receipts cached by batch** (`tools/prove-page-observation.mjs`). Facts are cut
   into batches of 26 (two single-key chunks at the zk cap; 10 batches cover the 256-fact limit). Each batch's receipt is kept, keyed by its fact ids, in a
   cache of receipts, journals and salts, never facts. A later proof reuses every full batch it
