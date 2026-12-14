@@ -1140,7 +1140,8 @@ export class LogSession {
           builds: this.#buildsFor(binding.domain, binding.topic),
           fetchProgram: async ref => {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
-            if (node !== null) await this.fetchContent(node.links, undefined, { links: false })
+            // The program and packages with all they link: about one answer per byte budget
+            if (node !== null) await this.fetchContent(node.links)
           },
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),

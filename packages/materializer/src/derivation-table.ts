@@ -204,8 +204,8 @@ export interface DerivationTableOptions {
    */
   readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
   /**
-   * Fetch the nodes a descriptor (`cas:sha256-…`) names, each alone, once before the first run of a
-   * descriptor this table fetched by itself. A replica that only takes claims never calls it.
+   * Fetch the nodes a descriptor (`cas:sha256-…`) names, with what they link, once before the first
+   * run of a descriptor this table fetched by itself. A replica that only takes claims never calls it.
    */
   readonly fetchProgram?: (descriptorRef: string) => Promise<void>
   readonly partition?: CasPartition
@@ -532,8 +532,9 @@ export class DerivationTable implements DeriveHost {
       const partition = this.#options.partition ?? 'public'
       let node = await this.#options.cas.get(hash, partition)
       // The descriptor alone: a replica that takes a claim never needs the program it names, so
-      // fetch the node by itself before the fold's fault path would fetch all it links
-      if (node === null && this.#options.fetchClaimNodes !== undefined) {
+      // fetch the node by itself before the fold's fault path would fetch all it links. A replica
+      // that executes runs the program anyway: the fault path fetches it with the descriptor.
+      if (node === null && this.#options.policy.mode !== 'execute' && this.#options.fetchClaimNodes !== undefined) {
         await this.#options.fetchClaimNodes([hash]).catch(() => {})
         node = await this.#options.cas.get(hash, partition)
         if (node !== null) this.#descriptorAlone.add(fn)
@@ -803,7 +804,8 @@ export class DerivationTable implements DeriveHost {
 
   /**
    * A descriptor this table fetched by itself (for claims) came without the nodes it names: fetch
-   * those once, each alone, before the first run here, so the run does not restart for each of them.
+   * those once, with what they link, before the first run here, so the run does not restart for
+   * each node of them.
    * Best effort: the run faults in whatever is still missing.
    */
   async #prefetchProgram(fn: string): Promise<void> {

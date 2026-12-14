@@ -88,6 +88,12 @@
       "@chronolog/materializer/page-sequence-proof": [
         "packages/materializer/src/page-sequence-proof.ts"
       ],
+      "@chronolog/materializer/fuel": [
+        "packages/materializer/src/fuel.ts"
+      ],
+      "@chronolog/materializer/sqlite-driver": [
+        "packages/materializer/src/sqlite-driver.ts"
+      ],
       "chronolog-db": [
         "packages/sqlite-cas/src/index.ts"
       ],

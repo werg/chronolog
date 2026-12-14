@@ -22,6 +22,10 @@ Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `c
 - NaN canonicalization after every float op whose NaN payload is platform-dependent;
 - rejection of SIMD, threads/atomics, shared or 64-bit memory, multi-memory, exceptions, tail calls, GC and start functions (`vm:module_rejected`). Imports are limited to `chronolog.{sha256, cas_put, cas_get}`.
 
+## Fuel and the SQLite driver contract (`@chronolog/materializer/fuel`, `/sqlite-driver`)
+
+`FuelMeter`, `FuelExhaustedError` and the host bridges' fuel prices (`HOST_CALL_FUEL`, `HOST_BYTES_PER_FUEL`, `hostBytesFuel`) live in `fuel.ts`, and the interfaces a `chronolog:sqlite` driver implements (`SqliteBuiltinDriver` and its handle, options and results) in `sqlite-driver.ts`, types only. Both are subpaths of their own, so a driver such as `chronolog-db` charges an invocation's fuel without loading the sandbox, the compiler or the standard programs the package index loads. The index exports them too.
+
 ## Derivations and attestations (`derivation.ts`, `wasi-cas-runner.ts`, `wasi-process-runner.ts`)
 
 `evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, `createWasiProcessRunner()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`). Execution adapters register by profile and pinned function in `runners[profile][fn]`; a wildcard stays inside its profile. See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).

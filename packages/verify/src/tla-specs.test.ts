@@ -391,7 +391,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
-  DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 250_000 },
+  // 76,248 states since a signer's standing became four booleans (holds decide, via sign-in, credential, banned)
+  DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 75_000 },
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
