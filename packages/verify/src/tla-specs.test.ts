@@ -164,6 +164,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The service storing a fact past the limit (an in-memory meter that restarted)
     ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
   ],
+  GuestSignals: [
+    // The relay or a device learning a sign-in from a fact the fold refused (or one only held)
+    ['a sign-in no accepted fact carried', '/\\ f \\in accepted \\ seen[o]', '/\\ f \\in Facts \\ seen[o]', 'OnlyAcceptedSignIns'],
+    ['a sign-in that signals past its expiry', '/\\ now <= Expires[kept[o]]', '', 'NoSignalPastExpiry'],
+    // Keeping the sign-in folded last: the relay and a device that folded in other orders disagree
+    ['the last sign-in folded kept instead of the longest', 'Later(a, b) == IF a = None \\/ Expires[b] > Expires[a] THEN b ELSE a', 'Later(a, b) == b', 'ObserversAgree'],
+    ['a banned signer that signals', '/\\ ~banned /\\ Issued[kept[o]] <= now', '/\\ Issued[kept[o]] <= now', 'OnlyAcceptedSignIns'],
+  ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
     ['spurious callback return', "stack' = stack\n", "stack' = <<>>\n", 'RealReturnsOnly'],
@@ -293,6 +301,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
+  GuestSignals: { maxStates: 100_000, maxDepth: 48, minStates: 200 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
