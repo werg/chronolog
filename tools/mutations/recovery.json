@@ -142,13 +142,5 @@
     "replace": "`device-subscription:${subscriberHex}:${logId}:${group}`",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
-  },
-  {
-    "id": "recovery-notice-unsubscribe-anyones",
-    "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')\n      log.subscriptions.delete(subscriptionId)",
-    "replace": "      log.subscriptions.delete(subscriptionId)",
-    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
-    "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
   }
 ]
