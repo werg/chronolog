@@ -64,15 +64,18 @@ export interface Meter {
   /** Plain calls unanswered past `HELD_AFTER_MS` now, and the most at once. */
   held: number
   maxHeld: number
+  /** Signal frames sent up the member's stream (`relaySignalFrame`: rendezvous, presence, signals), and their bytes. */
+  relayed: number
+  relayedBytes: number
 }
 
 /** A plain call still unanswered after this long counts as a held connection (none should be). */
 export const HELD_AFTER_MS = 1_000
 
-export const newMeter = (): Meter => ({ requests: new Map(), sent: new Map(), received: new Map(), upgrades: 0, sockets: 0, maxSockets: 0, pushed: 0, pushedBytes: 0, held: 0, maxHeld: 0 })
+export const newMeter = (): Meter => ({ requests: new Map(), sent: new Map(), received: new Map(), upgrades: 0, sockets: 0, maxSockets: 0, pushed: 0, pushedBytes: 0, held: 0, maxHeld: 0, relayed: 0, relayedBytes: 0 })
 
 export function resetMeter(m: Meter): void {
-  m.requests.clear(); m.sent.clear(); m.received.clear(); m.upgrades = 0; m.pushed = 0; m.pushedBytes = 0; m.maxHeld = m.held; m.maxSockets = m.sockets
+  m.requests.clear(); m.sent.clear(); m.received.clear(); m.upgrades = 0; m.pushed = 0; m.pushedBytes = 0; m.relayed = 0; m.relayedBytes = 0; m.maxHeld = m.held; m.maxSockets = m.sockets
 }
 
 const add = (map: Map<string, number>, k: string, n: number) => map.set(k, (map.get(k) ?? 0) + n)
@@ -123,6 +126,13 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
       if (held) m.held -= 1
     }
   }]))
+  // Frames go up the member's signal stream, the only signal channel (057f37dc): without it no
+  // rendezvous reaches a peer and no link forms. Metered as stream frames, not HTTP requests
+  methods.relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null) => {
+    m.relayed += 1
+    m.relayedBytes += frame.byteLength
+    return service.relaySignalFrame(logId, frame, to)
+  }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     m.upgrades += 1
     add(m.requests, 'watchSignals', 1)
@@ -156,7 +166,7 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
 
 export function meterTotals(meters: readonly Meter[]) {
   const byMethod: Record<string, number> = {}
-  let requests = 0, sent = 0, received = 0, pushed = 0, pushedBytes = 0, upgrades = 0, maxSockets = 0, maxHeld = 0
+  let requests = 0, sent = 0, received = 0, pushed = 0, pushedBytes = 0, upgrades = 0, maxSockets = 0, maxHeld = 0, relayed = 0, relayedBytes = 0
   for (const m of meters) {
     for (const [k, v] of m.requests) { byMethod[k] = (byMethod[k] ?? 0) + v; requests += v }
     for (const v of m.sent.values()) sent += v
@@ -164,10 +174,12 @@ export function meterTotals(meters: readonly Meter[]) {
     pushed += m.pushed
     pushedBytes += m.pushedBytes
     upgrades += m.upgrades
+    relayed += m.relayed
+    relayedBytes += m.relayedBytes
     maxSockets = Math.max(maxSockets, m.maxSockets)
     maxHeld = Math.max(maxHeld, m.maxHeld)
   }
-  return { maxHeld, requests, sentBytes: sent, receivedBytes: received, pushed, pushedBytes, upgrades, maxSockets, byMethod: Object.fromEntries(Object.entries(byMethod).sort((a, b) => b[1] - a[1])) }
+  return { maxHeld, requests, sentBytes: sent, receivedBytes: received, pushed, pushedBytes, relayed, relayedBytes, upgrades, maxSockets, byMethod: Object.fromEntries(Object.entries(byMethod).sort((a, b) => b[1] - a[1])) }
 }
 
 /** Frames and bytes the in-memory WebRTC data channels carried, by channel label. */
