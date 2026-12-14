@@ -235,20 +235,23 @@ volunteer prover, a GPU host. The existing code is its starting point and stays 
   flipped three ways, 10k+ cases), the @noble/post-quantum vectors, and the hint-encoding rules.
 - **The expanded matrix cached per author key** within a run (decoding a key with ExpandA costs
   about 0.52 M cycles).
-- **Committed signature statements.** Both guests commit, per batch, `signatures: { chunk: 13,
-  count, digests }`: one SHAKE256 digest of `tr ‖ µ ‖ SHAKE256(sig)` per 13 checks, in witness
-  order. The chunk is the prover's per batch (`PageBatch.chunk`, 1 to 16, committed in the
-  journal; `CHRONOLOG_SIGNATURE_CHUNK` in the tool): 13 by default, which fills the circuit's
-  Keccak trace, and smaller for a circuit prover with less memory (6 at about 6 GB, 3 at about
-  3.6 GB in zk mode). The circuit has a verifying key for every chunk up to 16. This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
+- **Committed signature statements.** Both guests commit, per batch, `signatures: { caps, count,
+  chunks: [{ len, singleKey }], digests }`. The entries `tr ‖ µ ‖ SHAKE256(sig)` are sorted (by
+  key first, so an author's checks form one run; the witness order never matters), cut by the
+  circuit's canonical plan (`chunk_plan` of proofs/mldsa-air/plan, which the circuit's prover
+  calls too), and hashed one SHAKE256 digest per chunk. A run of two or more checks under one key
+  becomes single-key chunks, which pay the key's ExpandA and `tr` once; other checks pack into
+  all-distinct chunks. The caps are the prover's per batch (`PageBatch.caps`, committed;
+  `CHRONOLOG_SIGNATURE_CAPS` in the tool): `zk`, whose proofs fit in 4 GB (13 single-key, 3
+  distinct), by default, or `public` (16 and 13). The circuit has a verifying key for every chunk
+  size up to 16. This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
   its vectors are checked here). `verify_signatures` is the one function that checks signatures,
   so the circuit can replace it without changing what is committed. Computing the entries costs
   about 0.1 M cycles per fact, in both guests.
 - **Authentication receipts cached by batch** (`tools/prove-page-observation.mjs`). Facts are cut
-  into batches of whole chunks of at least 16 facts (26 at chunk 13, so no batch pays a circuit
-  proof for a short chunk, and at most 16 batches cover the 256-fact limit). Each batch's receipt is kept, keyed by its fact ids, in a
+  into batches of 26 (two single-key chunks at the zk cap; 10 batches cover the 256-fact limit). Each batch's receipt is kept, keyed by its fact ids, in a
   cache of receipts, journals and salts, never facts. A later proof reuses every full batch it
-  still covers, so a new ballot re-proves at most one batch of 16 plus the projection. One
+  still covers, so a new ballot re-proves at most one batch of 26 plus the projection. One
   receipt per fact, composed as assumptions in the projection, remains the next step: with a
   224 KB succinct receipt each, separate per-fact receipts would not fit the 16-receipt bundle.
 

@@ -491,6 +491,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-mldsa-plan"
+version = "0.1.0"
+
+[[package]]
 name = "chronolog-sequence-core"
 version = "0.1.0"
 dependencies = [
@@ -507,6 +511,7 @@ dependencies = [
 name = "chronolog-sequence-page-core"
 version = "0.1.0"
 dependencies = [
+ "chronolog-mldsa-plan",
  "chronolog-sequence-core",
  "hex",
  "ml-dsa",

@@ -150,7 +150,8 @@ image by the journal's format.
 The **authentication** guest checks every signature of one batch (up to 256 facts) and commits to
 the batch: `{ source, label, commitment, coverage, signatures }`, the commitment hashing the
 source, label, a private 32-byte salt and the ordered fact ids. `signatures` states the batch's
-ML-DSA checks in witness order: one digest per `chunk` checks (the batch's choice, 1 to 16, 13 by default) of `tr ‖ µ ‖ SHAKE256(sig)`, the input of
+ML-DSA checks: the entries `tr ‖ µ ‖ SHAKE256(sig)`, sorted and cut by the circuit's canonical
+plan under the batch's caps (`zk` by default), one digest per chunk, each the input of one proof of
 the ML-DSA circuit (docs/VERIFIABLE_SHARING.md, Tier Z). The projection guest states the same
 digests, so the two receipts agree on exactly which checks were made. The **projection** guest takes the same bytes without
 checking signatures, recomputes the same ids and commitment (so it links only to that authentication
@@ -209,7 +210,7 @@ ballots need a GPU prover. Steps:
    fresh salt). They contain the facts: they stay on the proving device;
 3. `node tools/prove-page-observation.mjs witnesses.json bundle.json` proves the receipts one
    bounded job at a time (`tools/prove-sequence.mjs`, `CHRONOLOG_SEGMENT_PO2` 16 to 20). Facts go
-   in authentication batches of whole signature chunks (26 facts at the default chunk of 13), and each batch's receipt is cached by its fact ids
+   in authentication batches of 26, and each batch's receipt is cached by its fact ids
    (`CHRONOLOG_PAGE_PROOF_CACHE`), so a later proof re-proves only the batch with the new facts,
    and the projection;
 4. `observations.attachProof(name, { bundle: decodePageProofBundle(json) })` verifies the proof with

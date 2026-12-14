@@ -9,7 +9,8 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const ROOTS = ['proofs/common', 'proofs/sequence']
+// The page guests path-depend on the ML-DSA circuit's chunk plan (proofs/mldsa-air/plan)
+const ROOTS = ['proofs/common', 'proofs/sequence', 'proofs/mldsa-air/plan']
 const TEMPLATE = 'proofs/sequence/fixtures/template-genesis.cbor'
 /** The WASI process reference image the one verifier compiles in (tools/build-wasi-process-proof.mjs). */
 const WASI_IMAGE = 'proofs/wasi/verifier/src/image-id.rs'

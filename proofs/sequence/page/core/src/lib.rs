@@ -5,6 +5,7 @@
 //! No state supplied by the prover is ever a starting point.
 pub mod mldsa65;
 mod shared;
+use chronolog_mldsa_plan::{chunk_plan, Caps};
 use chronolog_sequence_core::{hash, snapshot_commitment, Expr};
 use shared::{boolean as as_boolean, decode as decode_canonical, eval as evaluate, integer as as_integer, name as is_name, safe as checked, scalar as is_scalar, MAX_SAFE as MAX_SAFE_INTEGER};
 use mldsa65::{StatementEntry, VerifyingKey};
@@ -37,15 +38,17 @@ const PROOF: Limits = Limits { facts: MAX_FACTS, journal: 32768, work: 1_000_000
 const REPLAY: Limits = Limits { facts: REPLAY_MAX_FACTS, journal: 1 << 20, work: 32_000_000 };
 const SIGNATURE_BYTES: usize = mldsa65::SIGNATURE_BYTES;
 const KEY_BYTES: usize = mldsa65::PUBLIC_KEY_BYTES;
-/// Signature checks per committed digest (`SignatureStatement`) when a batch names none: one ML-DSA
-/// circuit proof each, once the checks move behind that circuit (docs/VERIFIABLE_SHARING.md, Tier Z).
-/// 13 fills the circuit's Keccak trace (about 200 permutations per check, 24 rows each: 95% of 2¹⁶
-/// rows; 16 would need 2¹⁷). A prover with less memory picks a smaller chunk per batch (`PageBatch::chunk`).
-pub const SIGNATURE_CHUNK: usize = 13;
-/// The largest chunk: the circuit pins a verifying key for every size in `1..=MAX_SIGNATURE_CHUNK`.
-pub const MAX_SIGNATURE_CHUNK: usize = 16;
-fn default_chunk() -> u32 {
-    SIGNATURE_CHUNK as u32
+/// The ML-DSA circuit's caps a batch's checks are cut by when it names none (`PageBatch::caps`):
+/// `zk`, whose proofs fit in 4 GB, for hidden data.
+fn default_caps() -> String {
+    "zk".into()
+}
+fn caps_of(name: &str) -> Result<Caps> {
+    match name {
+        "zk" => Ok(Caps::ZK),
+        "public" => Ok(Caps::PUBLIC),
+        _ => Err("signature_caps".into()),
+    }
 }
 
 /// One signed page fact: the signed payload (`encodeUnsignedFactPayload`) and its signature.
@@ -62,10 +65,10 @@ pub struct PageFact {
 pub struct PageBatch {
     #[serde(with = "serde_bytes")]
     pub salt: Vec<u8>,
-    /// Signature checks per committed digest, `1..=MAX_SIGNATURE_CHUNK`: the prover's choice (the
-    /// journal commits it), sized to the memory of whoever proves the circuit.
-    #[serde(default = "default_chunk")]
-    pub chunk: u32,
+    /// Which caps of the ML-DSA circuit cut the checks into chunks (`zk` or `public`, see
+    /// `chronolog_mldsa_plan::Caps`): the prover's choice, committed in the journal.
+    #[serde(default = "default_caps")]
+    pub caps: String,
     pub facts: Vec<PageFact>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -98,9 +101,22 @@ pub struct PageAuthentication {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SignatureStatement {
-    pub chunk: u32,
+    /// The caps the plan was cut with (`zk` or `public`).
+    pub caps: String,
     pub count: u32,
+    /// `chunk_plan` over the entries sorted (`tr ‖ µ ‖ SHAKE256(sig)`): consecutive chunks in that order.
+    pub chunks: Vec<SignatureChunk>,
+    /// One `mldsa65::chunk_digest` per chunk.
     pub digests: Vec<String>,
+}
+/// One chunk of a batch's signature checks: one ML-DSA circuit proof of `len` checks, in the
+/// single-key shape when all of them are under one key.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureChunk {
+    pub len: u32,
+    #[serde(rename = "singleKey")]
+    pub single_key: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -250,13 +266,22 @@ pub fn signature_entries(checks: &[SignatureCheck]) -> Result<Vec<StatementEntry
         .collect()
 }
 
-/// The digests a batch commits for its entries (`chunk` checks each, the last chunk shorter).
-pub fn signature_statement(entries: &[StatementEntry], chunk: usize) -> SignatureStatement {
-    SignatureStatement {
-        chunk: chunk as u32,
+/// What a batch commits for its entries: sorted (by `tr` first, so each author's checks form one
+/// run; then by µ and the signature digest, so witness order never matters), cut by the circuit's
+/// canonical plan (`chunk_plan`, the circuit's prover cuts the same), and one digest per chunk.
+pub fn signature_statement(entries: &[StatementEntry], caps: &str) -> Result<SignatureStatement> {
+    let caps_value = caps_of(caps)?;
+    let mut sorted: Vec<&StatementEntry> = entries.iter().collect();
+    sorted.sort();
+    let trs: Vec<[u8; 64]> = sorted.iter().map(|e| e[..64].try_into().unwrap()).collect();
+    let plan = chunk_plan(&trs, caps_value);
+    let sorted: Vec<StatementEntry> = sorted.into_iter().copied().collect();
+    Ok(SignatureStatement {
+        caps: caps.into(),
         count: entries.len() as u32,
-        digests: mldsa65::chunk_digests(entries, chunk).iter().map(hex::encode).collect(),
-    }
+        chunks: plan.iter().map(|c| SignatureChunk { len: c.len as u32, single_key: c.single_key }).collect(),
+        digests: plan.iter().map(|c| hex::encode(mldsa65::chunk_digest(&sorted[c.start..c.start + c.len]))).collect(),
+    })
 }
 
 /// Check every signature against its entry's µ, in order; the first refused one fails the run. The
@@ -354,7 +379,7 @@ fn authored(facts: &mut [Fact]) {
 
 fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: Limits) -> Result<(PageAuthentication, Vec<Fact>)> {
     need(b.salt.len() == 32 && b.facts.len() <= limits.facts, "batch_limit")?;
-    need((1..=MAX_SIGNATURE_CHUNK as u32).contains(&b.chunk), "signature_chunk")?;
+    caps_of(&b.caps)?;
     let (mut facts, checks): (Vec<_>, Vec<_>) = b.facts.iter().map(|f| parse_fact(f, source, label)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
     let entries = signature_entries(&checks)?;
     if authenticate {
@@ -377,7 +402,7 @@ fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: L
             label: label.into(),
             commitment,
             coverage: coverage.into_iter().collect(),
-            signatures: signature_statement(&entries, b.chunk as usize),
+            signatures: signature_statement(&entries, &b.caps)?,
         },
         facts,
     ))
@@ -632,23 +657,47 @@ mod tests {
         assert_eq!(p.output, expected);
     }
     #[test]
-    fn the_batch_names_its_signature_chunk_within_the_circuit_sizes() {
+    fn signatures_are_committed_in_the_circuits_canonical_chunks() {
         let auth = |w: &PageWitness| serde_json::from_slice::<PageAuthentication>(&replay(w).unwrap()).unwrap().signatures;
         let w = fixture("auth");
         let n = w.batches[0].facts.len() as u32;
-        assert_eq!(w.batches[0].chunk as usize, SIGNATURE_CHUNK);
-        assert_eq!((auth(&w).chunk, auth(&w).count, auth(&w).digests.len()), (SIGNATURE_CHUNK as u32, n, 1));
-        let mut one = w.clone();
-        one.batches[0].chunk = 1;
-        let s = auth(&one);
-        assert_eq!((s.chunk, s.digests.len()), (1, n as usize));
-        // The same checks in other chunks: other digests, the same coverage
-        assert_ne!(s.digests[0], auth(&w).digests[0]);
-        for chunk in [0, MAX_SIGNATURE_CHUNK as u32 + 1] {
-            let mut bad = w.clone();
-            bad.batches[0].chunk = chunk;
-            assert_eq!(replay(&bad).unwrap_err(), "signature_chunk");
-        }
+        assert_eq!(w.batches[0].caps, "zk");
+        let zk = auth(&w);
+        assert_eq!((zk.caps.as_str(), zk.count), ("zk", n));
+        assert_eq!(zk.chunks.iter().map(|c| c.len).sum::<u32>(), n);
+        assert_eq!(zk.chunks.len(), zk.digests.len());
+        // Recomputed from the entries: sorted by key, cut by the plan, one digest per chunk
+        let keys: Vec<Vec<u8>> = w.batches[0].facts.iter().map(|f| parse_fact(f, &w.source, &w.label).unwrap().1.key).collect();
+        let checks: Vec<SignatureCheck> = w.batches[0].facts.iter().map(|f| parse_fact(f, &w.source, &w.label).unwrap().1).collect();
+        let mut entries = signature_entries(&checks).unwrap();
+        entries.sort();
+        let trs: Vec<[u8; 64]> = entries.iter().map(|e| e[..64].try_into().unwrap()).collect();
+        let plan = chunk_plan(&trs, Caps::ZK);
+        assert_eq!(zk.digests, plan.iter().map(|c| hex::encode(mldsa65::chunk_digest(&entries[c.start..c.start + c.len]))).collect::<Vec<_>>());
+        // The fixture's ballots are one voter's: one single-key chunk
+        assert!(keys.iter().all(|k| k == &keys[0]));
+        assert_eq!(zk.chunks, vec![SignatureChunk { len: n, single_key: n > 1 }]);
+        // Witness order does not change the statement
+        let mut swapped = w.clone();
+        swapped.batches[0].facts.reverse();
+        assert_eq!(auth(&swapped).digests, zk.digests);
+        let mut public = w.clone();
+        public.batches[0].caps = "public".into();
+        assert_eq!(auth(&public).caps, "public");
+        let mut bad = w.clone();
+        bad.batches[0].caps = "big".into();
+        assert_eq!(replay(&bad).unwrap_err(), "signature_caps");
+    }
+    #[test]
+    fn distinct_authors_pack_into_all_distinct_chunks_of_the_cap() {
+        // Entries under four keys, one check each: zk packs three, then one
+        let entries: Vec<StatementEntry> = (0u8..4).map(|k| { let mut e = [0u8; 192]; e[..64].fill(4 - k); e[64] = k; e }).collect();
+        let s = signature_statement(&entries, "zk").unwrap();
+        assert_eq!(s.chunks, vec![SignatureChunk { len: 3, single_key: false }, SignatureChunk { len: 1, single_key: false }]);
+        let mut sorted = entries.clone();
+        sorted.sort();
+        assert_eq!(s.digests[0], hex::encode(mldsa65::chunk_digest(&sorted[..3])));
+        assert_eq!(signature_statement(&entries, "public").unwrap().chunks, vec![SignatureChunk { len: 4, single_key: false }]);
     }
     #[test]
     fn the_replay_form_states_what_the_projection_guest_commits_and_checks_signatures() {

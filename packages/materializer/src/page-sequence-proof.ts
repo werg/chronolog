@@ -35,11 +35,17 @@ export interface PageSequenceAuthentication {
   readonly commitment: string
   readonly coverage: readonly string[]
   /**
-   * What the batch's ML-DSA-65 checks state, in witness order: one digest (128 hex) per `chunk` of
-   * the `count` checks, `SHAKE256("chronolog/mldsa65-batch/v1" ‖ u32le(n) ‖ 0 0 ‖ (tr ‖ µ ‖
-   * SHAKE256(sig))…, 64)`: the input an ML-DSA circuit proof would answer for.
+   * What the batch's ML-DSA-65 checks state: the entries `tr ‖ µ ‖ SHAKE256(sig)` sorted, cut by
+   * the ML-DSA circuit's canonical plan under `caps` (`zk` or `public`) into `chunks`, and one digest
+   * (128 hex) per chunk, `SHAKE256("chronolog/mldsa65-batch/v1" ‖ u32le(n) ‖ 0 0 ‖ entries…, 64)`:
+   * the input of one circuit proof of `len` checks, in the single-key shape when `singleKey`.
    */
-  readonly signatures: { readonly chunk: number; readonly count: number; readonly digests: readonly string[] }
+  readonly signatures: {
+    readonly caps: 'zk' | 'public'
+    readonly count: number
+    readonly chunks: readonly { readonly len: number; readonly singleKey: boolean }[]
+    readonly digests: readonly string[]
+  }
 }
 export interface PageSequenceProjection {
   readonly format: 'chronolog-page-projection/v2'
@@ -113,15 +119,22 @@ export function normalizePageSequenceProgram(raw: unknown): PageSequenceProgram 
 }
 
 const DIGEST = /^[0-9a-f]{128}$/u
-/** A batch's signature statement: one digest per `chunk` of its `count` (= covered facts) checks. */
+/** A batch's signature statement: chunks tiling its `count` (= covered facts) checks, a digest each. */
 function signatureStatement(value: unknown, count: number): boolean {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const s = value as Record<string, unknown>
-  if (Object.keys(s).sort().join() !== 'chunk,count,digests') return false
-  const { chunk, digests } = s
-  // The ML-DSA circuit pins a key for every chunk size up to 16
-  return Number.isSafeInteger(chunk) && (chunk as number) >= 1 && (chunk as number) <= 16 && s.count === count && Array.isArray(digests) &&
-    digests.length === Math.ceil(count / (chunk as number)) && digests.every(d => typeof d === 'string' && DIGEST.test(d))
+  if (Object.keys(s).sort().join() !== 'caps,chunks,count,digests' || (s.caps !== 'zk' && s.caps !== 'public') || s.count !== count) return false
+  const { chunks, digests } = s
+  if (!Array.isArray(chunks) || !Array.isArray(digests) || digests.length !== chunks.length || !digests.every(d => typeof d === 'string' && DIGEST.test(d))) return false
+  let total = 0
+  for (const c of chunks as unknown[]) {
+    if (c === null || typeof c !== 'object' || Object.keys(c).sort().join() !== 'len,singleKey') return false
+    const { len, singleKey } = c as { len: unknown; singleKey: unknown }
+    // The ML-DSA circuit pins a key for every size up to 16; a single-key proof covers two or more
+    if (!Number.isSafeInteger(len) || (len as number) < 1 || (len as number) > 16 || typeof singleKey !== 'boolean' || (singleKey && (len as number) < 2)) return false
+    total += len as number
+  }
+  return total === count
 }
 
 const ids = (values: unknown): values is string[] =>

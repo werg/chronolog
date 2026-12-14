@@ -12,6 +12,8 @@ serde_bytes = "=0.11.19"
 sha2 = "=0.10.9"
 hex = "=0.4.3"
 shake = "=0.1.0"
+# The canonical cut of the checks into ML-DSA circuit proofs, shared with the circuit's prover
+chronolog-mldsa-plan = { path = "../../../mldsa-air/plan" }
 
 [dev-dependencies]
 # The reference the in-place verifier (src/mldsa65.rs) is checked against

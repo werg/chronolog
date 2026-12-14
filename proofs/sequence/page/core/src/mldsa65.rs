@@ -344,25 +344,25 @@ pub fn statement_entry(tr: &[u8; 64], mu: &[u8; 64], sig: &[u8]) -> StatementEnt
 /// The domain of a chunk digest.
 pub const BATCH_DOMAIN: &[u8] = b"chronolog/mldsa65-batch/v1";
 
-/// One digest per `chunk` consecutive entries (the last chunk may be shorter):
+/// The digest of one chunk's entries, the public input of one circuit proof:
 /// `SHAKE256(BATCH_DOMAIN ‖ u32le(n) ‖ 0 0 ‖ entries…, 64)`.
+pub fn chunk_digest(part: &[StatementEntry]) -> [u8; 64] {
+    let mut h = Shake256::default();
+    h.update(BATCH_DOMAIN);
+    h.update(&(part.len() as u32).to_le_bytes());
+    h.update(&[0, 0]);
+    for e in part {
+        h.update(e);
+    }
+    let mut out = [0u8; 64];
+    h.finalize_xof().read(&mut out);
+    out
+}
+
+/// One digest per `chunk` consecutive entries (the last chunk may be shorter).
 pub fn chunk_digests(entries: &[StatementEntry], chunk: usize) -> Vec<[u8; 64]> {
     assert!(chunk >= 1);
-    entries
-        .chunks(chunk)
-        .map(|part| {
-            let mut h = Shake256::default();
-            h.update(BATCH_DOMAIN);
-            h.update(&(part.len() as u32).to_le_bytes());
-            h.update(&[0, 0]);
-            for e in part {
-                h.update(e);
-            }
-            let mut out = [0u8; 64];
-            h.finalize_xof().read(&mut out);
-            out
-        })
-        .collect()
+    entries.chunks(chunk).map(chunk_digest).collect()
 }
 
 #[cfg(test)]
