@@ -362,6 +362,19 @@ describe('authority as signed facts', () => {
 })
 
 describe('authority facts on the service', () => {
+  it('a relation this build does not write is refused by name before signing (AUTHORITY_RELATION_UNKNOWN), at genesis and after', async () => {
+    const host = new LogService()
+    const owner = createLogIdentity()
+    // `group_policy` was removed; an untyped caller passing it got CODEC_INVALID_PART from the codec
+    const removed = { relation: 'group_policy', group: 'c3'.repeat(32), policy: { roles: ['writer'] } } as unknown as AuthorityAssertion
+    await expect(createLog(host, { creator: owner, initialAuthority: [removed] })).rejects.toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:group_policy'))
+    expect(() => createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: 1, assertions: [{ relation: 'grnt' } as unknown as AuthorityAssertion] }))
+      .toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:grnt'))
+    // Every relation the type names still writes an object part: the nearest accepted case
+    const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'target_policy', target: `keys:${'c3'.repeat(32)}`, inherit: false }] })
+    expect(genesis.v).toBe(2)
+  })
+
   it('stores authority facts on the authority domain, and derives grants from the signed facts alone', async () => {
     const host = new LogService()
     const owner = createLogIdentity({ accountId: 'acct:owner' })

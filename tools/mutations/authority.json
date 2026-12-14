@@ -430,5 +430,13 @@
     "replace": "    claim.signerHex,\n    meta?.timeMs ?? Number.MAX_SAFE_INTEGER,\n",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
     "test": "a visitor joined under a role with decide attests; once the role loses decide, replicas no longer take its claim, as ingress would not"
+  },
+  {
+    "id": "authority-unknown-relation-unrefused",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      throw new TypeError(`AUTHORITY_RELATION_UNKNOWN:${String((a as { readonly relation?: unknown }).relation)}`)\n",
+    "replace": "      return undefined as never\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "a relation this build does not write is refused by name before signing (AUTHORITY_RELATION_UNKNOWN), at genesis and after"
   }
 ]

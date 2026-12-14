@@ -1415,7 +1415,10 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       const rest = { ...(a.source !== undefined ? { source: a.source } : {}), ...(hooks !== undefined ? { hooks } : {}) }
       return { kind: 'assertion', relation: 'authority_rules', tuple: [a.rules, ...(Object.keys(rest).length > 0 ? [bytesToHex(encodeKernelCbor(rest))] : [])] }
     }
-
+    default:
+      // A relation this build does not write (a removed one, say `group_policy`, or a misspelt one from
+      // an untyped caller): refused here, by name, before any fact is signed or reaches the codec
+      throw new TypeError(`AUTHORITY_RELATION_UNKNOWN:${String((a as { readonly relation?: unknown }).relation)}`)
   }
 }
 
