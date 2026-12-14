@@ -4586,7 +4586,7 @@ export class LogSession {
       logGenesis: (...args) => this.#logGenesis(...args),
       knownFacts: this.#knownFacts,
       syncWithHost: (...args) => this.syncWithHost(...args),
-      importedHere: (domain, factId) => this.#engines.get(domain)?.hasImported(factId) === true || this.#settledEngines.get(domain)?.engine.hasImported(factId) === true,
+      holdsFamily: (domain, factId) => this.#engines.get(domain)?.holdsFamily(factId) === true || this.#settledEngines.get(domain)?.engine.holdsFamily(factId) === true,
       outcomeOf: (domain, factId, part) => this.#engines.get(domain)?.getOutcome(factId, part),
       refusalOf: factId => this.refusalOf(factId),
     }

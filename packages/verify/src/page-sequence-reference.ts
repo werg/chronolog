@@ -7,16 +7,17 @@
  *
  * The rules:
  * - every fact targets this log (`log`) or its fork family with this log as the command's home
- *   (`family`; a copy made before imports also takes an untagged one), carries the domain's label,
- *   is signed by its author and appears once; else the run is refused. The family and the log's
- *   creation time come from the genesis node, which must hash to the source (`genesisLogId`); a
- *   family target naming a home, or an import, needs it; without it the source is a family root;
+ *   (`family`), carries the domain's label, is signed by its author and appears once; else the run
+ *   is refused. The family and the log's creation time come from the genesis node, which must hash
+ *   to the source (`genesisLogId`); a family target naming a home, or an import, needs it; without
+ *   it the source is a family root;
  * - an import, a public `log` fact whose one part is `import`, carries a public family command written in
  *   another log of the family, dated at or after this log's creation, signed by its own author;
  *   else the run is refused. It folds at the import's place, as its command's author's;
  * - facts fold in authored order `(authorTime, factId)`; facts by authors outside `authors` stay in
  *   coverage and make no rows; so do imports by importers outside `importers` (else `authors`), and
- *   an imported command applies once: later imports of it, or the command itself after it, make none;
+ *   a family command applies once, taken as itself or by its first import: any later import of it,
+ *   or the command itself after an import, makes none;
  * - `signed-updates` makes one row per command part (an import's names `imported`: the command's id,
  *   its importer and its own time); `records` folds one topic's `put {key, value}`
  *   and `remove {key}` (a retried `(author, commandId)` applies once, invalid commands do nothing)
@@ -123,7 +124,7 @@ export function referenceSnapshotCommitment(source: string, coverage: readonly s
 
 interface Imported { id: string; importer: string; time: number }
 interface Fact { id: string; author: string; time: number; commandId: string | null; commands: [string, string, RefValue][]; family: boolean; imported: Imported | null }
-interface Family { root: string; created: number; untagged: boolean }
+interface Family { root: string; created: number }
 
 /** The source's fork family from its genesis node, which must hash to the source; null without one. */
 function familyOf(genesis: Uint8Array | undefined, source: string): Family | null {
@@ -140,10 +141,10 @@ function familyOf(genesis: Uint8Array | undefined, source: string): Family | nul
   const created = body.createdAtMs
   need(typeof created === 'number' && Number.isSafeInteger(created) && created >= 0, 'genesis_invalid')
   const origin = body.origin as Record<string, unknown> | undefined
-  if (origin === undefined) return { root: source, created: created as number, untagged: false }
+  if (origin === undefined) return { root: source, created: created as number }
   const root = (origin.familyRootLogId ?? origin.parentLogId ?? source) as string
   need(/^[0-9a-f]{64}$/u.test(root), 'genesis_invalid')
-  return { root, created: created as number, untagged: !Object.hasOwn(origin, 'imports') }
+  return { root, created: created as number }
 }
 
 type Target = { kind: string; logId?: string; rootLogId?: string }
@@ -156,7 +157,7 @@ function admitTarget(t: Target, source: string, family: Family | null): void {
     return need(t.rootLogId === source, 'source_mismatch')
   }
   need(t.rootLogId === family.root, 'source_mismatch')
-  need((t.logId ?? t.rootLogId) === source || (t.logId === undefined && family.untagged), 'family_not_home')
+  need((t.logId ?? t.rootLogId) === source, 'family_not_home')
 }
 
 /** The family fact an import carries, judged for this log; null for any other fact. */
@@ -241,7 +242,12 @@ export function referencePageSequence(input: {
   const taken = new Set<string>()
   const eligible = facts.filter(f => {
     if (program.authors !== undefined && !program.authors.includes(f.author)) return false
-    if (f.imported === null) return !(f.family && taken.has(f.id))
+    if (f.imported === null) {
+      if (!f.family) return true
+      if (taken.has(f.id)) return false
+      taken.add(f.id)
+      return true
+    }
     if ((importers !== undefined && !importers.includes(f.imported.importer)) || taken.has(f.imported.id)) return false
     taken.add(f.imported.id)
     return true

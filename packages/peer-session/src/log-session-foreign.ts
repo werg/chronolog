@@ -7,7 +7,7 @@ import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSigne
 import { verifyProllyProof } from '@chronolog/prolly'
 import { AUTHORITY_DOMAIN, admitAs, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { familyHomeOf, familyRootOf, computeGenesisLogId, targetMatchesLog } from './log-session-genesis.js'
+import { familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainRecord, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
@@ -35,8 +35,8 @@ export interface LogSessionForeignAccess {
   logGenesis(): Promise<DomainLogGenesis>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly syncWithHost: LogSession['syncWithHost']
-  /** Whether the domain's fold took family fact `factId` as an import (`DomainFoldEngine.hasImported`). */
-  importedHere(domain: string, factId: string): boolean
+  /** Whether the domain's fold applied family command `factId`, as itself or imported (`DomainFoldEngine.holdsFamily`). */
+  holdsFamily(domain: string, factId: string): boolean
   /** Part `part` of fact `factId`'s outcome in the domain's current fold. */
   outcomeOf(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined
   readonly refusalOf: LogSession['refusalOf']
@@ -335,7 +335,7 @@ export type FamilyImportResult =
  * never refused here as late. Every replica folds an import alike: as the command's author writing
  * here at that place, under this log's rules (an author it does not let write is refused; a guest's
  * command counts toward the guest limits in the import's window), once, however many imports carry
- * it (`DomainFoldState.imported`). A command written in this log (its home) is its own: held, or
+ * it (`DomainFoldState.family`). A command written in this log (its home) is its own: held, or
  * delivered as itself. Only `family`-targeted public command facts of this family qualify.
  *
  * `admitAuthors` (an admin's choice, a copy keeping its parent's writers): each author that does not
@@ -366,24 +366,13 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     else if (given.label !== 'public') refuse('FAMILY_IMPORT_LABEL', 'only public facts are imported')
     else if (given.parts.some(part => part.kind !== 'command')) refuse('FAMILY_IMPORT_PARTS', 'only command facts are imported')
     else if (!verifySignedFact(given)) refuse('INVALID_SIGNATURE', 'the fact\'s signature does not verify')
-    else if (known?.has(factId) || session.importedHere(domain, factId)) results.push({ factId, ok: true, known: true })
+    else if (known?.has(factId) || session.holdsFamily(domain, factId)) results.push({ factId, ok: true, known: true })
     else if ((given.authorTime ?? 0) < genesis.createdAtMs) refuse('BEFORE_GENESIS', `BEFORE_GENESIS: authored at ${given.authorTime ?? 0}, before the log was created at ${genesis.createdAtMs}`)
     else {
       // Exactly the canonical bytes the author signed, whatever object the caller passed
       const fact = decodeSignedFact(encodeSignedFact(given))
       ;(familyHomeOf(fact.target as Extract<SignedFact['target'], { kind: 'family' }>) === genesis.logId ? own : foreign).push({ index: results.length, fact })
       results.push({ factId, ok: true, known: false })
-    }
-  }
-  // A copy made before imports also took untagged family commands as themselves: those it holds
-  // (behind its checkpoint too) are no imports
-  if (foreign.some(f => targetMatchesLog(f.fact.target, genesis))) {
-    const held = await heldFamilyIds(session, domain, Math.min(...foreign.map(f => f.fact.authorTime ?? 0)))
-    for (let i = foreign.length - 1; i >= 0; i--) {
-      const { index } = foreign[i]!
-      if (!held.has(results[index]!.factId)) continue
-      results[index] = { factId: results[index]!.factId, ok: true, known: true }
-      foreign.splice(i, 1)
     }
   }
   const settle = (at: number, res: SubmitEntryResult, importId?: string) => {
@@ -472,17 +461,5 @@ async function admitImportedAuthors(
     const res = await session.submitAuthority(admitAs(principalHex, role))
     if (res.ok) continue
     for (const index of indexes) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }
-  }
-}
-
-/** The ids of the family facts this log holds from `fromMs` on, as itself or imported (behind its checkpoint too). */
-async function heldFamilyIds(session: LogSessionForeignAccess, domain: string, fromMs: number): Promise<Set<string>> {
-  const held = new Set<string>()
-  let after = { authorTimeMs: fromMs - 1, factId: 'f'.repeat(64) }
-  for (;;) {
-    const page = await fetchFamilyFacts(session, domain, { after, limit: 1_000 })
-    for (const f of page) held.add(f.factId)
-    if (page.length < 1_000) return held
-    after = { authorTimeMs: page[page.length - 1]!.authorTimeMs, factId: page[page.length - 1]!.factId }
   }
 }

@@ -50,7 +50,7 @@
   {
     "id": "checkpoint-imports-not-restored",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "      this.#imported.add(id)\n",
+    "find": "      this.#family.add(id)\n",
     "replace": "      void id\n",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"

@@ -203,7 +203,7 @@ struct Fact {
     time: i64,
     command_id: Option<String>,
     commands: Vec<(String, String, Value)>,
-    /// Taken as itself through a `family` target (an import of it, taken first, refuses it).
+    /// Taken as itself through a `family` target: applied once, as an imported command is.
     family: bool,
     import: Option<Import>,
 }
@@ -223,9 +223,6 @@ struct Family {
     root: String,
     /// `createdAtMs`: a log never imports a command dated before it.
     created: i64,
-    /// A copy made before imports (`origin.imports` absent) still takes an untagged family command
-    /// as itself (`targetMatchesLog`).
-    untagged: bool,
 }
 
 /// A fact's target: this log, or the fork family rooted at `root`, written in `home` (absent: the root).
@@ -452,24 +449,23 @@ fn family_of(genesis: &[u8], source: &str) -> Result<Option<Family>> {
         Some(Cbor::Integer(n)) if (0..=MAX_SAFE_INTEGER as i128).contains(n) => *n as i64,
         _ => return Err("genesis_invalid".into()),
     };
-    let (root, untagged) = match g.get("origin") {
-        None => (source.to_string(), false),
+    let root = match g.get("origin") {
+        None => source.to_string(),
         Some(origin) => {
             let o = fields(origin)?;
             let named = |k: &str| o.get(k).copied().filter(|v| **v != Cbor::Null);
-            let root = match named("familyRootLogId").or_else(|| named("parentLogId")) {
+            match named("familyRootLogId").or_else(|| named("parentLogId")) {
                 Some(v) => text_of(v)?.to_string(),
                 None => source.to_string(),
-            };
-            (root, !o.contains_key("imports"))
+            }
         }
     };
     need(hex64(&root), "genesis_invalid")?;
-    Ok(Some(Family { root, created, untagged }))
+    Ok(Some(Family { root, created }))
 }
 
 /// Whether the source takes a fact as itself (`targetMatchesLog`): its own log, or its family when
-/// the source is the command's home (an untagged command's home is the root).
+/// the source is the command's home (the copy its target names, else the root).
 fn admit(target: &Target, source: &str, family: Option<&Family>) -> Result<()> {
     match (target, family) {
         (Target::Log(id), _) => need(*id == source, "source_mismatch"),
@@ -477,7 +473,7 @@ fn admit(target: &Target, source: &str, family: Option<&Family>) -> Result<()> {
         (Target::Family { root, home: None }, None) => need(*root == source, "source_mismatch"),
         (Target::Family { root, home }, Some(f)) => {
             need(*root == f.root, "source_mismatch")?;
-            need(home.unwrap_or(root) == source || (home.is_none() && f.untagged), "family_not_home")
+            need(home.unwrap_or(root) == source, "family_not_home")
         }
     }
 }
@@ -676,12 +672,12 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
     authored(&mut facts);
     let coverage: Vec<_> = coverage.into_iter().collect();
     // Facts by other authors stay in coverage and make no rows: an ineligible write changes nothing.
-    // An imported command applies once per log (`DomainFoldState.imported`): its first import, in
-    // authored order, whose importer may write it and whose author is eligible; any later import of
-    // it, or the command taken as itself after it, makes no rows
+    // A family command applies once per log (`DomainFoldState.family`): taken as itself, or by its
+    // first import, in authored order, whose importer may write it and whose author is eligible;
+    // any later import of it, or the command taken as itself after it, makes no rows
     let listed = |list: Option<&Vec<String>>, key: &String| list.map_or(true, |a| a.binary_search(key).is_ok());
     let importers = program.importers.as_ref().or(program.authors.as_ref());
-    let mut imported = BTreeSet::new();
+    let mut applied = BTreeSet::new();
     let mut eligible: Vec<&Fact> = Vec::new();
     for f in &facts {
         if !listed(program.authors.as_ref(), &f.author) {
@@ -689,12 +685,12 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
         }
         match &f.import {
             Some(i) => {
-                if !listed(importers, &i.importer) || !imported.insert(&i.id) {
+                if !listed(importers, &i.importer) || !applied.insert(&i.id) {
                     continue;
                 }
             }
             None => {
-                if f.family && imported.contains(&f.id) {
+                if f.family && !applied.insert(&f.id) {
                     continue;
                 }
             }
@@ -1057,7 +1053,7 @@ mod tests {
     #[test]
     fn imported_commands_fold_as_the_reference_states() {
         let v = vectors();
-        assert_eq!(v.cases.len(), 20);
+        assert_eq!(v.cases.len(), 21);
         for c in &v.cases {
             let w = witness_of(&v, c, "replay");
             assert_eq!(statement(&w), c.expected, "{}", c.name);
@@ -1069,7 +1065,22 @@ mod tests {
         // A real page's genesis node reads as a family root
         for n in &v.genesis_nodes {
             let f = family_of(&hex::decode(&n.genesis).unwrap(), &n.source).unwrap().unwrap();
-            assert_eq!((f.root.as_str(), f.untagged), (n.source.as_str(), false));
+            assert_eq!(f.root, n.source);
+        }
+    }
+    #[test]
+    fn a_command_held_as_itself_is_never_imported_again() {
+        let v = vectors();
+        // A hand-signed import of a family command the source took as itself: the root's and a copy's
+        for name in ["held as itself, then imported", "held as itself, then imported, copy"] {
+            let c = vector(&v, name);
+            let w = witness_of(&v, c, "replay");
+            assert_eq!(statement(&w), json!({"refused": "import_own"}), "{name}");
+            // The command alone is the source's own, stated as itself
+            let mut alone = w.clone();
+            alone.batches[0].facts.truncate(1);
+            let p: PageProjection = serde_json::from_slice(&replay_projection(&alone).unwrap()).unwrap();
+            assert_eq!(p.output, json!({"own": 1}), "{name}");
         }
     }
     #[test]

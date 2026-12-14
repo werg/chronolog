@@ -282,7 +282,7 @@
   {
     "id": "finality-family-import-folded-twice",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {",
+    "find": "        } else if (familyId !== null && this.#family.has(familyId)) {",
     "replace": "        } else if (false) {",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
@@ -290,10 +290,18 @@
   {
     "id": "finality-family-import-unremembered",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "          if (importedId !== null) this.#imported.add(importedId)",
-    "replace": "          void importedId",
+    "find": "          if (familyId !== null) this.#family.add(familyId)",
+    "replace": "          void familyId",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "finality-family-held-then-imported",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "          if (familyId !== null) this.#family.add(familyId)",
+    "replace": "          if (importedId !== null) this.#family.add(importedId)",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a hand-signed import of a command the fold holds as itself is refused, also from a checkpoint"
   },
   {
     "id": "finality-family-importer-unchecked",
@@ -322,8 +330,8 @@
   {
     "id": "finality-family-raw-outside-home",
     "source": "packages/peer-session/src/log-session-genesis.ts",
-    "find": "  return familyHomeOf(target) === genesis.logId || (target.logId === undefined",
-    "replace": "  return true || (target.logId === undefined",
+    "find": "  return familyHomeOf(target) === genesis.logId\n",
+    "replace": "  return true\n",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a base fact dated at or after the copy's creation (the same millisecond) is applied once"
   },

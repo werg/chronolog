@@ -19,15 +19,13 @@ export function familyRootOf(genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>
  * Whether a fact's target admits it to this log as itself: its own log, its lineage (this log or
  * the log it was copied from) or its family. A family command enters as itself only its home (the
  * copy its target names, else the root); every other log of the family takes it as an import
- * (`familyAdmission`). A copy made before imports (`origin.imports` absent) still takes an untagged
- * family command as itself, as it always did. Authority facts are always `log`-targeted
- * (`authorityFactTargetOk`).
+ * (`familyAdmission`). Authority facts are always `log`-targeted (`authorityFactTargetOk`).
  */
 export function targetMatchesLog(target: FactTarget, genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): boolean {
   if (target.kind === 'log') return target.logId === genesis.logId
   if (target.kind === 'lineage') return target.logId === genesis.logId || target.logId === genesis.origin?.parentLogId
   if (target.rootLogId !== familyRootOf(genesis)) return false
-  return familyHomeOf(target) === genesis.logId || (target.logId === undefined && genesis.origin !== undefined && genesis.origin.imports === undefined)
+  return familyHomeOf(target) === genesis.logId
 }
 
 /**

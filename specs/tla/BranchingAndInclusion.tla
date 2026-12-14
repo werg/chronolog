@@ -2,7 +2,7 @@
 \* Bounded model of a page-log copy and the parent facts that reach it later (docs/FORKS.md,
 \* `ForkOriginMetadata` and `ForkBase` in packages/peer-session/src/log-session-types.ts, the
 \* fork-family imports of packages/peer-session/src/log-session-foreign.ts `importFamilyFacts`,
-\* `DomainFoldState.imported` in packages/kernel/src/domain-fold.ts, and
+\* `DomainFoldState.family` in packages/kernel/src/domain-fold.ts, and
 \* packages/peer-session/src/family-imports.test.ts and
 \* packages/verify/src/fork-family-imports.property.test.ts).
 \*
@@ -57,7 +57,7 @@ VARIABLES
   entries,   \* [Facts -> 0..2]: entries of each fact id in the copy as itself
   imports,   \* [Facts -> 0..2]: imports in the copy carrying each fact
   applied,   \* [Facts -> 0..2]: how often the copy's fold applied each fact
-  folded     \* the facts the copy's fold took as imports (`DomainFoldState.imported`)
+  folded     \* the facts the copy's fold took as imports (`DomainFoldState.family`)
 
 vars == <<now, authored, time, target, created, G, base, closed, entries, imports, applied, folded>>
 

@@ -96,14 +96,12 @@ export async function createLog(
 ): Promise<DomainLogGenesis> {
   const { retain, ...given } = options
   assertCreateLogOptions(given, 'createLog')
-  // A copy takes its family's other commands as imports, re-dated here (`ForkOriginMetadata.imports`)
-  const genesisOptions = given.origin === undefined ? given : { ...given, origin: { ...given.origin, imports: 'redated' as const } }
   const info = await service.info()
   // A copy is dated after every fact of its base (`assertForkBaseBeforeGenesis`): a base fact of
   // this same millisecond, or from a parent clock ahead of the service's, is never the copy's fact
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
-  const { genesis, facts } = buildLogGenesis({ ...genesisOptions, createdAtMs },
+  const { genesis, facts } = buildLogGenesis({ ...given, createdAtMs },
     info.issuerPublicKeyHex === undefined ? {} : { issuerPublicKeyHex: info.issuerPublicKeyHex })
   return service.openLog({
     genesis,

@@ -178,18 +178,17 @@ part, topic, command, input }`, `author` being the SHA-256 of the key.
 
 **Family commands and imports** ([forks](FORKS.md#fork-families-following-and-merging)). A fact
 targeting the source's fork family is taken as itself only in its home (a copy names itself in the
-target; a copy made before imports also takes untagged ones), else the run is refused
-(`family_not_home`). A family command written in another log enters as an import: the core checks
+target), else the run is refused (`family_not_home`). A family command written in another log enters as an import: the core checks
 the import's signature and the imported command's (two signature checks in the batch's statement),
 that the command is a public family command of the source's family (`import_target`), written in
 another log (`import_own`), dated at or after the source's creation (`import_before_genesis`).
 It folds at the import's place, as its author's command: `id` and `time` are the import's,
 `author`, `commandId` and the parts the command's, and its rows carry `imported: { id, importer,
 time }` (the command's fact id, the importer's key hash, the command's own author time). A command
-applies once: the first import of it, in authored order, whose importer the program takes
-(`importers`, else `authors`) and whose author it takes; a later import of it, or the command taken
-as itself after it, makes no rows but stays in coverage, as the log's fold refuses it
-(`DomainFoldState.imported`). The source's family root and creation time come from its genesis
+applies once: taken as itself, or by the first import of it, in authored order, whose importer the
+program takes (`importers`, else `authors`) and whose author it takes; a later import of it makes
+no rows but stays in coverage, as the log's fold refuses it (`DomainFoldState.family`). An import
+of a command the source holds as itself is its own command (`import_own`). The source's family root and creation time come from its genesis
 node, which the witness carries (`genesis`, the node's kernel CBOR) and the core checks against
 `source` by the genesis hash rule. A family target naming a home, or an import, needs it
 (`genesis_required`); without one the source is judged as a family root. `records` folds one topic's

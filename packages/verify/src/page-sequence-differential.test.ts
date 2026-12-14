@@ -16,8 +16,7 @@ import { referencePageSequence, RefRefusal, type RefProgram, type RefValue } fro
  * prototype-like keys, invalid commands, outsiders, family targets, overflow, missing fields and
  * forged, foreign or duplicated facts; and family commands imported from another log of the family
  * (docs/FORKS.md): merged back, imported twice, by an importer the program does not take, into a
- * root, a copy and a copy made before imports, with or without the genesis node, and every
- * refused import. The seed is fixed; a failure prints it and the first case.
+ * root and a copy, with or without the genesis node, and every refused import. The seed is fixed; a failure prints it and the first case.
  *
  * The import cases are also committed as vectors (`proofs/sequence/page/core/tests/fixtures/
  * page-imports.json`, rewritten with `CHRONOLOG_UPDATE_PAGE_IMPORT_VECTORS=1`): the reference must
@@ -32,18 +31,17 @@ const seeds = [1, 2, 3].map(n => new Uint8Array(32).fill(n))
 const keys = seeds.map(s => mldsa65PublicKeyFromSeedSync(s))
 const authorHash = keys.map(k => [...sha256Sync(k)].map(b => b.toString(16).padStart(2, '0')).join(''))
 
-/** The observed log: a family root, a copy (imports `redated`) or a copy made before imports. */
-type Page = 'root' | 'copy' | 'legacy'
+/** The observed log: a family root or a copy. */
+type Page = 'root' | 'copy'
 const rootBody = { v: 1, nonce: 'page-sequence-root', createdAtMs: 1 }
 const ROOT = genesisLogId(rootBody)
-const copyBody = (nonce: string, imports: boolean) => ({ v: 1, nonce, createdAtMs: 1,
-  origin: { parentLogId: ROOT, familyRootLogId: ROOT, ...(imports ? { imports: 'redated' } : {}) } })
-const bodies: Record<Page, Record<string, unknown>> = { root: rootBody, copy: copyBody('page-sequence-copy', true), legacy: copyBody('page-sequence-legacy', false) }
+const copyBody = { v: 1, nonce: 'page-sequence-copy', createdAtMs: 1, origin: { parentLogId: ROOT, familyRootLogId: ROOT } }
+const bodies: Record<Page, Record<string, unknown>> = { root: rootBody, copy: copyBody }
 const PAGES = Object.fromEntries(Object.entries(bodies).map(([page, body]) => {
   const logId = genesisLogId(body)
   return [page, { logId, genesis: encodeKernelCbor({ ...body, logId }) }]
 })) as Record<Page, { logId: string; genesis: Uint8Array }>
-/** How a page writes a family command (`familyTarget`); a pre-import copy wrote untagged ones. */
+/** How a page writes a family command (`familyTarget`). */
 const homeTarget = (page: Page): FactTarget => page === 'root' ? { kind: 'family', rootLogId: ROOT } : { kind: 'family', rootLogId: ROOT, logId: PAGES[page].logId }
 
 const T = { op: 'literal', value: true } as const
@@ -75,7 +73,8 @@ const PROGRAMS: readonly RefProgram[] = [
 /**
  * One fact of a case. `imported`: an import by `importer` of the command (written in another log of
  * the family: the sibling copy when `away`, else the root's copy or the copy's root); `again` with
- * `imported`: an import of the previous import's command, without: that command taken as itself.
+ * `imported`: an import of the previous family command (imported or taken as itself), without: the
+ * previous imported command taken as itself.
  */
 interface Action {
   author: number; time: number; command: 'put' | 'remove' | 'vote' | 'note'; key: string; amount: number; handle: number; invalid: boolean; family: boolean
@@ -132,9 +131,11 @@ function build(c: Case): SignedFact[] {
     if (a.again && previous !== null) return previous
     const target: FactTarget = fault === 'source' ? { kind: 'log', logId: OTHER } : fault === 'family' ? { kind: 'family', rootLogId: OTHER }
       : fault === 'home' ? { kind: 'family', rootLogId: ROOT, logId: SIBLING }
-        : !a.family ? { kind: 'log', logId: source } : c.page === 'legacy' ? { kind: 'family', rootLogId: ROOT } : homeTarget(c.page)
+        : !a.family ? { kind: 'log', logId: source } : homeTarget(c.page)
     const fact = sign({ v: 1, author: keys[a.author]!, authorTime: a.time, target, label: fault === 'label' ? 'default' : LABEL,
       ...(a.handle > 0 ? { commandId: `h-${a.handle}` } : {}), nonce: new Uint8Array(16).fill(i % 256), parts: [commandOf(a)] }, a.author)
+    // A family command written here: a later import of it is one of this log's own commands
+    if (target.kind === 'family' && fault === 'none') previous = fact
     return fault === 'signature' ? corrupt(fact) : fact
   })
   if (c.fault === 'duplicate' && facts.length > 0) facts.push(facts[0]!)
@@ -209,8 +210,6 @@ const IMPORT_CASES: readonly { readonly name: string; readonly c: Case; readonly
   { name: 'importers', c: at([vote({ author: 2 }), vote({ author: 1, time: 2, imported: true, importer: 1 }), vote({ author: 2, time: 3, imported: true, importer: 0, away: true })], 12), output: 2 },
   // A copy takes its own family commands and imports the root's
   { name: 'copy', c: at([vote({ key: 'own', family: true }), vote({ author: 1, key: 'parent', time: 2, imported: true })], 4, { page: 'copy' }), output: { own: 1, parent: 1 } },
-  // A copy made before imports also takes the root's untagged command as itself: not after its import
-  { name: 'pre-import copy', c: at([vote({ author: 1, key: 'parent', time: 2, imported: true }), vote({ again: true })], 4, { page: 'legacy' }), output: { parent: 1 } },
   // Refused runs: no such fact enters the log
   { name: 'no genesis', c: at([vote({ author: 1, time: 2, imported: true })], 4, { genesis: false }), refused: 'genesis_required' },
   { name: 'no genesis, copy', c: at([vote({ family: true })], 4, { page: 'copy', genesis: false }), refused: 'genesis_required' },
@@ -220,6 +219,9 @@ const IMPORT_CASES: readonly { readonly name: string; readonly c: Case; readonly
   { name: 'forged command', c: at([vote()], 4, { fault: 'inner' }), refused: 'invalid_signature' },
   { name: 'not its home', c: at([vote()], 4, { fault: 'home' }), refused: 'family_not_home' },
   { name: 'taken as itself outside its home', c: at([vote({ author: 1, time: 2, imported: true }), vote({ again: true })], 4), refused: 'family_not_home' },
+  // A command this log holds as itself, then a hand-signed import of it: its own command, never applied again
+  { name: 'held as itself, then imported', c: at([vote({ key: 'own', family: true }), vote({ time: 2, imported: true, importer: 1, again: true })], 4), refused: 'import_own' },
+  { name: 'held as itself, then imported, copy', c: at([vote({ key: 'own', family: true }), vote({ time: 2, imported: true, importer: 1, again: true })], 4, { page: 'copy' }), refused: 'import_own' },
 ]
 const VECTORS = new URL('../../../proofs/sequence/page/core/tests/fixtures/page-imports.json', import.meta.url)
 
@@ -247,11 +249,10 @@ describe('page core against the independent reference', () => {
       }), { maxLength: 10 }),
       program: fc.integer({ min: 0, max: PROGRAMS.length - 1 }),
       fault: fc.constantFrom<Fault>('none', 'none', 'none', 'none', 'none', 'none', 'signature', 'source', 'family', 'label', 'duplicate', 'inner', 'own', 'target', 'early', 'home'),
-      page: fc.constantFrom<Page>('root', 'root', 'copy', 'legacy'),
+      page: fc.constantFrom<Page>('root', 'root', 'copy'),
       genesis: fc.constantFrom(true, true, true, true, true, false),
-      // A command taken as itself after its import only where a log can take it: a pre-import copy
-      // (elsewhere it is refused, as the fixed cases show)
-    }).map(c => ({ ...c, actions: c.actions.map(a => a.imported || c.page === 'legacy' ? a : { ...a, again: false }) })), check), { numRuns: 96, seed: SEED, endOnFailure: true })
+      // A command taken as itself after its import is refused (family_not_home), as the fixed cases show
+    }).map(c => ({ ...c, actions: c.actions.map(a => a.imported ? a : { ...a, again: false }) })), check), { numRuns: 96, seed: SEED, endOnFailure: true })
     expect(cases).toBeGreaterThanOrEqual(80)
     for (const code of ['invalid_signature', 'source_mismatch', 'label_mismatch', 'duplicate_fact', 'field_missing', 'integer_overflow', 'boolean_required',
       'genesis_required', 'import_own', 'import_target', 'import_before_genesis', 'family_not_home']) {

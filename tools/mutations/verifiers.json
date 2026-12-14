@@ -122,16 +122,16 @@
   {
     "id": "verifiers-page-grammar-any-profile",
     "source": "packages/materializer/src/page-sequence-proof.ts",
-    "find": "  } else invalid()\n  if (p.authors !== undefined) {",
-    "replace": "  } else keys(profile, ['kind'])\n  if (p.authors !== undefined) {",
+    "find": "  } else invalid()\n  for (const a of [p.authors, p.importers]) {",
+    "replace": "  } else keys(profile, ['kind'])\n  for (const a of [p.authors, p.importers]) {",
     "suite": "packages/verify/src/page-sequence-proof.test.ts",
     "test": "takes only the signed-updates and records profiles"
   },
   {
     "id": "verifiers-page-grammar-authority-profile",
     "source": "packages/materializer/src/page-sequence-proof.ts",
-    "find": "  } else invalid()\n  if (p.authors !== undefined) {",
-    "replace": "  } else if (profile.kind !== 'authority') invalid()\n  if (p.authors !== undefined) {",
+    "find": "  } else invalid()\n  for (const a of [p.authors, p.importers]) {",
+    "replace": "  } else if (profile.kind !== 'authority') invalid()\n  for (const a of [p.authors, p.importers]) {",
     "suite": "packages/verify/src/proof-authority-qualification.test.ts",
     "test": "rejects historical native authority proof statements in every projection form before they can influence target policy"
   },

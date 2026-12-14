@@ -496,10 +496,11 @@ export interface DomainFoldState {
   /** `[principalId, factId, effectiveTimeMs]`: each author's last accepted write, by principal id. */
   readonly authorLastOps: readonly (readonly [string, string, number])[]
   /**
-   * The ids of the family facts this log folded as imports (ascending; absent when none): each one
-   * folds once, however many imports carry it and whichever replica, checkpoint or reopen folds them.
+   * The ids of the family commands this log applied, as themselves or imported (ascending; absent
+   * when none): each one applies once, however it arrives, however many imports carry it and
+   * whichever replica, checkpoint or reopen folds them.
    */
-  readonly imported?: readonly string[]
+  readonly family?: readonly string[]
 }
 
 export class DomainFoldEngine {
@@ -514,7 +515,7 @@ export class DomainFoldEngine {
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
   readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
-  readonly #imported = new Set<string>() // ids of the family facts folded as imports (`DomainFoldState.imported`)
+  readonly #family = new Set<string>() // ids of the family commands applied, as themselves or imported (`DomainFoldState.family`)
   readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
   readonly #pathSeals: PathSealRule[] = []
   #costSchedule: CostSchedule
@@ -650,13 +651,13 @@ export class DomainFoldEngine {
       settledHeight: this.#settledHeight,
       lastOps: [...this.#lastOps].sort(byKey),
       authorLastOps: this.#authorHeadEntries(),
-      ...(this.#imported.size > 0 ? { imported: [...this.#imported].sort() } : {}),
+      ...(this.#family.size > 0 ? { family: [...this.#family].sort() } : {}),
     }
   }
 
-  /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
-  hasImported(factId: string): boolean {
-    return this.#imported.has(factId)
+  /** Whether this fold applied family command `factId`, as itself or imported (`DomainFoldState.family`). */
+  holdsFamily(factId: string): boolean {
+    return this.#family.has(factId)
   }
 
   #authorHeadEntries(): (readonly [string, string, number])[] {
@@ -680,10 +681,10 @@ export class DomainFoldEngine {
     this.#outcomes.clear()
     this.#lastOps.clear()
     this.#authorLastOps.clear()
-    this.#imported.clear()
-    for (const id of state.imported ?? []) {
-      if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
-      this.#imported.add(id)
+    this.#family.clear()
+    for (const id of state.family ?? []) {
+      if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: family lists fact ids')
+      this.#family.add(id)
     }
     for (const [topic, factId] of state.lastOps) this.#lastOps.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
@@ -709,9 +710,9 @@ export class DomainFoldEngine {
     }
     // Author heads decide outcomes too (`ctx.authorLastOpId`): committed once any author wrote
     const authors = this.#authorHeadEntries()
-    // So do the family facts folded as imports: each folds once (committed once any was)
-    const imported = [...this.#imported].sort()
-    return bytesToHex(sha256Sync(encodeKernelCbor(imported.length > 0 ? [entries, authors, imported] : authors.length === 0 ? entries : [entries, authors])))
+    // So do the family commands applied: each applies once (committed once any was)
+    const family = [...this.#family].sort()
+    return bytesToHex(sha256Sync(encodeKernelCbor(family.length > 0 ? [entries, authors, family] : authors.length === 0 ? entries : [entries, authors])))
   }
 
   /**
@@ -756,6 +757,8 @@ export class DomainFoldEngine {
       const imported = importedFactOf(fact)
       const writing = imported ?? fact
       const importedId = imported === null ? null : computeFactId(imported)
+      // The family command this fact applies, as itself or imported: once per log, either way
+      const familyId = importedId ?? (fact.target.kind === 'family' ? factId : null)
       const outcomesBefore = outcomes.length
       const fuelBefore = statementFuelUsed
       // Only a deterministic outcome of the fact is committed. Anything else that goes wrong while
@@ -769,10 +772,10 @@ export class DomainFoldEngine {
         let refusal: string | null = null
         if (fact.label !== this.label) {
           refusal = `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
-        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {
-          // A family fact folds once here: as the first import of it, never again by another
-          // import of it or as itself (a checkpoint carries which were imported)
-          refusal = `FAMILY_IMPORT_DUPLICATE:${importedId ?? factId}`
+        } else if (familyId !== null && this.#family.has(familyId)) {
+          // A family command applies once here: taken as itself or by its first import, never
+          // again by an import of it or as itself (a checkpoint carries which were applied)
+          refusal = `FAMILY_IMPORT_DUPLICATE:${familyId}`
         } else if (writing.parts.length > 1) {
           // Single-domain write isolation (`cross_domain_write`, §3.4)
           const touchedDomains = new Set<string>()
@@ -1115,7 +1118,7 @@ export class DomainFoldEngine {
           let wrote = false
           for (const part of writing.parts) if (part.kind !== 'assertion' && part.kind !== 'import') { this.#lastOps.set(part.topic, factId); wrote = true }
           if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-          if (importedId !== null) this.#imported.add(importedId)
+          if (familyId !== null) this.#family.add(familyId)
         }
 
         for (const rec of stagedOutcomes) {
@@ -1172,7 +1175,7 @@ export class DomainFoldEngine {
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
     for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
-    for (const id of this.#imported) copy.#imported.add(id)
+    for (const id of this.#family) copy.#family.add(id)
     copy.#pathSeals.push(...this.#pathSeals)
     copy.#settledHeight = this.#settledHeight
     return copy
@@ -1208,7 +1211,7 @@ export class DomainFoldEngine {
       if (lastOp !== undefined) child.#lastOps.set(t, lastOp)
     }
     for (const [author, head] of this.#authorLastOps) child.#authorLastOps.set(author, head)
-    for (const id of this.#imported) child.#imported.add(id)
+    for (const id of this.#family) child.#family.add(id)
     for (const s of this.#pathSeals) {
       if (selectedTopics.includes(s.topic)) child.addPathSeal(s)
     }

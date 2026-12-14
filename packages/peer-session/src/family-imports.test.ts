@@ -3,7 +3,7 @@
 // with their authors and author times, under the destination's own rules.
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox, type PageSequenceProgram } from '@chronolog/materializer'
-import { computeFactId, signFact } from '@chronolog/kernel'
+import { computeFactId, DomainFoldEngine, signFact, type AuthorityOracle, type DomainProgram, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import {
@@ -616,4 +616,48 @@ describe('following a parent after the copy has written', () => {
     }
     await Promise.all([parent.close(), fromCheckpoint.close(), replaying.close(), reopenedChild.close()])
   }, 120_000)
+})
+
+describe('the fold applies a family command once, as itself or imported', () => {
+  const ROOT = 'ab'.repeat(32)
+  const author = createLogIdentity()
+  const importer = createLogIdentity()
+  const program: DomainProgram = { hash: '2'.repeat(64), reduce: (state, _command, input) => ({ state: [...((state as unknown[] | null) ?? []), input] }) }
+  const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
+  const engine = () => {
+    const e = new DomainFoldEngine({ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] })
+    e.registerProgram(program)
+    e.bindInitial('board', program.hash, [])
+    return e
+  }
+  const apply = async (e: DomainFoldEngine, facts: readonly SignedFact[]) =>
+    (await e.applyBatch({ facts, authorityPosition: 0, authority: oracle, statementTimeMs: 0, isSettled: true, height: 1 })).outcomes.map(o => [o.status, o.reason])
+  const command = (text: string, target: FactTarget) => signFact({ v: 1, author: author.publicKey, authorTime: 10, target, label: 'public',
+    parts: [{ kind: 'command', topic: 'board', command: 'post', input: { text } }] }, author.signingSeed)
+  /** An import some device signed by hand, past every check a service or session makes. */
+  const importOf = (fact: SignedFact, authorTime: number) => signFact({ v: 1, author: importer.publicKey, authorTime, target: { kind: 'log', logId: ROOT }, label: 'public',
+    parts: [{ kind: 'import', fact }] }, importer.signingSeed)
+  const posts = (e: DomainFoldEngine) => e.exportState().topics.map(([, , state]) => state)
+
+  it('a hand-signed import of a command the fold holds as itself is refused, also from a checkpoint', async () => {
+    const own = command('own', { kind: 'family', rootLogId: ROOT })
+    const ownId = computeFactId(own)
+    const e = engine()
+    expect(await apply(e, [own])).toEqual([['accepted', undefined]])
+    expect(await apply(e, [importOf(own, 20)])).toEqual([['rejected', `FAMILY_IMPORT_DUPLICATE:${ownId}`]])
+    expect(posts(e)).toEqual([[{ text: 'own' }]])
+    expect(e.holdsFamily(ownId)).toBe(true)
+    expect(e.exportState().family).toEqual([ownId])
+    // A replica from a checkpoint of that fold refuses it alike
+    const restored = engine()
+    restored.importState(e.exportState())
+    expect(restored.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(await apply(restored, [importOf(own, 30)])).toEqual([['rejected', `FAMILY_IMPORT_DUPLICATE:${ownId}`]])
+    expect(posts(restored)).toEqual([[{ text: 'own' }]])
+    // The other way round: imported first, then the command as itself
+    const away = command('away', { kind: 'family', rootLogId: ROOT, logId: 'cd'.repeat(32) })
+    const f = engine()
+    expect(await apply(f, [importOf(away, 20), away])).toEqual([['accepted', undefined], ['rejected', `FAMILY_IMPORT_DUPLICATE:${computeFactId(away)}`]])
+    expect(posts(f)).toEqual([[{ text: 'away' }]])
+  })
 })
