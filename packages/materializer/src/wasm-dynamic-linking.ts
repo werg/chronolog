@@ -6,7 +6,7 @@
  * Both hosts use the linker below. It keeps the loaded set as plain data (`DynamicLinkState`), so a
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
-import { bytesToHex, instantiateWasm, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
 import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
@@ -59,6 +59,8 @@ export interface SideImport {
   readonly module: 'env' | 'GOT.mem' | 'GOT.func'
   readonly name: string
   readonly kind: 'function' | 'global' | 'tag'
+  /** A function import's type, as its type section encodes it (`0x60 params results`). */
+  readonly type?: Uint8Array
 }
 export interface SideExport {
   readonly name: string
@@ -136,6 +138,55 @@ function sections(bytes: Uint8Array, strict: boolean): Section[] {
     return []
   }
   return out
+}
+
+/** Each function type of a type section, as encoded; none past a type that is not a plain function type. */
+function functionTypes(body: Uint8Array | undefined): Uint8Array[] {
+  const out: Uint8Array[] = []
+  if (body === undefined) return out
+  const r = new WasmReader(body)
+  try {
+    for (let n = r.u32(), i = 0; i < n; i++) {
+      const at = r.pos
+      if (r.byte() !== 0x60) return out
+      for (let lists = 0; lists < 2; lists++) {
+        for (let k = r.u32(); k > 0; k--) {
+          const valtype = r.byte()
+          // A reference type names its heap type.
+          if (valtype === 0x63 || valtype === 0x64) r.u32()
+        }
+      }
+      out.push(body.subarray(at, r.pos))
+    }
+  } catch {
+    return out
+  }
+  return out
+}
+
+/**
+ * The first function import a provider gives with another type than the module declares, found by
+ * instantiating a module that imports only that function with the declared type: what the engine
+ * refuses is the same on every device, so the error a guest sees is.
+ */
+function wrongTypeImport(imports: readonly SideImport[], env: Readonly<Record<string, unknown>>): string | undefined {
+  for (const imp of imports) {
+    const value = env[imp.name]
+    if (imp.module !== 'env' || imp.kind !== 'function' || imp.type === undefined || typeof value !== 'function') continue
+    const typeSection = [...encodeU32(1), ...imp.type]
+    const importSection = [1, 1, 0x65, 1, 0x66, 0, 0]
+    const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+      1, ...encodeU32(typeSection.length), ...typeSection, 2, ...encodeU32(importSection.length), ...importSection])
+    let probe: WebAssembly.Module
+    try { probe = compileWasmSync(bytes, 'dl-import-type') } catch { continue }
+    try {
+      instantiateWasm(probe, { e: { f: value } })
+    } catch (error) {
+      if (error instanceof WebAssembly.LinkError) return imp.name
+      throw error
+    }
+  }
+  return undefined
 }
 
 function skipImportDesc(r: WasmReader, kind: number): void {
@@ -285,6 +336,7 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
   const bases = new Set<number>()
   let start: number | null = null
   const bodies: Uint8Array[] = []
+  const types = functionTypes(all.find(s => s.id === 1)?.body)
   for (const s of all) {
     const r = new WasmReader(s.body)
     if (s.id === 2) {
@@ -292,10 +344,10 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
         const module = r.name(), name = r.name(), kind = r.byte()
         if (RESERVED_IMPORT.test(name)) throw new DynamicLinkError(`reserved import ${module}.${name}`)
         if (kind === 0) {
-          r.u32()
+          const type = types[r.u32()]
           functionImports++
           if (module !== 'env') throw new DynamicLinkError(`forbidden import ${module}.${name}`)
-          imports.push({ module, name, kind: 'function' })
+          imports.push({ module, name, kind: 'function', ...(type !== undefined ? { type } : {}) })
         } else if (kind === 1) {
           if (module !== 'env' || name !== '__indirect_function_table' || r.byte() !== 0x70) {
             throw new DynamicLinkError(`forbidden import ${module}.${name}`)
@@ -732,7 +784,7 @@ export class DynamicLinker {
         memoryBase: bases[k]!.memoryBase, tableBase: bases[k]!.tableBase, needed: p.needed, bindings: [],
       }
       const got = new Map<string, WebAssembly.Global>()
-      this.#instances.push(this.#instantiate(p.module!, record, bindings, got))
+      this.#instances.push(this.#instantiate(p.module!, record, bindings, got, p.side.imports))
       this.state.modules.push(record)
       for (const [key, g] of got) gots.push({ index, k: p.side.imports.findIndex(i => `${i.module}.${i.name}` === key), global: g })
     })
@@ -760,7 +812,7 @@ export class DynamicLinker {
   }
 
   #instantiate(module: WebAssembly.Module, record: LinkedModule, bindings: ReadonlyMap<string, number>,
-    got?: Map<string, WebAssembly.Global>): WebAssembly.Instance {
+    got?: Map<string, WebAssembly.Global>, declared?: readonly SideImport[]): WebAssembly.Instance {
     const env: Record<string, unknown> = {
       memory: this.#memory,
       __indirect_function_table: this.#table,
@@ -792,7 +844,10 @@ export class DynamicLinker {
     try {
       return instantiateWasm(module, imports)
     } catch (error) {
-      if (error instanceof WebAssembly.LinkError) throw new DynamicLinkError(`${record.path}: an import has the wrong type`)
+      if (error instanceof WebAssembly.LinkError) {
+        const name = declared === undefined ? undefined : wrongTypeImport(declared, env)
+        throw new DynamicLinkError(`${record.path}: ${name === undefined ? 'an import has the wrong type' : `symbol of another type: ${name}`}`)
+      }
       throw error
     }
   }

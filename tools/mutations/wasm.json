@@ -936,6 +936,14 @@
     "test": "runs the internal GOT relocation of a side module's start function, and refuses any other start function"
   },
   {
+    "id": "wasm-dl-wrong-type-unnamed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "if (error instanceof WebAssembly.LinkError) return imp.name",
+    "replace": "if (error instanceof WebAssembly.LinkError) continue",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "names the import a provider gives with another type, and loads the library whose types agree"
+  },
+  {
     "id": "wasm-dl-start-function-unchecked",
     "source": "packages/materializer/src/wasm-dynamic-linking.ts",
     "find": "if (!r.done || calls.length !== 2 || !relocates(calls[0]!) || !zeroes(calls[1]!)) throw new DynamicLinkError('unsupported start function')",

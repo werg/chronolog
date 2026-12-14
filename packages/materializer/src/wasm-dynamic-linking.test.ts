@@ -209,6 +209,38 @@ describe('dynamic linking', () => {
     }
   })
 
+  it('names the import a provider gives with another type, and loads the library whose types agree', () => {
+    // numpy declares a LAPACK subroutine as returning int; the library defines it as returning nothing.
+    const provider = new WebAssembly.Instance(new WebAssembly.Module(binaryen.parseText(`(module
+      (func (export "copy_") (param i32))
+      (func (export "getrf_") (param i32) (result i32) (local.get 0)))`).emitBinary() as Uint8Array<ArrayBuffer>))
+    const lib = (copyResult: string) => sideFromText(`(module
+      (import "env" "memory" (memory 1))
+      (import "env" "__indirect_function_table" (table 1 funcref))
+      (import "env" "__memory_base" (global i32))
+      (import "env" "__table_base" (global i32))
+      (import "env" "getrf_" (func $getrf (param i32) (result i32)))
+      (import "env" "copy_" (func $copy (param i32) ${copyResult}))
+      (func (export "__wasm_call_ctors"))
+      (func (export "run") (result i32) (call $getrf (i32.const 5))))`)
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const main = { exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }),
+      aligned_alloc: () => 1024, ...provider.exports } }
+    new TextEncoder().encodeInto('/lib/x.so\0', new Uint8Array(memory.buffer, 64))
+    const open = (bytes: Uint8Array) => {
+      const linker = new DynamicLinker({
+        readFile: path => path === '/lib/x.so' ? bytes : null, cwd: () => '/', libraryPath: () => [],
+        charge: () => undefined, callGuest: call => call(),
+        compile: side => new WebAssembly.Module(side.prepared as Uint8Array<ArrayBuffer>),
+        compiled: (): never => expect.unreachable('nothing is restored'),
+      }, main)
+      const handle = linker.imports().dlopen!(64, 2)
+      return [handle, linker.state.error, handle === 0 ? null : (linker.instances[0]!.exports as Record<string, () => number>).run!()]
+    }
+    expect(open(lib('(result i32)'))).toEqual([0, '/lib/x.so: symbol of another type: copy_', null])
+    expect(open(lib(''))).toEqual([2, null, 5])
+  })
+
   it('refuses a library beyond the most one process loads', () => {
     const memory = new WebAssembly.Memory({ initial: 1 })
     const main = { exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }) } }
