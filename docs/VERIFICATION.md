@@ -104,7 +104,7 @@ pnpm verify:all
 | `pnpm test:strict` and `pnpm test:tools` | Serial Vitest run with every test file and assertion accounted for, plus Node tool tests including peer subprocesses and local loopback transport |
 | `pnpm test:coverage` | Instrumented suite with statement, branch, function and line thresholds, run separately in CI |
 | `pnpm test:fuzz` | All fuzz and chaos suites, including the peer-session multi-replica scenarios |
-| `pnpm test:protocols` | Pinned native builds, Rust tests including Stateright, and native/WASI integration tests |
+| `pnpm test:protocols` | Rust tests of both engine cores: step ABI, checkpoints and the Stateright models |
 | `pnpm test:verify-determinism --require-browser` | Two independent Node processes and real Chromium with identical observations and verification outputs |
 | `pnpm test:quickjs-stack --require-all` | Identical stack boundaries on Node, Chromium, Firefox, WebKit and workerd. A missing host fails the check |
 | `pnpm test:session-webrtc` | Real Chromium worker and native peer, reconnect, host shutdown, offline writes, content, signals, local reopen and checkpoint |
@@ -112,9 +112,9 @@ pnpm verify:all
 
 The [formal workflow](../.github/workflows/crypto-verification.yml) runs the mutation suite and the strict four-layer command as separate steps. It retains both logs and JSON reports. Each report must be both `ok` and `complete`. A missing file, empty suite, repeated title in a file, skipped assertion, missing tool, stale export or failed control fails verification. The diagnostic options `verify:formal --skip-crypto --skip-lean` and `verify:crypto --allow-missing-tools` cannot qualify a change. The former still runs all JS verification tests, including the WASI checker.
 
-The [quality workflow](../.github/workflows/ci.yml) separately enforces the change review, coverage thresholds, native protocol tests, portable runtimes, packaging and benchmarks. The ordinary test run treats all unhandled errors as failures. Only the instrumented pass tolerates Vitest 3's known worker update timeout. The [browser workflow](../.github/workflows/webrtc.yml) requires all three browsers and workerd. It retains the four-phase consensus report and the WebRTC session report. CI also exercises WebKit storage, cross-platform WASM, post-quantum interoperability and, on matching paths, reproducible SQLite and sequence proof builds. The local command cannot reproduce all runner operating systems.
+The [quality workflow](../.github/workflows/ci.yml) separately enforces the change review, coverage thresholds, consensus engine Rust tests, portable runtimes, packaging and benchmarks. The ordinary test run treats all unhandled errors as failures. Only the instrumented pass tolerates Vitest 3's known worker update timeout. The [browser workflow](../.github/workflows/webrtc.yml) requires all three browsers and workerd. It retains the four-phase consensus report and the WebRTC session report. CI also exercises WebKit storage, cross-platform WASM, post-quantum interoperability and, on matching paths, reproducible SQLite and sequence proof builds. The local command cannot reproduce all runner operating systems.
 
-The strict commands reject incomplete Vitest reports. Keep the [verification baselines](../tools/lib/verification-report.mjs) and [full and native inventories](../tools/run-fast-tests.mjs) in sync with new coverage. Use `pnpm test` for a focused run or `pnpm test:fast` for an ordinary serial run. The latter can run on platforms that lack some required tools. Keep the strict CI checks required in the protected branch rules.
+The strict commands reject incomplete Vitest reports. Keep the [verification baselines](../tools/lib/verification-report.mjs) and [full inventory](../tools/run-fast-tests.mjs) in sync with new coverage. Use `pnpm test` for a focused run or `pnpm test:fast` for an ordinary serial run. The latter can run on platforms that lack some required tools. Keep the strict CI checks required in the protected branch rules.
 
 ### Implementation and proof mutations
 
@@ -123,8 +123,8 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
 | [reducer](../tools/mutations/reducer.json) | 6 | Empty budgets, shared inputs or results, modified upgrade state and ignored or interfering invariants |
-| [quickjs](../tools/mutations/quickjs.json) | 11 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts, and an ML-DSA message that is neither a string nor bytes signed as its JSON, or a Uint8Array message verified as its JSON; a nested query's stack fixed at 8 KiB, not bounded by the chain, or past the chain run anyway |
-| [recovery](../tools/mutations/recovery.json) | 12 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes; a closed session answering a call or running a promised one, closing before its running writes are durable or leaving its branches open, and a crashed DST peer's session left open |
+| [quickjs](../tools/mutations/quickjs.json) | 13 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts, and an ML-DSA message that is neither a string nor bytes signed as its JSON, or a Uint8Array message verified as its JSON; a nested query's stack fixed at 8 KiB, not bounded by the chain, or past the chain run anyway; a warm image another sandbox built run without this sandbox's runtime loading `chronolog:machine`, or without recording the use |
+| [recovery](../tools/mutations/recovery.json) | 16 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes; a closed session answering a call or running a promised one, closing before its running writes are durable or leaving its branches open, and a crashed DST peer's session left open; a page's close leaving its log session open or its foreign subscriptions at their services, and an unsubscribe that keeps the subscription or ends another subscriber's |
 | [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
 | [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |
 | [wasm](../tools/mutations/wasm.json) | 8 | Duplicate WASI child reaping, exception landing depth, `inflate_raw` bounds/backend, ignored user-read changes, and undeclared or unmetered `topic_write` |
@@ -151,7 +151,7 @@ For each affected row, describe the invariant, an accepting case, a case that mu
 | Interpretation, partitions and checkpoints | `order-key`, `append-only` and `derive` where applicable, reordered arrival, incremental work vs cold replay, trusted checkpoint vs trust off, missing resources and recovery |
 | Authority, groups and publication | Public and private, member and revoked reader, blind and full replicas, tree and flat grants, distinct epochs, delayed or duplicate delivery |
 | Execution, verification and seals | QuickJS and WASM, concrete and salted inputs, dynamic and precompiled kernels, advisory and frozen bindings, successful and refuted verdicts, exhausted budgets |
-| Consensus and transport | Raft and BFT, native and WASI, browser and Node, public and partitioned state, crash before and after persistence, stale acknowledgments and cold reopen |
+| Consensus engines | Raft and BFT, browser and Node, crash before and after persistence, stale and lost acknowledgments, refused read-index traffic and cold reopen |
 
 ### Guest commands, process snapshots and local branches
 
@@ -204,19 +204,19 @@ abstraction, not an unbounded implementation proof.
 ### Production consensus cores and Stateright
 
 The Rust protocol crate uses the production raft-rs and Malachite transition engines in both
-native hosts and Stateright exploration. Models expose explicit persistence completion,
+the step machine and Stateright exploration. Models expose explicit persistence completion,
 message scheduling, timers and recovery; they do not replace either consensus algorithm with
 a separate TypeScript model. The checked state counts and bounded schedules are listed in
 Layer 3 above and in [the protocol README](../protocols/README.md).
 
-The optional session driver supplies ordinary input-settlement evidence to the same admission and
-application executor used without consensus. Native and WASI transports wrap one production Rust
-`StepMachine`; a yielded persistence effect must be acknowledged after strict journal storage before
-any dependent transition can run. `step_stateright.rs` explores that actual machine under bounded
-crash, durability and acknowledgment schedules, including an unsafe publication-order mutation.
-Runtime integration tests separately exercise signed transport, source authorization, input
-availability, epoch changes, fresh quorum read barriers and captured application views. An engine
-model alone does not qualify those surrounding interfaces or a deployment's authority configuration.
+The WASI reactor wraps one production Rust `StepMachine`; a yielded persistence effect must be
+acknowledged after strict journal storage before any dependent transition can run.
+`step_stateright.rs` explores that actual machine under bounded crash, durability and
+acknowledgment schedules, including an unsafe publication-order mutation, and `bft_wire.rs` and
+`step_abi.rs` drive it through the step ABI. `protocol-runtime-journal.test.ts` and the recovery
+mutations check the TypeScript journal. The engines are not yet wired to `LogSession`: the
+`settled-sequence` driver and its `bft-qc` and `crash-quorum` verifiers come with that step and need
+their own qualification. An engine model alone does not qualify those surrounding interfaces.
 
 The retired certificate/adoption facade and its `ProtocolSafetyJournal`/`ProtocolRetirement` models
 are no longer part of the assurance inventory. Selected TLA+ and Lean contracts remain explicit

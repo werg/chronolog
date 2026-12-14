@@ -3,7 +3,7 @@
 Chronolog separates three questions: which exact facts and dependencies are inputs, what a pinned
 program computes from them, and what evidence a receiver requires before adopting that computation.
 The application executor is shared by ordinary replay, simulations, historical reads, prepared
-candidates, checkpoint continuation and the native consensus hosts.
+candidates and checkpoint continuation.
 
 ## Run a composed program
 
@@ -142,7 +142,7 @@ must be unique. For a retained feed, declare that same slot on the emitted event
 
 The runtime never silently creates a new signed request after a later authority change.
 
-## Prepared candidates and protocol engines
+## Prepared candidates
 
 `prepareInterpretationProposal` authenticates original facts and evaluates the production kernel in
 an isolated CAS overlay. Published proposals retain a bounded private dependency DAG, including
@@ -153,13 +153,15 @@ object cannot repair an incomplete publication.
 A complete candidate can export a bounded private continuation, be extended with additional original
 facts, or produce execution/query witnesses. Publication makes authenticated bytes available and
 retains them; it does not install an application frontier or grant consensus authority. A receiver
-reconstructs the candidate through the same production executor. The application's existing session
-admits settled input through its pinned on-log contract and materializes its ordinary final view.
+reconstructs the candidate through the same production executor.
 
-The native and WASI hosts run the same Rust step machines. An optional driver obtains its
-configuration from the session’s on-log contract and submits ordinary input-settlement evidence.
-The session retains its single admission and application executor. Durable signing and transport
-journals are independent of rewindable application state. See [the protocol integration and model scope](../protocols/README.md) and
+## Consensus engines
+
+The Raft and Malachite cores are kept as future producers for a domain on the `settled-sequence`
+lane. They order batches and never execute the application: every replica folds an accepted batch
+through the same executor as any other domain, and accepts it only through the domain's verifier.
+Their signing journals are independent of rewindable application state. See
+[consensus engines](CONSENSUS_ENGINES.md) and
 [verification](VERIFICATION.md#production-consensus-cores-and-stateright).
 
 ## Supported boundaries
@@ -167,17 +169,15 @@ journals are independent of rewindable application state. See [the protocol inte
 - Private custom interpreters use explicit public and group inputs, closed CAS views and per-domain
   contexts. Every group preserves the independently computed public subsequence, including nested
   public control queries. See [scoped interpretation](OWNER_SPACES.md).
-- Independent logs are independent owners, and
-  disjoint committees inside one log can settle individual topic or encrypted key-group partitions
-  (`{ kind: 'topics', topics }` or `{ kind: 'group', group }`) with kernel-enforced isolation. See
-  [partition consensus and independent owners](PARTITION_CONSENSUS.md).
+- Independent logs are independent owners. Inside one page log, each domain writes and reads only
+  its own topics, under its own content label and finality policy. See
+  [sovereign domains](SOVEREIGN_DOMAINS.md).
 - General `mode: 'derive'` continuation conservatively retains original facts. It does not claim
   that arbitrary retrospective programs can discard their inputs. Programs needing incremental
   O(1) append, checkpoint folding, or prefix-stable effects use `mode: 'order-key'` or
   `mode: 'append-only'`.
-- Protocol integration does not make `ApplicationSession` automatically deploy a validator
-  committee. The on-log contract supplies authenticated configuration; a participating host
-  supplies durable safety storage, the pinned engine artifact, delivery and timer scheduling.
+- Nothing deploys a committee automatically. A member device supplies durable safety storage, the
+  pinned engine artifact, delivery and timer scheduling.
 - Portable certificate verification states its fault-model assumptions. A certificate for ordering
   alone is insufficient to adopt computed application state.
 

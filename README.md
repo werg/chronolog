@@ -56,7 +56,7 @@ Classic CRDTs require specially designed commutative operations. A deterministic
 
 ![Alice and Bob each book the seat offline; after exchanging operations, both replicas sort by timestamp, Alice's replica rewinds and replays, and both agree that Bob holds the seat](docs/images/ordering-and-replay.svg)
 
-Applications can instead pin a public interpretation that selects a proposal's command sequence or derives context from committed dependency values. The native Raft and BFT hosts prepare and independently verify those same application computations before signing execution claims. Their protocol journals retain locks, original signatures and ownership fences independently of rewindable application state. [Production protocol models](protocols/README.md) exercise the actual Rust adapters with Stateright; [verification](docs/VERIFICATION.md) describes the bounds and assumptions.
+Applications can instead pin a public interpretation that selects a proposal's command sequence or derives context from committed dependency values. The Raft and Malachite cores are kept as future producers for domains whose order a committee agrees ([consensus engines](docs/CONSENSUS_ENGINES.md)). Their step journal retains locks, original signatures and ownership fences independently of rewindable application state. [Production protocol models](protocols/README.md) exercise the actual Rust adapters with Stateright; [verification](docs/VERIFICATION.md) describes the bounds and assumptions.
 
 A log's signed genesis pins its initial code and rules. Application bindings, permissions, membership, key groups, seals, branches, build trust, mounts and publications can evolve through signed operations under the log's governance. Seals can make selected rules permanent. The default chronological interpreter also has a native incremental index tied to its exact source identity; custom interpreters execute in the deterministic sandbox.
 
@@ -246,10 +246,10 @@ Chronolog ships pinned standard reducer modules that a log pins at genesis. They
 | --- | --- |
 | Interpretation and application | Exact pinned chronological index or metered custom interpretation; shared QuickJS-NG, SQLite and pure WebAssembly executor. |
 | Application storage | Memory, browser IndexedDB, or Node SQLite behind one content-addressed graph. |
-| Native agreement | Rust raft-rs and Malachite processes; bounded IPC, authenticated transport, durable safety journals and verified revision adoption. |
+| Consensus engines | Rust raft-rs and Malachite cores in one lazily loaded WASI reactor, with a durable step journal. Not yet wired to page logs. |
 | Replication | WebRTC, HTTP and untrusted content mirrors. |
 
-The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. Native agreement hosts require their separately built, hash-pinned Rust engine binaries. The application runtime remains available independently in Node, browsers and edge environments.
+The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. The consensus engine reactor is a hash-pinned artifact built from the Rust crate. The application runtime remains available independently in Node, browsers and edge environments.
 
 The application runtime requires **Node.js >= 22.15** outside the browser and has **no native C/C++ build dependencies**:
 
@@ -268,7 +268,7 @@ Start with `pnpm verify:changes` to identify coverage required for the current d
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
-pnpm test:protocols      # real native Raft and BFT process integration
+pnpm test:protocols      # Rust Raft and Malachite cores, step ABI and Stateright models
 pnpm test:verify-determinism --require-browser
 pnpm package:session     # standalone @chronolog/peer-session tarball (zero native builds)
 ```

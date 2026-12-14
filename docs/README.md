@@ -39,7 +39,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over its signed facts (the page-fact guests), with the source log's signed consent and no trusted notary.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
-- [Partition consensus](PARTITION_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
+- [Consensus engines](CONSENSUS_ENGINES.md) (kept, not yet wired): the Raft and Malachite cores, their durable step journal and lazily loaded WASI reactor, as future producers for `settled-sequence` domains.
 
 ## Package guides
 
