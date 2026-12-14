@@ -16289,7 +16289,7 @@
 {"in":2339,"str":{"pre":2338,"str":"stage"}}
 {"in":2340,"str":{"pre":2338,"str":"deliver"}}
 {"in":2341,"str":{"pre":2338,"str":"replay"}}
-{"in":2342,"str":{"pre":2338,"str":"seal"}}
+{"in":2342,"str":{"pre":2338,"str":"sealSnapshot"}}
 {"in":2343,"str":{"pre":2338,"str":"checkpoint"}}
 {"in":2344,"str":{"pre":2338,"str":"invalidate"}}
 {"in":2345,"str":{"pre":2338,"str":"provenance"}}
@@ -16380,7 +16380,7 @@
 {"app":{"arg":5,"fn":13682},"ie":13683}
 {"app":{"arg":13683,"fn":13680},"ie":13684}
 {"forallE":{"binderInfo":"default","body":13684,"name":2346,"type":13679},"ie":13685}
-{"in":2352,"str":{"pre":0,"str":"seal"}}
+{"in":2352,"str":{"pre":0,"str":"sealSnapshot"}}
 {"app":{"arg":88,"fn":13566},"ie":13686}
 {"app":{"arg":13686,"fn":13565},"ie":13687}
 {"app":{"arg":13503,"fn":13687},"ie":13688}

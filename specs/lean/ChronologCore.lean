@@ -366,7 +366,7 @@ inductive SnapshotStep : SnapshotState -> SnapshotState -> Prop where
   | deliver (s : SnapshotState) : SnapshotStep s { s with factsHeld := true }
   | replay (s : SnapshotState) (originals : s.factsHeld = true) :
       SnapshotStep s ⟨.replayed, false, true, false, false⟩
-  | seal (s : SnapshotState) (verified : s.kind = .replayed) :
+  | sealSnapshot (s : SnapshotState) (verified : s.kind = .replayed) :
       SnapshotStep s { s with sealed := true }
   | checkpoint (s : SnapshotState) (verified : s.kind = .replayed) :
       SnapshotStep s { s with checkpoint := true }
