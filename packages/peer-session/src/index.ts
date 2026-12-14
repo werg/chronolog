@@ -115,12 +115,12 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
-// Offline finality certificates (`chronolog-finality-certificate/v1`); the segment type is renamed
+// Offline finality certificates (`chronolog-finality-certificate/v2`); the segment type is renamed
 // beside the authority's `FinalitySegment` register entry
 export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
   finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
   verifyFinalityCertificate, createFinalityCertificate, certifyDomain, finalityExclusionCommitment,
-  type FinalityCut, type FinalitySegment as FinalityCertificateSegment, type FinalityCertificate, type FinalityHeldFact, type FinalityVerdict } from './finality-certificate.js'
+  type FinalityCut, type FinalitySegment as FinalityCertificateSegment, type FinalityCertificate, type FinalityHeldFact, type FinalityQuotaPeer, type FinalityVerdict } from './finality-certificate.js'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'

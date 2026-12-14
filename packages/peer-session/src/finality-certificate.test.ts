@@ -84,7 +84,7 @@ async function closure(cas: ContentAddressedStore, ref: string): Promise<Content
   return out
 }
 
-describe('finality certificates (chronolog-finality-certificate/v1)', () => {
+describe('finality certificates (chronolog-finality-certificate/v2)', () => {
   it('decides what the replicas decided, and verifies from its closure alone', async () => {
     const { genesis, replica, written } = await finalLog()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

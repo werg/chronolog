@@ -412,7 +412,7 @@ application domain's signer sets come from the authority domain's final cut:
   recomputed decision matches. This is the "Carol" path from the ledger specs, and it uses exactly
   the runtime's programs.
 
-  The format is `chronolog-finality-certificate/v1`, in kernel canonical CBOR with every program,
+  The format is `chronolog-finality-certificate/v2`, in kernel canonical CBOR with every program,
   fact and evidence item a CAS ref in the packet closure:
   - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
     `{ lane: 'settled-sequence', height }`);
@@ -433,13 +433,28 @@ application domain's signer sets come from the authority domain's final cut:
   - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
     inclusion or absence is provable on its own.
   - `quota`: `null`, or, for a public domain of a log that takes guest writes (now or ever, as
-    the session decides it), `{ facts: [factRef], excluded }`. `facts` are every held fact itself, at the time the
-    held map shows, and `excluded` is SHA-256 of `u32le n ‖ the sorted 32-byte ids` of the facts
-    the guest limits exclude. The verifier counts the limits again (log-guest-quota.ts, as the
-    session does) and refuses any other commitment. Excluded facts leave every proposal, their
-    aliases are `decidedElsewhere` (their listings block nothing), and they are refused. A log
-    with more than one public domain counts guests across domains, which one certificate cannot
-    show yet (`FINALITY_CERTIFICATE_UNSUPPORTED:quota-domains`).
+    the session decides it), `{ facts: [factRef], excluded, window, peers }`. The limits count a
+    guest across every public domain, and a decision is final only where every domain's is, so:
+    - `facts` are every held fact itself, at the time the held map shows;
+    - `peers: [{ domain, held, evidence: [ref], facts: [factRef] }]` are every other public domain
+      of the genesis, sorted by name, each with its held map, evidence in feed order and held facts,
+      decided under its own genesis binding (one with no verifier carries no evidence);
+    - `window` is the shared cut of the trial: the least cut the public domains with a verifier
+      reach deciding with nothing excluded;
+    - `excluded` is SHA-256 of `u32le n ‖ the sorted 32-byte ids` of this domain's facts past a
+      limit at or before `window`.
+
+    The verifier decides every public domain with nothing excluded, counts the limits again over
+    the guest facts none refused (log-guest-quota.ts), and recomputes `window` and `excluded`;
+    any other value refuses (`quota-window`, `quota-mismatch`), and so does a missing or extra
+    peer (`quota-peers`). Excluded facts leave every proposal, their aliases are
+    `decidedElsewhere` (their listings block nothing), and they are refused. Each domain is
+    decided again with the exclusions; the cut is at most the least of those cuts and `window`,
+    and a counted guest fact past it is in neither decided set, even if its own verifier accepted
+    it. This is the session's committed side (log-session.ts `#decidePublic`,
+    specs/tla/GuestQuotaCuts.tla `CommittedInCut`): a refusal past the shared cut is provisional,
+    since an earlier fact can still reach a lagging domain, and no certificate commits to it.
+    v1 counted every held fact and committed provisional refusals; it is not accepted.
 
   Facts authored before the genesis (`t < createdAtMs`) are refused as `before_genesis`, as on
   every replica.

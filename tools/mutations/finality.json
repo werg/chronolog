@@ -202,16 +202,16 @@
   {
     "id": "finality-certificate-quota-commitment-unchecked",
     "source": "packages/peer-session/src/finality-certificate.ts",
-    "find": "    if (finalityExclusionCommitment(excluded) !== c.quota.excluded) fail('quota-mismatch')",
-    "replace": "    if (finalityExclusionCommitment(excluded) !== c.quota.excluded) void 0",
+    "find": "    if (finalityExclusionCommitment(outcome.excluded) !== c.quota.excluded) fail('quota-mismatch')",
+    "replace": "    if (finalityExclusionCommitment(outcome.excluded) !== c.quota.excluded) void 0",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
   },
   {
     "id": "finality-certificate-quota-facts-partial",
     "source": "packages/peer-session/src/finality-certificate.ts",
-    "find": "    if (facts.length !== held.size || facts.some(",
-    "replace": "    if (facts.some(",
+    "find": "      if (facts.length !== map.size || facts.some(",
+    "replace": "      if (facts.some(",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
   },
@@ -222,6 +222,14 @@
     "replace": "  if (c.quota !== null && !quotaApplies(base)) fail('quota')",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-certificate-quota-past-cut",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "[...provisional].filter(id => (timeOf.get(id) ?? Number.POSITIVE_INFINITY) <= window)",
+    "replace": "[...provisional]",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate excludes guest facts only up to the shared cut of the public domains and agrees with the session's committed decisions while one domain lags"
   },
   {
     "id": "finality-peer-body-not-kept",

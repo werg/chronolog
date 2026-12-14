@@ -95,7 +95,7 @@ export interface PageSequenceReplayCertificate {
   readonly page: {
     readonly profile: 'page-sequence-replay/v1'; readonly genesisRef: string; readonly domain: string; readonly factsRef: string; readonly programRef: string
     /**
-     * The domain's finality certificate (`chronolog-finality-certificate/v1`): when present, the
+     * The domain's finality certificate (`chronolog-finality-certificate/v2`): when present, the
      * facts are exactly what it accepted, so the result is complete through its cut.
      */
     readonly finality?: string

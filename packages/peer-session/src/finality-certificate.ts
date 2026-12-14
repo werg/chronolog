@@ -1,5 +1,5 @@
 /**
- * The offline finality certificate (`chronolog-finality-certificate/v1`, SOVEREIGN_DOMAINS.md §8 as
+ * The offline finality certificate (`chronolog-finality-certificate/v2`, SOVEREIGN_DOMAINS.md §8 as
  * agreed with the ledger runtime; docs/VERIFIABLE_SHARING.md, Tier R). It shows that a domain of a
  * log is final through a cut, and which facts the domain's verifier accepted and refused through it,
  * with nothing but CAS content:
@@ -10,9 +10,13 @@
  *   ranges over (a prolly map: id -> shown time and aliases);
  * - the decided accepted and refused ids (prolly sets: their roots are the commitments), and the
  *   verifier state after the last item, so certificates chain;
- * - for a public domain of a log that takes guest writes, every held fact itself (`quota.facts`) and
- *   a commitment to the facts the guest limits exclude (`quota.excluded`): the verifier counts them
- *   again (log-guest-quota.ts) and never takes the set from the certificate.
+ * - for a public domain of a log that takes guest writes, every held fact itself (`quota.facts`), the
+ *   held facts and evidence of every other public domain (`quota.peers`: the limits count a guest
+ *   across them all), the shared cut they reach with nothing excluded (`quota.window`) and a
+ *   commitment to the facts the limits exclude for good, those at or before that cut
+ *   (`quota.excluded`): the verifier counts them again (log-guest-quota.ts) and never takes the set
+ *   or the cut from the certificate. A guest fact past the shared cut stays undecided, as in the
+ *   session (log-session.ts `#decidePublic`, specs/tla/GuestQuotaCuts.tla `CommittedInCut`).
  *
  * Proposal rule: before each evidence item, the proposal is every held fact not yet decided. A
  * decision is kept once made, and the cut only rises.
@@ -33,7 +37,8 @@ import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 
-export const FINALITY_CERTIFICATE_FORMAT = 'chronolog-finality-certificate/v1'
+/** v2: `quota` carries the other public domains (`peers`) and the shared cut (`window`), and commits only exclusions at or before it. */
+export const FINALITY_CERTIFICATE_FORMAT = 'chronolog-finality-certificate/v2'
 const DECIDED_DOMAIN = 'chronolog/finality/decided/v1'
 const HELD_DOMAIN = 'chronolog/finality/held/v1'
 const STATE_FORMAT = 'chronolog/finality/anchor-quorum-state/v1'
@@ -73,10 +78,29 @@ export interface FinalityCertificate {
   readonly end: { readonly verifierStateRoot: string }
   /**
    * The guest limits (null: the domain is not public, or the log takes no guest writes at any held
-   * fact's time): every held fact by CAS ref, and `excluded`, `finalityExclusionCommitment` of the
-   * facts the limits exclude. The verifier derives that set itself; a different commitment refuses.
+   * fact's time): every held fact by CAS ref; `peers`, every other public domain of the genesis
+   * (sorted by name) with its held facts, their map and its evidence in feed order; `window`, the
+   * least cut the public domains with a verifier reach deciding with nothing excluded; and
+   * `excluded`, `finalityExclusionCommitment` of this domain's facts the limits exclude at or before
+   * `window`. The verifier derives the window and the set itself; any other value refuses.
    */
-  readonly quota: null | { readonly facts: readonly string[]; readonly excluded: string }
+  readonly quota: null | {
+    readonly facts: readonly string[]
+    readonly excluded: string
+    readonly window: number
+    readonly peers: readonly FinalityQuotaPeer[]
+  }
+}
+
+/** Another public domain, as a certificate's guest count needs it. */
+export interface FinalityQuotaPeer {
+  readonly domain: string
+  /** Prolly map of its held facts (as `FinalityCertificate.held`). */
+  readonly held: string
+  /** Its evidence items, in feed order. */
+  readonly evidence: readonly string[]
+  /** Every held fact itself, by CAS ref. */
+  readonly facts: readonly string[]
 }
 
 /** A held fact's value: the author time it shows (null: hidden) and its other ids, sorted. */
@@ -102,14 +126,14 @@ const ref = (v: unknown, why: string): string => typeof v === 'string' && REF.te
 const count = (v: unknown, why: string): number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_IDS ? v : fail(why)
 const position = (v: unknown, why: string): number => typeof v === 'number' && Number.isSafeInteger(v) ? v : fail(why)
 const refList = (v: unknown, max: number, why: string): string[] => Array.isArray(v) && v.length <= max ? v.map(x => ref(x, why)) : fail(why)
+const domainName = (v: unknown, why: string): string => typeof v === 'string' && v.length > 0 && v.length <= 256 ? v : fail(why)
 
 /** The canonical form of a certificate; anything else (an extra field, a bad ref, an unknown lane) throws `FINALITY_CERTIFICATE_INVALID:<why>`. */
 export function validateFinalityCertificate(raw: unknown): FinalityCertificate {
   const c = record(raw, 'shape')
   exact(c, ['format', 'genesis', 'domain', 'authority', 'cut', 'segments', 'evidence', 'held', 'start', 'decided', 'end', 'quota'], 'shape')
   if (c.format !== FINALITY_CERTIFICATE_FORMAT) fail('format')
-  if (typeof c.domain !== 'string' || c.domain.length === 0 || c.domain.length > 256) fail('domain')
-  const domain = c.domain as string
+  const domain = domainName(c.domain, 'domain')
   const authority = c.authority === null ? null : ref(c.authority, 'authority')
   if ((authority === null) !== (domain === AUTHORITY_DOMAIN)) fail('authority')
   const cutRaw = record(c.cut, 'cut')
@@ -142,9 +166,19 @@ export function validateFinalityCertificate(raw: unknown): FinalityCertificate {
   const end = record(c.end, 'end')
   exact(end, ['verifierStateRoot'], 'end')
   const quotaRaw = c.quota === null ? null : record(c.quota, 'quota')
+  let peers: FinalityQuotaPeer[] = []
   if (quotaRaw !== null) {
-    exact(quotaRaw, ['facts', 'excluded'], 'quota')
+    exact(quotaRaw, ['facts', 'excluded', 'window', 'peers'], 'quota')
     if (typeof quotaRaw.excluded !== 'string' || !ID.test(quotaRaw.excluded)) fail('quota')
+    if (!Array.isArray(quotaRaw.peers) || quotaRaw.peers.length > MAX_SEGMENTS) fail('quota-peers')
+    peers = (quotaRaw.peers as unknown[]).map((raw, i, all): FinalityQuotaPeer => {
+      const p = record(raw, 'quota-peers')
+      exact(p, ['domain', 'held', 'evidence', 'facts'], 'quota-peers')
+      const name = domainName(p.domain, 'quota-peers')
+      // Sorted by name, each once, never the certificate's own domain
+      if (name === domain || (i > 0 && name <= (record(all[i - 1], 'quota-peers').domain as string))) fail('quota-peers')
+      return { domain: name, held: ref(p.held, 'quota-peers'), evidence: refList(p.evidence, MAX_EVIDENCE, 'quota-peers'), facts: refList(p.facts, MAX_SEGMENT_FACTS, 'quota-peers') }
+    })
   }
   return {
     format: FINALITY_CERTIFICATE_FORMAT, genesis: ref(c.genesis, 'genesis'), domain, authority, cut, segments,
@@ -153,7 +187,7 @@ export function validateFinalityCertificate(raw: unknown): FinalityCertificate {
     start: startRaw === null ? null : { checkpoint: ref(startRaw.checkpoint, 'start'), verifierStateRoot: ref(startRaw.verifierStateRoot, 'start') },
     decided: { accepted: ref(decided.accepted, 'decided'), refused: ref(decided.refused, 'decided'), count: { accepted: count(counts.accepted, 'decided'), refused: count(counts.refused, 'decided') } },
     end: { verifierStateRoot: ref(end.verifierStateRoot, 'end') },
-    quota: quotaRaw === null ? null : { facts: refList(quotaRaw.facts, MAX_SEGMENT_FACTS, 'quota-facts'), excluded: quotaRaw.excluded as string },
+    quota: quotaRaw === null ? null : { facts: refList(quotaRaw.facts, MAX_SEGMENT_FACTS, 'quota-facts'), excluded: quotaRaw.excluded as string, window: position(quotaRaw.window, 'quota-window'), peers },
   }
 }
 
@@ -172,7 +206,8 @@ export function decodeFinalityCertificate(bytes: Uint8Array): FinalityCertificat
 
 /** The links a certificate node carries: every ref it names. */
 function certificateLinks(c: FinalityCertificate): string[] {
-  const refs = [c.genesis, c.held, c.decided.accepted, c.decided.refused, ...c.evidence, ...c.segments.flatMap(s => s.authority), ...c.quota?.facts ?? []]
+  const refs = [c.genesis, c.held, c.decided.accepted, c.decided.refused, ...c.evidence, ...c.segments.flatMap(s => s.authority), ...c.quota?.facts ?? [],
+    ...(c.quota?.peers ?? []).flatMap(p => [p.held, ...p.evidence, ...p.facts])]
   if (c.authority !== null) refs.push(c.authority)
   if (c.start !== null) refs.push(c.start.checkpoint)
   return [...new Set(refs.map(parseCasRef))].sort()
@@ -331,39 +366,95 @@ export function finalityExclusionCommitment(ids: Iterable<string>): string {
 
 /**
  * Whether the guest limits apply to `input.domain`, as the session decides it (#guestQuotaActive): a
- * public domain of a log that takes guest writes now or ever did. A log with more than one public
- * domain counts guests across them all, which one domain's certificate cannot show yet.
+ * public domain of a log that takes guest writes now or ever did.
  */
-function quotaApplies(input: Pick<DecisionInput, 'genesis' | 'domain' | 'authorityFacts' | 'held'>): boolean {
+function quotaApplies(input: Pick<DecisionInput, 'genesis' | 'domain' | 'authorityFacts'>): boolean {
   const spec = input.genesis.domains.find(d => d.domain === input.domain)
   if (spec === undefined || domainLabel(spec) !== 'public') return false
   const view = new LogAuthorityView(input.genesis)
   view.ingest(input.authorityFacts)
-  if (!opensGuestWrites(view.latest().registers) && !view.everTookGuests()) return false
-  if (input.genesis.domains.filter(d => domainLabel(d) === 'public').length > 1) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:quota-domains')
-  return true
+  return opensGuestWrites(view.latest().registers) || view.everTookGuests()
+}
+
+/** The other public domains of the genesis, sorted: the ones a certificate's guest count carries. */
+function quotaPeerDomains(genesis: DomainLogGenesis, domain: string): string[] {
+  return genesis.domains.filter(d => d.domain !== domain && domainLabel(d) === 'public').map(d => d.domain).sort()
+}
+
+/** A public domain as the guest count decides it: its verifier (null: none), held facts, evidence and the facts themselves. */
+interface QuotaDomain {
+  readonly domain: string
+  readonly policy: ResolvedSettlement | null
+  readonly held: ReadonlyMap<string, FinalityHeldFact>
+  readonly evidence: readonly AnchorStatement[]
+  readonly facts: readonly SignedFact[]
+}
+
+interface QuotaOutcome {
+  /** The least cut of the public domains with a verifier, deciding with nothing excluded (null: one has none). */
+  readonly window: number | null
+  /** This domain's facts the limits exclude for good: past a limit, at or before the window. */
+  readonly excluded: Set<string>
+  /** This domain decided with them excluded. */
+  readonly decision: Decision
+  /** The shared cut: the least the public domains reach deciding with the exclusions, capped at the window. */
+  readonly cut: number | null
+  /** This domain's guest facts the limits count, by time: undecided past the cut. */
+  readonly counted: ReadonlyMap<string, number>
 }
 
 /**
- * The held facts the guest limits exclude, counted as the session counts them (log-session.ts
- * `#decidePublic`, from the verifier's own decisions): over the held guest facts not withdrawn; when
- * any is past a limit, again without the facts the verifier refuses deciding with nothing excluded
- * (a fact its verifier refused counts toward nothing).
+ * The guest limits on `input.domain`, decided as the session decides every public domain together
+ * (log-session.ts `#decidePublic`): each domain is decided with nothing excluded first (a trial),
+ * the limits count the held guest facts of every public domain not withdrawn and not refused by
+ * that trial; the shared cut of the trials is the window. Only the facts past a limit at or before
+ * the window are excluded for good (there every timely fact of every domain is held and decided, so
+ * no late fact can change the count); each domain is decided again with them excluded, and the
+ * shared cut is the least those decisions reach, capped at the window.
  */
-function quotaExclusions(input: Omit<DecisionInput, 'excluded'>, facts: readonly SignedFact[]): Set<string> {
+function quotaOutcome(input: Omit<DecisionInput, 'excluded'>, own: readonly SignedFact[], peers: readonly QuotaDomain[]): QuotaOutcome {
   const view = new LogAuthorityView(input.genesis)
   view.ingest(input.authorityFacts)
   const genesis = authorityGenesisOf(input.genesis)
-  const items: GuestQuotaItem[] = []
-  for (const fact of facts) {
-    const id = computeFactId(fact), t = fact.authorTime ?? 0
-    if (view.withdrawn(id, Number.MAX_SAFE_INTEGER)) continue
-    const item = guestQuotaItem(id, fact, genesis, view.registersAt(t))
-    if (item !== null) items.push(item)
+  const domains: QuotaDomain[] = [{ domain: input.domain, policy: input.policy, held: input.held, evidence: input.evidence, facts: own }, ...peers]
+  const decideIn = (d: QuotaDomain, excluded: ReadonlySet<string> | null): Decision | null => d.policy === null ? null : decide({
+    ...input, domain: d.domain, policy: d.policy, held: d.held, evidence: d.evidence,
+    ...(excluded === null ? {} : { excluded: new Set([...excluded].filter(id => d.held.has(id))) }),
+  })
+  // One cut for them all; a domain with no verifier is never final and holds no one back
+  const sharedCut = (decisions: readonly (Decision | null)[]): number | null => {
+    let cut: number | null = Number.POSITIVE_INFINITY
+    for (const r of decisions) if (r !== null) cut = cut === null || r.finalThroughMs === null ? null : Math.min(cut, r.finalThroughMs)
+    return cut
   }
-  if (guestQuotaExcluded(items).size === 0) return new Set()
-  const trial = decide(input)
-  return guestQuotaExcluded(items.filter(i => !trial.refused.has(i.id)))
+  const trials = domains.map(d => decideIn(d, null))
+  const items: GuestQuotaItem[] = []
+  domains.forEach((d, i) => {
+    for (const fact of d.facts) {
+      const id = computeFactId(fact), t = fact.authorTime ?? 0
+      // A fact its verifier refused, or a withdrawn one, counts toward nothing
+      if (trials[i]?.refused.has(id) === true || view.withdrawn(id, Number.MAX_SAFE_INTEGER)) continue
+      const item = guestQuotaItem(id, fact, genesis, view.registersAt(t))
+      if (item !== null) items.push(item)
+    }
+  })
+  const provisional = guestQuotaExcluded(items)
+  const window = sharedCut(trials)
+  const timeOf = new Map(items.map(i => [i.id, i.t]))
+  // For good only at or before the window: the limits count in authored order, so there this is the count of the closed window alone
+  const committed = new Set(window === null ? [] : [...provisional].filter(id => (timeOf.get(id) ?? Number.POSITIVE_INFINITY) <= window))
+  const results = domains.map(d => decideIn(d, committed))
+  const reached = sharedCut(results)
+  const cut = reached === null || window === null ? null : Math.min(reached, window)
+  const counted = new Map(items.filter(i => input.held.has(i.id)).map(i => [i.id, i.t]))
+  return { window, excluded: new Set([...committed].filter(id => input.held.has(id))), decision: results[0]!, cut, counted }
+}
+
+/** `decision` as the session commits it: a counted guest fact past the shared cut is undecided, whatever the verifier decided. */
+function committedDecision(outcome: QuotaOutcome): Decision {
+  const { decision, cut, counted } = outcome
+  const accepted = new Set([...decision.accepted].filter(id => { const t = counted.get(id); return t === undefined || (cut !== null && t <= cut) }))
+  return { ...decision, accepted, finalThroughMs: cut }
 }
 
 /** The reference verifier state: each signer's chain tip, the decided roots and the cut. Provisional until the pinned verifier defines its state. */
@@ -429,16 +520,31 @@ export async function verifyFinalityCertificate(raw: FinalityCertificate, cas: C
   const expected = c.authority === null ? [...held.keys()] : (await verifyNested(cas, c.authority)).decided.accepted
   if (fixed.size !== expected.length || expected.some(id => !fixed.has(id))) fail('segment-authority')
   const base = { genesis, domain: c.domain, policy, authorityFacts, held, evidence: await readEvidence(cas, c.evidence), ceiling }
-  let excluded: Set<string> | undefined
+  let decision: Decision
   if (quotaApplies(base) !== (c.quota !== null)) fail('quota')
   if (c.quota !== null) {
     // Every held fact itself, at the time the held map shows, so none can be left out of a count
-    const facts = await readFacts(cas, c.quota.facts, 'quota-fact')
-    if (facts.length !== held.size || facts.some(f => held.get(computeFactId(f))?.shownTime !== (f.authorTime ?? null))) fail('quota-facts')
-    excluded = quotaExclusions(base, facts)
-    if (finalityExclusionCommitment(excluded) !== c.quota.excluded) fail('quota-mismatch')
-  }
-  const decision = decide({ ...base, ...(excluded !== undefined ? { excluded } : {}) })
+    const heldAs = async (refs: readonly string[], map: ReadonlyMap<string, FinalityHeldFact>) => {
+      const facts = await readFacts(cas, refs, 'quota-fact')
+      if (facts.length !== map.size || facts.some(f => map.get(computeFactId(f))?.shownTime !== (f.authorTime ?? null))) fail('quota-facts')
+      return facts
+    }
+    const facts = await heldAs(c.quota.facts, held)
+    // Every other public domain, each with its own evidence: the window is the cut they all reach
+    const names = quotaPeerDomains(genesis, c.domain)
+    if (c.quota.peers.length !== names.length || c.quota.peers.some((p, i) => p.domain !== names[i])) fail('quota-peers')
+    const peers: QuotaDomain[] = []
+    for (const p of c.quota.peers) {
+      const peerHeld = await readHeldFacts(cas, p.held)
+      const peerPolicy = finalityOf(genesisRegistersOf(genesis), p.domain)
+      if (peerPolicy === null && p.evidence.length > 0) fail('quota-peers')
+      peers.push({ domain: p.domain, policy: peerPolicy, held: peerHeld, evidence: await readEvidence(cas, p.evidence), facts: await heldAs(p.facts, peerHeld) })
+    }
+    const outcome = quotaOutcome(base, facts, peers)
+    if (outcome.window !== c.quota.window) fail('quota-window')
+    if (finalityExclusionCommitment(outcome.excluded) !== c.quota.excluded) fail('quota-mismatch')
+    decision = committedDecision(outcome)
+  } else decision = decide(base)
   const [accepted, refused] = await Promise.all([readDecidedSet(cas, c.decided.accepted), readDecidedSet(cas, c.decided.refused)])
   if (accepted.length !== c.decided.count.accepted || refused.length !== c.decided.count.refused) fail('decided-count')
   const same = (a: readonly string[], b: ReadonlySet<string>) => a.length === b.size && a.every(id => b.has(id))
@@ -475,6 +581,8 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
   readonly evidence: readonly AnchorStatement[]
   /** The held facts themselves: required when the guest limits apply to the domain. */
   readonly facts?: readonly SignedFact[]
+  /** Every other public domain's held facts, their map and evidence: required when the guest limits apply and the log has more than one public domain. */
+  readonly peers?: readonly { readonly domain: string; readonly held: ReadonlyMap<string, FinalityHeldFact>; readonly evidence: readonly AnchorStatement[]; readonly facts: readonly SignedFact[] }[]
 }): Promise<{ readonly certificate: FinalityCertificate; readonly ref: string }> {
   const policy = finalityOf(genesisRegistersOf(input.genesis), input.domain)
   if (policy === null) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:binding')
@@ -485,15 +593,27 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
     ceiling = nested.cut.finalThroughMs
   }
   const base = { genesis: input.genesis, domain: input.domain, authorityFacts: input.authorityFacts, held: input.held, evidence: input.evidence, policy, ceiling }
-  let quota: FinalityCertificate['quota'] = null, excluded: Set<string> | undefined
+  const factRefs = async (facts: readonly SignedFact[]) => [...new Set(await Promise.all(facts.map(async f => casRef(await cas.put(encodeSignedFact(f), [], 'public')))))].sort()
+  const allHeld = (facts: readonly SignedFact[], held: ReadonlyMap<string, FinalityHeldFact>) => facts.length === held.size && facts.every(f => held.has(computeFactId(f)))
+  let quota: FinalityCertificate['quota'] = null, decision: Decision
   if (quotaApplies(base)) {
     const facts = input.facts ?? []
-    if (facts.length !== input.held.size || facts.some(f => !input.held.has(computeFactId(f)))) throw new Error('FINALITY_CERTIFICATE_QUOTA_FACTS')
-    excluded = quotaExclusions(base, facts)
-    const refs = await Promise.all(facts.map(async f => casRef(await cas.put(encodeSignedFact(f), [], 'public'))))
-    quota = { facts: [...new Set(refs)].sort(), excluded: finalityExclusionCommitment(excluded) }
-  }
-  const decision = decide({ ...base, ...(excluded !== undefined ? { excluded } : {}) })
+    if (!allHeld(facts, input.held)) throw new Error('FINALITY_CERTIFICATE_QUOTA_FACTS')
+    const names = quotaPeerDomains(input.genesis, input.domain)
+    const given = [...input.peers ?? []].sort((a, b) => a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0)
+    if (given.length !== names.length || given.some((p, i) => p.domain !== names[i] || !allHeld(p.facts, p.held))) throw new Error('FINALITY_CERTIFICATE_QUOTA_PEERS')
+    const peers = given.map(p => ({ ...p, policy: finalityOf(genesisRegistersOf(input.genesis), p.domain) }))
+    const outcome = quotaOutcome(base, facts, peers)
+    if (outcome.window === null) throw new Error('FINALITY_CERTIFICATE_NOTHING_FINAL')
+    decision = committedDecision(outcome)
+    quota = {
+      facts: await factRefs(facts), excluded: finalityExclusionCommitment(outcome.excluded), window: outcome.window,
+      peers: await Promise.all(given.map(async p => ({
+        domain: p.domain, held: await putHeldFacts(cas, p.held), facts: await factRefs(p.facts),
+        evidence: await Promise.all(p.evidence.map(async s => casRef(await cas.put(encodeKernelCbor(s), [], 'public')))),
+      }))),
+    }
+  } else decision = decide(base)
   if (decision.finalThroughMs === null) throw new Error('FINALITY_CERTIFICATE_NOTHING_FINAL')
   const genesis = casRef(await cas.put(encodeKernelCbor(input.genesis), [], 'public'))
   const authorityRefs = await Promise.all(input.authorityFacts.map(async f => casRef(await cas.put(encodeSignedFact(f), [], 'public'))))
@@ -523,6 +643,8 @@ export async function certifyDomain(cas: ContentAddressedStore, input: {
   readonly facts: readonly SignedFact[]
   readonly authorityStatements: readonly AnchorStatement[]
   readonly statements: readonly AnchorStatement[]
+  /** The other public domains' held facts and statements (the guest limits count across them; unused otherwise). */
+  readonly peers?: readonly { readonly domain: string; readonly facts: readonly SignedFact[]; readonly statements: readonly AnchorStatement[] }[]
 }): Promise<{ readonly ref: string; readonly certificate: FinalityCertificate; readonly accepted: ReadonlySet<string> }> {
   const held = (facts: readonly SignedFact[]) => new Map(facts.map(f => [computeFactId(f), { shownTime: f.authorTime ?? null }]))
   const ordered = (statements: readonly AnchorStatement[]) => [...statements].sort((a, b) => a.atMs - b.atMs || a.seq - b.seq || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0))
@@ -535,6 +657,7 @@ export async function certifyDomain(cas: ContentAddressedStore, input: {
   const domain = await createFinalityCertificate(cas, {
     genesis: input.genesis, domain: input.domain, authority: authority.ref, authorityFacts: input.authorityFacts.filter(f => authorityAccepted.has(computeFactId(f))),
     held: held(input.facts), evidence: ordered(input.statements), facts: input.facts,
+    peers: (input.peers ?? []).map(p => ({ domain: p.domain, held: held(p.facts), evidence: ordered(p.statements), facts: p.facts })),
   })
   return { ...domain, accepted: new Set(await readDecidedSet(cas, domain.certificate.decided.accepted)) }
 }

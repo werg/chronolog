@@ -316,6 +316,9 @@ export class PageObservations {
           const certified = await certifyDomain(cas, {
             genesis: this.#host.genesis, domain: entry.domain, authorityFacts: session.heldFacts(AUTHORITY_DOMAIN) ?? [], facts,
             authorityStatements: session.anchorStatements(AUTHORITY_DOMAIN), statements: session.anchorStatements(entry.domain),
+            // The guest limits count across every public domain (used only when they apply)
+            peers: this.#host.genesis.domains.filter(d => d.domain !== entry.domain && domainLabel(d) === 'public')
+              .map(d => ({ domain: d.domain, facts: session.heldFacts(d.domain) ?? [], statements: session.anchorStatements(d.domain) })),
           })
           finality = { certificate: certified.ref, cas }
           covered = facts.filter(f => certified.accepted.has(computeFactId(f)))

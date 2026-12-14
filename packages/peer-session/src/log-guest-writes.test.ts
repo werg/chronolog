@@ -1,4 +1,4 @@
-import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
+import { MemoryBytesStore, ContentAddressedStore, parseCasRef } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeFactId, signFact } from '@chronolog/kernel'
@@ -10,7 +10,7 @@ import { accountBanSubject, credentialPart, guestNamePart, guestStanding, type G
 import { notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
-import { certifyDomain, finalityExclusionCommitment, readFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
+import { certifyDomain, finalityExclusionCommitment, putDecidedSet, putFinalityCertificate, readDecidedSet, readFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -688,18 +688,29 @@ describe('guest limits in the fold', () => {
     const s = owned.session, thirdId = computeFactId(third)
     expect(s.refusalOf(thirdId)).toMatchObject({ code: 'quota' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { certificate, ref } = await certifyDomain(cas, {
+    const certify = () => certifyDomain(cas, {
       genesis, domain: 'app', authorityFacts: s.heldFacts(AUTHORITY_DOMAIN)!, facts: s.heldFacts('app')!,
       authorityStatements: s.anchorStatements(AUTHORITY_DOMAIN), statements: s.anchorStatements('app'),
     })
-    // The certificate commits to exactly the fact the session refused as quota, and the verifier counts it again
-    expect(certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([thirdId]) })
+    // Past the cut the refusal is provisional: the certificate commits to none, and leaves the fact undecided
+    const early = await certify()
+    expect(early.certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([]), peers: [] })
+    const earlyVerdict = await verifyFinalityCertificate(early.certificate, cas)
+    expect([...earlyVerdict.decided.accepted, ...earlyVerdict.decided.refused]).not.toContain(thirdId)
+    // The owner closes a window over it without listing it (a signer lists no fact past the limits):
+    // its verifier refuses it as late, so nothing is left past a limit, in the session and the certificate
+    clock.t += 1_500
+    await owned.session.publishAnchors()
+    expect(s.refusalOf(thirdId)).toMatchObject({ code: 'late' })
+    const { certificate, ref } = await certify()
+    expect(certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([]) })
+    expect(certificate.quota!.window).toBeGreaterThanOrEqual(third.authorTime!)
     expect(certificate.quota!.facts).toHaveLength(s.heldFacts('app')!.length)
     const verdict = await verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
     expect(verdict.decided.refused).toContain(thirdId)
     for (const id of ab) expect(verdict.decided.accepted).toContain(id)
-    // A producer cannot choose the set: naming none, dropping a held fact or omitting the counts refuses
-    await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, excluded: finalityExclusionCommitment([]) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
+    // A producer cannot choose the set: naming the fact, dropping a held fact or omitting the counts refuses
+    await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, excluded: finalityExclusionCommitment([thirdId]) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
     await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, facts: certificate.quota!.facts.slice(1) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-facts')
     await expect(verifyFinalityCertificate({ ...certificate, quota: null }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota')
     await Promise.all([guest.close(), owned.close()])
@@ -1180,4 +1191,108 @@ describe('guest limits across public domains whose cuts differ', () => {
       await Promise.all([owned.close(), watcher.close(), fresh.close()])
     }, 120_000)
   }
+
+  /**
+   * `side` lags: its notary closed a window once, before G's time; F reaches the owner's device and
+   * the owner seals `app` past it, then G arrives. F is past the limit only provisionally.
+   */
+  async function lagging() {
+    const fixture = await twoDomains()
+    const { clock, owned, watcher, f, g, F } = fixture
+    await watcher.session.publishAnchors()
+    await watcher.sync()
+    await owned.session.ingestPeerFacts('app', [f])
+    await owned.sync()
+    await watcher.sync()
+    await sign(clock, owned)
+    await owned.session.ingestPeerFacts('side', [g])
+    expect(state(owned, F)).toEqual({ status: 'provisional', refusal: 'quota' })
+    return fixture
+  }
+  /** `domain`'s certificate from what `app`'s device holds, both public domains included. */
+  const certifyFrom = (genesis: DomainLogGenesis, session: LogSession, cas: ContentAddressedStore, domain: 'app' | 'side' = 'app') => certifyDomain(cas, {
+    genesis, domain, authorityFacts: session.heldFacts(AUTHORITY_DOMAIN)!, facts: session.heldFacts(domain)!,
+    authorityStatements: session.anchorStatements(AUTHORITY_DOMAIN), statements: session.anchorStatements(domain),
+    peers: (['app', 'side'] as const).filter(d => d !== domain).map(d => ({ domain: d, facts: session.heldFacts(d)!, statements: session.anchorStatements(d) })),
+  })
+  /** A store holding only a certificate's closure: what an outsider receives. */
+  const closure = async (cas: ContentAddressedStore, ref: string) => {
+    const out = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const nodes = await cas.collectSubgraph([parseCasRef(ref)], { allowedPartition: 'public', maxNodes: 100_000, maxBytes: 64 * 1024 * 1024 })
+    await out.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
+    return out
+  }
+  /** Every held fact of `domain` decided in the certificate exactly as the session commits it: accepted, refused, or neither (undecided). */
+  const agrees = (session: LogSession, domain: string, verdict: { decided: { accepted: readonly string[]; refused: readonly string[] } }) => {
+    for (const fact of session.heldFacts(domain)!) {
+      const id = computeFactId(fact), status = session.factStatus(domain, id)
+      const committed = status === 'final' || status === 'accepted' ? 'accepted' : status === 'refused' ? 'refused' : 'undecided'
+      const certified = verdict.decided.accepted.includes(id) ? 'accepted' : verdict.decided.refused.includes(id) ? 'refused' : 'undecided'
+      expect([id, certified]).toEqual([id, committed])
+    }
+  }
+
+  it('a finality certificate excludes guest facts only up to the shared cut of the public domains and agrees with the session\'s committed decisions while one domain lags', async () => {
+    const { clock, owned, watcher, genesis, g, f, F } = await lagging()
+    const s = owned.session
+    // The session: `app`'s own verifier passed F, the shared cut (`side`'s) did not
+    expect(s.finalityRecord('app').finalThroughMs).toBeGreaterThanOrEqual(f.authorTime!)
+    const shared = s.finality('app').finalThroughMs
+    expect(shared).not.toBeNull()
+    expect(shared!).toBeLessThan(g.authorTime!)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const lag = await certifyFrom(genesis, s, cas)
+    // The certificate: the same cut, the window it commits is `side`'s, and F, past it, is excluded from nothing
+    expect(lag.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: shared })
+    expect(lag.certificate.quota!.window).toBeLessThan(f.authorTime!)
+    expect(lag.certificate.quota!.excluded).toBe(finalityExclusionCommitment([]))
+    expect(lag.certificate.quota!.peers.map(p => p.domain)).toEqual(['side'])
+    // An outsider verifies it from its closure alone: F is undecided, as on the page
+    const outsider = await closure(cas, lag.ref)
+    const lagVerdict = await verifyFinalityCertificate(await readFinalityCertificate(outsider, lag.ref), outsider)
+    expect(lagVerdict.decided.accepted).not.toContain(F)
+    expect(lagVerdict.decided.refused).not.toContain(F)
+    agrees(s, 'app', lagVerdict)
+    // The notary lists G and the shared cut passes both: now F is excluded for good, in the session and the certificate
+    await watcher.session.ingestPeerFacts('side', [g])
+    await owned.write('note', 'sign', 'member')
+    await owned.sync()
+    await watcher.sync()
+    await sign(clock, owned, watcher)
+    await sign(clock, owned, watcher)
+    expect(state(owned, F)).toEqual({ status: 'refused', refusal: 'quota' })
+    const passed = await certifyFrom(genesis, s, cas)
+    expect(passed.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: s.finality('app').finalThroughMs })
+    expect(passed.certificate.quota!.window).toBeGreaterThanOrEqual(f.authorTime!)
+    expect(passed.certificate.quota!.excluded).toBe(finalityExclusionCommitment([F]))
+    const passedVerdict = await verifyFinalityCertificate(passed.certificate, await closure(cas, passed.ref))
+    expect(passedVerdict.decided.refused).toContain(F)
+    agrees(s, 'app', passedVerdict)
+    // `side`'s certificate, from the same replica, counts across both domains too: G is accepted
+    const side = await certifyFrom(genesis, s, cas, 'side')
+    const sideVerdict = await verifyFinalityCertificate(side.certificate, await closure(cas, side.ref))
+    expect(sideVerdict.decided.accepted).toContain(computeFactId(g))
+    agrees(s, 'side', sideVerdict)
+    await Promise.all([owned.close(), watcher.close()])
+  }, 120_000)
+
+  it('a finality certificate that commits a guest exclusion past the shared cut, or another window, or leaves out a public domain, is refused', async () => {
+    const { owned, watcher, genesis, F } = await lagging()
+    const s = owned.session
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { certificate: c } = await certifyFrom(genesis, s, cas)
+    const verify = async (changed: typeof c) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
+    // F refused for good, as its leading domain's own count would have it: the page has not decided it
+    const accepted = (await readDecidedSet(cas, c.decided.accepted)).filter(id => id !== F)
+    const refused = [...await readDecidedSet(cas, c.decided.refused), F]
+    const decided = { accepted: await putDecidedSet(cas, accepted), refused: await putDecidedSet(cas, refused), count: { accepted: accepted.length, refused: refused.length } }
+    await expect(verify({ ...c, decided, quota: { ...c.quota!, excluded: finalityExclusionCommitment([F]) } })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
+    // A window past the lagging domain's cut
+    await expect(verify({ ...c, quota: { ...c.quota!, window: c.quota!.window + 10_000 } })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-window')
+    // Without the lagging domain nothing shows its cut
+    await expect(verify({ ...c, quota: { ...c.quota!, peers: [] } })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-peers')
+    // The certificate as made verifies
+    expect((await verify(c)).cut).toEqual(c.cut)
+    await Promise.all([owned.close(), watcher.close()])
+  }, 120_000)
 })
