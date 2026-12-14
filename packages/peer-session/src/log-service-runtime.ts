@@ -15,7 +15,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, laterSignedInGuest, signedInGuestMaySignal, signedInGuestOf, type SignedInGuest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { authorityAllows } from './log-authority-view.js'
@@ -2825,17 +2825,20 @@ export class LogService {
   }
 
   /**
-   * Readers use signals. On a log whose signal domain is public, anyone may listen, and a guest may
-   * send where guests may write: anyone where anyone may, or a signed-in guest within the window of
-   * the sign-in its accepted facts carried (`signedInGuestMaySignal`).
+   * Readers use signals. On a log whose signal domain is public, anyone but a banned key may
+   * listen, and a guest may send where guests may write unless its key or its sign-in's account is
+   * banned: anyone where anyone may, or a signed-in guest within the window of the sign-in its
+   * accepted facts carried (`guestMaySignal`).
    */
   async #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): Promise<boolean> {
     if (this.#isSuspended(log, principalHex)) return false
     if (authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)) return true
     if (logSignalDomain(log.genesis)?.label !== 'public') return false
-    if (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') return true
+    // A banned key is refused before any guest rule, `anyone` included
+    if (log.authority.banned.has(principalHex)) return false
+    if (action === 'signal_poll') return true
     const held = await this.#get<SignedInGuest>(EntryKeys.signedInGuest(log.genesis.logId, principalHex))
-    return signedInGuestMaySignal(log.authority, principalHex, held, this.#now())
+    return guestMaySignal(log.authority, principalHex, held, this.#now())
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */

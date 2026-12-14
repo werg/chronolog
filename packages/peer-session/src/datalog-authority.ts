@@ -391,6 +391,24 @@ export function signedInGuestMaySignal(
 }
 
 /**
+ * Whether a guest `signerHex` may send signals under `regs`: never with guest writes closed or
+ * once its key, or the account of the sign-in it holds, is banned; then anyone where anyone may
+ * write, else a signed-in guest within its sign-in's window (`signedInGuestMaySignal`). The ban
+ * comes first: an anyone-writes page refuses a banned key's presence, drafts and live input too.
+ */
+export function guestMaySignal(
+  regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
+  signerHex: string,
+  known: SignedInGuest | null | undefined,
+  nowMs: number,
+): boolean {
+  if (regs.guestWrites === null) return false
+  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false
+  if (regs.guestWrites.who === 'anyone') return true
+  return signedInGuestMaySignal(regs, signerHex, known, nowMs)
+}
+
+/**
  * Whether `authorHex` may upload public CAS content (`putContent`) as a guest under `regs`
  * (`guest_writes`) at authority time `timeMs`: returns the verified account (`null` for `anyone`)
  * or `undefined` when not permitted.
