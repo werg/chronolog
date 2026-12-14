@@ -184,7 +184,9 @@ describe('the peer mesh of a page log', () => {
       return { dials: d.dials - before[i]!.dials, answered: d.answered - before[i]!.answered }
     })
     for (const { dials, answered } of attempts) {
-      expect(dials).toBeGreaterThan(1)
+      // It keeps trying: its own dials and its answers to the peer's (whichever side's redial comes
+      // first, the other answers it rather than dial too, so either count alone may stay at 1)
+      expect(dials + answered).toBeGreaterThan(2)
       expect(dials).toBeLessThanOrEqual(bound)
       // It answers only the peer's attempts
       expect(answered).toBeLessThanOrEqual(bound)
