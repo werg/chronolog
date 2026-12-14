@@ -18,20 +18,18 @@ import { bytesToHex, hexToBytes } from './bytes.js'
 import { forkLineageFromCbor, forkLineageToCbor, verifyForkLineage, type ForkLineage, type GenesisLineage } from './forks.js'
 
 export const V2_OP_DOMAIN = 'chronolog/op/v1' as unknown as ProtocolDomain
+/**
+ * Control topics: written by public operations only, read in the public context by nested queries.
+ * Each is still named by a std program or the v2 records profile: `$reducers` and `$admission`
+ * (sequence records; `$admission` leaves with that profile), `$keys` and `$publications` (groups,
+ * keybox, publications, source), `$builders` (builders, publications).
+ */
 export const CONTROL_TOPICS = Object.freeze([
   '$reducers',
   '$admission',
-  '$seals',
   '$keys',
   '$publications',
-  '$retention',
-  '$mounts',
   '$builders',
-  '$forks',
-  '$observations',
-  '$exports',
-  '$authority',
-  '$outbox',
 ] as const)
 
 const CONTROL_TOPIC_SET = new Set<string>(CONTROL_TOPICS)
