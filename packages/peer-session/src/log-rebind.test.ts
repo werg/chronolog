@@ -177,6 +177,26 @@ describe('bind on a bound topic', () => {
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
   }, 120_000)
 
+  it('an identical bindTopic is a no-op only where the fold would say so: refused without bind (AUTHORITY_UNAUTHORIZED) and once sealed (AUTHORITY_SEALED)', async () => {
+    const { host, genesis, owner } = await log()
+    const writer = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const a = await device(host, genesis, owner)
+    const v1 = await put(a.cas, 1)
+    const bound = await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })
+    expect(bound.ok).toBe(true)
+    const w = await device(host, genesis, writer)
+    // The same program again: the owner holds bind, so nothing is submitted
+    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: false, programHash: hashOf(v1) })
+    // A writer has no bind: the fold checks that before it would call the rebind a no-op
+    expect(await w.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(await w.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Sealed: even the owner's identical bind is refused, as the fold refuses it
+    expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
+    expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
+    expect(boundHash(a.session)).toBe(hashOf(v1))
+  }, 120_000)
+
   it('bindTopic upgrades a bound topic through rebind: keeps the state, refuses a stale twin, submits nothing again', async () => {
     const { host, genesis, owner, admin } = await log()
     const a = await device(host, genesis, owner)

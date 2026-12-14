@@ -1445,7 +1445,8 @@ export class LogSession {
    * Rebind a bound topic to another pinned program through the log's authority (a `rebind` fact,
    * needs `bind` on the topic). The topic keeps its domain, `initialState` and state, and runs the
    * new program from the fact's authority position on. Idempotent: when the topic already runs the
-   * program (same `bindingProgramHash`) nothing is submitted. Otherwise the fact names the binding as
+   * program (same `bindingProgramHash`) nothing is submitted, for a caller holding `bind` on an
+   * unsealed binding (otherwise the fact goes out and the fold refuses it, as it would any rebind). Otherwise the fact names the binding as
    * this device sees it now (`from`: program hash and revision), so a concurrent rebind that settled
    * first makes it a no-op (same program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of
    * flipping the topic back, even when the topic went back to the program in between. Refusals:
@@ -1484,7 +1485,12 @@ export class LogSession {
     const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
     if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
-    if (bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
+    // A no-op answered here only where the fold would call it one: it checks `bind` on the topic and
+    // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
+    const view = this.#authorityView
+    const mayNoOp = view !== null && view.can(this.identity.publicKeyHex, 'bind', `topic:${params.topic}`, Number.MAX_SAFE_INTEGER) &&
+      !view.isSealed('bind', params.topic, Number.MAX_SAFE_INTEGER)
+    if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
     if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
     const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } }])
     return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res as Extract<AuthorityFactResult, { readonly ok: false }>

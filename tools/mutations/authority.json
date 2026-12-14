@@ -414,5 +414,13 @@
     "replace": "            revision: bound.revision,\n",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "refuses a rebind authored before the topic went A→B→A (AUTHORITY_REBIND_STALE) and applies a fresh one"
+  },
+  {
+    "id": "authority-bind-topic-noop-before-capability",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }\n",
+    "replace": "    if (bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "an identical bindTopic is a no-op only where the fold would say so: refused without bind (AUTHORITY_UNAUTHORIZED) and once sealed (AUTHORITY_SEALED)"
   }
 ]
