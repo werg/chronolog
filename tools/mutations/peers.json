@@ -210,8 +210,8 @@
   {
     "id": "peers-service-submit-fold-checks-again",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "const state = evaluateLogAuthority(log.genesis, facts, undefined, true)",
-    "replace": "const state = evaluateLogAuthority(log.genesis, facts, undefined, false)",
+    "find": "const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers",
+    "replace": "const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, false).registers",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "checks an authority fact's signature once, when it arrives, not again on each later fold"
   },
@@ -230,5 +230,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-peer-mesh-unlinkable.test.ts",
     "test": "keeps rendezvous signals bounded by the redial backoff, and facts still arrive from the service"
+  },
+  {
+    "id": "peers-locked-domain-repulled",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (waiting !== undefined && this.#lockedAtAuthority.get(domain) === (this.#authorityView?.size ?? 0) &&",
+    "replace": "    if (waiting !== undefined && false &&",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "does not pull a domain again while it waits for the key the domain stopped at, and reads it once the key comes"
+  },
+  {
+    "id": "peers-service-authority-refolded",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const atTip = authorTime > fold.latestTimeMs",
+    "replace": "    const atTip = false",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "takes an authority fact at the tip without folding the authority again: the same registers, the same work at 5 and 45 members"
+  },
+  {
+    "id": "peers-authority-view-refolded",
+    "source": "packages/peer-session/src/log-authority-view.ts",
+    "find": "    if (fresh.length > 0 && !this.#extend(fresh)) this.#refold()",
+    "replace": "    if (fresh.length > 0) this.#refold()",
+    "suite": "packages/peer-session/src/log-authority-view.test.ts",
+    "test": "folds a fact dated after the others onto the end: the registers of a full fold, the same work at 5 and 45 facts"
   }
 ]

@@ -61,6 +61,8 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
+    const early = Date.now()
+    await new Promise(resolve => setTimeout(resolve, 5))
     for (let i = 0; i < 6; i++) await admitPrincipal(host, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
     const checks = () => { const c = perfCounters(); return (c['mldsa65.verify:chronolog/fact/v1'] ?? 0) + (c['mldsa65.memo:chronolog/fact/v1'] ?? 0) }
     const authorityFacts = async () => Object.values((await host.boot({ logId })).deltaEntries).flat().filter(e => e.publicFact !== undefined).length
@@ -72,13 +74,19 @@ describe('hosted log service', () => {
     // The new admission is checked once; the seven facts already held are folded on their stored word
     expect(checks() - before).toBe(1)
     expect(await authorityFacts()).toBe(held + 1)
+    // A fact dated inside the history folds the held ones again, still on their stored word
+    const inside = createAuthorityFact({ logId, author: owner, authorTimeMs: early + 1, assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'writer' }] })
+    const insideBefore = checks()
+    expect(await host.submitAuthorityFact(logId, inside)).toMatchObject({ ok: true })
+    expect(checks() - insideBefore).toBe(1)
+    expect(await authorityFacts()).toBe(held + 2)
     // A forged admission is still checked, and refused
     const genuine = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'writer' }] })
     const signature = genuine.signature.slice(); signature[100]! ^= 1
     const sent = checks()
     expect(await host.submitAuthorityFact(logId, { ...genuine, signature })).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
     expect(checks() - sent).toBe(1)
-    expect(await authorityFacts()).toBe(held + 1)
+    expect(await authorityFacts()).toBe(held + 2)
   })
 
   it('folds a stored authority fact only under the id it is stored at: a corrupted record admits no one', async () => {
