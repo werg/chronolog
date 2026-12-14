@@ -112,7 +112,7 @@ folded }`. Each domain goes on from the furthest engine this device kept at or b
 (a copy of the live fold kept every 64 facts, the live or settled fold, a copy an earlier read of
 the past kept, else the checkpoint or genesis) and folds the facts after it with the answers this
 device recorded (executed or proved) and the claims it trusts. A session that executes trusts its
-own claims there, so its answers outlive a reopen. Nothing runs: a step neither answers stays
+own claims there, so its answers outlive a reopen. Nothing runs (an engine it reuses from the live fold gets programs that never run first): a step neither answers stays
 pending (`at.pending` names it, and its domain shows the state before its fact), and content is
 fetched as the fold asks for it, as in any fold. The view commits to the authority and bindings as
 of the moment and to no local view, so its state root and query answers are those of a replica that

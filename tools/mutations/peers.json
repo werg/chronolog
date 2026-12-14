@@ -550,5 +550,29 @@
     "replace": "    if (at.pending !== null && at.pending.factId === '') {\n      throw Object.assign(new Error(`BRANCH_AT_PENDING",
     "suite": "packages/peer-session/src/log-time-travel.test.ts",
     "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-reused-engine-runs-steps",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#swapPrograms(engine, domain, this.#modulePrograms, past)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "folds a step after a kept copy of the live fold with the past programs, so it waits instead of running"
+  },
+  {
+    "id": "peers-time-travel-read-then-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        : !view.can(me, 'read', this.logId, cut.t) ? 'then' as const : null",
+    "replace": "        : null",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read"
+  },
+  {
+    "id": "peers-time-travel-read-now-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const access = !view.can(me, 'read', this.logId, Number.MAX_SAFE_INTEGER) ? 'now' as const",
+    "replace": "      const access = !view.can(me, 'read', this.logId, cut.t) ? 'now' as const",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read"
   }
 ]

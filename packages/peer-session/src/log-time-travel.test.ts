@@ -1,11 +1,19 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import { computeFactId } from '@chronolog/kernel'
+import {
+  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor,
+  type ReducerInvocationInput, type ReducerSandbox,
+} from '@chronolog/materializer'
 import {
   putWasiProcessDescriptor, seedStandardModules, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession, type LogOperation } from './log-application.js'
-import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from './log-session.js'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore } from '@chronolog/records'
 import { connectLogApplication, serveLogApplication, type LogOwnerPort } from './log-owner.js'
 
 // A process step: the reducer derives a bounded WASI run (`echo` of its stdin)
@@ -38,6 +46,8 @@ function portPair(): readonly [LogOwnerPort, LogOwnerPort] {
   })
   return [port(b, a), port(a, b)]
 }
+
+const COUNTER = `export default { reduce(state) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } } }, query(state) { return state } }`
 
 const names = (list: unknown) => ((list as { entries: { path: string }[] }).entries).map(e => e.path).sort()
 
@@ -146,5 +156,117 @@ describe('reading the machine at a past moment', () => {
     expect(step.topic('process') ?? null).toEqual(moments[1]!.process)
     expect(names(await step.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
     await expect(doubter.branch({ at: { factId: moments[2]!.id } })).rejects.toMatchObject({ code: 'BRANCH_AT_PENDING' })
+  })
+
+  it('refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const bob = createLogIdentity({ accountId: 'bob' })
+    const group = 'b2'.repeat(32)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', label: group, isDefaultDomain: false, topics: ['notes'] }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sandbox = new QuickJsSandbox()
+    context.onTestFinished(() => sandbox.dispose())
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'pub', topic: 'open', module, initialState: null })).ok).toBe(true)
+    expect((await setup.bindTopic({ domain: 'team', topic: 'notes', module, initialState: null })).ok).toBe(true)
+    const open = async (identity: typeof owner) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      context.onTestFinished(() => app.close())
+      app.session.setGroupKey(group, 1, key)
+      await app.sync()
+      return app
+    }
+    const writer = await open(owner)
+    const write = async (topic: string) => {
+      const op = await writer.write(topic, 'add', {})
+      expect((await op.materialized()).outcome).toBe('accepted')
+      await writer.sync()
+      return op.id
+    }
+    const before = await write('notes')
+    const publicBefore = await write('open')
+    // Bob reads the log only from here on
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    const after = await write('notes')
+    const reader = await open(bob)
+    expect(reader.topic('notes')).toEqual({ n: 2 })
+
+    await expect(reader.readViewAt({ factId: before })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'then', domain: 'team' })
+    const early = await reader.readViewAt({ factId: publicBefore })
+    expect(early.at.withheld).toEqual([{ domain: 'team', access: 'then' }])
+    expect(early.topics).not.toContain('notes')
+    expect(early.topic('open')).toEqual({ n: 1 })
+    const later = await reader.readViewAt({ factId: after })
+    expect(later.at.withheld).toEqual([])
+    expect(later.topic('notes')).toEqual({ n: 2 })
+    // The writer was a reader all along
+    expect((await writer.readViewAt({ factId: before })).topic('notes')).toEqual({ n: 1 })
+
+    // Removed, Bob still holds the facts and keys, and reads none of the private domain's past
+    await writer.removeMember(bob.publicKeyHex)
+    await reader.sync()
+    await expect(reader.readViewAt({ factId: after })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'now', domain: 'team' })
+    expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'team', access: 'now' }])
+  })
+
+  it('folds a step after a kept copy of the live fold with the past programs, so it waits instead of running', async context => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const quickjs = new QuickJsSandbox()
+    context.onTestFinished(() => quickjs.dispose())
+    // Counts derivation runs; while `failing`, a run fails on this device (an interruption, never an outcome)
+    const runs = { count: 0, failing: false }
+    const sandbox = new Proxy(quickjs, {
+      get(target, key) {
+        if (key === 'invoke') return (input: ReducerInvocationInput) => {
+          if (input.method !== 'derive') return target.invoke(input)
+          runs.count++
+          return runs.failing ? Promise.resolve({ ok: false, code: 'vm:prelude_failed' }) : target.invoke(input)
+        }
+        const v = (target as unknown as Record<string | symbol, unknown>)[key]
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
+      },
+    }) as unknown as ReducerSandbox
+    const pkg = async (name: string, source: string, builtins: readonly ('chronolog:machine' | 'chronolog:derive')[]) =>
+      (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
+    const emulator = await cas.put(new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url))), [], 'public')
+    const descriptor = await putMachineDescriptor(cas, {
+      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
+      host: { module: await pkg('test/host', `export default { derive({ inputs }) { return { output: { twice: inputs.a * 2 }, reads: {} }; }, query() { return true; } };`, ['chronolog:machine']), imports: {} },
+      maxRamBytes: 1 << 20, maxFuel: 1_000_000,
+    })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+    const session = new LogSession({ logId: genesis.logId, identity: alice, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
+    await session.bootFromHost()
+    expect((await session.bindTopic({ domain: 'd', topic: 'kv', module: await pkg('test/kv', COUNTER, []), imports: {} })).ok).toBe(true)
+    const calc = `import { derive } from 'chronolog:derive';
+export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn: ctx.config.derive.descriptors[0], inputs: { a: tx.payload.a }, context: null }) }; }, query(state) { return state; } };`
+    expect((await session.bindTopic({ domain: 'd', topic: 'calc', module: await pkg('test/calc', calc, ['chronolog:derive']), imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+    for (let i = 0; i < 64; i++) await session.authorCommand({ domain: 'd', topic: 'kv', command: 'add', input: {} })
+    // The step's run fails here: the live fold keeps its 64 facts (and a copy of them) and waits before it
+    runs.failing = true
+    const step = computeFactId((await session.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a: 21 } })).fact)
+    await session.syncWithHost()
+    expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:prelude_failed/u)
+    runs.failing = false
+    const before = runs.count
+    // The read of the past goes on from the live fold's engines, but with programs that never run:
+    // the step was never answered here, so it waits
+    const at = await session.snapshotAt({ factId: step })
+    expect(at.cost).toEqual({ reused: 64, folded: 0 })
+    expect(at.at.pending).toEqual([{ domain: 'd', factId: step, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
+    expect(runs.count).toBe(before)
+    expect(at.snapshot.domains.get('d')!.states.get('kv')).toEqual({ n: 64 })
   })
 })
