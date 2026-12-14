@@ -278,5 +278,13 @@
     "replace": "    return (startFuel - (left < 0n ? 0n : left)) * 1_000n",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
+  },
+  {
+    "id": "wasm-quantum-cold-memory-one-node-per-retry",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "resumes a process with a 30 MiB memory image from a cold store"
   }
 ]

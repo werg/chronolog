@@ -382,3 +382,48 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
   // Nearest refusal: a 5 ms wait cannot fit in less fuel than it takes.
   expect(await step(T, { maxFuel: 4_000, quantumFuel: 4_000 })).toEqual({ rejected: 'wasi:wasm_continuation_fuel_exhausted' })
 })
+
+it('resumes a process with a 30 MiB memory image from a cold store', async () => {
+  const pages = 30 * 16 // 64 KiB Wasm pages
+  // Each 4 KiB checkpoint page holds its own index, so no two pages share a node. After the
+  // resume the guest checks every page.
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") ${pages})
+    (data (i32.const 16) "ok\\n")
+    (func (export "_start") (local $p i32)
+      (local.set $p (i32.const 4096))
+      (loop $fill
+        (i32.store (local.get $p) (local.get $p))
+        (local.set $p (i32.add (local.get $p) (i32.const 4096)))
+        (br_if $fill (i32.lt_u (local.get $p) (i32.const ${pages * 65536}))))
+      (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+      (local.set $p (i32.const 4096))
+      (loop $check
+        (if (i32.ne (i32.load (local.get $p)) (local.get $p)) (then (unreachable)))
+        (local.set $p (i32.add (local.get $p) (i32.const 4096)))
+        (br_if $check (i32.lt_u (local.get $p) (i32.const ${pages * 65536}))))
+      (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const 3))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  )`)
+  const bytes = wasm.emitBinary()
+  wasm.dispose()
+  const store = new MemoryBytesStore()
+  const cas = new ContentAddressedStore({ store })
+  const maxMemoryBytes = 32 * 1024 * 1024
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+    allowWasi: true, maxMemoryBytes, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes, maxFuel: 1_000_000 }
+  const run = (executionCas: ContentAddressedStore, quantum: Record<string, unknown>) => executeWasiProcV3({
+    cas: executionCas, descriptor, partition: 'public', context: {},
+    inputs: { quantum: { entry: '_start', quantumFuel: 500_000, ...quantum } },
+  })
+  const first = (await run(cas, {})).output as { status: string; checkpointRoot: string }
+  expect(first.status).toBe('suspended')
+  // A cold store holds the image but has none of its 7,680 pages in memory.
+  const cold = new ContentAddressedStore({ store })
+  const resumed = await run(cold, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
+  expect(resumed.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+}, 120_000)

@@ -251,6 +251,37 @@ async function readContinuationProgram(
   }
 }
 
+/**
+ * Fault a checkpoint memory file's whole graph (manifest, interior nodes, pages) into the retained
+ * cache level by level, 64 nodes at a time, so a cold resume costs one pass over the image instead
+ * of one restart per missing page. Bounded by the nodes a `memoryBytes` image can have; the first
+ * missing node, in level order, is reported as the missing dependency.
+ */
+async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string, memoryBytes: number, partition: CasPartition): Promise<void> {
+  const pages = Math.ceil(memoryBytes / CHECKPOINT_PAGE_SIZE)
+  const maxNodes = 2 * pages + 8
+  const seen = new Set<string>([rootHash])
+  let level = [rootHash]
+  while (level.length > 0) {
+    const next: string[] = []
+    for (let at = 0; at < level.length; at += 64) {
+      const batch = level.slice(at, at + 64)
+      const loaded = await Promise.all(batch.map(hash => cas.ensureLoaded(hash, partition, { prefetch: false })))
+      for (const [i, hash] of batch.entries()) {
+        const node = loaded[i] ? cas.getSyncView(hash, partition) : null
+        if (node === null) throw new MissingDependencyError(hash, 'cas')
+        for (const link of node.links) {
+          if (seen.has(link)) continue
+          if (seen.size >= maxNodes) throw new Error('WASI_PROC_V3_MERKLE_MEMORY_GRAPH_LIMIT')
+          seen.add(link)
+          next.push(link)
+        }
+      }
+    }
+    level = next
+  }
+}
+
 async function readMerkleMemory(
   cas: ContentAddressedStore,
   memoryRootRef: string,
@@ -260,6 +291,9 @@ async function readMerkleMemory(
   const rootHash = parseCasRef(memoryRootRef)
   const release = cas.retainReads()
   try {
+    // The previous image is also the base the next checkpoint is written over: while the run
+    // holds its reads, its graph stays retained for writeDirtyMerkleMemory.
+    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
         const pf = new MerklePageFile({
