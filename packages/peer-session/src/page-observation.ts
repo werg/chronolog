@@ -12,7 +12,7 @@ import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/pr
 import { casRef, computeCasHash, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import {
   ATTEST_QUORUM_CAS_REF, FuelMeter, MissingDependencyError, normalizeObservationProjection, verifyAttestationQuorum, type Attestation, normalizePageSequenceProgram, observationCoverageRelation, PAGE_REPLAY_CAS_REF, projectObservation,
-  putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, replayPageSequence, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof,
+  normalizePageSignatureRows, putPageSequenceProof, readPageSequenceJournal, readPageSequenceProof, replayPageSequence, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof,
   type ObservationProjection, type PageSequenceProgram, type PageSequenceProofBundle, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, type BindRegister } from './datalog-authority.js'
@@ -67,7 +67,8 @@ export interface PageProofCertificate {
     /** The pinned verifier (a receiver uses its own copy; packets never carry it). */
     readonly verifierRef: string
     readonly projection: { readonly receiptRef: string; readonly journalRef: string }
-    readonly authentication: readonly { readonly receiptRef: string; readonly journalRef: string }[]
+    /** Per batch: its authentication receipt, or disclosed signature rows for its commitment. */
+    readonly authentication: readonly ({ readonly receiptRef: string; readonly journalRef: string } | { readonly commitment: string; readonly signaturesRef: string })[]
   }
   readonly projection: PageSequenceProjection
   /** The coverage commitment of the proved fact ids (`chronolog-coverage/v1`) and their count. */
@@ -210,6 +211,14 @@ function receiptRefs(raw: unknown): { readonly receiptRef: string; readonly jour
   return { receiptRef: r.receiptRef, journalRef: r.journalRef }
 }
 
+function batchRefs(raw: unknown): { readonly receiptRef: string; readonly journalRef: string } | { readonly commitment: string; readonly signaturesRef: string } {
+  const r = record(raw)
+  if (!Object.hasOwn(r, 'commitment')) return receiptRefs(r)
+  exactKeys(r, ['commitment', 'signaturesRef'])
+  if (typeof r.commitment !== 'string' || !HASH.test(r.commitment) || !isRef(r.signaturesRef)) throw new Error('PAGE_OBSERVATION_INVALID')
+  return { commitment: r.commitment, signaturesRef: r.signaturesRef }
+}
+
 /** The canonical form of a certificate; anything else (extra fields, bad refs, an unknown profile) throws. */
 export function normalizePageCertificate(raw: unknown): PageObservationCertificate {
   const c = record(raw)
@@ -234,7 +243,7 @@ export function normalizePageCertificate(raw: unknown): PageObservationCertifica
     return {
       format: 'chronolog-page-observation/v1', source: c.source,
       page: { profile: 'page-proof/v1', genesisRef: page.genesisRef, domain: page.domain },
-      proof: { profile: 'risc0-page/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, projection: receiptRefs(proof.projection), authentication: (proof.authentication as unknown[]).map(receiptRefs) },
+      proof: { profile: 'risc0-page/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, projection: receiptRefs(proof.projection), authentication: (proof.authentication as unknown[]).map(batchRefs) },
       projection, coverage: { facts: coverage.facts, count: coverage.count }, ...tail, result: { present: true, value },
     }
   }
@@ -281,7 +290,7 @@ export function normalizePageCertificate(raw: unknown): PageObservationCertifica
 /** Every content node a certificate names (its links); the pinned verifier and replay module are not among them. */
 function certificateLinks(c: PageObservationCertificate): string[] {
   const refs = isProof(c)
-    ? [c.page.genesisRef, ...[c.proof.projection, ...c.proof.authentication].flatMap(r => [r.receiptRef, r.journalRef])]
+    ? [c.page.genesisRef, ...[c.proof.projection, ...c.proof.authentication].flatMap(r => 'commitment' in r ? [r.signaturesRef] : [r.receiptRef, r.journalRef])]
     : isAttested(c) ? [c.page.genesisRef, c.page.authorityRef, c.page.statementRef, c.page.attestationsRef]
       : [c.page.genesisRef, c.page.factsRef]
   if ((c.page.profile === 'page-sequence-replay/v1' || c.page.profile === 'page-attested/v1') && c.page.finality !== undefined) refs.push(c.page.finality)
@@ -673,8 +682,16 @@ export function decodePageProofBundle(raw: unknown): PageSequenceProofBundle {
     if (typeof p.receipt !== 'string' || typeof p.journal !== 'string') throw new Error('PAGE_OBSERVATION_BUNDLE_INVALID')
     return { receipt: base64ToBytes(p.receipt), journal: base64ToBytes(p.journal) }
   }
+  // A batch may instead carry disclosed signature rows for its commitment (`page-signature-rows.ts`)
+  const batch = (x: unknown) => {
+    const d = record(x, 'PAGE_OBSERVATION_BUNDLE_INVALID')
+    if (!Object.hasOwn(d, 'commitment')) return pair(d)
+    exactKeys(d, ['commitment', 'signatures'], 'PAGE_OBSERVATION_BUNDLE_INVALID')
+    if (typeof d.commitment !== 'string' || !HASH.test(d.commitment)) throw new Error('PAGE_OBSERVATION_BUNDLE_INVALID')
+    return { commitment: d.commitment, signatures: normalizePageSignatureRows(d.signatures) }
+  }
   if (r.format !== 'chronolog-page-proof-bundle/v1' || !Array.isArray(r.authentication) || r.authentication.length < 1 || r.authentication.length > 16) throw new Error('PAGE_OBSERVATION_BUNDLE_INVALID')
-  return { projection: pair(r.projection), authentication: (r.authentication as unknown[]).map(pair) }
+  return { projection: pair(r.projection), authentication: (r.authentication as unknown[]).map(batch) }
 }
 
 async function copyClosure(from: ContentAddressedStore, to: ContentAddressedStore, root: string): Promise<void> {

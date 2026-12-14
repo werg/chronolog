@@ -39,6 +39,11 @@ export function mldsa65Representative(publicKey: Uint8Array, message: Uint8Array
   return shake256(concatBytes(tr, Uint8Array.of(0, context.length), context, Uint8Array.from(message)), { dkLen: 64 })
 }
 
+/** SHAKE256 to 64 bytes: the ML-DSA statement entries' hash (`tr`, `SHAKE256(sig)`, chunk digests). */
+export function shake256x64(...parts: readonly Uint8Array[]): Uint8Array {
+  return shake256(concatBytes(...parts), { dkLen: 64 })
+}
+
 /** FIPS 204 tr: the public-key binding included in the message representative. */
 export function mldsa65PublicKeyBinding(publicKey: Uint8Array): Uint8Array {
   protocolInvariant(publicKey instanceof Uint8Array && publicKey.length === 1952, 'INVALID_KEY', 'Invalid ML-DSA-65 public key')

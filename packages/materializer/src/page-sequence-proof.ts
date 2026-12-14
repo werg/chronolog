@@ -4,7 +4,7 @@
  * page image by journal format; this module binds source, label, program, coverage and every
  * authentication batch, as `sequence-proof.ts` does for v2 operation sequences.
  */
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, putBlobDag, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -12,6 +12,7 @@ import { createSequenceReceiptVerifier } from './sequence-proof-runtime.js'
 import type { SequenceExpression, SequenceProof, SequenceProofLimits, SequenceScalar } from './sequence-proof.js'
 import type { SequenceReceiptRefs } from './sequence-proof-cas.js'
 import { FuelMeter } from './wasm-sandbox.js'
+import { normalizePageSignatureRows, verifyPageSignatureRows, type PageSignatureRow } from './page-signature-rows.js'
 
 /** The public program of a page-fact proof (the page guest's `PageProgram`). */
 export interface PageSequenceProgram {
@@ -56,10 +57,22 @@ export interface PageSequenceProjection {
   readonly program: PageSequenceProgram
   readonly output: PageSequenceOutput
 }
-export interface PageSequenceProofBundle { readonly projection: SequenceProof; readonly authentication: readonly SequenceProof[] }
-export interface PageSequenceProofRefs { readonly projection: SequenceReceiptRefs; readonly authentication: readonly SequenceReceiptRefs[] }
+/**
+ * A batch authenticated by disclosed signatures instead of an authentication receipt: the batch's
+ * commitment (as the projection journal states it) and rows that rebuild its signature statement
+ * (`page-signature-rows.ts`). The facts' payloads stay hidden; their keys, µ and signatures do not.
+ */
+export interface PageDisclosedAuthentication { readonly commitment: string; readonly signatures: readonly PageSignatureRow[] }
+export type PageBatchAuthentication = SequenceProof | PageDisclosedAuthentication
+export interface PageDisclosedAuthenticationRefs { readonly commitment: string; readonly signaturesRef: string }
+export interface PageSequenceProofBundle { readonly projection: SequenceProof; readonly authentication: readonly PageBatchAuthentication[] }
+export interface PageSequenceProofRefs { readonly projection: SequenceReceiptRefs; readonly authentication: readonly (SequenceReceiptRefs | PageDisclosedAuthenticationRefs)[] }
+export const isDisclosedAuthentication = (a: PageBatchAuthentication | SequenceReceiptRefs | PageDisclosedAuthenticationRefs): a is PageDisclosedAuthentication | PageDisclosedAuthenticationRefs =>
+  Object.hasOwn(a, 'commitment')
 
 const HEX = /^[0-9a-f]{64}$/u
+/** A disclosed rows blob: 256 rows of hex key, µ and signature, with JSON framing. */
+const MAX_PAGE_SIGNATURE_BYTES = 3 * 1024 * 1024
 const LABEL = (label: unknown): boolean => label === 'public' || label === 'default' || (typeof label === 'string' && HEX.test(label))
 
 /** The page program schema, matching the pinned page guest. Anything else throws `PAGE_SEQUENCE_PROGRAM_INVALID`. */
@@ -186,8 +199,19 @@ export async function verifyPageSequenceProof(bundle: PageSequenceProofBundle, r
       canonicalJson(p.program as unknown as JsonValue) !== canonicalJson(program as unknown as JsonValue)) throw new Error('PAGE_SEQUENCE_STATEMENT_MISMATCH')
   if (p.authentication.length !== bundle.authentication.length) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_MISSING')
   const supplied = new Set<string>()
-  const proofs: readonly SequenceProof[] = bundle.authentication
-  for (const proof of proofs) {
+  // Typed again: Array.isArray above narrows the readonly list to any[]
+  const batches: readonly PageBatchAuthentication[] = bundle.authentication
+  for (const proof of batches) {
+    if (isDisclosedAuthentication(proof)) {
+      // Rows stand for the batch the projection names by this commitment
+      const statement = p.authentication.find(a => a.commitment === proof.commitment)
+      if (statement === undefined) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_MISMATCH')
+      verifyPageSignatureRows(statement.signatures, normalizePageSignatureRows(proof.signatures), fuel)
+      const encoded = canonicalJson(statement as unknown as JsonValue)
+      if (supplied.has(encoded)) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_DUPLICATE')
+      supplied.add(encoded)
+      continue
+    }
     const a = owned(proof)
     verifier.verify(a, limits)
     const statement = journal(a.journal)
@@ -211,9 +235,13 @@ export async function putPageSequenceProof(cas: ContentAddressedStore, bundle: P
     return { receiptRef: casRef((await putBlobDag(cas, proof.receipt, 'public')).hash), journalRef: casRef((await putBlobDag(cas, proof.journal, 'public')).hash) }
   }
   const projection = await put(bundle.projection)
-  const authentication: SequenceReceiptRefs[] = []
-  const proofs: readonly SequenceProof[] = bundle.authentication
-  for (const proof of proofs) authentication.push(await put(proof))
+  const authentication: (SequenceReceiptRefs | PageDisclosedAuthenticationRefs)[] = []
+  const batches: readonly PageBatchAuthentication[] = bundle.authentication
+  for (const proof of batches) {
+    authentication.push(isDisclosedAuthentication(proof)
+      ? { commitment: proof.commitment, signaturesRef: casRef((await putBlobDag(cas, utf8(JSON.stringify(normalizePageSignatureRows(proof.signatures))), 'public')).hash) }
+      : await put(proof))
+  }
   return { projection, authentication }
 }
 
@@ -223,8 +251,13 @@ export async function readPageSequenceProof(cas: ContentAddressedStore, refs: Pa
     journal: await readProofBlob(cas, r.journalRef, 32768, fuel),
     receipt: await readProofBlob(cas, r.receiptRef, 1048576, fuel),
   })
-  const authentication: SequenceProof[] = []
-  for (const r of refs.authentication) authentication.push(await read(r))
+  const authentication: PageBatchAuthentication[] = []
+  const entries: readonly (SequenceReceiptRefs | PageDisclosedAuthenticationRefs)[] = refs.authentication
+  for (const r of entries) {
+    authentication.push(isDisclosedAuthentication(r)
+      ? { commitment: r.commitment, signatures: normalizePageSignatureRows(JSON.parse(new TextDecoder().decode(await readProofBlob(cas, r.signaturesRef, MAX_PAGE_SIGNATURE_BYTES, fuel)))) }
+      : await read(r))
+  }
   return { projection: await read(refs.projection), authentication }
 }
 
