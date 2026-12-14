@@ -32,7 +32,7 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertCreatorKey, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
@@ -542,6 +542,7 @@ export class LogService {
     assertCreatorKey(genesis.creatorPublicKeyHex)
     // Every domain record valid (lane, finality, privacy, fuel), names distinct, a standard rule set
     assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
+    assertForkBaseBeforeGenesis(genesis)
     // A genesis may be built long before it is opened (offline, or a retried upload): its age
     // grants nothing, since the creator's facts are judged at their author times.
     // Only a genesis dated ahead of this clock is refused, so the log's clock never starts there.
@@ -2538,6 +2539,7 @@ export class LogService {
       const logId = genesis.logId
       if (genesis.v !== 2 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
       assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
+      assertForkBaseBeforeGenesis(genesis)
       await this.#checkRestoreRequest(logId, params.request, 'begin')
       const existing = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
       if (existing !== null) {

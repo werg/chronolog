@@ -144,6 +144,14 @@
     "test": "a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis"
   },
   {
+    "id": "finality-copy-genesis-at-base",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "if (through !== null && !(genesis.createdAtMs > through)) {",
+    "replace": "if (through !== null && !(genesis.createdAtMs >= through)) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a base fact dated at or after the copy's creation (the same millisecond) is applied once"
+  },
+  {
     "id": "finality-shared-branch-submit-waits-final",
     "source": "packages/peer-session/src/log-application.ts",
     "find": "        const done = await op.materialized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",

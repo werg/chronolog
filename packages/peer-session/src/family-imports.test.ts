@@ -10,6 +10,7 @@ import {
   LogService,
   LogSession,
   admitPrincipal,
+  computeGenesisLogId,
   createLog,
   createLogIdentity,
   familyRootOf,
@@ -231,4 +232,93 @@ describe('fork families: following and merging with the original facts', () => {
     await parent.close()
     await child.close()
   }, 120_000)
+})
+
+describe('a copy and the base facts its genesis names', () => {
+  // The copy's base (`ForkBase`) folds a parent family fact into the copy's initial bindings. A
+  // base fact dated at or after the copy's genesis (the same millisecond, or a parent clock ahead
+  // of the service's) must not enter the copy again as an entry, by import or by direct delivery.
+  for (const [name, aheadMs] of [['the same millisecond', 0], ['a parent clock ahead of the service', 30_000]] as const) {
+    it(`a base fact dated at or after the copy's creation (${name}) is applied once`, async () => {
+      // One clock for the service; the parent device reads it `aheadMs` ahead. It stands still
+      // unless the test moves it, so a write and the copy's genesis can share a millisecond
+      const clock = { t: 1_000_000 }
+      const serviceNow = () => clock.t
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: serviceNow, autoAnchor: false })
+      const owner = createLogIdentity()
+      const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS })
+      clock.t += 10
+      const parent = await bound(host, parentGenesis, owner, () => clock.t + aheadMs)
+      const root = await parent.session.familyRootLogId()
+      clock.t += 10
+      await post(parent.session, 'in the base', root)
+      await parent.session.syncWithHost()
+      const [fact] = parent.session.heldFacts('board')!
+      expect(fact).toBeDefined()
+      expect(fact!.authorTime).toBe(clock.t + aheadMs)
+
+      // The copy, at this same service millisecond: its base holds the post
+      const forked = await parent.session.fork({ domain: 'board', scope: 'log', baseCut: 'current', lifetime: 'persistent', following: 'none' })
+      const childGenesis = forked.childGenesis!
+      expect(childGenesis.origin?.base?.tailCount).toBe(1)
+      expect(childGenesis.origin?.base?.tailThrough?.factId).toBe(computeFactId(fact!))
+      // Every base fact is dated before the copy's genesis, so the copy refuses it as any fact
+      // dated before it (`BEFORE_GENESIS`)
+      expect(childGenesis.createdAtMs).toBeGreaterThan(fact!.authorTime!)
+      // A copy dated at its base's last fact is refused by its creator, the service and a session
+      const at = fact!.authorTime!
+      await expect(createLog(host, { creator: owner, domains: DOMAINS, createdAtMs: at, origin: childGenesis.origin! })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
+      const { logId: _id, ...body } = { ...childGenesis, createdAtMs: at }
+      const dated = { ...body, logId: computeGenesisLogId(body) }
+      await expect(host.openLog({ genesis: dated })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      await expect(LogSession.open({ logId: dated.logId, genesis: dated, identity: owner, host, domains: dated.domains, modules: { cas, sandbox: new QuickJsSandbox() } })).rejects.toThrow('FORK_BASE_AFTER_GENESIS')
+      const baseState = forked.engine.getTopicState('board')
+      const by = owner.publicKeyHex.slice(0, 8)
+      expect(baseState).toEqual([{ by, text: 'in the base' }])
+
+      // A participant binds the copy at the base's state, as `branch({ shared: true })` does
+      clock.t += 10
+      const child = await device(host, childGenesis, owner, () => clock.t + aheadMs)
+      const module = `cas:sha256-${await child.cas.put(utf8(BOARD), [], 'public')}`
+      expect((await child.session.bindTopic({ domain: 'board', topic: 'board', module, initialState: baseState })).ok).toBe(true)
+      expect(await board(child.session)).toEqual([`${by}:in the base`])
+
+      // The base fact arrives again: by a family import, and straight to the copy's service
+      clock.t += 10
+      const again = await child.session.importFamilyFacts('board', [fact!])
+      expect(again).toEqual([expect.objectContaining({ factId: computeFactId(fact!), ok: false, code: 'BEFORE_GENESIS' })])
+      const [direct] = await host.submitEntries(childGenesis.logId, { domain: 'board', items: [{ publicFact: fact! }] })
+      expect(direct).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+
+      // Applied once: on this device, on a cold one, and on a device reopened from its store
+      expect(await board(child.session)).toEqual([`${by}:in the base`])
+      const cold = await device(host, childGenesis, createLogIdentity(), () => clock.t)
+      expect(await board(cold.session)).toEqual([`${by}:in the base`])
+      expect(child.session.heldFacts('board')).toEqual([])
+      expect(cold.session.heldFacts('board')).toEqual([])
+      const store = new MemoryBytesStore()
+      const reopen = async () => {
+        const session = await LogSession.open({ logId: childGenesis.logId, identity: owner, host, store, domains: childGenesis.domains, modules: { cas: child.cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
+        await session.bootFromHost()
+        return session
+      }
+      const stored = await reopen()
+      expect(await board(stored)).toEqual([`${by}:in the base`])
+      await stored.close()
+      const reopened = await reopen()
+      expect(await board(reopened)).toEqual([`${by}:in the base`])
+      await reopened.close()
+      // A later family fact of the parent still enters the copy, once
+      clock.t += 10
+      await post(parent.session, 'after the copy', root)
+      await parent.session.syncWithHost()
+      const later = parent.session.heldFacts('board')!.find(f => computeFactId(f) !== computeFactId(fact!))!
+      expect((await child.session.importFamilyFacts('board', [later]))[0]).toMatchObject({ ok: true, known: false })
+      expect((await child.session.importFamilyFacts('board', [later]))[0]).toMatchObject({ ok: true })
+      expect(await board(child.session)).toEqual([`${by}:in the base`, `${by}:after the copy`])
+      expect(await board(cold.session)).toEqual([`${by}:in the base`, `${by}:after the copy`])
+      await Promise.all([parent.session.close(), child.session.close(), cold.session.close()])
+    }, 120_000)
+  }
 })

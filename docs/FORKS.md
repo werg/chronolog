@@ -58,6 +58,12 @@ log (`createLog`). Its genesis:
 - opens the inherited groups at their parent epochs (`initialGroups`);
 - asks the service to retain the shared state root (and a clean fork's permitted content), since
   retention follows references, not logs.
+- is dated after every fact of its base (`origin.base`), even one of the same millisecond or from a
+  parent clock ahead of the service's. Every base fact is then dated before the child, so the child
+  refuses it as it refuses any fact dated before its genesis (`BEFORE_GENESIS`): a base fact the
+  child folded into its initial bindings never enters it again, by a family import or by delivery.
+  The service and every session refuse a copy's genesis dated at or before a base fact
+  (`FORK_BASE_AFTER_GENESIS`).
 
 The child is an ordinary page log from then on: its own facts, its own authority and its own
 finality. A local fork, or a settled fork with lifetime `'in-memory'` or `'local'`, creates no log

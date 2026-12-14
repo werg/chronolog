@@ -81,7 +81,8 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   BranchingAndInclusion: [
     ['a second delivery of a fact making a second entry', '  /\\ entries[f] = 0\n', '  /\\ TRUE\n', 'InvOneEntryPerFact'],
-    ['a fact dated before the child\'s genesis admitted, re-applying its base', '  /\\ f >= G\n', '  /\\ TRUE\n', 'InvNoBaseReapplied'],
+    ['a fact dated before the child\'s genesis admitted, re-applying its base', '  /\\ time[f] >= G\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
+    ['a copy dated at or before a base fact, which then arrives again', '  /\\ DatedAfterBase(authored, g)\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
     ['a fact whose target does not cover the child admitted', '  /\\ Covers(target[f])\n', '  /\\ TRUE\n', 'InvTargetCovers'],
     ['an admitted entry the fold does not apply', "  /\\ count' = count + 1\n", "  /\\ count' = count\n", 'InvEntriesCounted'],
   ],
@@ -318,6 +319,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
   AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
+  BranchingAndInclusion: { maxStates: 100_000, maxDepth: 48, minStates: 40_000 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },

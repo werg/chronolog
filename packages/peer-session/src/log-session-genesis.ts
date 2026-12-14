@@ -5,7 +5,7 @@ import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, t
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
-import type { DomainLogGenesis, DomainPrivacy, DomainRecord } from './log-session-types.js'
+import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './log-session-types.js'
 
 /**
  * The fork family a log belongs to (REDESIGN §8.5): the root log a copy descends from, or the log
@@ -70,6 +70,32 @@ export function assertCreatorKey(hex: unknown): void {
 export function assertGenesisV2(genesis: unknown): void {
   if (genesis === null || typeof genesis !== 'object' || (genesis as { readonly v?: unknown }).v !== 2) {
     throw Object.assign(new Error('GENESIS_INVALID: only a v2 genesis opens a session'), { code: 'GENESIS_INVALID' })
+  }
+  assertForkBaseBeforeGenesis(genesis as DomainLogGenesis)
+}
+
+/**
+ * The newest author time among a fork base's facts (`ForkBase`): its last tail fact's, else its
+ * final cut. Null when the base names no fact.
+ */
+export function forkBaseThroughMs(base: ForkBase): number | null {
+  return base.tailThrough?.authorTimeMs ?? base.finalThroughMs
+}
+
+/**
+ * A copy is created after every fact of its base: its genesis is dated past the newest of them
+ * (`forkBaseThroughMs`). The base is every parent fact through its last tail fact in authored
+ * order, so each one is dated before the copy and refused there as any fact dated before its
+ * genesis (`BEFORE_GENESIS`): a base fact the copy folded into its initial bindings never enters it
+ * again, by a family import or by direct delivery. Refused at `openLog`, `beginRestore` and by
+ * every session (`FORK_BASE_AFTER_GENESIS`).
+ */
+export function assertForkBaseBeforeGenesis(genesis: Pick<DomainLogGenesis, 'createdAtMs' | 'origin'>): void {
+  const base = genesis.origin?.base
+  if (base === undefined) return
+  const through = forkBaseThroughMs(base)
+  if (through !== null && !(genesis.createdAtMs > through)) {
+    throw Object.assign(new Error(`FORK_BASE_AFTER_GENESIS: the base names a fact at ${through}, not before the copy's genesis at ${genesis.createdAtMs}`), { code: 'FORK_BASE_AFTER_GENESIS' })
   }
 }
 

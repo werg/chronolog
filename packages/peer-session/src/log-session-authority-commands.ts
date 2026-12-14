@@ -7,7 +7,7 @@ import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
-import { assertCreatorKey, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
 import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
 
 async function settleAuthorityFact(
@@ -70,6 +70,7 @@ export function buildLogGenesis(
     ...(options.origin !== undefined ? { origin: options.origin } : {}),
   }
   assertGenesisRecords(body, AUTHORITY_DOMAIN)
+  assertForkBaseBeforeGenesis(body)
   const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
   const initial: AuthorityAssertion[] = [
     ...(options.initialAuthority ?? []),
@@ -96,7 +97,11 @@ export async function createLog(
   const { retain, ...genesisOptions } = options
   assertCreateLogOptions(genesisOptions, 'createLog')
   const info = await service.info()
-  const { genesis, facts } = buildLogGenesis({ ...genesisOptions, createdAtMs: options.createdAtMs ?? info.nowMs },
+  // A copy is dated after every fact of its base (`assertForkBaseBeforeGenesis`): a base fact of
+  // this same millisecond, or from a parent clock ahead of the service's, is never the copy's fact
+  const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
+  const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
+  const { genesis, facts } = buildLogGenesis({ ...genesisOptions, createdAtMs },
     info.issuerPublicKeyHex === undefined ? {} : { issuerPublicKeyHex: info.issuerPublicKeyHex })
   return service.openLog({
     genesis,
