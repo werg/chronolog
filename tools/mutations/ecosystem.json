@@ -126,5 +126,29 @@
     "replace": "",
     "suite": "packages/materializer/src/proc-tree-history.test.ts",
     "test": "gives a process its spawn packages as step inputs and keeps them in its identity and its forks"
+  },
+  {
+    "id": "ecosystem-vfs-page-root-with-data",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "ref !== undefined || data !== null)) {",
+    "replace": "ref !== undefined)) {",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "copies a file by reference to its pages: the copy reads the same bytes and writes none of them again"
+  },
+  {
+    "id": "ecosystem-vfs-page-root-over-limit",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "pf.close();\\n        }\\n        if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };\\n        pageRoot = input.pageRoot;",
+    "replace": "pf.close();\\n        }\\n        pageRoot = input.pageRoot;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "copies a file by reference to its pages: the copy reads the same bytes and writes none of them again"
+  },
+  {
+    "id": "ecosystem-vfs-page-root-default-page-size",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "          pageSize = pf.pageSize();\\n        } finally {\\n          pf.close();\\n        }\\n        if (policy.max",
+    "replace": "        } finally {\\n          pf.close();\\n        }\\n        if (policy.max",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "copies a file by reference to its pages: the copy reads the same bytes and writes none of them again"
   }
 ]

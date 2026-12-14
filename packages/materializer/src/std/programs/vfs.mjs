@@ -336,9 +336,28 @@ export const vfsComponent = {
         return { ok: false, code: 'vfs:invalid_ref' };
       }
       const ref = input.casRef ?? input.ref;
+      if (input.pageRoot !== undefined && (typeof input.pageRoot !== 'string' || !TREE_ROOT_REF.test(input.pageRoot) ||
+          action !== 'writeFile' || input.replace === false || ref !== undefined || data !== null)) {
+        return { ok: false, code: 'vfs:invalid_ref' };
+      }
 
-      // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
-      if (action === 'writeFile' && ref !== undefined && data === null) {
+      if (input.pageRoot !== undefined) {
+        // A copy by reference: the file becomes the pages another file (or an earlier version) holds,
+        // and its size and page size are the ones those pages record. No byte crosses again.
+        const pf = openPageFile(input.pageRoot, { readOnly: true });
+        try {
+          size = pf.size();
+          if (Number.isSafeInteger(input.pageSize) && input.pageSize !== pf.pageSize()) {
+            return { ok: false, code: 'vfs:page_size_mismatch', detail: path };
+          }
+          pageSize = pf.pageSize();
+        } finally {
+          pf.close();
+        }
+        if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
+        pageRoot = input.pageRoot;
+      } else if (action === 'writeFile' && ref !== undefined && data === null) {
+        // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
         pageRoot = null;
         size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
         if (typeof ref === 'string' && TREE_ROOT_REF.test(ref) && (policy.max !== undefined || input.casRef !== undefined)) size = blobSize(ref) ?? size;

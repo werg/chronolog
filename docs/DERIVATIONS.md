@@ -87,6 +87,12 @@ A `chronolog/vfs` binding may set `config.policy`:
 | `lockedPaths` | `{ prefix, topic, flag }[]`: a truthy flag on the named topic locks the prefix to non-admin writes. |
 | `maxFileBytes` | Limits resulting file bytes (UTF-8, decoded base64, sparse growth or inspectable CAS blob length). `writeFile` accepts `casRef` for a raw blob or blob DAG. |
 
+`writeFile { path, pageRoot }` copies a file by reference: the file takes the pages another file
+(or an earlier version, as a restore from a past moment does) holds, with the size and page size
+those pages record, and no byte crosses again. It must come alone (no `text`, `base64`, `bytes`,
+`ref`, `casRef` or `replace: false`), else `vfs:invalid_ref`; a different `pageSize` is
+`vfs:page_size_mismatch`, and `maxFileBytes` applies to the copy.
+
 These are write ACLs, not read confidentiality. Direct commands and staged `applyFrom` use the same
 policy and normalized absolute paths; `.` and `..` are not path segments. Moves and deletes cannot
 cross protected subtrees. Size checks also apply to administrators. Bind account and lock-flag
