@@ -256,14 +256,6 @@ export interface InterpretationFact {
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
 }
 
-export interface OrderKeyInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
-  orderKey(fact: InterpretationFact, ctx: ReducerContext<TConfig>): readonly ReducerJsonPrimitive[] | null
-}
-
-export interface AppendOnlyInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
-  orderBatch(facts: readonly InterpretationFact[], ctx: ReducerContext<TConfig>): readonly string[]
-}
-
 export interface DeriveInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
   derive(
     input: {

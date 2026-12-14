@@ -32,7 +32,7 @@ What `chronolog init` generates:
 | `chronolog pack [alias=path ...] [--out file.mjs\|file.json] [--lockfile chronolog.lock.json] [--watch]` | Deterministically bundle TS/JS reducers + npm dependencies with hash-pinned `esbuild-wasm`, lint for non-determinism, detect minimal `chronolog:*` capabilities, emit `chronolog-pkg/v1` + `chronolog-drv/v2` + matching `.d.ts`. Pass `--watch` for live rebuilds. |
 | `chronolog check [alias=path ...]` | CI-friendly determinism lint, capability check, and build/property verification without writing files. |
 | `chronolog verify [alias=path ...] [--lockfile chronolog.lock.json]` | Independently re-derive every `chronolog-drv/v2` build via `createPinnedBuildRunner()`, assert lockfile parity, and run Tier-0 property checks. |
-| `chronolog plan-upgrade --current reducers.json [--bundle bundle.json] [--seals seals.json] [--include-std]` | Compute a minimal `$reducers` upgrade plan via `planReducerSync()`, reporting changed imports/topics and seal blockers. |
+| `chronolog plan-upgrade --current bindings.json [--bundle bundle.json] [--include-std]` | Compare a log's binding pins (an exported `session.bindings()` array) with the packed bundle, reporting changed imports and affected topics. |
 | `chronolog pack-npm <tarball.tgz> [--integrity sri] [--out file.mjs]` | Ingest an npm or JSR tarball directly into CAS as a deterministic `chronolog-pkg/v1` package. |
 | `chronolog inspect <file> [--log-id <hex>] [--op <opId>] [--json]` | Inspect a `chronolog.lock.json`, `chronolog-bundle/v1` JSON, snapshot header, encoded `LogGenesis`, or local Node SQLite device file. |
 

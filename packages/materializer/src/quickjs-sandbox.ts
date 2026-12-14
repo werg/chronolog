@@ -469,7 +469,7 @@ export interface ReducerInvocationInput {
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
   readonly exportName: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'orderKey' | 'orderBatch'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive'
   /**
    * Lowercase-hex log id exposed read-only as `ctx.logId` on every reduce/query/describe/onConflict
    * invocation. `null` only for log-independent derivations (`derive`).
@@ -1226,7 +1226,7 @@ export class QuickJsSandbox {
             ? input.moduleSpecifier
             : input.imports[input.moduleSpecifier]
           const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
-          if (targetHash !== null && input.method !== 'derive' && input.method !== 'orderKey' && input.method !== 'orderBatch') {
+          if (targetHash !== null && input.method !== 'derive') {
             const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
             const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
             if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
@@ -3110,7 +3110,7 @@ export class QuickJsSandbox {
           const argsJson = input.method === 'reduce' ? [input.state, txJson(input)]
             : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
               : input.method === 'query' ? [input.state, input.payload]
-                : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' ? [input.payload]
+                : input.method === 'derive' ? [input.payload]
                   : [input.state]
           const args: QuickJSHandle[] = []
           for (const value of argsJson) {
@@ -3118,8 +3118,8 @@ export class QuickJsSandbox {
             if (argRes.error) return { kind: 'error', error: argRes.error }
             args.push(own(argRes.value))
           }
-          // ctx position: 1 for derive/orderKey/orderBatch/describe, 2 for reduce/onConflict/query.
-          const ctxIndex = input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'describe' ? 1 : 2
+          // ctx position: 1 for derive/describe, 2 for reduce/onConflict/query.
+          const ctxIndex = input.method === 'derive' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)
           if (callRes.error) return { kind: 'error', error: callRes.error }
@@ -3155,7 +3155,7 @@ export class QuickJsSandbox {
             const rej = dumped as { readonly code?: unknown; readonly detail?: unknown }
             const code = typeof rej.code === 'string' && rej.code.length > 0 ? rej.code : 'rejected'
             const detail = typeof rej.detail === 'string' && rej.detail.length > 0 ? rej.detail : undefined
-            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch') {
+            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive') {
               return { ok: false, code, ...(detail === undefined ? {} : { detail }) }
             }
             return {
