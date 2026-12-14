@@ -209,7 +209,7 @@ export const STANDALONE_SPECS = {
   materializer: {
     name: '@chronolog/materializer',
     slug: 'chronolog-materializer',
-    description: 'Chronolog TopicKernel, QuickJS-NG and pure-WASM deterministic sandboxes, standard reducer modules, and verifiable derivations',
+    description: 'Chronolog QuickJS-NG and pure-WASM deterministic sandboxes, standard reducer modules, and verifiable derivations',
     repositoryDirectory: 'packages/materializer',
     workspacePackageJson: 'packages/materializer/package.json',
     readmePath: 'packages/materializer/README.md',
@@ -247,12 +247,11 @@ export const STANDALONE_SPECS = {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { readFile } from 'node:fs/promises'
-        import { TopicKernel, QuickJsSandbox } from '@chronolog/materializer'
+        import { QuickJsSandbox } from '@chronolog/materializer'
         import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
         import { typedReducer } from '@chronolog/materializer/reducer-types'
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
         import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
-        assert.equal(typeof TopicKernel, 'function')
         assert.equal(typeof QuickJsSandbox, 'function')
         assert.ok(Object.keys(STANDARD_MODULE_SOURCES).includes('chronolog/reducer'))
         const r = typedReducer({ reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } } })
