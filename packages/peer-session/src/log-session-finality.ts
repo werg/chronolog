@@ -41,6 +41,8 @@ export interface DecideFinalityInput {
   readonly held: readonly HeldFact[]
   /** Facts at or before this are covered by a checkpoint. */
   readonly floor?: number
+  /** The log's genesis time: facts authored before it are refused (`before_genesis`). */
+  readonly genesisMs?: number
   /** Every anchor statement and fork the domain's book linked so far. */
   readonly seed: () => readonly AnchorEvidence[]
   readonly commit?: boolean
@@ -99,19 +101,22 @@ export class SessionFinality {
       const context = (range: { readonly from: number }): AnchorQuorumCallContext => {
         const p = policy!
         const segments = input.segmentsOf(p).map(s => ({ from: s.from, signers: s.signers.map(k => this.signerId(k)) }))
+        const floors = [input.floor, Number.isFinite(range.from) ? range.from - 1 : undefined].filter((x): x is number => x !== undefined)
+        const floor = floors.length === 0 ? undefined : Math.max(...floors)
         return {
-          quorum: p.quorum, slackMs: p.slackMs, segments,
+          quorum: p.quorum, equivocators: p.equivocators, slackMs: p.slackMs, segments,
           // An application domain's signer sets, and its bindings, are known only through the authority's cut
           signersKnownThrough: input.isAuthority ? Number.POSITIVE_INFINITY : input.authorityFinal,
           selfDetermined: input.isAuthority && p.roles.length > 0,
-          ...(input.floor !== undefined ? { floor: input.floor } : {}),
-          ...(Number.isFinite(range.from) ? { rangeFrom: range.from } : {}),
+          // Listings before this binding segment belong to the one before it
+          ...(floor !== undefined ? { floor } : {}),
+          ...(input.genesisMs !== undefined ? { genesisMs: input.genesisMs } : {}),
         }
       }
       return {
         from: b.from, bindingRef: bindingRefOf(b.verifier), program: policy === null ? null : program, context,
         waitingOn: (extra: Uint8Array) => decodeWaitingOn(extra).map(id => this.#keys.get(id) ?? id),
-      } as BindingSegmentInput
+      }
     })
     const held = input.held.map(f => ({ id: f.id, t: f.t, aliases: f.aliases }))
     const evaluate = { held, bindings, ceiling, seed: () => input.seed().map(e => this.#evidence(e)), commit: input.commit !== false }

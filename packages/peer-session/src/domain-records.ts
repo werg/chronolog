@@ -58,7 +58,7 @@ export function verifierBindingProblem(binding: unknown): string | null {
   if (binding['verifier'] !== 'anchor-quorum') return `unknown verifier ${String(binding['verifier'])}`
   const policy = binding['policy']
   if (policy !== 'none') {
-    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs'])) return 'malformed policy'
+    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])) return 'malformed policy'
     if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'keys'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)

@@ -86,12 +86,16 @@ export function encodeAnchorEvidence(e: AnchorEvidence): Uint8Array {
 /** What the anchor-quorum verifier is told beside its evidence, in its own terms (signer ids). */
 export interface AnchorQuorumCallContext {
   readonly quorum: SettlementQuorum
+  /** Declared tolerated equivocators (`SettlementPolicy.equivocators`; null: none declared). */
+  readonly equivocators: number | null
   readonly slackMs: number
   readonly segments: readonly SignerSegment[]
   readonly signersKnownThrough: number
   readonly selfDetermined: boolean
+  /** Listings at or before this block nothing: a checkpoint covers them, or an earlier binding segment. */
   readonly floor?: number
-  readonly rangeFrom?: number
+  /** The log's genesis: a fact authored before it is refused (`before_genesis`). */
+  readonly genesisMs?: number
 }
 
 export function encodeAnchorContext(ctx: AnchorQuorumCallContext): Uint8Array {
@@ -99,8 +103,10 @@ export function encodeAnchorContext(ctx: AnchorQuorumCallContext): Uint8Array {
   const w = new ByteWriter()
   if (typeof q === 'number') w.u8(0).u32(q)
   else w.u8(q === 'majority' ? 1 : q === 'all' ? 2 : 3).u32(0)
+  // Capped below the "none" marker (equivocatorsOf caps it at q - 1 anyway)
+  w.u32(ctx.equivocators === null ? 0xffff_ffff : Math.min(ctx.equivocators, 0xffff_fffe))
   w.time(ctx.slackMs).time(ctx.signersKnownThrough).u8(ctx.selfDetermined ? 1 : 0)
-  w.time(ctx.floor ?? Number.NEGATIVE_INFINITY).time(ctx.rangeFrom ?? Number.NEGATIVE_INFINITY)
+  w.time(ctx.floor ?? Number.NEGATIVE_INFINITY).time(ctx.genesisMs ?? Number.NEGATIVE_INFINITY)
   w.u32(ctx.segments.length)
   for (const s of ctx.segments) {
     w.time(s.from).u32(s.signers.length)
@@ -146,7 +152,10 @@ export const ANCHOR_QUORUM_PROGRAM: VerifierProgram<AnchorChains, AnchorEvidence
 
 /**
  * `decideDomain` as the anchor-quorum program's jet (abi `host-js`): absorbs the evidence into the
- * state in place and decides the proposal, answering what the program answers.
+ * state in place and decides the proposal, answering what the program answers. The proposal's facts
+ * are the facts decided; the other held facts are decided already (`decidedElsewhere`: their
+ * listings hold nothing). The cut never moves below the state's (a ratchet, as the session keeps
+ * per domain), and `quietAboveMs` is the newest window any signer closed.
  */
 export function anchorQuorumJetCall(call: Parameters<VerifierJet<AnchorChains, AnchorEvidence, AnchorQuorumCallContext>['invoke']>[0]) {
   const state = call.state
@@ -158,15 +167,21 @@ export function anchorQuorumJetCall(call: Parameters<VerifierJet<AnchorChains, A
   const undo = () => { for (const u of undos.splice(0).reverse()) u() }
   if (!call.decide) return { state, decision: null, undo }
   const ctx = call.context
+  const proposal = new Set(call.proposal)
+  const elsewhere = new Set<string>()
+  for (const f of call.held) if (!proposal.has(f.id)) for (const a of f.aliases) elsewhere.add(a)
   const r = decideDomain({
-    chains: state, policy: { quorum: ctx.quorum, slackMs: ctx.slackMs }, segments: ctx.segments, signersKnownThrough: ctx.signersKnownThrough,
-    selfDetermined: ctx.selfDetermined, ceiling: call.ceiling,
-    ...(ctx.floor !== undefined ? { floor: ctx.floor } : {}), ...(ctx.rangeFrom !== undefined ? { rangeFrom: ctx.rangeFrom } : {}),
-    held: call.held, proposal: new Set(call.proposal),
+    book: state, policy: { quorum: ctx.quorum, slackMs: ctx.slackMs, equivocators: ctx.equivocators }, segments: ctx.segments,
+    signersKnownThrough: ctx.signersKnownThrough, selfDetermined: ctx.selfDetermined, ceiling: call.ceiling,
+    ...(ctx.floor !== undefined ? { floor: ctx.floor } : {}), ...(ctx.genesisMs !== undefined ? { genesisMs: ctx.genesisMs } : {}),
+    facts: call.held.filter(f => proposal.has(f.id)), decidedElsewhere: elsewhere,
   })
   const before = state.cut
-  state.cut = r.finalThroughMs
+  const finalThroughMs = before !== null && !(r.finalThroughMs !== null && r.finalThroughMs >= before) ? before : r.finalThroughMs
+  state.cut = finalThroughMs
   undos.push(() => { state.cut = before })
+  let quietAboveMs = Number.NEGATIVE_INFINITY
+  for (const seg of ctx.segments) for (const s of seg.signers) quietAboveMs = Math.max(quietAboveMs, state.latestAtMs(s) - ctx.slackMs)
   const accepted: string[] = [], refused: string[] = []
   for (const [id, d] of r.decisions) {
     if (d === 'accepted') accepted.push(id)
@@ -174,7 +189,7 @@ export function anchorQuorumJetCall(call: Parameters<VerifierJet<AnchorChains, A
   }
   return {
     state,
-    decision: { finalThroughMs: r.finalThroughMs, accepted: accepted.sort(), refused: refused.sort(), quietAboveMs: r.quietAboveMs, extra: encodeWaitingOn(r.waitingOn) },
+    decision: { finalThroughMs, accepted: accepted.sort(), refused: refused.sort(), quietAboveMs, extra: encodeWaitingOn(r.waitingOn) },
     undo,
   }
 }

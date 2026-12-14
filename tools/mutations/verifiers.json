@@ -86,5 +86,21 @@
     "replace": "",
     "suite": "packages/verify/src/finality-differential.test.ts",
     "test": "the registry's audit sampling runs the program beside the jet and quarantines a divergent jet"
+  },
+  {
+    "id": "verifiers-chains-listing-after-deadline",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "    return deadline >= cover ? 'accept' : 'veto'",
+    "replace": "    return cover < Number.POSITIVE_INFINITY ? 'accept' : 'veto'",
+    "suite": "packages/verify/src/finality-differential.test.ts",
+    "test": "agree decision for decision and byte for byte on the verifier state"
+  },
+  {
+    "id": "verifiers-chains-vetoes-through-listing",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "    const before = at !== undefined && at.seq < length ? at.seq - 1 : length - 1\n    return before < 0 ? Number.NEGATIVE_INFINITY : c.atMs[before]! - slackMs",
+    "replace": "    const before = length - 1\n    return before < 0 ? Number.NEGATIVE_INFINITY : c.atMs[before]! - slackMs",
+    "suite": "packages/verify/src/finality-differential.test.ts",
+    "test": "agree decision for decision and byte for byte on the verifier state"
   }
 ]

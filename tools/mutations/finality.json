@@ -10,7 +10,7 @@
   {
     "id": "finality-refusal-without-quorum",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "else if (n > 0 && vetoes >= r) decision = 'refused'",
+    "find": "else if (n > 0 && vetoes >= refuseQuorumOf(policy, n)) decision = 'refused'",
     "replace": "else if (n > 0 && vetoes >= 1) decision = 'refused'",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
@@ -18,34 +18,50 @@
   {
     "id": "finality-cut-past-undecided",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (firstUndecided === null) cut = Math.min(cut, f.t - 1)",
-    "replace": "if (firstUndecided === null) cut = Math.min(cut, cut)",
+    "find": "if (prefixDecided) cut = Math.min(cut, f.t - 1)",
+    "replace": "if (prefixDecided) cut = Math.min(cut, cut)",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
   },
   {
-    "id": "finality-refusal-ignores-equivocators",
+    "id": "finality-refused-listing-holds-cut",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "  const f = Math.min(n - q, Math.floor((q - 1) / 2))\n  return n + f - q + 1",
-    "replace": "  return n - q + 1",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "regression: one equivocating signer of four cannot have a fact accepted on one replica and refused on another"
-  },
-  {
-    "id": "finality-late-listing-blocks-cut",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "      if (determined && tally(seg, [id], t).vetoes >= refuseAt(seg)) continue\n",
+    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
     "replace": "",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "regression: a late listing of an entry not held never moves the cut back"
+    "test": "a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was"
+  },
+  {
+    "id": "finality-hidden-listing-holds-everything",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "cut = Math.min(cut, refusedThrough(id))",
+    "replace": "cut = Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time"
+  },
+  {
+    "id": "finality-refusal-ignores-equivocators",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)",
+    "replace": "return n - quorumOf(policy.quorum, n) + 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided"
+  },
+  {
+    "id": "finality-before-genesis-voted",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (beforeGenesis(f.t)) { decisions.set(f.id, 'refused'); continue }",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a fact dated before the genesis is refused whatever its votes, and a listing of one holds nothing; the nearest fact at the genesis is voted on"
   },
   {
     "id": "finality-cut-moves-back",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "  if (chains.cut !== null && !(cut >= chains.cut)) cut = chains.cut\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "the cut ratchets: a fork that shortens a sealing chain does not move it back"
+    "source": "packages/peer-session/src/finality-anchor-quorum.ts",
+    "find": "  const finalThroughMs = before !== null && !(r.finalThroughMs !== null && r.finalThroughMs >= before) ? before : r.finalThroughMs\n",
+    "replace": "  const finalThroughMs = r.finalThroughMs\n",
+    "suite": "packages/peer-session/src/finality-verifiers.test.ts",
+    "test": "the cut ratchets on the state: a fork that shortens the sealing chain leaves it, and the undo restores both"
   },
   {
     "id": "finality-unsigned-statement-taken",

@@ -47,7 +47,7 @@ function harness(options: { fuelBudget?: (n: number) => number } = {}) {
     return { state: call.state, decision, undo, ...(s.instructions !== undefined ? { instructions: s.instructions } : {}) }
   }))
   const runtime = new FinalityRuntime({ jets: registry, ...(options.fuelBudget ? { fuelBudget: options.fuelBudget } : {}) })
-  const binding: BindingSegmentInput = { from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: SCRIPTED as VerifierProgram, context: () => null }
+  const binding: BindingSegmentInput = { from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: SCRIPTED, context: () => null }
   let held = [fact(1, 10), fact(2, 20)]
   const evaluate = (opts: { ceiling?: number; held?: typeof held } = {}) => {
     if (opts.held) held = opts.held
@@ -196,7 +196,7 @@ describe('the finality guard drops a violating decision, reports it and keeps th
 
   it('malformed: a decision on an absorb-only call is dropped; the decision the trial asked for applies', () => {
     const h = harness()
-    const trial = () => h.runtime.evaluate('d', { held: [fact(1, 10)], bindings: [{ from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: SCRIPTED as VerifierProgram, context: () => null }], ceiling: Number.POSITIVE_INFINITY, seed: () => [], commit: false })
+    const trial = () => h.runtime.evaluate('d', { held: [fact(1, 10)], bindings: [{ from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: SCRIPTED, context: () => null }], ceiling: Number.POSITIVE_INFINITY, seed: () => [], commit: false })
     h.evaluate()
     const before = h.snapshot()
     // A trial absorbs each item without deciding, then decides once with no evidence
@@ -219,8 +219,8 @@ describe('the finality guard drops a violating decision, reports it and keeps th
 const wasm = readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm'))
 const a = bytesToHex(sha256Sync(utf8('signer a')))
 const binding: BindingSegmentInput = {
-  from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM as unknown as VerifierProgram,
-  context: () => ({ quorum: 1, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
+  from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM,
+  context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
 }
 const evidence: AnchorEvidence[] = [
   { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[id(1), 5]] },
