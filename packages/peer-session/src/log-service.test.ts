@@ -390,6 +390,12 @@ describe('hosted log service', () => {
 
   it('takes an authority fact at the tip without folding the authority again: the same registers, the same work at 5 and 45 members', async () => {
     const store = new MemoryBytesStore()
+    // Authority records the service reads back from its store (a fold of the whole authority reads them all)
+    let authorityReads = 0
+    const iterate = store.iteratePrefix.bind(store)
+    store.iteratePrefix = async function* (prefix: string) {
+      for await (const e of iterate(prefix)) { if (e.key.includes('/authority/')) authorityReads++; yield e }
+    }
     const owner = createLogIdentity()
     const service = openLogServiceHost({ identity: createLogIdentity(), store })
     const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
@@ -398,18 +404,20 @@ describe('hosted log service', () => {
       logId: genesis.logId, author: owner, authorTimeMs,
       assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' }],
     })
-    // Signature checks (memo hits included) the service makes for one admission at the tip
-    const checksFor = async (): Promise<number> => {
-      const count = () => { const c = perfCounters(); return (c['mldsa65.verify'] ?? 0) + (c['mldsa65.memo'] ?? 0) }
+    // Signature checks (memo hits included), hashes and authority records read back for one admission
+    // at the tip: a fold of the whole authority reads every fact again, however it checks them
+    const checksFor = async (): Promise<{ checks: number; hashes: number; reads: number }> => {
+      const count = () => { const c = perfCounters(); return { checks: (c['mldsa65.verify'] ?? 0) + (c['mldsa65.memo'] ?? 0), hashes: c['sha256Sync'] ?? 0, reads: authorityReads } }
       const before = count()
       expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
-      return count() - before
+      const after = count()
+      return { checks: after.checks - before.checks, hashes: after.hashes - before.hashes, reads: after.reads - before.reads }
     }
     for (let i = 0; i < 4; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
     const at5 = await checksFor()
     for (let i = 0; i < 40; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
     const at45 = await checksFor()
-    expect(at45).toBe(at5)
+    expect(at45).toEqual(at5)
     // The incrementally kept registers equal a fold from the store: a fresh service over a copy of
     // the store takes the same facts (one at the tip, then one dated inside the history) to the same root
     const copy = new MemoryBytesStore()
