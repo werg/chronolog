@@ -825,6 +825,8 @@ export class LogApplicationSession {
   #revision = 0
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
   readonly #settleWaiters = new Set<() => void>()
+  /** Callers awaiting a write's local outcome (`materialized`): woken by every change, never a sync. */
+  readonly #foldWaiters = new Set<() => void>()
   #timer: ReturnType<typeof setTimeout> | null = null
   #syncing: Promise<void> | null = null
   #syncAgain = false
@@ -950,6 +952,7 @@ export class LogApplicationSession {
         }
       }
       for (const w of [...this.#settleWaiters]) w()
+      for (const w of [...this.#foldWaiters]) w()
     })
   }
 
@@ -1581,11 +1584,7 @@ export class LogApplicationSession {
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
-      materialized: async () => {
-        const got = this.#outcomes(record)
-        if (got !== null) return got
-        return this.#settled(record)
-      },
+      materialized: () => this.#folded(record),
       retained: () => Promise.resolve([]),
       finalized: options => this.#settled(record, options?.signal),
     }
@@ -1596,6 +1595,34 @@ export class LogApplicationSession {
     if (this.session.refusalOf(record.factId) !== undefined) return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
+  }
+
+  /**
+   * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
+   * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
+   * way, a fold interrupted before it) answers on the change that brings it.
+   */
+  #folded(record: StoredOperation): Promise<LogMaterialized> {
+    const read = (): LogMaterialized | null => {
+      const refused = this.session.refusalOf(record.factId)
+      if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
+      return this.#outcomes(record)
+    }
+    const now = read()
+    if (now !== null) return Promise.resolve(now)
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        const got = read()
+        if (got !== null) {
+          this.#foldWaiters.delete(check)
+          resolve(got)
+        } else if (this.#closed) {
+          this.#foldWaiters.delete(check)
+          reject(new Error('SESSION_CLOSED'))
+        }
+      }
+      this.#foldWaiters.add(check)
+    })
   }
 
   #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
@@ -3893,6 +3920,7 @@ export class LogApplicationSession {
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()
+    for (const w of [...this.#foldWaiters]) w()
     await this.session.flush()
     await this.#contentStore.close()
     this.#sandbox.dispose()
