@@ -133,6 +133,38 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     expect(await h.run('writeRange', { path: '/wide.bin', text: 'x', pageSize: 4096 })).toMatchObject({ ok: false, code: 'vfs:page_size_mismatch' })
   })
 
+  it('copies a file by reference to its pages: the copy reads the same bytes and writes none of them again', async () => {
+    const h = await vfsHarness()
+    const body = new Uint8Array(70_000).map((_, i) => (i * 31) % 251)
+    const first = await h.run('writeFile', { path: '/proj/data.bin', base64: bytesToBase64(body), pageSize: 65536, mode: 0o755 })
+    expect(first.ok).toBe(true)
+    expect(first.usage!.casBytes).toBeGreaterThan(70_000)
+    const old = await h.query<{ pageRoot: string; size: number; version: number }>('stat', { path: '/proj/data.bin' })
+    expect((await h.run('writeFile', { path: '/proj/data.bin', text: 'changed' })).ok).toBe(true)
+    // The restore names the old pages, and so does a second copy: each writes only its directory entries
+    for (const args of [{ path: '/proj/data.bin', pageRoot: old.pageRoot }, { path: '/backup/data.bin', pageRoot: old.pageRoot, mode: 0o755 }]) {
+      const copy = await h.run('writeFile', args)
+      expect(copy.ok).toBe(true)
+      expect(copy.usage!.casBytes).toBeLessThan(4096)
+    }
+    for (const path of ['/proj/data.bin', '/backup/data.bin']) {
+      expect(await h.query('stat', { path })).toMatchObject({ pageRoot: old.pageRoot, size: 70_000, pageSize: 65536 })
+      expect(equalBytes((await h.readFile(path))!, body)).toBe(true)
+    }
+    expect(await h.query('stat', { path: '/proj/data.bin' })).toMatchObject({ version: old.version + 2 })
+    // Only a whole-file write can take another file's pages, and only alone; a root names its own page size
+    expect(await h.run('writeFile', { path: '/c', pageRoot: old.pageRoot, text: 'a' })).toMatchObject({ ok: false, code: 'vfs:invalid_ref' })
+    expect(await h.run('append', { path: '/proj/data.bin', pageRoot: old.pageRoot })).toMatchObject({ ok: false, code: 'vfs:invalid_ref' })
+    expect(await h.run('writeFile', { path: '/c', pageRoot: old.pageRoot, replace: false })).toMatchObject({ ok: false, code: 'vfs:invalid_ref' })
+    expect(await h.run('writeFile', { path: '/c', pageRoot: 'sha256-x' })).toMatchObject({ ok: false, code: 'vfs:invalid_ref' })
+    expect(await h.run('writeFile', { path: '/c', pageRoot: old.pageRoot, pageSize: 4096 })).toMatchObject({ ok: false, code: 'vfs:page_size_mismatch' })
+    expect(await h.query('stat', { path: '/c' })).toBeNull()
+    // A binding's byte limit holds for a copy as for any write
+    const limited = await vfsHarness({ policy: { maxFileBytes: 69_999 }, cas: h.cas })
+    expect(await limited.run('writeFile', { path: '/c', pageRoot: old.pageRoot })).toMatchObject({ ok: false, code: 'vfs:file_too_large' })
+    expect(await limited.query('stat', { path: '/c' })).toBeNull()
+  })
+
   it('reports only roots that did not come from the state as CAS inputs', async () => {
     const h = await vfsHarness()
     await h.run('writeFile', { path: '/f.txt', text: 'state-derived' })

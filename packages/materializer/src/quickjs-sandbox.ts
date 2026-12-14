@@ -71,7 +71,7 @@ import { authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type PendingMachineCall } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type MachineWorkingSet, type PendingMachineCall } from './machine-bridge.js'
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
@@ -455,6 +455,11 @@ export interface ReducerInvocationInput {
    * the descriptor it runs; a binding's `builtins` never grants it, and nested invocations never inherit it.
    */
   readonly machine?: MachineGrant | undefined
+  /**
+   * Told, once the invocation ends, the RAM pages each machine it checkpointed touched
+   * (`MachineWorkingSet`): a hint for prefetching a later resume, never part of its result.
+   */
+  readonly onMachineWorkingSets?: ((sets: readonly MachineWorkingSet[]) => void) | undefined
   /**
    * `chronolog:derive`: the host that answers this invocation's derivation requests (see
    * `DerivationTable`). Set by the fold for bindings granted derivations; never by `builtins`, and
@@ -1310,9 +1315,10 @@ export class QuickJsSandbox {
           }
           if (err instanceof DerivationPendingError && input.derive !== undefined) {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
-            // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
+            // run again. A resolution that leaves it unknown is a host fault, never a guest outcome;
+            // one this replica leaves pending (no claim yet) interrupts the fold before this fact.
             if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
-            await input.derive.resolve(err.request, deriveView(input), { priority: input.priority ?? (input.local === true ? 'own' : 'ingest'), nested: true })
+            await input.derive.resolve(err.request, deriveView(input), input.tx?.factId, { priority: input.priority ?? (input.local === true ? 'own' : 'ingest'), nested: true })
             if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
@@ -1333,7 +1339,9 @@ export class QuickJsSandbox {
       if (fuel.stuck) throw new ReducerStuckError()
       return withUsage(input, result, fuel)
     } finally {
-      this.#machineLogs.get(input)?.reset()
+      const log = this.#machineLogs.get(input)
+      if (log !== undefined && log.workingSets.size > 0) input.onMachineWorkingSets?.([...log.workingSets.values()])
+      log?.reset()
       this.#machineLogs.delete(input)
       release()
     }
@@ -2582,9 +2590,10 @@ export class QuickJsSandbox {
                 throw err
               }
               if ('error' in answer) throw new Error(answer.error)
-              // What the answer names (machine checkpoints) is readable: its claim or its run published it
-              if (contentScope !== undefined) for (const hash of contentResourceHashes([answer.output])) linkedContent.add(hash)
-              const out = canonicalJson(answer.output)
+              // What the answer names (machine checkpoints) is readable: its claim or its run published it.
+              // A read set names content of the request's drive, which the request was admitted to read.
+              if (contentScope !== undefined) for (const hash of contentResourceHashes([answer.output, request.reads === true ? answer.reads ?? null : null])) linkedContent.add(hash)
+              const out = canonicalJson(request.reads === true ? { output: answer.output, reads: (answer.reads ?? null) as JsonValue } : answer.output)
               chargeBytes(utf8(out).length)
               return ctx.newString(out)
             })
@@ -2822,7 +2831,12 @@ export class QuickJsSandbox {
               const id = ctx.getNumber(idH)
               const roots = logged('checkpoint', `${id}`, (list) => {
                 try {
-                  return metered.run(nodesOf(charging(list)), () => machine(id).checkpoint())
+                  const m = machine(id)
+                  const taken = metered.run(nodesOf(charging(list)), () => m.checkpoint())
+                  // Advice for a later resume from either root (docs/LAZY_MEMORY.md, D): never in the output or the reads
+                  const before = log.workingSets.get(id)
+                  log.workingSets.set(id, { from: m.ramRoot, to: [...(before?.to ?? []), taken.ramRoot], pages: m.hotPages() })
+                  return taken
                 } catch (err) {
                   // Stopped part way through its writes: the machine is not to be continued
                   log.reset()
@@ -3177,11 +3191,15 @@ export class QuickJsSandbox {
             }
           }
           const detail = formatJsError(dumped)
-          // An out-of-memory error here, with no growth refused (`settleGrowth`), is the engine's own
-          // allocation limit (`setMemoryLimit`, counted the same on every host)
-          const code = /out of memory|memory limit/i.test(detail)
+          // Errors QuickJS itself raises, by their class and the pinned engine's exact words (never
+          // a pattern, which a host's wording could also match): its allocation limit
+          // (`setMemoryLimit`, counted the same on every host, with no growth refused,
+          // `settleGrowth`) and its own stack limit. The host's stack overflowing under a bridge
+          // latches `stack.exhausted` instead (`#invokeSync`).
+          const raised = quickJsRaised(dumped)
+          const code = raised === 'out-of-memory'
             ? 'vm:limit'
-            : QUICKJS_STACK_ERROR.test(detail) || detail === 'WASM_STACK_EXHAUSTED'
+            : raised === 'stack-overflow' || detail === 'WASM_STACK_EXHAUSTED'
               ? 'vm:stack_exhausted'
               : detail.startsWith('INVALID_STATE:')
                 ? 'vm:invalid_output'
@@ -3250,6 +3268,15 @@ export class QuickJsSandbox {
       }
     }
   }
+}
+
+/** A limit QuickJS raised itself: its own error class and message, as the pinned quickjs-ng words them. */
+function quickJsRaised(dumped: unknown): 'out-of-memory' | 'stack-overflow' | null {
+  if (dumped === null || typeof dumped !== 'object') return null
+  const { name, message } = dumped as { readonly name?: unknown; readonly message?: unknown }
+  if (name === 'InternalError' && message === 'out of memory') return 'out-of-memory'
+  if ((name === 'RangeError' || name === 'InternalError') && QUICKJS_STACK_ERROR.test(String(message))) return 'stack-overflow'
+  return null
 }
 
 function formatJsError(dumped: unknown): string {

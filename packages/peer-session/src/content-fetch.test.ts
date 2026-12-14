@@ -4,7 +4,7 @@ import { computeCasHash, ContentAddressedStore, encodeCasNode, hashCasNode, Memo
 import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
 import { LogApplicationSession } from './log-application.js'
-import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import { domainRecordOf } from './domain-records.js'
 import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogService, LogSession } from './log-session.js'
 
@@ -263,6 +263,91 @@ describe('bounded public content retrieval', () => {
     const partial = fresh()
     await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
     await expect(session(partial).fetchContent([source.root], limits())).rejects.toThrow('CONTENT_MISSING:')
+  })
+
+  it('fetches a whole cold tree in one closure answer, checked node by node, and only once', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    // Four levels: a root, 8 branches, 64 leaves and a shared leaf under every branch.
+    const shared = await app.cas.put(utf8('shared'), [], 'public')
+    const branches: string[] = []
+    for (let b = 0; b < 8; b++) {
+      const leaves = await Promise.all(Array.from({ length: 8 }, (_, i) => app.cas.put(utf8(`leaf ${b}.${i}`), [], 'public')))
+      branches.push(await app.cas.put(utf8(`branch ${b}`), [...leaves, shared].sort(), 'public'))
+    }
+    const root = await app.cas.put(utf8('root'), [...branches].sort(), 'public')
+    await app.session.publishContent([root])
+    const requests = vi.spyOn(host, 'getContent')
+    const fetchTree = (cas: ContentAddressedStore, closure: boolean) => fetchBoundedContent(cas, [root], CONTENT_TREE_FETCH_LIMITS,
+      hashes => host.getContent(genesis.logId, hashes, { encodings: ['deflate-raw'], closure }), 'tree', { closure })
+    const cold = fresh()
+    expect(await fetchTree(cold, true)).toBe(1 + 8 + 64 + 1)
+    expect(requests).toHaveBeenCalledTimes(1)
+    for (const hash of [root, shared, ...branches]) expect(await cold.get(hash, 'public')).not.toBeNull()
+    // Level by level, the same tree takes one answer per level.
+    requests.mockClear()
+    expect(await fetchTree(fresh(), false)).toBe(74)
+    expect(requests).toHaveBeenCalledTimes(3)
+    // A store holding part of the tree still gets it whole in one answer: the host cannot know what
+    // it holds, so the answer may carry a node it has (stored again, unchanged).
+    requests.mockClear()
+    const partial = fresh()
+    await partial.putRaw(branches[0]!, (await cold.getRaw(branches[0]!, 'public'))!, 'public')
+    expect(await fetchTree(partial, true)).toBe(74)
+    expect(requests).toHaveBeenCalledTimes(1)
+    for (const hash of [root, shared, ...branches]) expect(await partial.get(hash, 'public')).not.toBeNull()
+
+    // The session's own fetch asks for closures too, and refuses an answer carrying a node that no
+    // node before it links.
+    requests.mockClear()
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => reader.close())
+    expect(await reader.session.fetchContent([root])).toBe(74)
+    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true])
+    const stray = await app.cas.put(utf8('stray'), [], 'public')
+    await app.session.publishContent([stray])
+    const honest = LogService.prototype.getContent.bind(host)
+    requests.mockImplementation(async (logId, hashes, options) => {
+      const answer = await honest(logId, hashes, options)
+      const extra = await honest(logId, [stray])
+      return { ...answer, nodes: [...answer.nodes, ...extra.nodes] }
+    })
+    const victim = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => victim.close())
+    await expect(victim.session.fetchContent([root])).rejects.toThrow('CONTENT_FETCH_RESPONSE_INVALID')
+    expect(await victim.cas.get(stray, 'public')).toBeNull()
+    requests.mockRestore()
+  })
+
+  it('refuses a closure answer that carries a node no admitted node links, or counts past the node limit', async () => {
+    const source = await graph()
+    const other = await source.cas.put(utf8('unrelated'), [], 'public')
+    const row = (hash: string) => ({ hash, encoded: source.encoded.get(hash)!, partition: 'public' as const })
+    const unrelated = { hash: other, encoded: (await source.cas.getRaw(other, 'public'))!, partition: 'public' as const }
+    const closure = { closure: true } as const
+    const stuffed = vi.fn(async () => ({ nodes: [row(source.root), unrelated], absent: [] }))
+    const cas = fresh()
+    await expect(fetchBoundedContent(cas, [source.root], limits(), stuffed, 'tree', closure)).rejects.toThrow('CONTENT_FETCH_RESPONSE_INVALID')
+    expect(await cas.get(source.root, 'public')).toBeNull()
+    // A child before its parent is not linked yet when it arrives.
+    const reordered = vi.fn(async () => ({ nodes: [row(source.left), row(source.root)], absent: [] }))
+    await expect(fetchBoundedContent(fresh(), [source.root], limits(), reordered, 'tree', closure)).rejects.toThrow('CONTENT_FETCH_RESPONSE_INVALID')
+    // Without `closure` the same well-formed closure answer is unsolicited.
+    const whole = vi.fn(async () => ({ nodes: [row(source.root), row(source.left), row(source.right)], absent: [] }))
+    await expect(fetchBoundedContent(fresh(), [source.root], limits(), whole)).rejects.toThrow('CONTENT_FETCH_RESPONSE_INVALID')
+    expect(await fetchBoundedContent(fresh(), [source.root], limits(), whole, 'tree', closure)).toBe(3)
+    // Carried nodes count against the node limit like requested ones, also down a chain where no
+    // single node links more than one.
+    await expect(fetchBoundedContent(fresh(), [source.root], limits({ maxNodes: 2 }), whole, 'tree', closure)).rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
+    const chain: string[] = [await source.cas.put(utf8('end'), [], 'public')]
+    for (let i = 0; i < 3; i++) chain.unshift(await source.cas.put(utf8(`link ${i}`), [chain[0]!], 'public'))
+    const rows = await Promise.all(chain.map(async hash => ({ hash, encoded: (await source.cas.getRaw(hash, 'public'))!, partition: 'public' as const })))
+    const down = vi.fn(async () => ({ nodes: rows, absent: [] }))
+    await expect(fetchBoundedContent(fresh(), [chain[0]!], limits({ maxNodes: 2 }), down, 'tree', closure)).rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
+    expect(await fetchBoundedContent(fresh(), [chain[0]!], limits({ maxNodes: 4 }), down, 'tree', closure)).toBe(4)
   })
 
   it('captures immutable limits and roots before awaiting an untrusted source', async () => {

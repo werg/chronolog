@@ -128,7 +128,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     }
   })
 
-  it('keeps small linked pages ready even when large blobs precede their index', async context => {
+  it('carries public content by reference: a cold reader fetches none of it until it reads it', async context => {
     const { host, owner, writer, genesis, now, settle } = await publicPage()
     const open = async (identity: typeof owner) => {
       const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -147,14 +147,18 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.sync()
     { const op = await app.write('counter', 'inc', {}); await settle(app); await op.finalized() }
     const bundle = (await app.session.exportCheckpoint('app'))!
-    expect(bundle.header.nodes).toEqual(expect.arrayContaining([index, ...pages]))
-    expect(bundle.nodes.reduce((sum, node) => sum + node.encoded.length, 0)).toBeLessThanOrEqual(4 * 1024 * 1024)
-    expect(bundle.externalPublicRoots.some(hash => blobs.includes(hash))).toBe(true)
+    // Only the working set rides along (the bound modules): none of the state's content
+    expect(bundle.header.nodes).toContain(module.slice('cas:sha256-'.length))
+    expect(bundle.header.nodes.filter(hash => [index, ...pages, ...blobs].includes(hash))).toEqual([])
+    expect(bundle.nodes.map(node => node.hash)).toEqual(bundle.header.nodes)
+    expect([...bundle.externalPublicRoots].sort()).toEqual([...blobs, index].sort())
     await app.publishCheckpoint('app')
     const cold = await open(writer)
     expect(cold.session.checkpointBaseOf('app')).toBeDefined()
     expect(await cold.query('tasks', null)).toEqual(initialState)
-    expect(await cold.session.fetchContent([index])).toBe(0)
+    for (const hash of [index, ...pages, ...blobs]) expect(await cold.cas.get(hash, 'public')).toBeNull()
+    // Reading it fetches it: the index and its 32 pages
+    expect(await cold.session.fetchContent([index])).toBe(33)
   })
 
   it('hydrates a matching checkpoint binding whose program is missing on this device', async context => {
@@ -284,18 +288,22 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       return app
     }
     const app = await open(owner)
-    await app.write('counter', 'inc', {})
+    const written = await app.write('counter', 'inc', {})
     await settle(app)
     await app.publishCheckpoint('app')
     const boot = await host.boot({ logId: genesis.logId })
     const cp = boot.bestCheckpoints.app!
     const reader = await open()
     expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(cp.throughMs)
+    // A fact under the checkpoint is not held here: no badge (the checkpoint's attestation is the topic's)
+    expect(reader.attestation({ factId: written.id })).toBeNull()
     vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,claim:{...cp.claim,throughMs:cp.throughMs+1}}}})
     const refused = await open()
     expect(refused.checkpointNotes.get('app')).toBe('CHECKPOINT_CLAIM_INVALID')
     expect(refused.session.checkpointBaseOf('app')).toBeUndefined()
     expect(await refused.query('counter',null)).toMatchObject({n:1})
+    // Replayed instead: folded here, with no derivation step
+    expect(refused.attestation({ factId: written.id })).toMatchObject({ basis: 'executed', steps: [] })
   })
 
   it('skips only verified boot tips, pulls incomplete domains together and checks again on the next sync', async context => {
@@ -466,6 +474,50 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await reopened.close()
     await app.close()
   }, 120_000)
+
+  it('reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold', async context => {
+    const { host, owner, genesis, now, settle } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    context.onTestFinished(() => app.close())
+    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    const [cp] = await app.publishCheckpoint('app')
+    const store = new MemoryBytesStore()
+    const id = createLogIdentity()
+    const open = async () => {
+      const reader = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+      context.onTestFinished(() => reader.close())
+      await reader.sync()
+      return reader
+    }
+    const first = await open()
+    expect(first.session.checkpointBaseOf('app')?.throughMs).toBe(cp!.throughMs)
+    for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { more: i })
+    await settle(app)
+    await first.sync()
+    // and three not yet final, which only its live fold holds
+    for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { open: i })
+    await app.sync()
+    await first.sync()
+    expect((await first.query<{ n: number }>('counter', null)).n).toBe(48)
+    await first.close()
+
+    // Reopened, it goes on from the fold it kept over its checkpoint: no fact folds again
+    resetPerfCounters()
+    const reader = await open()
+    expect(perfCounters()['session.fold-snapshot.restored']).toBe(1)
+    expect(reduces()).toBe(0)
+    expect(reader.session.checkpointBaseOf('app')).toEqual({ throughMs: cp!.throughMs, entryCount: 5, withdrawn: 0 })
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(48)
+    // The same checkpoint again changes no base: it is refused, and the live fold stays as it was
+    const parts = await Promise.all(cp!.bundle!.refs.map(async ref => (await reader.content.get(ref as never))!))
+    const bundle = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0))
+    parts.reduce((at, p) => { bundle.set(p, at); return at + p.byteLength }, 0)
+    expect(await reader.session.installCheckpoints([{ checkpoint: cp!, bundle }])).toEqual({ installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_DOMAIN_NOT_EMPTY' }] })
+    const view = await reader.readViewAt({ atMs: now() })
+    try { expect([view.topic('counter'), view.cost]).toEqual([expect.objectContaining({ n: 48 }), { reused: 43, folded: 0 }]) } finally { view.release() }
+    expect(reduces()).toBe(0)
+  })
 
   it('a fact backdated behind a checkpoint is refused as late: the reader keeps its checkpoint', async context => {
     const { host, owner, genesis, now, settle } = await publicPage()

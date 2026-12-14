@@ -1,0 +1,177 @@
+import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
+
+/**
+ * `/dev/chronolog`: the `chronolog_proc` host calls a program can reach with plain reads and writes,
+ * in a one-shot run and in a resident process alike (docs/WASI_PROCESSES.md).
+ *
+ * A program opens the device read-write and writes one request, a JSON object that ends at a
+ * newline (or as soon as the bytes written form a whole object):
+ *
+ *   {"call":"sql_query"|"sql_exec"|"log_query"|"http","topic":"db","request":…}
+ *
+ * The host answers a query or write before the write returns. The program then reads the answer,
+ * one JSON object and a newline: `{"value":…}` or `{"error":"<code>"}`, and a read past it returns
+ * 0 (end of file). An `http` call is the `await_http` wait: a read answers `AGAIN` until the
+ * owner's receipt arrives, then reads `{"value":{"status","headers","sha256","length"}}`, a
+ * newline and exactly `length` response bytes. The next request goes to the same descriptor; writing it discards any unread answer.
+ * Each request costs what the matching import costs: one host call and the request's bytes.
+ * A call the program may not make answers `{"error":"chronolog:unauthorized"}`.
+ */
+export const CHRONOLOG_DEVICE = '/dev/chronolog'
+/** The longest request a descriptor holds before it answers `chronolog:invalid_request`. */
+export const CHRONOLOG_DEVICE_MAX_REQUEST = 64 * 1024
+export const CHRONOLOG_DEVICE_UNAUTHORIZED = 'chronolog:unauthorized'
+export const CHRONOLOG_DEVICE_INVALID = 'chronolog:invalid_request'
+
+export type ChronologDeviceCall = 'sql_query' | 'sql_exec' | 'log_query' | 'http'
+
+export interface ChronologDeviceRequest {
+  readonly call: ChronologDeviceCall
+  /** The topic, `db` when a SQL call names none. */
+  readonly topic: string
+  readonly request: JsonValue
+  /** The request's length in bytes, which its charge counts. */
+  readonly bytes: number
+}
+
+export type ChronologDeviceAnswer = { readonly value: JsonValue } | { readonly error: string }
+
+/** One open description of the device: the request being written, the answer being read. */
+export interface ChronologDeviceFd {
+  request?: Uint8Array
+  /** The answer. */
+  data: Uint8Array
+  /** How much of the answer has been read. */
+  offset: number
+  /** An `http` call's `await_http` request, until its receipt arrives. */
+  http?: Readonly<Record<string, JsonValue>>
+}
+
+/** What the host does with a request: answer it now, or wait (`http`) with the descriptor. */
+export type ChronologDeviceReply = ChronologDeviceAnswer | { readonly wait: Readonly<Record<string, JsonValue>> }
+
+/**
+ * A topic query the run has no answer for yet. The host runs the attempt again once it has one,
+ * so a call finishes inside the step that makes it, and no step ever waits on one.
+ */
+export class PendingProcQueryError extends Error {
+  readonly topic: string
+  readonly query: JsonValue
+  constructor(topic: string, query: JsonValue) {
+    super(`PENDING_PROC_QUERY:${topic}`)
+    this.topic = topic
+    this.query = query
+  }
+}
+
+const CALLS: readonly string[] = ['sql_query', 'sql_exec', 'log_query', 'http']
+const isObject = (v: unknown): v is Record<string, JsonValue> => v !== null && typeof v === 'object' && !Array.isArray(v)
+const isSpace = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d
+
+/** The topic query a `sql_query` request makes, as the `sql_query` import makes it. */
+export function sqlTopicQuery(request: { readonly sql?: string; readonly params?: JsonValue }): JsonValue {
+  return { query: 'sql', arguments: { sql: String(request.sql ?? ''), params: Array.isArray(request.params) ? request.params : [] } }
+}
+
+function parseRequest(line: Uint8Array): ChronologDeviceRequest | { readonly error: string } {
+  let raw: unknown
+  try { raw = JSON.parse(decodeUtf8(line)) } catch { return { error: CHRONOLOG_DEVICE_INVALID } }
+  if (!isObject(raw) || Object.keys(raw).some(k => k !== 'call' && k !== 'topic' && k !== 'request')) return { error: CHRONOLOG_DEVICE_INVALID }
+  const call = raw.call
+  if (typeof call !== 'string' || !CALLS.includes(call)) return { error: 'chronolog:unknown_call' }
+  const topic = raw.topic ?? (call === 'log_query' ? '' : call === 'http' ? 'http' : 'db')
+  if (typeof topic !== 'string' || topic.length === 0) return { error: CHRONOLOG_DEVICE_INVALID }
+  const request = raw.request ?? null
+  if (call !== 'log_query' && !isObject(request)) return { error: CHRONOLOG_DEVICE_INVALID }
+  return { call: call as ChronologDeviceCall, topic, request, bytes: line.byteLength }
+}
+
+/** Whether `bytes`, short of a newline, already hold one whole JSON object. */
+function wholeObject(bytes: Uint8Array): boolean {
+  let end = bytes.byteLength
+  while (end > 0 && isSpace(bytes[end - 1]!)) end--
+  if (end === 0 || bytes[end - 1] !== 0x7d) return false
+  try { return isObject(JSON.parse(decodeUtf8(bytes))) } catch { return false }
+}
+
+/**
+ * Take bytes written to the device. When they complete a request, `answer` makes the call (it may
+ * throw `PendingProcQueryError`; the attempt then runs again) and its answer becomes readable.
+ */
+export function chronologDeviceWrite(fd: ChronologDeviceFd, chunk: Uint8Array, answer: (request: ChronologDeviceRequest) => ChronologDeviceReply): void {
+  const held = fd.request ?? new Uint8Array(0)
+  let start = 0
+  // Blank space between requests (a newline after a whole object) is no request.
+  if (held.byteLength === 0) while (start < chunk.byteLength && isSpace(chunk[start]!)) start++
+  if (start === chunk.byteLength) return
+  const bytes = new Uint8Array(held.byteLength + chunk.byteLength - start)
+  bytes.set(held)
+  bytes.set(chunk.subarray(start), held.byteLength)
+  // A new request discards what is left of the last answer, and abandons a wait.
+  fd.data = new Uint8Array(0)
+  fd.offset = 0
+  delete fd.http
+  const newline = bytes.indexOf(0x0a)
+  let line: Uint8Array
+  let result: ChronologDeviceReply
+  if (newline >= 0) {
+    line = bytes.subarray(0, newline)
+    // One request at a time: a second one in the same bytes runs neither.
+    result = bytes.subarray(newline).every(isSpace) && line.byteLength <= CHRONOLOG_DEVICE_MAX_REQUEST
+      ? requestAnswer(line, answer) : { error: CHRONOLOG_DEVICE_INVALID }
+  } else if (bytes.byteLength > CHRONOLOG_DEVICE_MAX_REQUEST) {
+    result = { error: CHRONOLOG_DEVICE_INVALID }
+  } else if (wholeObject(bytes)) {
+    result = requestAnswer(bytes, answer)
+  } else {
+    fd.request = bytes
+    return
+  }
+  delete fd.request
+  if ('wait' in result) fd.http = result.wait
+  else fd.data = utf8(`${JSON.stringify(result)}\n`)
+}
+
+function requestAnswer(line: Uint8Array, answer: (request: ChronologDeviceRequest) => ChronologDeviceReply): ChronologDeviceReply {
+  const request = parseRequest(line)
+  return 'error' in request ? request : answer(request)
+}
+
+/** Read the answer into `out`: the bytes copied, 0 once it has all been read. */
+export function chronologDeviceRead(fd: ChronologDeviceFd, out: Uint8Array): number {
+  const take = Math.min(out.byteLength, Math.max(0, fd.data.byteLength - fd.offset))
+  out.set(fd.data.subarray(fd.offset, fd.offset + take))
+  fd.offset += take
+  return take
+}
+
+/** The largest response body an `http` answer carries, as the gateway's response limit. */
+export const CHRONOLOG_DEVICE_HTTP_MAX_BYTES = 8 * 1024 * 1024
+
+/**
+ * The answer to an `http` call from its `chronolog-http-response/v2` receipt: a JSON line, then the
+ * response bytes. `body` resolves the receipt's `bodyRef` (a content-addressed blob) to its bytes.
+ */
+export function chronologDeviceHttpAnswer(receiptJson: string, body: (ref: string) => Uint8Array | null, sha256Hex: (bytes: Uint8Array) => string): Uint8Array {
+  const fail = (code: string) => utf8(`${JSON.stringify({ error: code })}\n`)
+  let receipt: unknown
+  try { receipt = JSON.parse(receiptJson) } catch { return fail('http:invalid_receipt') }
+  if (!isObject(receipt)) return fail('http:invalid_receipt')
+  if (typeof receipt.error === 'string') return fail(`http:${receipt.error}`)
+  if (typeof receipt.status !== 'number' || typeof receipt.sha256 !== 'string') return fail('http:invalid_receipt')
+  let bytes: Uint8Array | null
+  if (typeof receipt.bodyRef === 'string') bytes = body(receipt.bodyRef)
+  else if (typeof receipt.base64 === 'string') bytes = base64ToBytes(receipt.base64)
+  else return fail('http:invalid_receipt')
+  // `body` answers null for a blob past the limit, before reading it.
+  if (bytes === null || bytes.byteLength > CHRONOLOG_DEVICE_HTTP_MAX_BYTES) return fail('http:too_large')
+  if (sha256Hex(bytes) !== receipt.sha256) return fail('http:body_mismatch')
+  const head = utf8(`${JSON.stringify({ value: {
+    status: receipt.status, headers: isObject(receipt.headers) ? receipt.headers : {}, sha256: receipt.sha256, length: bytes.byteLength,
+  } })}\n`)
+  const out = new Uint8Array(head.byteLength + bytes.byteLength)
+  out.set(head)
+  out.set(bytes, head.byteLength)
+  return out
+}

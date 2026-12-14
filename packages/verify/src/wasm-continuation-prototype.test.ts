@@ -2,7 +2,7 @@ import binaryen from 'binaryen'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 import {
   instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,
@@ -58,7 +58,7 @@ const LIVE_STATE_WAT = `(module
     (i32.store (i32.const 20) (memory.grow (i32.const 1)))
     (i64.add (global.get $wide) (i64.extend_i32_u (local.get $answer)))))`
 
-type Program = Awaited<ReturnType<typeof compileWasmContinuationPrototype>>
+type Program = Awaited<ReturnType<typeof compileWasmContinuation>>
 type Returned = Extract<Awaited<ReturnType<typeof runWasmContinuationQuantum>>, { readonly status: 'returned' }>
 
 async function finish(program: Program, args: readonly (number | bigint)[], schedule: readonly number[], maxFuel = 10_000): Promise<{
@@ -107,7 +107,7 @@ async function reference(bytes: Uint8Array, args: readonly number[], maxFuel: nu
 describe('Layer 3 — portable continuation prototype', () => {
   it('preserves hidden globals, live operands, indirect calls and memory growth across variable quanta', async () => {
     const bytes = wasm(LIVE_STATE_WAT)
-    const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
     await fc.assert(fc.asyncProperty(
       fc.integer({ min: 0, max: 10_000 }), fc.array(fc.integer({ min: 1, max: 40 }), { minLength: 1, maxLength: 4 }),
       async (input, schedule) => {
@@ -132,7 +132,7 @@ describe('Layer 3 — portable continuation prototype', () => {
   }, 120_000)
 
   it('produces identical checkpoint bytes for a fixed schedule and identical observables across schedules', async () => {
-    const program = await compileWasmContinuationPrototype(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
     const a = await finish(program, [17], [1, 23, 7])
     const b = await finish(program, [17], [1, 23, 7])
     const coarse = await finish(program, [17], [1000])
@@ -149,7 +149,7 @@ describe('Layer 3 — portable continuation prototype', () => {
   it('keeps the original lifetime fuel cap across tight-loop yields and leaves the input checkpoint unchanged on failure', async () => {
     const bytes = wasm(`(module (memory (export "memory") 1 1)
       (func (export "run") (loop $again (br $again))))`)
-    const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
     let checkpoint: Uint8Array | undefined
     let suspensions = 0
     let failed = false
@@ -179,7 +179,7 @@ describe('Layer 3 — portable continuation prototype', () => {
       (func (export "run") (loop $again
         (i64.store (i32.const 0) (i64.add (i64.load (i32.const 0)) (i64.const 1)))
         (br $again))))`)
-    const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
     const schedule = [1, 11, 3, 7]
     let checkpoint: Uint8Array | undefined
     let cumulativeFuel = 0n
@@ -220,7 +220,7 @@ describe('Layer 3 — portable continuation prototype', () => {
   it('fails atomically when the explicitly bounded renewable counters are exhausted', async () => {
     const bytes = wasm(`(module (memory (export "memory") 1 1)
       (func (export "run") (loop $again (br $again))))`)
-    const program = await compileWasmContinuationPrototype(bytes, {
+    const program = await compileWasmContinuation(bytes, {
       maxMemoryBytes: PAGE, stackMemoryBytes: PAGE, maxCounterBytes: 8,
     })
     const options = { entry: 'run', fuelPolicy: 'per-transition', maxFuel: 64, quantumFuel: 1 } as const
@@ -244,7 +244,7 @@ describe('Layer 3 — portable continuation prototype', () => {
   }, 120_000)
 
   it('refuses changed code, lifetime fuel, arguments or entry when restoring a checkpoint', async () => {
-    const program = await compileWasmContinuationPrototype(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
     const first = await runWasmContinuationQuantum(program, { entry: 'run', args: [3], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 1 })
     expect(first.status).toBe('suspended')
     if (first.status !== 'suspended') throw new Error('expected live checkpoint')
@@ -256,7 +256,7 @@ describe('Layer 3 — portable continuation prototype', () => {
     ] as const
     for (const options of changes) await expect(runWasmContinuationQuantum(program, options, first.checkpoint))
       .rejects.toThrow(/WASM_CONTINUATION_(CHECKPOINT_BINDING|ENTRY_INVALID)/u)
-    const changed = await compileWasmContinuationPrototype(wasm(LIVE_STATE_WAT.replace('(i32.const 19)', '(i32.const 20)')), {
+    const changed = await compileWasmContinuation(wasm(LIVE_STATE_WAT.replace('(i32.const 19)', '(i32.const 20)')), {
       maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE,
     })
     await expect(runWasmContinuationQuantum(changed, { entry: 'run', args: [3], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 7 }, first.checkpoint))
@@ -268,7 +268,7 @@ describe('Layer 3 — portable continuation prototype', () => {
     // calls. A reset on every restore would otherwise hide the cumulative live recursion.
     const bytes = wasm(`(module (memory (export "memory") 1 1)
       (func $recurse (export "run") (local ${Array.from({ length: 512 }, () => 'i64').join(' ')}) (call $recurse)))`)
-    const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: 4 * PAGE })
+    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: 4 * PAGE })
     let checkpoint: Uint8Array | undefined
     let suspensions = 0
     let failure: unknown
@@ -291,12 +291,12 @@ describe('Layer 3 — portable continuation prototype', () => {
       (func $constructor (i32.store (i32.const 0) (i32.const 99)))
       (start $constructor)
       (func (export "run") (result i32) (i32.load (i32.const 0))))`)
-    await expect(compileWasmContinuationPrototype(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE }))
+    await expect(compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE }))
       .rejects.toThrow('WASM_MODULE_REJECTED:start_function')
   })
 
   it('validates bit-image sizes and private-stack bounds before accepting a resumed transition', async () => {
-    const program = await compileWasmContinuationPrototype(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
     const options = { entry: 'run', args: [9], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 1 } as const
     const first = await runWasmContinuationQuantum(program, options)
     if (first.status !== 'suspended') throw new Error('expected live checkpoint')
@@ -338,7 +338,7 @@ describe('Layer 3 — portable continuation prototype', () => {
         (memory (export "memory") 1 1) (func (export "run") (drop (call $write (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))))`,
     ]
     for (const wat of cases) {
-      await expect(compileWasmContinuationPrototype(wasm(wat), { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE }))
+      await expect(compileWasmContinuation(wasm(wat), { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE }))
         .rejects.toThrow(/WASM_(CONTINUATION_UNSUPPORTED|MODULE_REJECTED)/u)
     }
   }, 120_000)

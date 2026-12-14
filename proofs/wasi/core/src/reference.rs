@@ -90,22 +90,27 @@ struct WasmiSpawner {
 }
 
 impl Spawner for WasmiSpawner {
-    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process) -> Result<(i32, Process), Stop> {
+    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process) -> (Result<i32, Stop>, Option<Process>) {
+        // Each program is metered with its own memory maximum (`wasiProgramMemory`).
         let module = {
             let mut cache = self.ctx.modules.borrow_mut();
+            let memory = sh.program_memory(&sh.executables[exe].limits);
             cache
                 .entry(exe)
-                .or_insert_with(|| match crate::meter::instrument(&sh.executables[exe].module, sh.max_memory_bytes, crate::meter::validate) {
+                .or_insert_with(|| match crate::meter::instrument(&sh.executables[exe].module, memory, crate::meter::validate) {
                     Ok(m) => Module::new(&self.ctx.engine, &m.bytes[..]).map_err(|e| Stop::Fault(alloc::format!("ENGINE_COMPILE: {e}"))),
                     Err(_) => Err(Stop::ModuleRejected),
                 })
-                .clone()?
+                .clone()
+        };
+        let module = match module {
+            Ok(m) => m,
+            Err(stop) => return (Err(stop), Some(child)),
         };
         let owned = core::mem::take(sh);
         let (result, owned, _, finished) = run_instance(&self.ctx, owned, &module, child);
         *sh = owned;
-        let code = result?;
-        Ok((code, finished.expect("a finished child keeps its process")))
+        (result, finished)
     }
 }
 
@@ -146,7 +151,7 @@ pub fn config() -> Config {
 /// outcome.
 pub fn run(inv: Invocation, module: &[u8]) -> Result<crate::Finished, String> {
     let module_hash = crate::cas::blob_dag_hash(module);
-    let max_memory = inv.max_memory_bytes;
+    let max_memory = inv.program_memory();
     let (header, mut sh, launch, stdin) = setup(inv);
     let metered = match crate::meter::instrument(module, max_memory, crate::meter::validate) {
         Ok(m) => m,

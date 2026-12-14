@@ -1,23 +1,33 @@
 import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type SignedFact } from '@chronolog/kernel'
+import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, contentResourceHashes, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
   prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
-import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
+import { deriveKeys, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
+import type { MachineWorkingSet } from './machine-bridge.js'
+import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  readWasiProcV3Descriptor, validateWasiProcV3Reads,
+  describeWasiProcV3Reads, readWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import type { ProgramBuilds } from './program-builds.js'
+import type { WasiRunLane } from './wasi-run-lane.js'
+export {
+  BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
+} from './program-builds.js'
+export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
+export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
+import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -65,6 +75,13 @@ export interface DerivationClaim {
   /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
+  /** The author's time of the fact that carried the claim, when it names one. */
+  readonly atMs?: number
+  /**
+   * A machine run's working sets (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`): advice a replica that
+   * runs the step, or the next one, prefetches by. No claim key or output commits to it.
+   */
+  readonly hotPages?: string
 }
 
 /** Eligible claims that disagree: two outputs reached the threshold for runs valid in one context. */
@@ -78,6 +95,11 @@ export interface DerivationDispute {
 export interface DerivationOverturn {
   readonly request: DeriveRequest
   readonly drvHash: string
+  /**
+   * The disproved claim's key (its run, read set and output): kept by the session
+   * (`isDisproved`), so a replica that reopens never takes that claim again.
+   */
+  readonly disproof: string
   readonly claimedOutputRoot: string
   readonly executedOutputRoot: string
   readonly claimers: readonly string[]
@@ -110,6 +132,25 @@ export interface DerivationAnswer {
   readonly basis: DerivationBasis
   /** For a claimed answer: the signers whose claim it took. */
   readonly claimers: readonly string[]
+  /** For a proven answer: the receipt of the proof it adopted (`cas:sha256-…`). */
+  readonly proofRef?: string
+  /**
+   * For an executed machine run: the RAM pages it touched (`cas:sha256-`, `MACHINE_HOT_PAGES_FORMAT`),
+   * which its claim names beside the read set (`context.hotPages`). Advice, outside every key.
+   */
+  readonly hotPagesRef?: string
+}
+
+/** How one answer a table holds was obtained (`DerivationTable.step`). */
+export interface DerivationStep {
+  readonly drvHash: string
+  /**
+   * `pending`: folded unanswered; `overturned`: its claim was contradicted by running it here (the
+   * run's answer is used now); `verified`: claimed, then run here and matched.
+   */
+  readonly basis: 'executed' | 'claimed' | 'proven' | 'verified' | 'overturned' | 'pending'
+  readonly claimers: readonly string[]
+  readonly proofRef?: string
 }
 
 export interface DerivationTableOptions {
@@ -138,6 +179,12 @@ export interface DerivationTableOptions {
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
   /**
+   * Answers another table of this replica already holds, by `execKey` (a read of the past folds
+   * with them: `LogSession.foldAt`). One it executed or proved is taken as known (a log query's only
+   * where its reads are still valid); a claimed one is not: claims decide under this table's policy.
+   */
+  readonly recorded?: (execKey: string) => DerivationAnswer | undefined
+  /**
    * Process proofs this replica has seen for a `wasi-proc-v3` derivation (certificates whose
    * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
    * context is taken instead of running it, under every policy: no signer is trusted.
@@ -151,10 +198,16 @@ export interface DerivationTableOptions {
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
-   * Fetch missing claimed-answer JSON nodes (`readsRoot` / `outputRoot` alone, without walking
-   * their linked page trees) from the log host before giving up on eligible claims in `trust` mode.
+   * Fetch the named nodes alone, without what they link, from the log host: a descriptor this
+   * table reads, and the claimed-answer JSON nodes (`readsRoot` / `outputRoot`) before giving up on
+   * eligible claims in `trust` mode.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
+  /**
+   * Fetch the nodes a descriptor (`cas:sha256-…`) names, each alone, once before the first run of a
+   * descriptor this table fetched by itself. A replica that only takes claims never calls it.
+   */
+  readonly fetchProgram?: (descriptorRef: string) => Promise<void>
   readonly partition?: CasPartition
   readonly logId?: string | null
   /** Called once per answer as it becomes known. */
@@ -165,14 +218,76 @@ export interface DerivationTableOptions {
   readonly onDispute?: (dispute: DerivationDispute) => void
   /** Signers that claimed two outputs for one run; none of their claims count. */
   readonly onEquivocation?: (signerHex: string, drvHash: string, readsRoot: string) => void
+  /** A claim this replica disproved before, here or in an earlier session (`DerivationOverturn.disproof`). */
+  readonly isDisproved?: (disproof: string) => boolean
   /** A claimed answer `verifyClaimed` contradicted. */
   readonly onOverturn?: (overturn: DerivationOverturn) => void
+  /** A claimed answer was run here to check it (`verifyClaimed`, `verifyRequest`), matching or not. */
+  readonly onVerify?: (answer: DerivationAnswer) => void
+  /** A step is left pending (`defer`): each time a fold stops before it unanswered. */
+  readonly onPending?: (drvHash: string) => void
+  /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
+  readonly onRun?: (profile: DerivationDescriptor['profile']) => void
+  /** What a guest run this table started used, as its meter counted it (a machine or WASI process). */
+  readonly onUsage?: (usage: UsageVector) => void
   /**
    * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
    * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
    * the fold. Default: every failure is a fault.
    */
   readonly isDeterministicCode?: (code: string) => boolean
+  /** Side module builds kept beyond one run (`ProgramBuilds`): a continuation's `dlopen` takes one instead of compiling. */
+  readonly builds?: ProgramBuilds
+  /**
+   * The signal that may abort what the fold of `factId` runs here: a write this device prepares
+   * (`submit` with a `signal`). A one-shot run asked for with one runs on `runLane`, which stops it
+   * at once on abort; the fold then fails with the signal's reason and learns nothing.
+   */
+  readonly abortFor?: (factId: string | undefined) => AbortSignal | undefined
+  readonly runLane?: WasiRunLane
+  /**
+   * `trust` only: leave a derivation nobody has claimed unexecuted for now, for the facts `applies`
+   * picks (another device's), for `forMs` from when this replica first asked. `resolve` interrupts
+   * the fold before that fact meanwhile (`FoldInterruptedError`, `derivation-pending`): the guest
+   * never sees it, and the fold goes on from that fact once the answer is known (`forgetPending` on
+   * a claim, `resolvePending`) or the time passed. Never a continuation.
+   */
+  readonly defer?: {
+    readonly forMs: number
+    readonly now: () => number
+    readonly applies: (factId: string | undefined) => boolean
+  }
+}
+
+/** A request left unexecuted until it is claimed or needed (`DerivationTableOptions.defer`). */
+interface PendingRequest {
+  readonly d: DerivationDescriptor
+  readonly request: DeriveRequest
+  readonly keys: DeriveKeys
+  readonly view: DeriveView | undefined
+  /** The fact whose fold asked for it: a fold that resolves it goes again from there. */
+  readonly factId: string | undefined
+}
+
+/**
+ * How the answers a table holds were obtained: what an application shows as the topic's attestation
+ * state ("signed, not replayed") and what a budget test counts.
+ */
+export interface DerivationAttestation {
+  /** Answers run here (not counting claimed answers later run to check them). */
+  readonly executed: number
+  /** Answers taken from eligible claims and not run here. */
+  readonly claimed: number
+  /** Answers taken from a process proof. */
+  readonly proven: number
+  /** Claimed answers run here that matched their claim. */
+  readonly verified: number
+  /** Claimed answers run here that contradicted their claim. */
+  readonly overturned: number
+  /** Steps folded unanswered: no claim yet, and nobody here needed them yet. */
+  readonly pending: number
+  /** The signers of the claimed answers not run here. */
+  readonly claimers: readonly string[]
 }
 
 export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
@@ -211,6 +326,17 @@ function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): stri
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
 const HOST_SPECIFIER = 'chronolog/machine-host'
+/** Roots and working-set nodes a table remembers for prefetching machine resumes (each map, oldest dropped first). */
+const HOT_PAGES_ROOTS = 256
+/** Working-set nodes read before one machine run, and the largest one read. */
+const HOT_PAGES_NODES_PER_RUN = 4
+const HOT_PAGES_NODE_BYTES = 64 * 1024
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > HOT_PAGES_ROOTS) map.delete(map.keys().next().value as K)
+}
 // A request context is bounded independently. Its recorded read-set adds exactly one
 // object, one depth level and twelve JSON bytes ({"context":...}).
 const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 32 + 1 }
@@ -225,6 +351,8 @@ export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   readonly #answers = new Map<string, DerivationAnswer>()
+  /** Read sets asked for (`DeriveRequest.reads`), per answer: made once, from the answer and its request. */
+  readonly #readSets = new WeakMap<DerivationAnswer, DeriveReadSet | null>()
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
@@ -233,12 +361,33 @@ export class DerivationTable implements DeriveHost {
   /** A newer view may displace a claim that already contributed to a provisional fold. */
   readonly #displaced = new Set<DerivationAnswer>()
   readonly #disproved = new Set<string>()
+  /** Execution keys whose claimed answer this replica ran and confirmed. */
+  readonly #verified = new Set<string>()
+  #overturned = 0
+  /** Requests whose claimed answer running them here contradicted. */
+  readonly #overturnedKeys = new Set<string>()
+  /** Requests left unexecuted for now, by execution key, and when this replica first asked each. */
+  readonly #pending = new Map<string, PendingRequest>()
+  /** Descriptors this table fetched alone, and those whose named nodes `fetchProgram` then fetched. */
+  readonly #descriptorAlone = new Set<string>()
+  readonly #programFetched = new Set<string>()
+  readonly #firstAsked = new Map<string, number>()
   /**
    * The pinned process-proof verifier behind `chronolog_proc.zk_verify` in the `wasi-proc-v3`
    * runs this table executes (`processProofs`). Without it a run that calls `zk_verify` faults:
    * this replica cannot answer it, rather than answering differently.
    */
-  readonly #zkVerifier: WasiProcessVerifierSource | undefined
+  readonly #zkVerifier: (() => Promise<WasiProcessVerifierSource>) | undefined
+  #verifierLoad: Promise<Uint8Array> | undefined
+  /**
+   * Machine resumes (docs/LAZY_MEMORY.md, D): RAM roots with the pages a run touched there, the
+   * working-set node a claimed answer's claim named for each root its output names, the nodes read,
+   * and the roots this replica holds the touched pages of (it ran from or to them, or prefetched them).
+   */
+  readonly #hotPages = new Map<string, readonly number[]>()
+  readonly #hintRefs = new Map<string, string>()
+  readonly #hintsRead = new Map<string, true>()
+  readonly #pagesHeld = new Map<string, true>()
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
@@ -262,11 +411,26 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#options = { ...rest, allowed: new Set(options.allowed), policy, partition: options.partition ?? 'public' }
-    const { verifierWasm, precompiledModules } = options.processProofs ?? {}
-    this.#zkVerifier = verifierWasm === undefined && precompiledModules === undefined ? undefined : {
-      ...(verifierWasm === undefined ? {} : { verifierWasm }),
-      ...(precompiledModules === undefined ? {} : { precompiledModules }),
+    const { verifierWasm, loadVerifier, precompiledModules } = options.processProofs ?? {}
+    this.#zkVerifier = verifierWasm === undefined && loadVerifier === undefined && precompiledModules === undefined ? undefined : async () => {
+      const wasm = verifierWasm ?? (loadVerifier === undefined ? undefined : await this.#loadVerifier(loadVerifier))
+      return { ...(wasm === undefined ? {} : { verifierWasm: wasm }), ...(precompiledModules === undefined ? {} : { precompiledModules }) }
     }
+  }
+
+  /** The verifier's bytes from `processProofs.loadVerifier`, read once (a failed read is not kept). */
+  #loadVerifier(load: () => Promise<Uint8Array>): Promise<Uint8Array> {
+    if (this.#verifierLoad !== undefined) return this.#verifierLoad
+    const pending = this.#verifierLoad = load()
+    pending.catch(() => { if (this.#verifierLoad === pending) this.#verifierLoad = undefined })
+    return pending
+  }
+
+  /** `processProofs` with the verifier's bytes loaded, for adopting a proof. */
+  async #proofOptions(): Promise<WasiProcessProofOptions | undefined> {
+    const o = this.#options.processProofs
+    if (o?.loadVerifier === undefined || o.verifierWasm !== undefined) return o
+    return { ...o, verifierWasm: await this.#loadVerifier(o.loadVerifier) }
   }
 
   /** Actual content store and partition used for every descriptor, execution and claimed read. */
@@ -315,18 +479,37 @@ export class DerivationTable implements DeriveHost {
    * answer checked valid in this view: the same request in another view (the log moved on, a fold
    * of another order) is checked again (`resolve`) before it is used.
    */
-  answer(request: DeriveRequest, viewOrFactId?: DeriveView | string, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined {
+  answer(request: DeriveRequest, viewOrFactId?: DeriveView | string, factId?: string): DeriveAnswer | DeriveRefusal | undefined {
     const refusal = this.#refusal(request)
     if (refusal !== null) return refusal
     const d = this.#descriptors.get(request.fn)
     if (d === undefined) return undefined
     const execKey = this.#keys(request, d).execKey
     const a = this.#answers.get(execKey)
-    if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined
+    if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
     if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
+    // A read set not made yet: `resolve` makes it
+    const reads = request.reads === true ? this.#readSets.get(a) : null
+    if (reads === undefined) return undefined
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
-    return { output: a.output }
+    return request.reads === true ? { output: a.output, reads } : { output: a.output }
+  }
+
+  /** Make the read set of the answer to `request` (`DeriveReadSet`), once. */
+  async #describeReads(request: DeriveRequest): Promise<void> {
+    const d = await this.#descriptor(request.fn)
+    const a = this.#answers.get(this.#keys(request, d).execKey)
+    if (a === undefined || this.#readSets.has(a)) return
+    const reads = d.profile === WASI_PROC_V3_PROFILE
+      ? await describeWasiProcV3Reads(this.#options.cas, this.#options.partition ?? 'public', request.context, a.reads)
+      : null
+    this.#readSets.set(a, reads)
+  }
+
+  /** A claimed answer disproved after it was taken, as by a sibling over the same store (`isDisproved`). */
+  #disprovedSince(a: DerivationAnswer): boolean {
+    return a.basis === 'claimed' && this.#options.isDisproved?.(claimKey(a.keys, a.readsRoot, a.outputRoot)) === true
   }
 
   /** What this replica knows of a request: its output, how it knows it, and the claim key. */
@@ -347,7 +530,14 @@ export class DerivationTable implements DeriveHost {
       const hash = CAS_REF.exec(fn)?.[1]
       if (hash === undefined) throw new Error('DERIVE_DESCRIPTOR_REF_INVALID')
       const partition = this.#options.partition ?? 'public'
-      const node = await this.#options.cas.get(hash, partition)
+      let node = await this.#options.cas.get(hash, partition)
+      // The descriptor alone: a replica that takes a claim never needs the program it names, so
+      // fetch the node by itself before the fold's fault path would fetch all it links
+      if (node === null && this.#options.fetchClaimNodes !== undefined) {
+        await this.#options.fetchClaimNodes([hash]).catch(() => {})
+        node = await this.#options.cas.get(hash, partition)
+        if (node !== null) this.#descriptorAlone.add(fn)
+      }
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
@@ -371,18 +561,33 @@ export class DerivationTable implements DeriveHost {
   }
 
   /** `run`: how the runs it starts are scheduled (the asking call's priority; whether it waits on them). */
-  async resolve(request: DeriveRequest, view?: DeriveView, run?: DeriveScheduling): Promise<void> {
+  async resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
-    await this.#resolve(this.#capture(request), view, run)
+    await this.#resolve(this.#capture(request), view, factId, run)
+    if (request.reads === true) await this.#describeReads(request)
   }
 
-  async #resolve(request: DeriveRequest, view?: DeriveView, run?: DeriveScheduling): Promise<void> {
+  /** Whether the request under `execKey`, asked for while folding `factId`, stays unexecuted for now. */
+  #defers(execKey: string, factId: string | undefined): boolean {
+    const defer = this.#options.defer
+    if (defer === undefined || this.#options.policy.mode !== 'trust' || !defer.applies(factId)) return false
+    const since = this.#firstAsked.get(execKey)
+    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs
+  }
+
+  async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
     for (;;) {
       const known = this.#answers.get(keys.execKey)
       if (known === undefined) break
+      // A claim disproved since it was taken (by a sibling over the same store): never used again
+      if (this.#disprovedSince(known)) {
+        this.#answers.delete(keys.execKey)
+        this.#validIn.delete(keys.execKey)
+        break
+      }
       if (known.basis === 'claimed' && !this.#hasCurrentClaimQuorum(known)) {
         // Future uses need a fresh decision; already folded results remain eligible for
         // independent checking by verifyClaimed(), not an automatic policy-driven rewind.
@@ -408,6 +613,12 @@ export class DerivationTable implements DeriveHost {
       this.#validIn.delete(keys.execKey)
       break
     }
+    const recorded = this.#options.recorded?.(keys.execKey)
+    if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
+        (!doesQueryLog(d) || await this.#valid(d, request, recorded.reads, view))) {
+      this.#learn(doesQueryLog(d) ? { ...recorded, view } : recorded)
+      return
+    }
     const policy = this.#options.policy
     if (d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined) {
       const proven = await this.#fromProofs(d, request, keys, view, run)
@@ -424,13 +635,14 @@ export class DerivationTable implements DeriveHost {
       // within this table's consent and exact cut; a failed attempt is retryable.
       const pending = this.#pendingContinuations.get(keys.execKey)
       if (pending !== undefined) return pending
-      const execution = this.#executed(d, request, keys, undefined, undefined, run).then(answer => this.#learn(answer))
+      const execution = this.#executed(d, request, keys, undefined, undefined, undefined, run).then(answer => this.#learn(answer))
       this.#pendingContinuations.set(keys.execKey, execution)
       try { await execution } finally { this.#pendingContinuations.delete(keys.execKey) }
       return
     } else if (policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy, view, run)
       if (taken !== null && taken !== 'disputed') {
+        this.#pending.delete(keys.execKey)
         this.#learn(taken)
         return
       }
@@ -440,8 +652,74 @@ export class DerivationTable implements DeriveHost {
           detail: `${taken === 'disputed' ? 'DERIVATION_DISPUTED' : 'DERIVATION_AWAITING_ATTESTATION'}:${keys.drvHash}`,
         })
       }
+      // Nobody claimed it yet: another device's step folds unexecuted, pending, until it is
+      // claimed or needed here. A dispute runs at once.
+      if (taken === null && this.#defers(keys.execKey, factId)) {
+        if (!this.#firstAsked.has(keys.execKey)) this.#firstAsked.set(keys.execKey, this.#options.defer!.now())
+        if (!this.#pending.has(keys.execKey)) this.#options.onPending?.(keys.drvHash)
+        this.#pending.set(keys.execKey, { d, request, keys, view, factId })
+        throw new FoldInterruptedError({ reason: 'derivation-pending', derivation: keys.drvHash })
+      }
     }
-    this.#learn(await this.#executed(d, request, keys, view, undefined, run))
+    this.#pending.delete(keys.execKey)
+    await this.#prefetchProgram(request.fn)
+    this.#learn(await this.#executed(d, request, keys, view, undefined, this.#options.abortFor?.(factId), run))
+  }
+
+  /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
+  get hasPending(): boolean {
+    return this.#pending.size > 0
+  }
+
+  /** The derivation hashes of the steps pending here: all of them, or (`due`) those whose time passed. */
+  pending(due = false): readonly string[] {
+    const defer = this.#options.defer
+    const out = new Set<string>()
+    for (const [execKey, p] of this.#pending) {
+      if (!due || (defer !== undefined && defer.now() - (this.#firstAsked.get(execKey) ?? 0) >= defer.forMs)) out.add(p.keys.drvHash)
+    }
+    return [...out].sort()
+  }
+
+  /**
+   * A claim for `drvHash` arrived: its pending requests are asked again at the next fold (which
+   * takes the claim when it is eligible). Returns the facts whose folds left them pending: the fold
+   * goes again from the earliest.
+   */
+  forgetPending(drvHash: string): readonly string[] {
+    const facts: string[] = []
+    for (const [execKey, p] of this.#pending) {
+      if (p.keys.drvHash !== drvHash) continue
+      this.#pending.delete(execKey)
+      if (p.factId !== undefined) facts.push(p.factId)
+    }
+    return facts
+  }
+
+  /**
+   * Resolve pending steps now (all, or those of `drvHashes`): from an eligible claim, else by running
+   * them here. Returns the facts whose folds left them pending: the fold goes again from the earliest.
+   */
+  async resolvePending(drvHashes?: Iterable<string>): Promise<readonly string[]> {
+    const wanted = drvHashes === undefined ? null : new Set(drvHashes)
+    const facts: string[] = []
+    for (const [execKey, p] of [...this.#pending]) {
+      if (wanted !== null && !wanted.has(p.keys.drvHash)) continue
+      if (this.#pending.get(execKey) !== p) continue
+      const policy = this.#options.policy
+      const taken = policy.mode === 'execute' ? null : await this.#fromClaims(p.d, p.request, p.keys, policy, p.view)
+      this.#pending.delete(execKey)
+      try {
+        if (taken === null || taken === 'disputed') await this.#prefetchProgram(p.request.fn)
+        this.#learn(taken !== null && taken !== 'disputed' ? taken : await this.#executed(p.d, p.request, p.keys, p.view))
+      } catch (err) {
+        // Still pending if the run stops (for content it reaches for): it is asked again
+        if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)
+        throw err
+      }
+      if (p.factId !== undefined) facts.push(p.factId)
+    }
+    return facts
   }
 
   /** The first proof of this run that binds to the request and reads validly in its context. */
@@ -450,7 +728,7 @@ export class DerivationTable implements DeriveHost {
     const partition = this.#options.partition ?? 'public'
     for (const proof of this.#options.proofs!(keys.drvHash)) {
       try {
-        const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, this.#options.processProofs)
+        const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, await this.#proofOptions())
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
         const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
         const reads = adopted.reads as unknown as JsonValue
@@ -458,7 +736,7 @@ export class DerivationTable implements DeriveHost {
           profile: d.profile, request, keys, output: adopted.output,
           outputRoot: `cas:sha256-${await store(adopted.output)}`,
           readsRoot: `cas:sha256-${await store(reads, true)}`,
-          basis: 'proven', claimers: [], reads,
+          basis: 'proven', claimers: [], reads, proofRef: proof.proof.receiptRef,
           ...(doesQueryLog(d) ? { view } : {}),
         }
       } catch (error) {
@@ -469,16 +747,24 @@ export class DerivationTable implements DeriveHost {
   }
 
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
-    view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, scheduling?: DeriveScheduling): Promise<DerivationAnswer> {
-    const run = await this.#execute(d, request, maxReplaySteps, view, scheduling)
+    view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal, scheduling?: DeriveScheduling): Promise<DerivationAnswer> {
+    const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling)
+    signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
     // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
     const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
     const outputRoot = `cas:sha256-${await store(run.output)}`
     const readsRoot = `cas:sha256-${await store(run.reads, true)}`
+    // What the run's machines touched: this replica holds those pages, and its claim names the node for others
+    let hotPagesRef: string | undefined
+    if (run.workingSets !== undefined && run.workingSets.length > 0) {
+      for (const set of run.workingSets) for (const root of [set.from, ...set.to]) if (root !== null) remember(this.#pagesHeld, root, true)
+      const bytes = encodeMachineHotPages(run.workingSets)
+      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition))
+    }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
-      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}) }
+      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}) }
     if (d.profile !== CONTINUATION_PROFILE) return answer
     // A reducer can execute without a ContinuationChain. Persist the exact predecessor
     // before making it eligible for a later request, including after a failed write.
@@ -515,30 +801,101 @@ export class DerivationTable implements DeriveHost {
     return this.known(request)
   }
 
+  /**
+   * A descriptor this table fetched by itself (for claims) came without the nodes it names: fetch
+   * those once, each alone, before the first run here, so the run does not restart for each of them.
+   * Best effort: the run faults in whatever is still missing.
+   */
+  async #prefetchProgram(fn: string): Promise<void> {
+    const fetchProgram = this.#options.fetchProgram
+    if (fetchProgram === undefined || !this.#descriptorAlone.has(fn) || this.#programFetched.has(fn)) return
+    await fetchProgram(fn).then(() => { this.#programFetched.add(fn) }, () => {})
+  }
+
   async #verifyAnswer(a: DerivationAnswer): Promise<DerivationOverturn | null> {
     const d = await this.#descriptor(a.request.fn)
+    await this.#prefetchProgram(a.request.fn)
     const executed = await this.#executed(d, a.request, a.keys, a.view)
     if (this.#answers.get(a.keys.execKey) === a) this.#learn(executed)
     this.#displaced.delete(a)
+    this.#options.onVerify?.(a)
     // An incomplete read set could make a matching output get reused in a later, different view.
-    if (executed.outputRoot === a.outputRoot && (a.view === undefined || executed.readsRoot === a.readsRoot)) return null
-    if (a.view !== undefined) this.#disproved.add(claimKey(a.keys, a.readsRoot, a.outputRoot))
-    const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
+    if (executed.outputRoot === a.outputRoot && (a.view === undefined || executed.readsRoot === a.readsRoot)) {
+      this.#verified.add(a.keys.execKey)
+      return null
+    }
+    this.#overturned++
+    this.#overturnedKeys.add(a.keys.execKey)
+    const disproof = claimKey(a.keys, a.readsRoot, a.outputRoot)
+    this.#disproved.add(disproof)
+    const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, disproof, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
     this.#options.onOverturn?.(overturn)
     return overturn
+  }
+
+  /** How the answers this table holds were obtained (`DerivationAttestation`). */
+  attestation(): DerivationAttestation {
+    let executed = 0, claimed = 0, proven = 0, verified = 0
+    const claimers = new Set<string>()
+    for (const [execKey, a] of this.#answers) {
+      if (a.basis === 'proven') proven++
+      else if (a.basis === 'claimed') {
+        claimed++
+        for (const c of a.claimers) claimers.add(c)
+      } else if (this.#verified.has(execKey)) verified++
+      else executed++
+    }
+    return { executed, claimed, proven, verified, overturned: this.#overturned, pending: this.#pending.size, claimers: [...claimers].sort() }
+  }
+
+  /** How the answer to one request (`DerivationAnswer.keys.execKey`) was obtained, if this table holds it. */
+  step(execKey: string): DerivationStep | undefined {
+    const a = this.#answers.get(execKey)
+    if (a === undefined) {
+      const p = this.#pending.get(execKey)
+      return p === undefined ? undefined : { drvHash: p.keys.drvHash, basis: 'pending', claimers: [] }
+    }
+    const basis = a.basis === 'claimed' ? 'claimed' : a.basis === 'proven' ? 'proven'
+      : this.#overturnedKeys.has(execKey) ? 'overturned' : this.#verified.has(execKey) ? 'verified' : 'executed'
+    return { drvHash: a.keys.drvHash, basis, claimers: a.claimers, ...(a.proofRef === undefined ? {} : { proofRef: a.proofRef }) }
+  }
+
+  /** The requests pending for the fold of `factId` (`step` names them `pending`). */
+  pendingFor(factId: string): readonly string[] {
+    return [...this.#pending].filter(([, p]) => p.factId === factId).map(([k]) => k)
+  }
+
+  /**
+   * Check again every proven answer `select` picks (the user's "check the proof"): adopt its proof
+   * anew with this replica's verifier. One that no longer verifies is dropped, so the step is
+   * answered another way when it is needed again. Returns how many it checked and how many failed.
+   */
+  async recheckProofs(select?: (execKey: string) => boolean): Promise<{ readonly checked: number; readonly failed: number }> {
+    let checked = 0, failed = 0
+    for (const [execKey, a] of [...this.#answers]) {
+      if (a.basis !== 'proven' || (select !== undefined && !select(execKey))) continue
+      const d = await this.#descriptor(a.request.fn)
+      checked++
+      const again = d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined
+        ? await this.#fromProofs(d, a.request, a.keys, a.view)
+        : null
+      if (again !== null && again.outputRoot === a.outputRoot && again.proofRef === a.proofRef) continue
+      failed++
+      if (this.#answers.get(execKey) === a) { this.#answers.delete(execKey); this.#validIn.delete(execKey) }
+    }
+    return { checked, failed }
   }
 
   /**
    * Run every answer this replica took from claims. One that matches becomes executed; one that
    * does not is replaced by what running it gave, and reported (`onOverturn`): a fold that used it
-   * must fold again. Before anything leaves the replica on the strength of a claimed answer (an
-   * effect, a published checkpoint), it is run here.
+   * must fold again. `select` runs only the answers it picks (a sampled audit).
    */
-  async verifyClaimed(): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
+  async verifyClaimed(select?: (answer: DerivationAnswer) => boolean): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
     let verified = 0
     const overturned: DerivationOverturn[] = []
     for (const a of [...this.#displaced, ...this.#answers.values()]) {
-      if (a.basis !== 'claimed') continue
+      if (a.basis !== 'claimed' || (select !== undefined && !select(a))) continue
       const overturn = await this.#verifyAnswer(a)
       if (overturn === null) {
         verified++
@@ -604,7 +961,8 @@ export class DerivationTable implements DeriveHost {
       const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads, view, run))) continue
       for (const [outputRoot, signers] of enough) {
-        if (this.#disproved.has(claimKey(keys, readsRoot, outputRoot))) continue
+        const key = claimKey(keys, readsRoot, outputRoot)
+        if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue
         qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
       }
     }
@@ -616,6 +974,12 @@ export class DerivationTable implements DeriveHost {
     if (qualifying.length === 0) return null
     const output = await this.#readJson(qualifying[0]!.outputRoot, strict)
     if (output === undefined) return null
+    if (d.profile === MACHINE_PROFILE || (d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs))) {
+      // The machines or the process this output names resume from roots its claimers' runs touched: remember where that advice is
+      const taken = qualifying[0]!
+      const hint = this.#options.claims?.(keys.drvHash).find(c => c.hotPages !== undefined && c.outputRoot === taken.outputRoot && c.readsRoot === taken.readsRoot)?.hotPages
+      if (hint !== undefined) for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)
+    }
     return {
       profile: d.profile, request, keys, output,
       outputRoot: qualifying[0]!.outputRoot,
@@ -672,7 +1036,8 @@ export class DerivationTable implements DeriveHost {
    * Anything else it reaches for ends it `content:undeclared`, which `#execute` treats as a fault of
    * the run, never as its outcome: a replica that trusted a claim would otherwise fold differently.
    */
-  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined, run?: DeriveScheduling) {
+  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined, run?: DeriveScheduling,
+    onWorkingSets?: (sets: readonly MachineWorkingSet[]) => void) {
     const partition = this.#options.partition ?? 'public'
     // A host that queries the log reads it as the asking reducer does: its topics, through their programs
     const log = d.queriesLog === true ? view : undefined
@@ -702,7 +1067,73 @@ export class DerivationTable implements DeriveHost {
       reportUsage: true,
       // A machine run is long work, unless the call that asked waits on it
       ...scheduled(run, method === 'derive' ? 'long' : undefined),
+      ...(onWorkingSets !== undefined ? { onMachineWorkingSets: onWorkingSets } : {}),
     })
+  }
+
+  /**
+   * Before a machine run, or a quantum of a resident Wasm process, here: fetch the memory pages it is
+   * likely to touch, one request per tree level (docs/LAZY_MEMORY.md, D), so it does not stop for
+   * each page it lacks. The advice is what a run touched at a root this request resumes from: a
+   * claim of this very run, or the claim of the answer whose output named the root. Best effort and
+   * outside the run: what it fetches changes what this replica holds, never what the run reads,
+   * outputs or is charged.
+   */
+  async #prefetchPages(keys: DeriveKeys, resumes: readonly string[]): Promise<void> {
+    const fetch = this.#options.fetchClaimNodes
+    if (fetch === undefined) return
+    const partition = this.#options.partition ?? 'public'
+    const roots = resumes.filter(h => !this.#pagesHeld.has(h))
+    if (roots.length === 0) return
+    const refs = new Set<string>()
+    for (const c of this.#options.claims?.(keys.drvHash) ?? []) if (c.hotPages !== undefined) refs.add(c.hotPages)
+    for (const root of roots) {
+      const ref = this.#hintRefs.get(root)
+      if (ref !== undefined && !this.#hotPages.has(root)) refs.add(ref)
+    }
+    const unread = [...refs].flatMap(r => {
+      const h = CAS_REF.exec(r)?.[1]
+      return h !== undefined && !this.#hintsRead.has(h) ? [h] : []
+    }).slice(0, HOT_PAGES_NODES_PER_RUN)
+    const absent: string[] = []
+    for (const h of unread) if (await this.#options.cas.get(h, partition) === null) absent.push(h)
+    if (absent.length > 0) await fetch(absent).catch(() => {})
+    for (const h of unread) {
+      remember(this.#hintsRead, h, true)
+      const node = await this.#options.cas.get(h, partition)
+      if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES) continue
+      for (const set of parseMachineHotPages(node.bytes) ?? []) {
+        for (const root of [set.from, ...set.to]) if (root !== null && !this.#hotPages.has(root)) remember(this.#hotPages, root, set.pages)
+      }
+    }
+    for (const root of roots) {
+      const pages = this.#hotPages.get(root)
+      if (pages === undefined) continue
+      remember(this.#pagesHeld, root, true)
+      await prefetchMerklePages(this.#options.cas, root, pages, { partition, fetch }).catch(() => 0)
+    }
+  }
+
+  /** The memory root a quantum resumes from: its checkpoint's (fetched if this replica lacks it), or none. */
+  async #quantumMemoryRoot(inputs: JsonValue): Promise<string[]> {
+    const fetch = this.#options.fetchClaimNodes
+    const checkpoint = isWasiQuantum(inputs) ? (inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot : undefined
+    const hash = typeof checkpoint === 'string' ? CAS_REF.exec(checkpoint)?.[1] : undefined
+    if (hash === undefined || fetch === undefined) return []
+    const partition = this.#options.partition ?? 'public'
+    let node = await this.#options.cas.get(hash, partition)
+    if (node === null) {
+      await fetch([hash]).catch(() => {})
+      node = await this.#options.cas.get(hash, partition)
+    }
+    if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown }
+      const root = parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
+      return root === undefined ? [] : [root]
+    } catch {
+      return []
+    }
   }
 
   #queryTopicFn(view: DeriveView | undefined, maxFuel: number, run?: DeriveScheduling): ProcTopicQueryFn | undefined {
@@ -773,8 +1204,22 @@ export class DerivationTable implements DeriveHost {
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
     const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run) }
-    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
-    return runDerivationJob(job, { ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }) })
+    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(await this.#forWorker(job), env)
+    return runDerivationJob(job, {
+      ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
+      ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
+      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),
+      // A lazy resume brings the pages it misses without ending the run
+      ...(this.#options.fetchClaimNodes === undefined ? {} : { fetchNodes: this.#options.fetchClaimNodes }),
+    })
+  }
+
+  /**
+   * `job` as a worker takes it: with the verifier itself, not its loader (loaded here first). A
+   * worker keeps no builds: it compiles a side module itself, to the same result.
+   */
+  async #forWorker(job: DerivationJob): Promise<DerivationJob> {
+    return job.kind === 'wasi-proc-v3' && this.#zkVerifier !== undefined ? { ...job, zkVerifier: await this.#zkVerifier() } : job
   }
 
   /**
@@ -782,54 +1227,72 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; workingSets?: readonly MachineWorkingSet[] }> {
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({
         reason: 'host-fault', detail: `CONTINUATION_RUNNER_UNAVAILABLE:${request.fn}`,
       })
+      this.#options.onRun?.(d.profile)
       const cas = this.#options.cas
       const prepared = await prepareContinuation(cas, request, this.#options.logId, this.#executedSteps, maxReplaySteps)
       for (const edge of prepared.replay) {
         // Every edge goes through the same adapter and durable step write. No nested
         // replay, signed claims, or publication of old steps as work of the new fact.
-        const verified = await this.#executed(d, edge.request, this.#keys(edge.request, d), undefined, 0, run)
+        const verified = await this.#executed(d, edge.request, this.#keys(edge.request, d), undefined, 0, undefined, run)
         if (verified.continuationStepRef !== edge.ref) throw new Error('CONTINUATION_CANDIDATE_MISMATCH')
         this.#executedSteps.add(edge.ref)
       }
       const output = await checkedContinuationOutput(cas, await runner(cas, d, prepared.inputs), prepared)
       return { output, reads: { context: null } }
     }
+    this.#options.onRun?.(d.profile)
     if (d.profile === WASI_PROC_V3_PROFILE) {
       const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
-      const res = await this.#runJob({
+      await this.#prefetchPages(keys, await this.#quantumMemoryRoot(request.inputs))
+      // A one-shot run this device may have to stop runs where an abort can end it. A job's step
+      // stops at its fuel slices instead.
+      const lane = signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined
+      const res = lane !== undefined ? await lane.run({
+        cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
+        partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(queryTopic !== undefined ? { queryTopic } : {}),
+        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
+        // A worker takes the verifier itself, not its loader: loaded before the run goes there
+        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: await this.#zkVerifier() }),
+      }, signal!) : await this.#runJob({
         kind: 'wasi-proc-v3',
         descriptor: d,
         inputs: request.inputs,
         context: request.context,
         partition: this.#options.partition ?? 'public',
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
-        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
         drvHash: keys.drvHash,
       }, queryTopic, run)
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
         ? { ...(res.reads as Record<string, JsonValue>), mountedDrive: true }
         : res.reads!
-      return { output: res.output, reads }
+      const usage = (res.output as { usage?: UsageVector } | null)?.usage
+      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
+      return { output: res.output, reads: reads as JsonValue, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)
+      const usage = (res.output as { usage?: UsageVector } | null)?.usage
+      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
       return { output: res.output, reads: { context: request.context } }
     }
-    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run)
+    await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
+    let workingSets: readonly MachineWorkingSet[] = []
+    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run, sets => { workingSets = sets })
+    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })
     }
     const v = res.ok ? res.value as { output?: JsonValue; reads?: JsonValue } | null : null
-    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads }
+    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads, workingSets }
     return { output: { rejected: res.ok ? 'derive:invalid_output' : res.code }, reads: { context: request.context } }
   }
 }
@@ -851,14 +1314,16 @@ export class DerivationClaimIndex {
     for (const c of extractClaimAssertions(fact)) {
       if (c.kind !== 'execution') continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
-      const ctx = c.context as { readonly reads?: unknown } | null
+      const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
+      const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const key = `${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId })
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId,
+        ...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}) })
     }
   }
 

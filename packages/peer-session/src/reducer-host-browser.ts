@@ -6,6 +6,7 @@
  */
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWasiRunLane, type WasiRunLane } from '../../materializer/src/wasi-run-lane.js'
 
 /** Name prefix of a reducer worker (`<prefix><pool index>`). */
 export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'
@@ -57,4 +58,15 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
     ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
     ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
   })
+}
+
+/**
+ * A run lane on nested dedicated Workers (`modules.derive.runLane`): each abortable one-shot run
+ * gets a fresh worker of this Worker's own script, named `chronolog-reducer:run`, terminated when
+ * the run ends or is aborted.
+ */
+export function createBrowserWasiRunLane(options: Pick<BrowserReducerHostOptions, 'url'> = {}): WasiRunLane {
+  const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
+  if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
+  return createWasiRunLane(() => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}run` })))
 }

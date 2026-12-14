@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
@@ -7,7 +8,7 @@ import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -193,8 +194,10 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
     ] }
     const getContent = host.getContent.bind(host)
-    const missing = vi.spyOn(host, 'getContent').mockImplementation((logId, hashes, options) =>
-      hashes.includes(programHash) ? Promise.resolve({ nodes: [], absent: [programHash] }) : getContent(logId, hashes, options))
+    // The host withholds the program, asked for or carried in a closure answer.
+    const missing = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) =>
+      hashes.includes(programHash) ? { nodes: [], absent: [programHash] }
+        : await getContent(logId, hashes, options).then(got => ({ ...got, nodes: got.nodes.filter(node => node.hash !== programHash) })))
     try {
       await expect(scratch.submit(submission)).rejects.toMatchObject({ reason: 'missing-content' })
       expect(missing.mock.calls.some(([, hashes]) => hashes.includes(programHash))).toBe(true)
@@ -252,4 +255,130 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await truster.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
     expect(await truster.cas.get(wasmRef.replace(/^cas:sha256-/u, ''), 'public')).toBeNull()
   }, 30_000)
+
+  it('fetches a cold executing replica\'s program and package in a few closure answers, not one request per tree level', async context => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice,
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
+    })
+    const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: false } })
+    context.onTestFinished(() => writer.close())
+    await writer.sync()
+    // The proof fixture's tool (`cat` of each path) over a package of 40 files.
+    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+    const files: Record<string, string> = {}
+    for (let i = 0; i < 40; i++) files[`lib/m${String(i).padStart(2, '0')}.py`] = `module ${i}\n`
+    const data = await putTreeDag(writer.cas, files, 'public')
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef((await putBlobDag(writer.cas, tool, 'public')).hash), packages: { data: data.ref },
+      maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 400_000_000,
+    })
+    const args = JSON.stringify(['tool', 'cat', ...Object.keys(files).map(path => `/pkg/data/${path}`)])
+    const reducer = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ${args} }, context: {} });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: { last: out.stdout, exitCode: out.exitCode } };
+  },
+  query(state) { return state; },
+};`
+    const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    const op = await writer.write('tool', 'run', {})
+    expect((await op.finalized()).outcome).toBe('accepted')
+    const expected = { last: Object.values(files).join(''), exitCode: 0 }
+    expect(await writer.query('tool', null)).toEqual(expected)
+
+    // A cold replica that executes fetches the descriptor's closure (program and package) when its
+    // run first faults: answers carry what the requested nodes link, so it takes a few requests,
+    // not one per level of the tree.
+    const requests = vi.spyOn(host, 'getContent')
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(),
+      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    expect(await reader.query('tool', null)).toEqual(expected)
+    // Level by level the same fetch takes 5 requests (descriptor, program and package, files...).
+    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, true])
+  }, 30_000)
+  it('answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content', async context => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const bob = createLogIdentity({ accountId: 'bob' })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice,
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool', 'plain'] }],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
+      const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest } })
+      context.onTestFinished(() => app.close())
+      await app.sync()
+      return app
+    }
+    const writer = await open(alice, { mode: 'execute' }, true)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+    const std = await seedStandardModules(writer.cas)
+    const programHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(programHash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+    })
+    // Each run keeps its read set; 'plain' asks without reads: true (or with another value) and gets the output alone.
+    const reducer = (reads: string) => `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const answer = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['tool'], intentId: tx.opId }, context: { drive: ctx.topic('vfs') }${reads} });
+    const out = ${reads === '' || reads.includes("'yes'") ? 'answer' : 'answer.output'};
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: [...(state || []), { last: out.stdout, keys: Object.keys(answer).sort(), reads: answer.reads ?? null }] };
+  },
+  query(state) { return state; },
+};`
+    const bind = async (topic: string, reads: string) => expect((await writer.session.bindTopic({ domain: 'os', topic,
+      module: casRef(await writer.cas.put(utf8(reducer(reads)), [], 'public')), config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    await bind('tool', ', reads: true')
+    await bind('plain', ", reads: 'yes'")
+    const write = async (topic: string, command: string, input: unknown) => expect(await (await writer.write(topic, command, input)).finalized()).toMatchObject({ outcome: 'accepted' })
+    const seed = (text: string) => write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text } })
+
+    await seed('first-bytes')
+    await write('tool', 'run', {})
+    await write('plain', 'run', {})
+    // The same bytes written again (a new version, a later time) and then other bytes
+    await seed('other')
+    await seed('first-bytes')
+    await write('tool', 'run', {})
+    await seed('other-bytes')
+    await write('tool', 'run', {})
+
+    type Run = { readonly last: string; readonly keys: readonly string[]; readonly reads: { readonly entries: Record<string, { readonly kind: string; readonly contentRef: string | null; readonly size: number } | null>; readonly pure: boolean } | null }
+    const runs: readonly Run[] = await writer.query('tool', null)
+    expect(runs.map(r => r.last)).toEqual(['first-bytes', 'first-bytes', 'other-bytes'])
+    expect(runs[0]!.keys).toEqual(['output', 'reads'])
+    const first = runs[0]!.reads!
+    expect(first.pure).toBe(false)
+    expect(first.entries['/in.txt']).toEqual({ kind: 'file', contentRef: expect.stringMatching(/^cas:sha256-[0-9a-f]{64}$/u), size: 'first-bytes'.length })
+    // A path the run looked up and did not find
+    expect(Object.entries(first.entries).filter(([, e]) => e === null).map(([path]) => path)).toContain('/out.txt')
+    // By content: the same bytes again give the same entry; other bytes another
+    expect(runs[1]!.reads!.entries['/in.txt']).toEqual(first.entries['/in.txt'])
+    expect(runs[2]!.reads!.entries['/in.txt']).toEqual({ kind: 'file', contentRef: expect.stringMatching(/^cas:sha256-/u), size: 'other-bytes'.length })
+    expect(runs[2]!.reads!.entries['/in.txt']!.contentRef).not.toBe(first.entries['/in.txt']!.contentRef)
+    // Without reads: true, the output alone, as before
+    expect(await writer.query('plain', null)).toEqual([{ last: 'first-bytes', keys: expect.not.arrayContaining(['reads']), reads: null }])
+
+    // A trusting replica takes alice's claims without running the program, and reports the same read sets
+    await truster.sync()
+    expect(await truster.query('tool', null)).toEqual(runs)
+    expect(await truster.cas.get(programHash, 'public')).toBeNull()
+  }, 60_000)
 })

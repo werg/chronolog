@@ -177,7 +177,10 @@ export const STANDALONE_SPECS = {
       index: 'packages/sqlite-cas/src/index.ts',
     },
     portableEntries: ['index'],
+    // Its fuel meter comes from the materializer, whose stoppable-build compiler loads binaryen on demand.
+    dynamicExternals: ['binaryen'],
     allowedTypeImports: ['quickjs-emscripten-core'],
+    dependencies: { binaryen: '123.0.0' },
     assets: [
       { src: 'packages/sqlite-cas/wasm/sqlite-cas.wasm', dest: 'wasm/sqlite-cas.wasm' },
       { src: 'packages/sqlite-cas/wasm/manifest.json', dest: 'wasm/manifest.json' },
@@ -224,10 +227,13 @@ export const STANDALONE_SPECS = {
     },
     portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts'],
     externals: ['quickjs-emscripten-core', '@jitl/quickjs-ng-wasmfile-release-sync'],
-    allowedTypeImports: ['quickjs-emscripten-core'],
+    // The stoppable-build compiler loads binaryen when a run first compiles; nothing else reaches it.
+    dynamicExternals: ['binaryen'],
+    allowedTypeImports: ['quickjs-emscripten-core', 'binaryen'],
     dependencies: {
       'quickjs-emscripten-core': '0.32.0',
       '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
+      binaryen: '123.0.0',
     },
     assets: [
       { src: 'packages/materializer/reducer-env.d.ts', dest: 'reducer-env.d.ts' },
@@ -247,12 +253,14 @@ export const STANDALONE_SPECS = {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { readFile } from 'node:fs/promises'
-        import { QuickJsSandbox } from '@chronolog/materializer'
+        import { QuickJsSandbox, loadWasmContinuationCompiler } from '@chronolog/materializer'
         import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
         import { typedReducer } from '@chronolog/materializer/reducer-types'
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
         import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
         assert.equal(typeof QuickJsSandbox, 'function')
+        // The compiler's binaryen is a dependency loaded only here, on first use.
+        await loadWasmContinuationCompiler()
         assert.ok(Object.keys(STANDARD_MODULE_SOURCES).includes('chronolog/reducer'))
         const r = typedReducer({ reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } } })
         assert.equal(typeof r.reduce, 'function')

@@ -64,10 +64,13 @@ pub trait Instance {
 
 /// Runs a child process to completion on the same engine.
 pub trait Spawner {
-    /// Run `executables[exe]` as `child`; `Ok((exit code, the finished child))` or how the
-    /// child ended the whole run. The finished child's descriptor table is released by the caller.
-    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process) -> Result<(i32, Process), Stop>;
+    /// Run `executables[exe]` as `child`: its exit code or how it ended, and the finished child
+    /// (`None` only when it never existed). The child's descriptor table is released by the caller.
+    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process) -> (Result<i32, Stop>, Option<Process>);
 }
+
+/// The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux.
+pub const SIGXCPU: i32 = 24;
 
 /// Why a host call did not return to the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +79,9 @@ pub enum Stop {
     Exit(i32),
     /// `FuelExhaustedError`.
     FuelExhausted,
+    /// `ProgramFuelLimitError`: a process used its program's fuel budget. The process whose
+    /// package set the budget stops with `SIGXCPU`; at the root the run ends as `FuelExhausted`.
+    FuelLimit,
     /// `WasmStackExhaustedError` from a child.
     StackExhausted,
     /// A child's guest trap propagating through the parent's call (the engine's `RuntimeError`).
@@ -100,6 +106,19 @@ fn unsupported<T>(what: &str) -> Result<T, Stop> {
 
 // --- Program and witness inputs -----------------------------------------------------------
 
+/// A package's per-program limits (`tool.limits`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub max_memory_bytes: Option<u64>,
+    pub max_fuel: Option<u64>,
+}
+
+impl Limits {
+    pub fn is_empty(&self) -> bool {
+        self.max_memory_bytes.is_none() && self.max_fuel.is_none()
+    }
+}
+
 /// One resolved package program a child may run (`resolveProgram(ref, bin)`).
 #[derive(Clone, Debug, Default)]
 pub struct Executable {
@@ -108,6 +127,16 @@ pub struct Executable {
     pub module: Vec<u8>,
     /// The package's `tool.env` defaults.
     pub env: Vec<(String, String)>,
+    /// The package's `tool.limits`.
+    pub limits: Limits,
+}
+
+/// The part of the run's fuel the running process may use: down to `floor` remaining. `own` when
+/// its program's `maxFuel` set it; otherwise it is the rest of its parent's (`FuelBudget`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Budget {
+    pub floor: u64,
+    pub own: bool,
 }
 
 /// A recorded user lookup answer: `null`, one account or the account list.
@@ -254,6 +283,8 @@ pub struct Shared {
     pub time_ms: i64,
     pub intent_id: String,
     pub max_memory_bytes: u64,
+    /// The running process's fuel budget.
+    pub budget: Budget,
     pub vfs: Vfs,
     pub(crate) descs: Vec<OpenFd>,
     pub(crate) nets: Vec<Net>,
@@ -286,6 +317,36 @@ impl Shared {
         self.remaining = limit;
     }
 
+    /// `wasiProgramMemory`: a program's memory maximum, at most the descriptor's cap.
+    pub fn program_memory(&self, limits: &Limits) -> u64 {
+        limits.max_memory_bytes.unwrap_or(self.max_memory_bytes).min(self.max_memory_bytes)
+    }
+
+    /// `childBudget`: make the running budget that of a program with `max_fuel` started now, and
+    /// return the starting process's, to restore when it ends.
+    pub fn enter(&mut self, max_fuel: Option<u64>) -> Budget {
+        let parent = self.budget;
+        self.budget = match max_fuel {
+            Some(f) if f < self.remaining.saturating_sub(parent.floor) => Budget { floor: self.remaining - f, own: true },
+            _ => Budget { floor: parent.floor, own: false },
+        };
+        parent
+    }
+
+    /// How a process that ran out of its fuel ends: its budget's end, or the run's.
+    pub fn exhausted(&self) -> Stop {
+        if self.budget.floor > 0 {
+            Stop::FuelLimit
+        } else {
+            Stop::FuelExhausted
+        }
+    }
+
+    /// What is left of the running process's budget.
+    fn left(&self) -> u64 {
+        self.remaining.saturating_sub(self.budget.floor)
+    }
+
     /// `FuelMeter.chargeResource('wasmOps', delta)`.
     fn charge_ops(&mut self, delta: u64) -> Result<(), Stop> {
         if self.exhausted {
@@ -314,22 +375,38 @@ impl Shared {
         Ok(())
     }
     /// `syncFuelFromWasm`: settle the instructions the guest metered since the last host call.
+    /// A process that used its own budget is charged exactly that budget.
     pub fn sync_from(&mut self, inst: &mut dyn Instance) -> Result<(), Stop> {
         let rem = inst.fuel();
-        let cap = self.remaining as i64;
-        if rem < cap {
-            self.charge_ops((cap as i128 - rem as i128) as u64)?;
+        let cap = self.left() as i64;
+        if rem >= cap {
+            return Ok(());
         }
-        Ok(())
+        if rem < 0 && self.budget.floor > 0 {
+            self.charge_ops(cap as u64)?;
+            return Err(self.exhausted());
+        }
+        self.charge_ops((cap as i128 - rem as i128) as u64)
     }
     /// `syncFuelToWasm`.
     pub fn sync_to(&mut self, inst: &mut dyn Instance) {
-        inst.set_fuel(self.remaining as i64);
+        inst.set_fuel(self.left() as i64);
+    }
+    /// `chargeUnits`: a charge within the running budget.
+    fn charge_units(&mut self, units: u64) -> Result<(), Stop> {
+        let left = self.left();
+        if self.budget.floor > 0 && units > left {
+            if left > 0 {
+                self.charge(left)?;
+            }
+            return Err(self.exhausted());
+        }
+        self.charge(units)
     }
     fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
         self.sync_from(inst)?;
         let extra = if bytes > 0 { HOST_CALL_FUEL + bytes / HOST_BYTES_PER_FUEL } else { 0 };
-        self.charge(HOST_CALL_FUEL + extra)?;
+        self.charge_units(HOST_CALL_FUEL + extra)?;
         self.sync_to(inst);
         Ok(())
     }
@@ -1695,7 +1772,7 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn posix_spawn(&mut self, sh: &mut Shared, sp: &mut dyn Spawner, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
-        if !(1..=69).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
+        if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
             return Ok(ERRNO_INVAL);
         }
         {
@@ -1710,10 +1787,8 @@ impl Process {
         }
         sh.charge_host(inst, (path_len + len + count * 12) as u64)?;
         let Some(path) = ext_text(inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
-        let name_ok = path.strip_prefix("/pkg/").is_some_and(|n| {
-            (1..=64).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        });
-        if !name_ok || path == "/pkg/." || path == "/pkg/.." {
+        // An absolute path, as the caller resolved it against its own working directory.
+        if !path.starts_with('/') || path.contains('\0') {
             return Ok(ERRNO_NOENT);
         }
         let Some(arg_text) = ext_text(inst.memory(), argv, len) else { return Ok(ERRNO_INVAL) };
@@ -1753,12 +1828,19 @@ impl Process {
                 }
             }
             sh.nets[net].next_pid += 1;
-            // host.spawn(name, args, child, options)
-            let name = &path[5..];
+            // host.spawn(path, args, child, options)
             if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
                 sh.nets[net].next_pid -= 1;
                 return Ok(ERRNO_AGAIN);
             }
+            let Some(name) = package_command(&path) else {
+                // The runtime runs a program file by its path; posix/v1 proves no such run.
+                sh.nets[net].next_pid -= 1;
+                return match sh.vfs.stat(&path)? {
+                    None => Ok(ERRNO_NOENT),
+                    Some(_) => unsupported("wasi_ext.posix_spawn of a program file"),
+                };
+            };
             let Some(pkg) = sh.package_ref(name).map(String::from) else {
                 sh.nets[net].next_pid -= 1;
                 return Ok(ERRNO_NOENT);
@@ -1774,10 +1856,17 @@ impl Process {
             // finishes is released below, as `host.spawn(name, args, child)` then `finally`.
             let table = core::mem::replace(&mut child, Table { files: BTreeMap::new(), handles: BTreeMap::new(), net, pid, ppid: self.table.pid });
             let proc = Process::build(launch, table, self.sink, self.depth + 1);
-            let (code, finished) = sp.spawn(sh, exe, proc)?;
-            child = finished.table;
+            let (status, finished) = run_child(sh, sp, exe, proc);
+            if let Some(finished) = finished {
+                child = finished.table;
+            }
+            // The parent's counter holds what is left also when the child's ending ends the run.
             sh.sync_to(inst);
-            self.children.insert(pid, (code & 255) << 8);
+            let status = match status? {
+                Ending::Exit(code) => (code & 255) << 8,
+                Ending::Signal(signal) => signal & 0x7f,
+            };
+            self.children.insert(pid, status);
             set_u32(inst.memory(), u64::from(out as u32), pid as u32)?;
             Ok(ERRNO_SUCCESS)
         })();
@@ -1836,16 +1925,44 @@ impl Process {
         let child = Process::root(sh, launch, stdin);
         let child = Process { depth: self.depth + 1, ..child };
         let sink = child.sink;
-        let (code, _) = sp.spawn(sh, exe, child)?;
+        let (ending, _) = run_child(sh, sp, exe, child);
         sh.sync_to(inst);
+        // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
+        let (code, signal) = match ending? {
+            Ending::Exit(code) => (code, String::new()),
+            Ending::Signal(signal) => (128 + signal, alloc::format!(",\"signal\":{signal}")),
+        };
         let (out, err) = sh.sink_output(sink);
         let payload = alloc::format!(
-            "{{\"ok\":true,\"exitCode\":{code},\"stdoutBase64\":\"{}\",\"stderrBase64\":\"{}\"}}",
+            "{{\"ok\":true,\"exitCode\":{code}{signal},\"stdoutBase64\":\"{}\",\"stderrBase64\":\"{}\"}}",
             crate::json::base64(out),
             crate::json::base64(err)
         );
         self.write_out(inst, payload.into_bytes(), out_ptr, out_cap)
     }
+}
+
+/// How a child ended, as its parent sees it.
+enum Ending {
+    Exit(i32),
+    Signal(i32),
+}
+
+/// Run `executables[exe]` as `child` within its program's budget (`runSingleWasmInstance` of a
+/// child): a child that used its own budget stops with `SIGXCPU`, and its parent pays exactly
+/// that budget. Any other ending of the run passes on.
+fn run_child(sh: &mut Shared, sp: &mut dyn Spawner, exe: usize, child: Process) -> (Result<Ending, Stop>, Option<Process>) {
+    let max_fuel = sh.executables[exe].limits.max_fuel;
+    let parent = sh.enter(max_fuel);
+    let own = sh.budget.own;
+    let (ended, finished) = sp.spawn(sh, exe, child);
+    sh.budget = parent;
+    let ending = match ended {
+        Ok(code) => Ok(Ending::Exit(code)),
+        Err(Stop::FuelLimit) if own => Ok(Ending::Signal(SIGXCPU)),
+        Err(stop) => Err(stop),
+    };
+    (ending, finished)
 }
 
 /// `WasiExt.launchOption`: a replaced environment (3) or working directory (4).
@@ -1881,6 +1998,13 @@ fn launch_option(sh: &mut Shared, inst: &mut dyn Instance, op: i32, ptr: i32, le
     }
     *env = Some(map);
     Ok(ERRNO_SUCCESS)
+}
+
+/// `packageCommand`: the package `/pkg/<name>` names, or none for any other path.
+fn package_command(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/pkg/")?;
+    let ok = (1..=64).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'));
+    (ok && name != "." && name != "..").then_some(name)
 }
 
 fn topic_ok(topic: &str, base: &str) -> bool {

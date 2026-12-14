@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { runWasiProcessForProof, wasiProcessSaltFromHex, type WasiProcessRun } from './wasi-process-proof.js'
 
@@ -42,8 +42,12 @@ export interface Scenario {
     readonly dirs?: readonly string[]
     readonly updatedAtMs?: number
   }
-  /** Package name → `{ module, env }` (single-entry `wasi-proc-v3` packages). */
-  readonly packages?: Readonly<Record<string, { readonly module: string; readonly env?: Readonly<Record<string, string>> }>>
+  /** Package name → `{ module, env, limits }` (single-entry `wasi-proc-v3` packages). */
+  readonly packages?: Readonly<Record<string, {
+    readonly module: string; readonly env?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits
+  }>>
+  /** Run the root module as a package with these `tool.limits`, not as a bare blob. */
+  readonly rootLimits?: ChronologProgramLimits
   readonly accounts?: Readonly<Record<string, { readonly user: string; readonly uid: number }>>
   /** Topic answers the `queryTopic` host returns, matched by `canonicalJson([topic, query])`. */
   readonly answers?: readonly { readonly topic: string; readonly query: JsonValue; readonly value: JsonValue }[]
@@ -112,18 +116,16 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
     paths.set(bytesToHex(sha256Sync(bytes)), path)
     return bytes
   }
-  const { hash } = await putBlobDag(cas, await load(s.module), 'public')
+  const pack = async (module: string, env?: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => (await putPackageDag(cas, {
+    runtime: 'wasi-proc-v3', wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
+    files: { 'bin/main.wasm': await load(module) },
+    ...(env === undefined && limits === undefined ? {} : { tool: { ...(env === undefined ? {} : { env }), ...(limits === undefined ? {} : { limits }) } }),
+  })).ref
+  const program = s.rootLimits === undefined ? casRef((await putBlobDag(cas, await load(s.module), 'public')).hash) : await pack(s.module, undefined, s.rootLimits)
   const packages: Record<string, string> = {}
-  for (const [name, p] of Object.entries(s.packages ?? {})) {
-    const pkg = await putPackageDag(cas, {
-      runtime: 'wasi-proc-v3', wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
-      files: { 'bin/main.wasm': await load(p.module) },
-      ...(p.env === undefined ? {} : { tool: { env: p.env } }),
-    })
-    packages[name] = pkg.ref
-  }
+  for (const [name, p] of Object.entries(s.packages ?? {})) packages[name] = await pack(p.module, p.env, p.limits)
   const descriptor: WasiProcV3Descriptor = {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(hash),
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program,
     maxMemoryBytes: s.maxMemoryBytes, maxFuel: s.maxFuel,
     ...(Object.keys(packages).length === 0 ? {} : { packages }),
     ...(s.queriesLog === true ? { queriesLog: true } : {}),

@@ -18,20 +18,25 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   let commands: JsonValue = []
   let fuel: { readonly cumulative: number; readonly quantum: number } | undefined
   let stdoutFn: ((stepTime: number) => string) | undefined
-  const run = async (command: string, args: Record<string, JsonValue>, author = 'b'.repeat(64)) => {
+  let request: { readonly inputs: JsonValue } | undefined
+  let once: Record<string, JsonValue> = {}
+  const run = async (command: string, args: Record<string, JsonValue>, author = 'b'.repeat(64), guest?: { readonly account: string | null }) => {
     time++
     const opId = time.toString(16).padStart(64, '0')
     const out = await sandbox.invoke({
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc-tree', exportName: 'default',
       method: 'reduce', state, logId: LOG, publicOnly: false, executionState: null, topics: {}, cas, casPartition: 'public',
       config: { derive: { descriptors: [ROOT(500)] }, ...(capabilities === undefined ? {} : { capabilities }) },
-      tx: { logId: LOG, author, authorTimestampMs: time, opId, operationId: opId },
-      authorityGrants: { ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
+      tx: { logId: LOG, author, authorTimestampMs: time, opId, operationId: opId, ...(guest !== undefined ? { guest } : {}) },
+      authorityGrants: { ['a'.repeat(64)]: ['administrator', 'writer'], ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
-        answer() {
+        answer(asked: { readonly inputs: JsonValue }) {
           invocations++
-          return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
+          request = asked
+          const extra = once
+          once = {}
+          return { output: { ...extra, status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
             commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time },
             ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum' } }
         },
@@ -44,9 +49,12 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     return result
   }
   const proc = (pid: string) => (state as unknown as { procs: Record<string, { step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
-  return { run, proc, executions: () => invocations, commands(next: JsonValue) { commands = next },
+  return { run, proc, executions: () => invocations, request: () => request as { readonly inputs: Record<string, JsonValue> } | undefined, commands(next: JsonValue) { commands = next },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
     stdout(fn: (stepTime: number) => string) { stdoutFn = fn },
+    /** Fields the next quantum's output also carries (a child it spawns). */
+    next: (extra: Record<string, JsonValue>) => { once = extra },
+    state: () => state as unknown as { procs: Record<string, { permissions: Record<string, JsonValue> }> },
   }
 }
 
@@ -67,6 +75,32 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(await run('fork', { pid: 'parent', childPid: 'bad-selector', fromStep: -1 })).toMatchObject({ code: 'proc:invalid_checkpoint_selector' })
     expect(executions()).toBe(2)
     expect(proc('parent').step).toBe(2)
+  })
+
+  it('gives a process its spawn packages as step inputs and keeps them in its identity and its forks', async context => {
+    const { run, proc, request } = await harness(context)
+    const packages = { python3: ROOT(7), lua: ROOT(8) }
+    expect(await run('spawn', { pid: 'py', packages })).toMatchObject({ ok: true })
+    const spawned = proc('py') as unknown as { packages: JsonValue; stateRoot: string }
+    expect(spawned.packages).toEqual(packages)
+    expect(request()!.inputs.packages).toEqual(packages)
+    expect(await run('fork', { pid: 'py', childPid: 'py-fork' })).toMatchObject({ ok: true })
+    expect((proc('py-fork') as unknown as { packages: JsonValue }).packages).toEqual(packages)
+    expect(await run('step', { pid: 'py-fork' })).toMatchObject({ ok: true })
+    expect(request()!.inputs.packages).toEqual(packages)
+    // The package set is part of the process's state root: the same spawn in the same operation
+    // with other packages, or none, has another root.
+    const roots = [spawned.stateRoot]
+    for (const other of [undefined, { python3: ROOT(9), lua: ROOT(8) }]) {
+      const replica = await harness(context)
+      expect(await replica.run('spawn', { pid: 'py', ...(other !== undefined ? { packages: other } : {}) })).toMatchObject({ ok: true })
+      expect(replica.request()!.inputs.packages).toEqual(other)
+      roots.push((replica.proc('py') as unknown as { stateRoot: string }).stateRoot)
+    }
+    expect(new Set(roots).size).toBe(3)
+    for (const invalid of [{ 'no/slash': ROOT(7) }, { python3: 'python3' }, [ROOT(7)], 'python3']) {
+      expect(await run('spawn', { pid: 'bad', packages: invalid })).toMatchObject({ code: 'proc:invalid_packages' })
+    }
   })
 
   it('evicts old step history while retaining exactly the most recent 64 snapshots', async context => {
@@ -128,5 +162,48 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
       .toMatchObject({ ok: true })
     expect(h.proc('promoted')).toMatchObject({ stdout: '\x1b[2JPROMOTED', checkpointRoot: ROOT(1), ramRoot: ROOT(101) })
     expect(h.proc('promoted').stepHistory.at(-1)?.stdout).toBe('\x1b[2JPROMOTED')
+  })
+})
+
+describe('chronolog/proc-tree permissions on a running process', () => {
+  const OWNER = 'b'.repeat(64), MEMBER = 'c'.repeat(64), ADMIN = 'a'.repeat(64), GUEST = 'd'.repeat(64)
+  const anonymous = { account: null }
+
+  it('lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow', async context => {
+    const { run, next, state } = await harness(context)
+    expect(await run('spawn', { pid: 'term', permissions: { deliver: 'writers', signal: 'writers' } })).toMatchObject({ ok: true })
+    // A child process it started (a job), which takes its permissions
+    next({ spawned: [{ pid: 2, command: 'sh', argv: ['sh'], cwd: '/mnt', env: {} }] })
+    expect(await run('step', { pid: 'term' })).toMatchObject({ ok: true })
+    expect(state().procs['term.2']?.permissions).toMatchObject({ deliver: 'writers' })
+    // Where guests write, `writers` lets a guest type
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    // Only its owner or an administrator changes it: a member that may write may not
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members' } }, MEMBER)).toMatchObject({ ok: false, code: 'proc:permissions_denied' })
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members' } }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:permissions_denied' })
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'nobody' } })).toMatchObject({ ok: false, code: 'proc:invalid_permissions' })
+    expect(await run('setPermissions', { pid: 'term', permissions: { read: 'members' } })).toMatchObject({ ok: false, code: 'proc:invalid_permissions' })
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members', signal: 'members' } })).toMatchObject({ ok: true })
+    expect(state().procs['term']?.permissions).toMatchObject({ compute: 'writers', deliver: 'members', signal: 'members', fork: 'owner' })
+    expect(state().procs['term.2']?.permissions).toMatchObject({ deliver: 'members', signal: 'members' })
+    // Read-only for guests, the job included; a member still types
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
+    expect(await run('deliver', { pid: 'term.2', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
+    expect(await run('signal', { pid: 'term', signal: 'SIGINT' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:signal_denied' })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'y' }, MEMBER)).toMatchObject({ ok: true })
+    // An administrator opens it again
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'writers' } }, ADMIN)).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'z' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    // An ended process keeps its permissions
+    expect(await run('signal', { pid: 'term', signal: 'SIGKILL' })).toMatchObject({ ok: true })
+    expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members' } })).toMatchObject({ ok: false, code: 'proc:terminated' })
+  })
+
+  it('takes members at spawn: a guest is refused even with a writer grant, a member is not', async context => {
+    const { run } = await harness(context)
+    expect(await run('spawn', { pid: 'p', permissions: { deliver: 'members' } })).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'g' }, MEMBER, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
+    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'm' }, MEMBER)).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'o' }, OWNER)).toMatchObject({ ok: true })
   })
 })

@@ -26,7 +26,7 @@ export interface LogSessionCheckpointsAccess {
   authorityView: LogAuthorityView | null
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
-  verifyForRelease(domain: string): Promise<boolean>
+  verifyForRelease(domain: string, release: 'final' | 'checkpoint'): Promise<boolean>
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   readonly staleCheckpoints: Set<string>
   readonly logId: LogSession['logId']
@@ -36,6 +36,10 @@ export interface LogSessionCheckpointsAccess {
   readonly store: LogSessionStore | null
   /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
   guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
+  /** Keep a checked checkpoint as a starting point for reads of the past. */
+  keepPastCheckpoint(base: LogCheckpointBase): void
+  /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
+  forgetFolds(domain: string): void
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
@@ -44,7 +48,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   if (session.authorityView === null) return null
   await session.rebuildDomainEngine(domain)
   return session.withDomainLock(domain, async () => {
-    if (!await session.verifyForRelease(domain)) return null
+    if (!await session.verifyForRelease(domain, 'checkpoint')) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
       const throughMs = session.finality(domain).finalThroughMs
@@ -69,19 +73,24 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   })
 }
 
-// A broad layer of binary chunks must not crowd out the many small pages
-// below an index. Keep the original payload allowance for large leaves and
-// allow a further 2 MiB only for pages and indexes.
-const PAGE_BYTES = 16 * 1024
-const MAX_PUBLIC_CHECKPOINT_NODE_BYTES = 64 * 1024
+/** The bytes of working-set nodes a public checkpoint carries at most (`contentClosure`). */
 const PAYLOAD_BUDGET = 2 * 1024 * 1024
-const MAX_PUBLIC_CHECKPOINT_INLINE_BYTES = 4 * 1024 * 1024
 
-/** Every content node the state references (`cas:sha256-…` values) and everything they link. */
+/**
+ * The content a checkpoint carries besides its state. A public checkpoint carries none of what its
+ * state references: its state names content by reference (`cas:sha256-…`), and a reader fetches
+ * what it reads when it reads it (a fold or a query faults the node in), so a visitor pays for what
+ * it looks at and never for a process image, memory page or program it does not touch. Its
+ * publisher puts those roots on the log before the checkpoint (`externalPublicRoots`). It carries
+ * its domain's working set instead (`workingSet`: the modules, imports and configuration its
+ * bindings name at the cut, with every node they link, public nodes only, within
+ * `PAYLOAD_BUDGET`): what any reader needs at once to run the domain, listed in the header so the
+ * claimed root covers it, and hash-checked on install. A private checkpoint carries everything its
+ * state references, sealed with it: its content is readable only through the bundle.
+ */
 async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[]): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
-  const externalPublicRoots: string[] = []
-  if (cas === undefined) return { nodes: [], externalPublicRoots }
+  if (cas === undefined) return { nodes: [], externalPublicRoots: [] }
   const roots = new Set<string>()
   const scan = (v: unknown): void => {
     if (typeof v === 'string') {
@@ -92,74 +101,38 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
   }
   for (const [, , value] of state.topics) scan(value)
   const out: TransferredCasNode[] = []
+  if (isPublic) {
+    let inlineBytes = 0
+    const working = new Set(workingSet)
+    for (const hash of working) {
+      if (inlineBytes >= PAYLOAD_BUDGET) break
+      const encoded = await cas.getRaw(hash, 'public')
+      if (encoded === null || encoded.length > PAYLOAD_BUDGET - inlineBytes) continue
+      out.push({ hash, encoded, partition: 'public' })
+      inlineBytes += encoded.length
+      for (const link of decodeCasNode(encoded).links) working.add(link)
+    }
+    out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
+    return { nodes: out, externalPublicRoots: [...roots].sort() }
+  }
   const seen = new Set<string>()
   const queue = [...roots]
-  let cursor = 0
-  const deferred: TransferredCasNode[] = []
-  let deferredBytes = 0
-  let inlineBytes = 0
-  // The working set comes first, within the payload allowance, with every node it links; the state's
-  // pages fill what is left. Only public content: a private node never rides in a public bundle.
-  const working = new Set(workingSet)
-  const included = new Map<string, readonly string[]>()
-  for (const hash of working) {
-    if (inlineBytes >= PAYLOAD_BUDGET) break
-    const encoded = await cas.getRaw(hash, 'public')
-    if (encoded === null || encoded.length > PAYLOAD_BUDGET - inlineBytes) continue
-    const { links } = decodeCasNode(encoded)
-    included.set(hash, links)
-    out.push({ hash, encoded, partition: 'public' })
-    inlineBytes += encoded.length
-    for (const link of links) working.add(link)
-  }
-  while (cursor < queue.length) {
-    const hash = queue[cursor++]!
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const hash = queue[cursor]!
     if (seen.has(hash)) continue
     seen.add(hash)
-    const carried = included.get(hash)
-    if (carried !== undefined) {
-      for (const link of carried) if (!seen.has(link)) queue.push(link)
-      continue
-    }
     let partition: 'public' | 'private' = 'public'
     let encoded = await cas.getRaw(hash, 'public')
-    if (encoded === null && isPublic) {
-      // A publisher may itself have booted from a sparse checkpoint.
-      // Keep lazy nodes external and check availability before publication.
-      externalPublicRoots.push(hash)
-      continue
-    }
     if (encoded === null) {
       encoded = await cas.getRaw(hash, 'private')
       partition = 'private'
     }
     if (encoded === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`)
-    if (isPublic && (encoded.length > MAX_PUBLIC_CHECKPOINT_NODE_BYTES ||
-      inlineBytes + encoded.length > MAX_PUBLIC_CHECKPOINT_INLINE_BYTES)) {
-      externalPublicRoots.push(hash)
-      continue
-    }
-    const { links } = decodeCasNode(encoded)
-    if (isPublic && links.length === 0 && encoded.length > PAGE_BYTES) {
-      if (deferredBytes + encoded.length <= PAYLOAD_BUDGET) {
-        deferred.push({ hash, encoded, partition })
-        deferredBytes += encoded.length
-      } else externalPublicRoots.push(hash)
-      continue
-    }
-    inlineBytes += encoded.length
     out.push({ hash, encoded, partition })
-    for (const link of links) if (!seen.has(link)) queue.push(link)
-  }
-  for (const node of deferred) {
-    if (inlineBytes + node.encoded.length > PAYLOAD_BUDGET) externalPublicRoots.push(node.hash)
-    else {
-      inlineBytes += node.encoded.length
-      out.push(node)
-    }
+    for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) queue.push(link)
   }
   out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
-  return { nodes: out, externalPublicRoots }
+  return { nodes: out, externalPublicRoots: [] }
 }
 
 /**
@@ -167,12 +140,44 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
  * before installing the base. The cut must be inside the authority's final prefix here (so no later
  * authority fact can change who could sign it). Refused domains replay instead.
  */
+type CheckpointCandidate = { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }
+
+/**
+ * A published checkpoint's bundle checked against its claim: the claim is signed, names this log,
+ * the bundle's domain, cut and root; the authority is final through the cut; the claimer held
+ * `trustedCap` on the domain at the cut; the log is not Paranoid; and no fact was withdrawn since.
+ * Throws the reason otherwise.
+ */
+function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string, { checkpoint, bundle }: CheckpointCandidate, named: (domain: string) => void) {
+  const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
+  const domain = header.domain
+  named(domain)
+  if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
+  const claim = checkpoint.claim
+  if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
+  const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
+  if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
+  const regs = session.authorityView!.atTime(claim.throughMs).registers
+  if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+  if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+  if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
+  return { domain, header, nodes, headerText, claim }
+}
+
+/** The bundle carries every content node its header names, and its count is a count. */
+async function takeContent(session: LogSessionCheckpointsAccess, header: LogCheckpointHeader, nodes: readonly TransferredCasNode[]): Promise<void> {
+  if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
+  const hashes = new Set(nodes.map(n => n.hash))
+  if (nodes.length !== header.nodes.length || header.nodes.some(h => !hashes.has(h))) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
+  await session.modulePrograms?.options.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
+}
+
 export async function installCheckpoints(...args: Parameters<typeof installCheckpointsNow>): ReturnType<typeof installCheckpointsNow> {
   return perfTimeAsync('checkpoint.install', () => installCheckpointsNow(...args))
 }
 
 async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
-  candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
+  candidates: readonly CheckpointCandidate[],
   options?: {
     /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */
     readonly trustedCap?: string
@@ -192,27 +197,14 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   // a replica with no service (peers only) installs a checkpoint a peer handed it alike. The log's
   // genesis is loaded and checked against its id before anything is installed
   await session.logGenesis()
-  for (const { checkpoint, bundle } of candidates) {
+  for (const candidate of candidates) {
       let domain = '?'
       try {
-        const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
-        domain = header.domain
-        if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
-        const claim = checkpoint.claim
-        if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
-        const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
-        if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
-        const regs = session.authorityView!.atTime(claim.throughMs).registers
-        if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
-        if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
-        if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
+        const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
         } else if (session.checkpointBases.has(domain) || session.knownFacts.get(domain)?.size) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
-        if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
-        const hashes = new Set(nodes.map(n => n.hash))
-        if (nodes.length !== header.nodes.length || header.nodes.some(h => !hashes.has(h))) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
-        await session.modulePrograms?.options.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
+        await takeContent(session, header, nodes)
         const base = { ...header, stateRoot: claim.stateRoot }
         if (rebase.has(domain)) {
           for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
@@ -220,8 +212,16 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             session.store?.deleteFact(domain,id)
           }
           session.prunedBehind.delete(domain)
+          // The base it leaves stays a starting point for reads of the past, at its own cut
+          const previous = session.checkpointBases.get(domain)
+          if (previous !== undefined) session.keepPastCheckpoint(previous)
         }
         session.settledEngines.delete(domain)
+        // A fold that went on from the base it leaves goes no further (one holding no fact past it
+        // would otherwise pass for the new base's). Only an install that changes the base gets
+        // here: an empty domain takes its first base, and a rebase a later cut; the same checkpoint
+        // again is refused above, and a reopen restores its base and kept fold without installing
+        session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
         await session.rebuildDomainEngine(domain)
@@ -229,4 +229,25 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }
     }
     return { installed, refused }
+}
+
+/**
+ * Keep published checkpoints as starting points for reads of the past (`LogSession.snapshotAt`),
+ * checked as `installCheckpoints` checks them, whatever history the domain holds. A domain keeps
+ * the newest `PAST_CHECKPOINTS` of them.
+ */
+export async function addPastCheckpoints(session: LogSessionCheckpointsAccess, candidates: readonly CheckpointCandidate[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+  await session.logGenesis()
+  const kept: string[] = []
+  const refused: { domain: string; reason: string }[] = []
+  for (const candidate of candidates) {
+    let domain = '?'
+    try {
+      const { header, nodes, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })
+      await takeContent(session, header, nodes)
+      session.keepPastCheckpoint({ ...header, stateRoot: claim.stateRoot })
+      kept.push(domain)
+    } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }
+  }
+  return { kept, refused }
 }

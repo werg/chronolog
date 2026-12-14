@@ -4,7 +4,7 @@ A resident Asyncify guest asks for an external observation without performing ne
 
 ## Guest ABI
 
-Compile the guest with `compileWasmContinuationPrototype(..., { allowWasi: true, maxMemoryBytes })`. Import `chronolog_proc.await_http(ptr: i32, len: i32) -> i32` with a UTF-8 JSON `chronolog-http/v2` request. A request is at most 8,192 bytes. Include an HTTPS URL, method, and a unique ID. Only a symbolic secret binding may be included. Any data in this request becomes part of process state.
+Compile the guest with `compileWasmContinuation(..., { allowWasi: true, maxMemoryBytes })`. Import `chronolog_proc.await_http(ptr: i32, len: i32) -> i32` with a UTF-8 JSON `chronolog-http/v2` request. A request is at most 8,192 bytes. Include an HTTPS URL, method, and a unique ID. Only a symbolic secret binding may be included. Any data in this request becomes part of process state.
 
 ```json
 {"format":"chronolog-http/v2","id":"weather","url":"https://example.org/weather","method":"GET"}
@@ -17,6 +17,8 @@ int bytes;
 while ((bytes = await_http(request, length)) == 0) {}
 if (bytes > 0 && bytes <= capacity) read_last_out(receipt, bytes);
 ```
+
+A program that cannot import `chronolog_proc` (CPython's `pip`, a shell) makes the same wait through [`/dev/chronolog`](WASI_PROCESSES.md#host-calls-through-devchronolog): write `{"call":"http","request":{"id":"weather","url":"https://example.org/weather","method":"GET"}}` and a newline, then read until end of file, retrying a read that answers `AGAIN`. It reads a JSON line with the status, headers, SHA-256 and length, then the response bytes, whether the receipt inlined them or stored them as a blob.
 
 ## Gateway
 

@@ -19,6 +19,7 @@ import {
   type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { clearWasiProcessProofModules, runWasiProcessForProof } from './wasi-process-proof.js'
 
@@ -60,8 +61,8 @@ const caughtThrow = [0x02, 0x40, 0x1f, 0x40, 1, 0, 0, 0, 0x08, 0, 0x0b, 0x00, 0x
 
 function expectValidEhWasm(source: Uint8Array<ArrayBuffer>): void {
   expect(WebAssembly.validate(source)).toBe(true)
-  expect(WebAssembly.validate(instrumentWasmModule(source, {
-    allowWasiImports: true, allowProcImports: true, allowExceptions: true,
+  expect(WebAssembly.validate(instrumentWasmModule(lowerWasmExceptions(source), {
+    allowWasiImports: true, allowProcImports: true,
   }).bytes)).toBe(true)
 }
 
@@ -291,8 +292,9 @@ async function seedVfsTree(cas: ContentAddressedStore, files: Record<string, str
 }
 
 describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn, pure memo & jets', () => {
-  it('faults cold executables by blob branch without hydrating unrelated package files', async () => {
-    // Force a second tree level and a read-ahead budget smaller than one branch.
+  it('loads a cold executable\'s blob whole in one restart without loading unrelated package files', async () => {
+    // A blob with a second tree level and more chunks than one branch: the first fault in it loads
+    // the whole blob, and nothing else in the package.
     const store = new MemoryBytesStore()
     const writer = new ContentAddressedStore({ store, compression: 'none' })
     const hello = buildHelloWasm('branch')
@@ -314,10 +316,8 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       cas.markPartial()
       const ensureLoaded = cas.ensureLoaded.bind(cas)
       let faults = 0
-      const branches = new Set<string>()
       cas.ensureLoaded = async (hash, partition, options) => {
         faults++
-        if (options?.siblingsOf !== undefined) branches.add(options.siblingsOf)
         return ensureLoaded(hash, partition, options)
       }
       const result = await executeWasiProcV3({
@@ -329,8 +329,7 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       })
       expect(result.output).toMatchObject({ stdout: 'branch', exitCode: 0 })
       expect(cas.hasLoadedSync(lib, 'public')).toBe(false)
-      expect([...branches].some(parent => casRef(parent) !== raw)).toBe(true)
-      expect(faults).toBeLessThan(CAS_BLOB_FANOUT)
+      expect(faults).toBe(1)
     }
   })
 
@@ -548,7 +547,7 @@ describe('wasi-proc-v3 exception isolation', () => {
     ['fuel_exhausted', buildEhWasi([...catchAll, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b]), 30],
     ['stack_exhausted', buildEhWasi([...catchAll, 0x10, 1, 0x0b], { recursive: true }), 100_000],
     ['fuel_exhausted', buildEhWasi([...catchAll, 0x41, 0, 0x41, 10, 0x10, 0, 0x1a, 0x0b], { importName: 'random_get' }), 6],
-    ['trapped', buildEhWasi([0x08, 0]), 2],
+    ['trapped', buildEhWasi([0x08, 0]), 20],
     ['trapped', buildEhWasi([0x00]), 2],
   ] as const)('reports wasi:%s for an uncatchable failure (%#)', async (reason, source, fuel) => {
     expect(await runEhWasi(source, fuel)).toEqual({
@@ -559,21 +558,6 @@ describe('wasi-proc-v3 exception isolation', () => {
   it('keeps proc_exit outside guest exception handling', async () => {
     const source = buildEhWasi([...catchAll, 0x41, 7, 0x10, 0, 0x0b], { importName: 'proc_exit' })
     expect((await runEhWasi(source, 100)).output).toMatchObject({ exitCode: 7 })
-  })
-
-  it('rejects the exception profile for continuation quanta', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const source = buildEhWasi(caughtThrow)
-    expectValidEhWasm(source)
-    const result = await executeWasiProcV3({
-      cas, partition: 'public', inputs: { quantum: {} }, context: {},
-      descriptor: {
-        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-        exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
-        program: casRef(await cas.put(source, [], 'public')), maxMemoryBytes: 65_536, maxFuel: 100,
-      },
-    })
-    expect(result.output).toEqual({ rejected: 'wasi:module_rejected' })
   })
 
   it('omits the default descriptor field and rejects unknown exception profiles', () => {
@@ -686,14 +670,12 @@ it('admits only exact wasi_ext signatures, including every unused duplicate, in 
   ])
   const valid = imports('pipe', [0x7f])
   expect(() => instrumentWasmModule(valid, { allowWasiImports: true })).toThrow(/import_forbidden/)
-  for (const allowExceptions of [false, true]) {
-    const options = { allowProcImports: true, allowExceptions }
-    expect(WebAssembly.validate(instrumentWasmModule(valid, options).bytes)).toBe(true)
-    for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e]), imports('pipe', []),
-      imports('pipe', [0x7f], 0x7e), imports('mmap', Array<number>(7).fill(0x7f))]) {
-      expect(WebAssembly.validate(invalid)).toBe(true)
-      expect(() => instrumentWasmModule(invalid, options)).toThrow(/wasi_ext/)
-    }
+  const options = { allowProcImports: true }
+  expect(WebAssembly.validate(instrumentWasmModule(valid, options).bytes)).toBe(true)
+  for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e]), imports('pipe', []),
+    imports('pipe', [0x7f], 0x7e), imports('mmap', Array<number>(7).fill(0x7f))]) {
+    expect(WebAssembly.validate(invalid)).toBe(true)
+    expect(() => instrumentWasmModule(invalid, options)).toThrow(/wasi_ext/)
   }
 })
 

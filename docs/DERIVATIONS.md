@@ -49,6 +49,18 @@ The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-pr
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
 - Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
 
+A reducer that needs to know what a run read asks for it:
+`derive({ fn, inputs, context, reads: true })` answers `{ output, reads }` instead of the output
+alone. `reads` (`DeriveReadSet`) is `{ entries, pure }`. `entries` names each drive path the run
+looked up, with what is there by content: `{ kind, contentRef, size }` (`contentRef` is the file's
+page or blob root, null for a directory; a symlink adds `target`), or `null` for a path that was not
+there. The entry never carries an inode, version or modification time, so writing the same bytes
+again later gives the same entry. The replica builds it from the answer's stored read set and the
+request's drive, so an executing replica and one that took a claim report the same read set. The
+flag is not part of the derivation's key, and the answer is charged by its bytes like any other.
+A descriptor whose read set names no drive paths (a machine, a pinned process) reports `null`.
+The content the entries name is readable by the reducer, as the drive it came from is.
+
 `chronolog_proc.user_lookup(namePtr, nameLen, uid, outPtr, outCap) -> i32` looks up
 `{ user, uid }` in `context.accounts` (a map or array). A nonempty name takes priority over
 `uid`; otherwise a nonnegative `uid` selects a user, and a negative one enumerates users sorted by
@@ -86,6 +98,12 @@ A `chronolog/vfs` binding may set `config.policy`:
 | `lockedPaths` | `{ prefix, topic, flag }[]`: a truthy flag on the named topic locks the prefix to non-admin writes. |
 | `maxFileBytes` | Limits resulting file bytes (UTF-8, decoded base64, sparse growth or inspectable CAS blob length). `writeFile` accepts `casRef` for a raw blob or blob DAG. |
 
+`writeFile { path, pageRoot }` copies a file by reference: the file takes the pages another file
+(or an earlier version, as a restore from a past moment does) holds, with the size and page size
+those pages record, and no byte crosses again. It must come alone (no `text`, `base64`, `bytes`,
+`ref`, `casRef` or `replace: false`), else `vfs:invalid_ref`; a different `pageSize` is
+`vfs:page_size_mismatch`, and `maxFileBytes` applies to the copy.
+
 These are write ACLs, not read confidentiality. Direct commands and staged `applyFrom` use the same
 policy and normalized absolute paths; `.` and `..` are not path segments. Moves and deletes cannot
 cross protected subtrees. Size checks also apply to administrators. Bind account and lock-flag
@@ -103,6 +121,39 @@ without conferring any parent-log capabilities. It runs the actual programs and 
 derivations in a copy-on-write in-memory CAS. Cold reads consult the parent CAS and remote service;
 fetches and outputs stay in the overlay. It cannot be shared or published and closing it discards
 its local content. Scratchpads do not follow the parent by default.
+
+**Reading a past moment.** `app.readViewAt({ factId })` (or `{ atMs }`) is a `LogReadView` of the
+application just after that write in this device's fold order (or after every write at or before
+that time), with `at: { factId, authorTimeMs, final, pending, withheld }` and `cost: { reused,
+folded }`. Each domain goes on from the furthest engine this device kept at or before the moment
+(a copy of the live fold kept every 64 facts, the live or settled fold, a copy an earlier read of
+the past kept, else the latest checkpoint at or before the moment, or the genesis) and folds the facts after it with the answers this
+device recorded (executed or proved) and the claims it trusts. A session that executes trusts its
+own claims there, so its answers outlive a reopen. Nothing runs (an engine it reuses from the live fold gets programs that never run first): a step neither answers stays
+pending (`at.pending` names it, and its domain shows the state before its fact), and content is
+fetched as the fold asks for it, as in any fold. The view commits to the authority and bindings as
+of the moment and to no local view, so its state root and query answers are those of a replica that
+folded exactly up to the moment, also after a reopen and on a cold replica. It refuses with
+`TIME_TRAVEL_UNKNOWN_FACT`, `TIME_TRAVEL_BEFORE_HISTORY` (before the log, or before a domain's
+checkpoint, whose history this device does not hold, other than at a checkpoint's own cut) and `TIME_TRAVEL_NO_ACCESS` (a write in a
+private domain this device could not read then or cannot now; `access` says which). Other private
+domains it cannot read are left out and listed in `at.withheld`. The owner port serves it
+(`RemoteLogApplication.readViewAt`). `app.keepPastCheckpoints(checkpoints)` keeps published
+checkpoints (checked as a checkpoint to start from is, and outdated by a later withdrawal) as
+starting points, the newest eight per domain, across reopen (also over the owner port; a domain
+that starts again from a newer checkpoint after the service dropped history it had not read keeps
+the base it leaves the same way): a read at or after one starts there
+rather than at the genesis, and a device that started from a newer checkpoint reads the state at an
+older one's exact cut (`{ atMs: checkpoint.throughMs }`); moments between them stay before its
+history. It is a read: it adds no transition to the fold, so the
+bounded fold models are unchanged.
+
+`app.branch({ domain, shared, follow: false, at: { factId } })` starts a branch from that moment,
+folded the same way and then run with the log's own programs and latest bindings. A shared one
+names the moment as its fork base (the final prefix through a time every fact of which is at or
+before it, then the tail through it), which every participant folds. A branch from the past does
+not follow the log (`follow: true` is `BRANCH_AT_FOLLOW_UNSUPPORTED`), a rebase returns it to that
+moment, and a moment with a pending step is `BRANCH_AT_PENDING`.
 
 In the ordinary `executeWasiProcV3` command path, `fd_read` and `fd_pread` copy only the requested ranges from committed drive files and immutable package blobs into guest buffers. A package directory can be inspected without fetching its `libRoot` index. A file stat reads its blob root to determine logical size. The first write to a committed drive file still materializes a writable copy. Repeated append writes grow that copy geometrically. The per-invocation program cache reuses compiled modules on CAS and query retries while each execution gets fresh guest memory.
 

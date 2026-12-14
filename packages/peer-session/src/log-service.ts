@@ -78,7 +78,7 @@ export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
-export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
+export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
   capable,
@@ -481,10 +481,11 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
   if (!Array.isArray(args) || (args.length !== 2 && args.length !== 3) || typeof args[0] !== 'string' || !Array.isArray(args[1])) return false
   if (!args[1].every(hash => typeof hash === 'string')) return false
   if (args.length === 2) return true
-  const options = args[2] as { encodings?: unknown } | null
+  const options = args[2] as { encodings?: unknown; closure?: unknown } | null
   if (options === null || typeof options !== 'object' || Object.getPrototypeOf(options) !== Object.prototype) return false
-  return Object.keys(options).every(k => k === 'encodings') && (options.encodings === undefined ||
-    (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
+  return Object.keys(options).every(k => k === 'encodings' || k === 'closure') && (options.encodings === undefined ||
+    (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string'))) &&
+    (options.closure === undefined || typeof options.closure === 'boolean')
 }
 
 /** A `getContent` answer: CBOR, the only encoding it has (a request without `Accept: application/cbor` is refused first). */
@@ -496,7 +497,7 @@ function contentReply(result: unknown, cache = 'no-store'): Response {
 
 async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
   const args = getArguments(new URL(request.url))
-  if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings in a' })
+  if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings and closure in a' })
   try {
     const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.

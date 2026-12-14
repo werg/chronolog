@@ -2,6 +2,7 @@
 import { Worker } from 'node:worker_threads'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
+import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
 
 /** The pool's size and timing (`WorkerReducerHostOptions`) pass through unchanged. */
 export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'maxWorkers' | 'nestedWorkers' | 'agingMs' | 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
@@ -66,4 +67,17 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
     ...(options.spareAfterMs === undefined ? {} : { spareAfterMs: options.spareAfterMs }),
   })
+}
+
+/**
+ * A run lane on `worker_threads` (`modules.derive.runLane`): each abortable one-shot run gets a
+ * fresh worker of the reducer worker module, terminated when the run ends or is aborted.
+ */
+export function createNodeWasiRunLane(options: Pick<NodeReducerHostOptions, 'workerUrl' | 'eval' | 'execArgv'>): WasiRunLane {
+  return createWasiRunLane(() => nodeReducerEndpoint(new Worker(options.workerUrl, {
+    name: 'chronolog-reducer:run',
+    workerData: { lane: 'run' },
+    ...(options.eval === true ? { eval: true } : {}),
+    ...(options.execArgv === undefined ? {} : { execArgv: [...options.execArgv] }),
+  })))
 }

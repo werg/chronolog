@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createPeerMediaAndStreams, RENEGOTIATION_STALL_MS } from './renegotiation.js'
+import { APP_STREAM_PACKET_BYTES, createPeerMediaAndStreams, MAX_APP_STREAM_MESSAGE_BYTES, RENEGOTIATION_STALL_MS } from './renegotiation.js'
 import type { PeerIceCandidate, PeerNegotiationFailure, RtcDataChannel, RtcPeerConnection, RtcSignalMessage } from './types.js'
 
 class MockChannel extends EventTarget implements RtcDataChannel {
@@ -243,5 +243,105 @@ describe('W3C Perfect Negotiation and dynamic app:* streams', () => {
     expect(failures).toEqual([{ reason: 'stalled', signalingState: 'have-remote-offer', failures: 1 }])
     expect(sent).toEqual([{ kind: 'description', description: { type: 'answer', sdp: 'v=0\r\no=answer\r\n' } }])
     stop.abort()
+  })
+
+  describe('app streams to a peer whose SCTP max-message-size is 256 KiB', () => {
+    const SCTP_MAX_MESSAGE = 256 * 1024
+    /** Two runtimes joined by one app channel: what one side sends, the other receives, unless `wire` holds it. */
+    const linked = (ordered = true) => {
+      const stop = new AbortController()
+      const leftPc = new MockPeerConnection(), rightPc = new MockPeerConnection()
+      const left = createPeerMediaAndStreams(leftPc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+      const right = createPeerMediaAndStreams(rightPc, stop.signal, { onUnexpectedPreAuthChannel() {} })
+      left.attachInBandSignaling({ polite: true, async send() {} })
+      right.attachInBandSignaling({ polite: false, async send() {} })
+      let inbound: ReturnType<typeof right.streams.open> | undefined
+      right.streams.onStream(stream => { inbound = stream })
+      const outbound = left.streams.open('bulk', { ordered })
+      const sending = leftPc.createdChannels.at(-1)!
+      const receiving = new MockChannel('app:bulk', ordered)
+      rightPc.dispatchEvent(Object.assign(new Event('datachannel'), { channel: receiving }))
+      const packets: ArrayBuffer[] = []
+      let hold = false
+      // A browser refuses a message over the peer's max-message-size: RTCDataChannel.send throws
+      sending.send = (data: ArrayBuffer | string): void => {
+        const size = typeof data === 'string' ? new TextEncoder().encode(data).byteLength : data.byteLength
+        if (size > SCTP_MAX_MESSAGE) throw new TypeError('Message too large')
+        const copy = typeof data === 'string' ? data : data.slice(0)
+        if (hold) packets.push(copy as ArrayBuffer)
+        else receiving.dispatchEvent(new MessageEvent('message', { data: copy }))
+      }
+      const reader = inbound!.messages()[Symbol.asyncIterator]()
+      return {
+        outbound, reader, packets, stop,
+        holding: (on: boolean) => { hold = on },
+        arrive: (packet: ArrayBuffer) => { receiving.dispatchEvent(new MessageEvent('message', { data: packet })) },
+      }
+    }
+
+    it('sends a message up to the stream limit in packets the peer takes, and receives it whole', async () => {
+      const { outbound, reader, packets, holding, arrive, stop } = linked()
+      const big = new Uint8Array(MAX_APP_STREAM_MESSAGE_BYTES)
+      for (let i = 0; i < big.length; i++) big[i] = (i * 7) & 255
+      holding(true)
+      expect(() => outbound.send(big)).not.toThrow()
+      expect(packets.length).toBeGreaterThan(1)
+      expect(Math.max(...packets.map(p => p.byteLength))).toBeLessThanOrEqual(APP_STREAM_PACKET_BYTES)
+      for (const packet of packets) arrive(packet)
+      const got = (await reader.next()).value as Uint8Array
+      expect(got.byteLength).toBe(big.byteLength)
+      expect(Buffer.compare(got, big)).toBe(0)
+      holding(false)
+      // Text crosses as text, characters split across packets included
+      const text = 'é€𝄞'.repeat(60_000)
+      expect(() => outbound.send(text)).not.toThrow()
+      expect((await reader.next()).value).toBe(text)
+      // Small and empty messages still cross alone, in order
+      outbound.send(new Uint8Array([1, 2, 3]))
+      outbound.send('')
+      expect((await reader.next()).value).toEqual(new Uint8Array([1, 2, 3]))
+      expect((await reader.next()).value).toBe('')
+      // One byte over the limit is refused before anything is sent
+      holding(true)
+      packets.length = 0
+      expect(() => outbound.send(new Uint8Array(MAX_APP_STREAM_MESSAGE_BYTES + 1))).toThrow('WEBRTC_STREAM_MESSAGE_TOO_LARGE')
+      expect(packets).toEqual([])
+      stop.abort()
+    })
+
+    it('puts interleaved and reordered packets of an unordered stream together, and drops a message missing one', async () => {
+      const { outbound, reader, packets, holding, arrive, stop } = linked(false)
+      const message = (fill: number) => new Uint8Array(3 * APP_STREAM_PACKET_BYTES).fill(fill)
+      holding(true)
+      outbound.send(message(1))
+      const first = packets.splice(0)
+      outbound.send(message(2))
+      const second = packets.splice(0)
+      outbound.send(message(3))
+      const third = packets.splice(0)
+      expect([first.length, second.length, third.length]).toEqual([4, 4, 4])
+      // The first loses a packet; the second and third arrive interleaved, each in reverse
+      for (let i = 3; i >= 0; i--) {
+        if (i !== 1) arrive(first[i]!)
+        arrive(second[i]!)
+        arrive(third[i]!)
+      }
+      // A packet repeated, and packets that are not this framing, change nothing
+      arrive(second[0]!)
+      arrive(new Uint8Array([0, 0, 0, 0, 9, 0, 5, 0, 2]).buffer)
+      arrive(new Uint8Array(4).buffer)
+      // More messages that each lose a packet: the oldest unfinished ones are given up, never delivered in part
+      for (let fill = 4; fill < 9; fill++) {
+        outbound.send(message(fill))
+        for (const packet of packets.splice(0).slice(1)) arrive(packet)
+      }
+      outbound.send(new Uint8Array([7]))
+      for (const packet of packets.splice(0)) arrive(packet)
+      expect((await reader.next()).value).toEqual(message(2))
+      expect((await reader.next()).value).toEqual(message(3))
+      expect((await reader.next()).value).toEqual(new Uint8Array([7]))
+      stop.abort()
+      expect((await reader.next()).done).toBe(true)
+    })
   })
 })

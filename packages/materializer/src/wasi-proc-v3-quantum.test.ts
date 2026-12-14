@@ -1,15 +1,21 @@
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
-import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
-import { perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
+import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { bytesToBase64, decodeUtf8, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
+import { digestStr } from './wasi-proc-v3-vfs.js'
+import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import {
+  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE,
+} from './wasi-proc-v3.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -50,7 +56,7 @@ async function fixture(body: string, partition: 'public' | 'private' = 'public',
   wasm.dispose()
   const store = new MemoryBytesStore()
   const cas = appCas ?? new ContentAddressedStore({ store })
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), partition)
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 }
@@ -252,6 +258,400 @@ it('pins only the selected account and restores the user lookup output buffer ac
   expect(second.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
 })
 
+// A resident process mounts the same read-only, content-addressed `/pkg` view as a one-shot run.
+async function guest(cas: ContentAddressedStore, body: string, data: string) {
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_readdir" (func $dir (param i32 i32 i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+    (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") 1)
+    ${data}
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func $is (param $ok i32) (if (i32.eqz (local.get $ok)) (then (unreachable))))
+    (func $now (param $id i32) (result i64)
+      (call $ok (call $clock (local.get $id) (i64.const 0) (i32.const 40)))
+      (i64.load (i32.const 40)))
+    (func $print (param $ptr i32) (param $len i32)
+      (i32.store (i32.const 8) (local.get $ptr)) (i32.store (i32.const 12) (local.get $len))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))))
+    (func (export "_start") (local $r i64) (local $c i64) (local $m i64) (local $end i64) ${body})
+  )`)
+  const bytes = wasm.emitBinary()
+  wasm.dispose()
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
+    allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 } as const
+}
+
+const openAt = (path: number, length: number, oflags: number, out: number) =>
+  `(call $open (i32.const 3) (i32.const 0) (i32.const ${path}) (i32.const ${length}) (i32.const ${oflags}) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const ${out}))`
+const pkgReader = `
+  ;; Read "hello" from the package file, then try to write, create and truncate in /pkg.
+  (call $ok ${openAt(100, 22, 0, 0)})
+  (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 5))
+  (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+  (call $print (i32.const 512) (i32.load (i32.const 16)))
+  (call $is (i32.eq ${openAt(100, 22, 9, 4)} (i32.const 69)))
+  (call $is (i32.eq ${openAt(140, 20, 0, 4)} (i32.const 44)))
+  (call $is (i32.eq ${openAt(140, 20, 1, 4)} (i32.const 69)))
+  (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 1))
+  (call $is (i32.eq (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)) (i32.const 8)))
+  ;; Its size, and the package directory's first entry.
+  (call $ok (call $stat (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 22) (i32.const 256)))
+  (call $is (i64.eq (i64.load (i32.const 288)) (i64.const 9)))
+  (call $ok ${openAt(180, 8, 2, 4)})
+  (call $ok (call $dir (i32.load (i32.const 4)) (i32.const 320) (i32.const 64) (i64.const 0) (i32.const 20)))
+  (call $is (i32.eq (i32.load (i32.const 336)) (i32.const 3)))
+  (call $is (i32.eq (i32.load8_u (i32.const 344)) (i32.const 108)))
+  ;; Suspend with the file open, then read the rest from where it stopped.
+  (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+  (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 64))
+  (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+  (call $print (i32.const 512) (i32.load (i32.const 16)))`
+const pkgPaths = `(data (i32.const 100) "pkg/data/lib/hello.txt") (data (i32.const 140) "pkg/data/lib/missing") (data (i32.const 180) "pkg/data")`
+
+it('mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint', async () => {
+  const { cas, drive } = await fixture('')
+  const descriptor = await guest(cas, pkgReader, pkgPaths)
+  const content = utf8('hello pkg')
+  const packages = { data: (await putTreeDag(cas, { 'lib/hello.txt': content }, 'public')).ref }
+  const run = (quantum: Record<string, unknown>, inputPackages: Record<string, string> = packages) => executeWasiProcV3({
+    cas, descriptor, partition: 'public', context: { drive: drive('A') },
+    inputs: { packages: inputPackages, quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/allowed'], ...quantum } },
+  })
+  const first = await run({})
+  // A drive narrowed to /mnt/allowed still sees /pkg, and reading it is no drive read.
+  expect(first.output).toMatchObject({ status: 'suspended', stdout: 'hello' })
+  expect(first.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  const checkpointRoot = (first.output as { checkpointRoot: string }).checkpointRoot
+  // The open package file is reopened from the package on resume, never copied into the checkpoint.
+  const stored = decodeUtf8((await cas.get(checkpointRoot.slice('cas:sha256-'.length), 'public'))!.bytes)
+  expect(stored).toContain('"/pkg/data/lib/hello.txt"')
+  expect(stored).not.toContain(bytesToBase64(content))
+  expect((await run({})).output).toEqual(first.output)
+  const second = await run({ checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
+  expect(second.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'hello pkg', commands: [] })
+  expect(second.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  // Nearest refusal: without the package the open fails and the guest traps.
+  expect((await run({}, {})).output).toEqual({ rejected: 'wasi:wasm_continuation_guest_trap' })
+})
+
+// CLOCK_REALTIME (0) is the operation's time, the CPU clock (2) the fuel used, one microsecond a
+// unit, and CLOCK_MONOTONIC (1) the later of this and every earlier operation time the clock was
+// read at, plus the CPU clock.
+const clockSpin = `
+  (local.set $r (call $now (i32.const 0)))
+  (local.set $c (call $now (i32.const 2)))
+  (local.set $m (call $now (i32.const 1)))
+  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
+  (call $is (i64.lt_u (i64.sub (i64.sub (local.get $m) (local.get $c)) (local.get $r)) (i64.const 1000000)))
+  ;; Wait 5 ms by spinning on the monotonic clock: it advances with the work done.
+  (local.set $end (i64.add (local.get $m) (i64.const 5000000)))
+  (loop $spin (br_if $spin (i64.lt_u (call $now (i32.const 1)) (local.get $end))))
+  (call $print (i32.const 600) (i32.const 5))
+  (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+  ;; Resumed, at any operation time: the clock never runs back.
+  (local.set $c (call $now (i32.const 2)))
+  (local.set $m (call $now (i32.const 1)))
+  (call $is (i64.ge_u (local.get $m) (local.get $end)))
+  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
+  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (call $now (i32.const 0))))
+  (call $print (i32.const 606) (i32.const 3))`
+
+it('advances the monotonic clock with fuel across steps and forks, identically on replay', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const descriptor = await guest(cas, clockSpin, '(data (i32.const 600) "spun\\n") (data (i32.const 606) "ok\\n")')
+  const step = async (timeMs: number, quantum: Record<string, unknown>) => (await executeWasiProcV3({
+    cas, descriptor, partition: 'public', context: {},
+    inputs: { timeMs, intentId: 'a'.repeat(64), quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+  })).output as { status: string; stdout?: string; checkpointRoot: string; cumulativeFuelUsed: string; rejected?: string }
+  const T = 1_700_000_000_000
+  const first = await step(T, {})
+  expect(first).toMatchObject({ status: 'suspended', stdout: 'spun\n' })
+  // The spin's 5 ms are 5,000 units of fuel.
+  expect(Number(first.cumulativeFuelUsed)).toBeGreaterThan(5_000)
+  expect(await step(T, {})).toEqual(first)
+  const resume = (timeMs: number) => step(timeMs, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
+  // Forks of one checkpoint resumed by an earlier and a later operation both continue its clock.
+  for (const at of [T - 60_000, T + 60_000]) expect(await resume(at)).toMatchObject({ status: 'exited', stdout: 'spun\nok\n' })
+  // Retained and restored: a spin interrupted every 1,000 units of fuel reaches the same end.
+  let cut = await step(T, { quantumFuel: 1_000 })
+  for (let i = 0; cut.status === 'suspended' && cut.stdout === '' && i < 64; i++) {
+    cut = await step(T, { quantumFuel: 1_000, checkpointRoot: cut.checkpointRoot })
+  }
+  expect(cut).toMatchObject({ status: 'suspended', stdout: 'spun\n', cumulativeFuelUsed: first.cumulativeFuelUsed })
+  // Nearest refusal: a 5 ms wait cannot fit in less fuel than it takes.
+  expect(await step(T, { maxFuel: 4_000, quantumFuel: 4_000 })).toEqual({ rejected: 'wasi:wasm_continuation_fuel_exhausted' })
+})
+
+it('resumes a process with a 30 MiB memory image from a cold store', async () => {
+  const pages = 30 * 16 // 64 KiB Wasm pages
+  // Each 4 KiB checkpoint page holds its own index, so no two pages share a node. After the
+  // resume the guest checks every page.
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") ${pages})
+    (data (i32.const 16) "ok\\n")
+    (func (export "_start") (local $p i32)
+      (local.set $p (i32.const 4096))
+      (loop $fill
+        (i32.store (local.get $p) (local.get $p))
+        (local.set $p (i32.add (local.get $p) (i32.const 4096)))
+        (br_if $fill (i32.lt_u (local.get $p) (i32.const ${pages * 65536}))))
+      (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+      (local.set $p (i32.const 4096))
+      (loop $check
+        (if (i32.ne (i32.load (local.get $p)) (local.get $p)) (then (unreachable)))
+        (local.set $p (i32.add (local.get $p) (i32.const 4096)))
+        (br_if $check (i32.lt_u (local.get $p) (i32.const ${pages * 65536}))))
+      (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const 3))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  )`)
+  const bytes = wasm.emitBinary()
+  wasm.dispose()
+  const store = new MemoryBytesStore()
+  const cas = new ContentAddressedStore({ store })
+  const maxMemoryBytes = 32 * 1024 * 1024
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
+    allowWasi: true, maxMemoryBytes, stackMemoryBytes: 64 * 1024,
+  }), 'public')
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes, maxFuel: 1_000_000 }
+  const run = (executionCas: ContentAddressedStore, quantum: Record<string, unknown>) => executeWasiProcV3({
+    cas: executionCas, descriptor, partition: 'public', context: {},
+    inputs: { quantum: { entry: '_start', quantumFuel: 500_000, ...quantum } },
+  })
+  const first = (await run(cas, {})).output as { status: string; checkpointRoot: string }
+  expect(first.status).toBe('suspended')
+  // A cold store holds the image but has none of its 7,680 pages in memory.
+  const cold = new ContentAddressedStore({ store })
+  // A failed resume is an outcome the assertion sees, not an error that ends the test.
+  const resumed = await run(cold, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
+    .then(res => res.output, (error: unknown) => ({ failed: error instanceof Error ? error.message : String(error) }))
+  expect(resumed).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+}, 120_000)
+
+// `/dev/chronolog`: a program writes one JSON request (here in two pieces), reads the whole answer,
+// and finds end of file after it. `pause` waits for input between the write and the read, so a
+// resident process holds the answer across a checkpoint.
+function deviceGuest(request: string, options: { readonly repeat?: number; readonly pause?: boolean } = {}): Uint8Array {
+  const bytes = utf8(request)
+  const wat = Array.from(bytes, b => `\\${b.toString(16).padStart(2, '0')}`).join('')
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    ${options.pause === true ? '(import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))' : ''}
+    (memory (export "memory") 1)
+    (data (i32.const 100) "dev/chronolog")
+    (data (i32.const 1024) "${wat}")
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func (export "_start") (local $i i32) (local $n i32)
+      (call $ok ${openAt(100, 13, 0, 0)})
+      (loop $again
+        (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const 10))
+        (i32.store (i32.const 16) (i32.const 1034)) (i32.store (i32.const 20) (i32.const ${bytes.byteLength - 10}))
+        (call $ok (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 2) (i32.const 24)))
+        ${options.pause === true ? '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))' : ''}
+        (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (i32.const 2048))
+        (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+        (local.set $n (i32.load (i32.const 24)))
+        (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+        (if (i32.load (i32.const 24)) (then (unreachable)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $again (i32.lt_u (local.get $i) (i32.const ${options.repeat ?? 1}))))
+      (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (local.get $n))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24))))
+  )`)
+  const out = wasm.emitBinary()
+  wasm.dispose()
+  return out
+}
+
+async function deviceDescriptors(cas: ContentAddressedStore, guestBytes: Uint8Array, extra: { readonly queriesLog?: true; readonly maxFuel?: number } = {}) {
+  const base = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxFuel: 100_000, ...extra } as const
+  return {
+    oneShot: { ...base, program: casRef(await cas.put(guestBytes, [], 'public')), maxMemoryBytes: 65_536 },
+    resident: {
+      ...base, maxMemoryBytes: 256 * 1024,
+      program: await putWasmContinuationProgram(cas, await compileWasmContinuation(guestBytes, {
+        allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
+      }), 'public'),
+    },
+  }
+}
+
+const sqlRequest = `${JSON.stringify({ call: 'sql_query', topic: 'db', request: { sql: 'select 42 as n' } })}\n`
+const sqlQuery = { query: 'sql', arguments: { sql: 'select 42 as n', params: [] } }
+
+it('answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const asked: JsonValue[] = []
+  const view = (n: number) => async (topic: string, query: JsonValue) => {
+    asked.push([topic, query])
+    return { value: [{ n }] as JsonValue }
+  }
+  const answer = `${JSON.stringify({ value: [{ n: 42 }] })}\n`
+  const logRead = { topic: 'db', query: sqlQuery, answer: digestStr(canonicalJson({ value: [{ n: 42 }] })) }
+
+  const once = await deviceDescriptors(cas, deviceGuest(sqlRequest), { queriesLog: true })
+  const oneShot = () => executeWasiProcV3({ cas, descriptor: once.oneShot, inputs: {}, context: {}, partition: 'public', queryTopic: view(42) })
+  const first = await oneShot()
+  expect(first.output).toMatchObject({ exitCode: 0, stdout: answer })
+  expect(first.reads).toEqual({ entries: {}, dirs: {}, log: [logRead], pure: false })
+  expect(asked).toEqual([['db', sqlQuery]])
+  // A trusting replica holds the run in the same view and refuses it in a view that answers otherwise.
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, first.reads as never, view(42))).toBe(true)
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, first.reads as never, view(43))).toBe(false)
+  expect(await oneShot()).toEqual(first)
+
+  // A resident process: the answer waits in the descriptor across the checkpoint.
+  const paused = await deviceDescriptors(cas, deviceGuest(sqlRequest, { pause: true }), { queriesLog: true })
+  const step = (quantum: Record<string, unknown>, queryTopic = view(42)) => executeWasiProcV3({
+    cas, descriptor: paused.resident, context: {}, partition: 'public', queryTopic,
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+  })
+  const asks = asked.length
+  const written = await step({})
+  expect(written.output).toMatchObject({ status: 'suspended', stdout: '' })
+  expect(written.reads).toEqual({ entries: {}, dirs: {}, log: [logRead], pure: false })
+  expect(asked.length).toBe(asks + 1)
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, written.reads as never, view(42))).toBe(true)
+  expect(await validateWasiProcV3Reads(cas, 'public', {}, written.reads as never, view(43))).toBe(false)
+  // Replayed, the step makes the same checkpoint.
+  expect((await step({})).output).toEqual(written.output)
+  const checkpointRoot = (written.output as { checkpointRoot: string }).checkpointRoot
+  // Resumed in a view that would answer otherwise, it reads the answer its own step recorded.
+  const read = await step({ checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] }, view(43))
+  expect(read.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: answer })
+  expect(read.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  // Nearest interruption: a step with nothing to answer the query cannot run.
+  await expect(executeWasiProcV3({
+    cas, descriptor: paused.resident, context: {}, partition: 'public', inputs: { quantum: { entry: '_start', quantumFuel: 50_000 } },
+  })).rejects.toThrow('PROC_TOPIC_QUERY_UNAVAILABLE:db')
+})
+
+it('refuses /dev/chronolog calls a program may not make, and charges each request as its import', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const unauthorized = `${JSON.stringify({ error: 'chronolog:unauthorized' })}\n`
+  // A view that would answer: a refused call never asks it.
+  const asked: JsonValue[] = []
+  const queryTopic = async (topic: string, query: JsonValue) => {
+    asked.push([topic, query])
+    return { value: 'answered' as JsonValue }
+  }
+  const refused = await deviceDescriptors(cas, deviceGuest(sqlRequest))
+  const once = await executeWasiProcV3({ cas, descriptor: refused.oneShot, inputs: {}, context: {}, partition: 'public', queryTopic })
+  expect(once.output).toMatchObject({ exitCode: 0, stdout: unauthorized })
+  expect(once.reads.log).toEqual([])
+  const resident = await executeWasiProcV3({
+    cas, descriptor: refused.resident, context: {}, partition: 'public', queryTopic,
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000 } },
+  })
+  expect(resident.output).toMatchObject({ status: 'exited', stdout: unauthorized })
+  expect(resident.reads.log).toEqual([])
+  expect(asked).toEqual([])
+
+  // A SQL write is staged only on a topic the run may write.
+  const exec = { call: 'sql_exec', request: { sql: 'insert into t values (1)' } }
+  const execs = await deviceDescriptors(cas, deviceGuest(`${JSON.stringify(exec)}\n`))
+  const write = (writes: string[]) => executeWasiProcV3({ cas, descriptor: execs.oneShot, inputs: { writes }, context: {}, partition: 'public' })
+  expect((await write(['db'])).output).toMatchObject({ stdout: '{"value":null}\n', writes: { db: [{ command: 'exec', arguments: exec.request }] } })
+  expect((await write(['db/other'])).output).toMatchObject({ stdout: unauthorized, writes: {} })
+  const stage = (topicWrites: string[]) => executeWasiProcV3({
+    cas, descriptor: execs.resident, context: {}, partition: 'public',
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000, topicWrites } },
+  })
+  expect((await stage(['db'])).output).toMatchObject({ stdout: '{"value":null}\n', writes: { db: [{ command: 'exec', arguments: exec.request }] } })
+  expect((await stage([])).output).toMatchObject({ stdout: unauthorized })
+  // A one-shot run has no `await_http`, so no HTTP through the device either.
+  const http = await deviceDescriptors(cas, deviceGuest(`${JSON.stringify({ call: 'http', request: { url: 'https://example.org/', method: 'GET' } })}\n`))
+  expect((await executeWasiProcV3({ cas, descriptor: http.oneShot, inputs: {}, context: {}, partition: 'public' })).output)
+    .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unavailable' })}\n` })
+
+  // A request costs one host call and its bytes, refused or not; one that is no request costs
+  // nothing. Two programs that differ only in that each make 200 requests of the same length.
+  const garbled = `[${sqlRequest.slice(1, -2)}]\n`
+  expect(garbled.length).toBe(sqlRequest.length)
+  const costs = async (request: string, maxFuel: number) => {
+    const d = await deviceDescriptors(cas, deviceGuest(request, { repeat: 200 }), { maxFuel })
+    const one = (await executeWasiProcV3({ cas, descriptor: d.oneShot, inputs: {}, context: {}, partition: 'public' })).output
+    const res = (await executeWasiProcV3({
+      cas, descriptor: d.resident, context: {}, partition: 'public', inputs: { quantum: { entry: '_start', quantumFuel: maxFuel } },
+    })).output as { cumulativeFuelUsed?: string; rejected?: string }
+    return { one, resident: res }
+  }
+  const charged = await costs(sqlRequest, 100_000)
+  const free = await costs(garbled, 100_000)
+  expect(free.one).toMatchObject({ stdout: `${JSON.stringify({ error: 'chronolog:invalid_request' })}\n` })
+  expect(BigInt(charged.resident.cumulativeFuelUsed!) - BigInt(free.resident.cumulativeFuelUsed!))
+    .toBe(BigInt(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1))))
+  // A one-shot run reports no fuel used: the least fuel each program runs on differs by as much.
+  const least = async (request: string) => {
+    let lo = 1, hi = 100_000
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      if ('rejected' in ((await costs(request, mid)).one as object)) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
+  expect(await least(sqlRequest) - await least(garbled)).toBe(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1)))
+})
+
+it('runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run', async () => {
+  const cxx = readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url))
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const limits = { maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 }
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, exceptions: WASI_PROC_V3_EXCEPTIONS_V1, ...limits,
+    program: await putWasmContinuationProgram(cas, await compileWasmContinuation(cxx, {
+      allowWasi: true, maxMemoryBytes: limits.maxMemoryBytes, stackMemoryBytes: 64 * 1024,
+    }), 'public'),
+  }
+  interface Output { status?: string; stdout?: string; checkpointRoot?: string; cumulativeFuelUsed?: string }
+  const run = async (quantum: Record<string, JsonValue>) => (await executeWasiProcV3({
+    cas, descriptor, partition: 'public', context: {},
+    inputs: { quantum: { entry: '_start', tty: { raw: true }, ...quantum } },
+  })).output as Output
+  const done = 'start\ncleanup:b\ncaught:c\nint ok\n'
+  // It waits before it throws, in a destructor while the exception unwinds, and in the handler.
+  let state = await run({})
+  const stdout = [state.stdout]
+  for (const data of 'abc') {
+    expect(state).toMatchObject({ status: 'suspended', waitReason: 'stdin' })
+    state = await run({ checkpointRoot: state.checkpointRoot!, deliveries: [{ kind: 'stdin', data }] })
+    stdout.push(state.stdout)
+  }
+  expect(stdout).toEqual(['start\n', 'start\n', 'start\ncleanup:b\n', done])
+  expect(state).toMatchObject({ status: 'exited', exitCode: 0 })
+  // Given all input at once, quanta of 150 fuel stop it anywhere, unwinding included. It ends the
+  // same, at the same cost.
+  const whole = await run({ stdin: 'abc' })
+  expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: done })
+  let sliced = await run({ stdin: 'abc', quantumFuel: 150 })
+  let stops = 0
+  while (sliced.status === 'suspended') {
+    stops++
+    sliced = await run({ checkpointRoot: sliced.checkpointRoot!, quantumFuel: 150 })
+  }
+  expect(stops).toBeGreaterThan(40)
+  expect(sliced).toMatchObject({ status: 'exited', exitCode: 0, stdout: done, cumulativeFuelUsed: whole.cumulativeFuelUsed })
+  // The same program as a one-shot run. Nearest refusal: an exception that escapes main is a trap.
+  const oneShot = { ...descriptor, program: casRef(await cas.put(cxx, [], 'public')) }
+  const once = async (stdin: string) => (await executeWasiProcV3({
+    cas, descriptor: oneShot, partition: 'public', context: {}, inputs: { stdinBase64: bytesToBase64(utf8(stdin)) },
+  })).output
+  expect(await once('abc')).toMatchObject({ exitCode: 0, stdout: done })
+  expect(await once('ab!')).toEqual({ rejected: 'wasi:trapped' })
+  expect(await run({ stdin: 'ab!' })).toEqual({ rejected: 'wasi:wasm_continuation_guest_trap' })
+})
+
 it('a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path', async () => {
   const wat = (text: string): Uint8Array => {
     const module = binaryen.parseText(text)
@@ -281,7 +681,7 @@ it('a quantum that spawns a large /pkg child stops to compile it asynchronously,
         (then (unreachable))))
   )`)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(parent, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, {
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), 'public')
   const descriptor = {

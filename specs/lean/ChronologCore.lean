@@ -1067,4 +1067,30 @@ theorem healed_page_agrees_with_uninterrupted_fold {State Fact : Type} (step : S
     simp only [retryPage, foldReady, ite_true]
     exact ih (step state fact)
 
+/-- A retry the interruption guides: `plan` reads the stopped cursor (the fact it stopped
+before, and the nodes and content trees that fact's interruption named) and chooses what to
+fetch before the next attempt, so it decides that attempt's readiness. -/
+def guidedRetries {State Fact : Type} (step : State → Fact → State)
+    (plan : PageCursor State Fact → State → Fact → Bool) :
+    Nat → PageCursor State Fact → PageCursor State Fact
+  | 0, cursor => cursor
+  | n + 1, cursor => guidedRetries step plan n (retryPage step cursor (plan cursor))
+
+/-- Fetching whole content trees an interruption names, instead of one node per restart,
+changes only when facts become ready: however the fetch plan reacts to an interruption, the
+retries decide the facts the uninterrupted fold decides. -/
+theorem page_guided_retries_preserve_replay {State Fact : Type} (step : State → Fact → State)
+    (plan : PageCursor State Fact → State → Fact → Bool) (n : Nat) (cursor : PageCursor State Fact) :
+    let resumed := guidedRetries step plan n cursor
+    foldOps step resumed.state resumed.pending = foldOps step cursor.state cursor.pending := by
+  induction n generalizing cursor with
+  | zero => rfl
+  | succ n ih =>
+    simp only [guidedRetries]
+    rw [ih]
+    obtain ⟨done, split, decided, _⟩ :=
+      page_fold_decided_prefix step (plan cursor) cursor.state cursor.pending
+    simp only [retryPage]
+    rw [decided, checkpoint_fold_equivalence, ← split]
+
 end Chronolog.Core

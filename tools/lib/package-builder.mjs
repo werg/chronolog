@@ -40,8 +40,11 @@ export async function buildStandalonePackage(spec, cliOptions = {}) {
   const externalList = [
     'node:*',
     ...(spec.externals ?? []),
+    ...(spec.dynamicExternals ?? []),
   ]
-  const allowedExternalSet = new Set(spec.externals ?? [])
+  const allowedExternalSet = new Set([...(spec.externals ?? []), ...(spec.dynamicExternals ?? [])])
+  // Loaded only on demand (a large compiler, say): a static import would make every user of an entry load it.
+  const dynamicExternalSet = new Set(spec.dynamicExternals ?? [])
   const entryMap = Object.fromEntries(
     Object.entries(spec.entries).map(([name, relPath]) => [name, join(REPO_ROOT, relPath)]),
   )
@@ -104,6 +107,14 @@ export async function buildStandalonePackage(spec, cliOptions = {}) {
       assert(
         isNode || isAllowed,
         `${spec.name}: unexpected external import "${imp.path}"`,
+      )
+      assert(
+        isNode || imp.path in (spec.dependencies ?? {}),
+        `${spec.name}: external import "${imp.path}" is not a declared dependency`,
+      )
+      assert(
+        !dynamicExternalSet.has(imp.path) || imp.kind === 'dynamic-import',
+        `${spec.name}: "${imp.path}" may be loaded only by a dynamic import, but "${imp.kind}" loads it`,
       )
     }
   }

@@ -458,6 +458,45 @@ export interface LogSessionSnapshot {
   readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
 }
 
+/** Where a read of the past stops (`LogSession.snapshotAt`): just after a fact in this device's fold order, or at a time. */
+export type LogMomentTarget = { readonly factId: string } | { readonly atMs: number }
+
+/** A step a read of the past cannot answer without running it: its domain shows the state before its fact. */
+export interface LogMomentPending {
+  readonly domain: string
+  readonly factId: string
+  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, `CONTINUATION_EXECUTION_REQUIRED:<drv>`, missing content, ...). */
+  readonly reason: string
+}
+
+/** The moment a read of the past shows. */
+export interface LogMoment {
+  /** The last fact at or before it in this device's fold order (`null`: none). */
+  readonly factId: string | null
+  readonly authorTimeMs: number
+  /** Whether every domain it shows is final through it: no fact can still change what it shows. */
+  readonly final: boolean
+  /** Steps it could not answer without running them, one per domain at most. */
+  readonly pending: readonly LogMomentPending[]
+  /** Private domains it leaves out: this device could not read them then (`then`) or cannot now (`now`). */
+  readonly withheld: readonly { readonly domain: string; readonly access: 'then' | 'now' }[]
+}
+
+/** What a read of the past cost: facts reused from engines this device kept, and facts folded again. */
+export interface LogMomentCost {
+  /** Facts the engines it started from had already folded (kept copies, the live or settled fold). */
+  readonly reused: number
+  /** Facts it folded on top of them, with recorded answers and trusted claims only. */
+  readonly folded: number
+}
+
+/** A read of the past (`LogSession.snapshotAt`): a snapshot of that moment, never pinned. */
+export interface LogMomentSnapshot {
+  readonly snapshot: LogSessionSnapshot
+  readonly at: LogMoment
+  readonly cost: LogMomentCost
+}
+
 /** What one domain's captured state folded: immutable references, read lazily. */
 export interface FoldedCut {
   /** The final records; the state folded the first `settledCount`. */
@@ -488,6 +527,8 @@ export interface CandidateSimulationOptions {
   readonly commandId?: string
   readonly target?: FactTarget
   readonly assumes?: readonly FactAssumption[]
+  /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
+  readonly signal?: AbortSignal
 }
 
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
@@ -527,6 +568,20 @@ export type DerivationEvidence =
   | { readonly kind: 'dispute'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly outputs: readonly { readonly outputRoot: string; readonly readsRoot: string; readonly signers: readonly string[] }[] }
   | { readonly kind: 'equivocation'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly signerHex: string; readonly readsRoot: string }
   | { readonly kind: 'overturn'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly claimedOutputRoot: string; readonly executedOutputRoot: string; readonly claimers: readonly string[] }
+
+/**
+ * Which claimed answers a replica runs itself: `never`; `always`; or `{ sample: n }`, about one in
+ * `n`, picked by `seed` (default: this replica's key) and the derivation, so replicas audit
+ * different answers and one replica audits the same ones after a reopen.
+ */
+export type VerificationPolicy = 'never' | 'always' | { readonly sample: number; readonly seed?: string }
+
+/** A verification policy, or one per topic and per domain (`modules.derive.verify`): topic, then domain, then default. */
+export type VerifySetting = VerificationPolicy | {
+  readonly default?: VerificationPolicy
+  readonly domains?: Readonly<Record<string, VerificationPolicy>>
+  readonly topics?: Readonly<Record<string, VerificationPolicy>>
+}
 
 export interface LogSessionOptions {
   readonly logId: string
@@ -592,6 +647,32 @@ export interface LogSessionOptions {
        * waits for others' answers instead of answering differently.
        */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
+      /**
+       * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
+       * final read (`queryFinal`, so an effect released from it) or a checkpoint leaves it. One
+       * policy, or one per topic and per domain, the most specific winning. Unset: every one
+       * before a final read (`always`: an effect is irreversible), none before a checkpoint
+       * (`never`: a reader checks what it uses). A contradicted answer is reported
+       * (`derivationEvidence`) and the domain folds again. Display never waits on verification.
+       */
+      readonly verify?: VerifySetting
+      /**
+       * `trust` only: how long a derivation of another device's fact that nobody has claimed yet
+       * stays unexecuted here (the late-claim grace). Meanwhile the domain's fold stops before that
+       * fact (`interruptedFolds`, reason `derivation-pending`; `pendingDerivations`): it is shown as
+       * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
+       * a claim for it arrives, when the time passes (checked on sync), when this device writes to
+       * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
+       * `Infinity`: only on need. Never applies to continuations, to this device's own facts, or to
+       * a `claims-only` replica (which waits instead).
+       */
+      readonly deferUnclaimedMs?: number
+      /**
+       * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
+       * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes
+       * before the abort takes effect.
+       */
+      readonly runLane?: NonNullable<DerivationTableOptions['runLane']>
     }
   }
   /**
@@ -650,6 +731,8 @@ export interface SessionForkOptions {
   readonly following: 'none' | 'all' | { readonly domain: string }
   /** Only for `baseCut: 'current'`: O(1) full-history inherited-epoch fork vs. disclosure-scoped clean-fork reconstruction. */
   readonly forkMode?: 'full-history' | 'clean-fork'
+  /** Only for `baseCut: 'current'`: a past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
+  readonly at?: { readonly base: ForkBase; readonly tail: readonly SignedFact[]; readonly engine: DomainFoldEngine }
   /** Domain to fork (defaults to the first domain). */
   readonly domain?: string
   /** Optional SQLite-CAS inputs for `forkMode: 'clean-fork'` disclosure-scoped reconstruction via `@chronolog/derivations`. */

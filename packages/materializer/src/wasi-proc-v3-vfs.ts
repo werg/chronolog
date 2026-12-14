@@ -1,7 +1,11 @@
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MerklePageFile, openBlobDagSync, parseCasRef, type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize } from '@chronolog/records'
+import {
+  decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
+  type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
+} from '@chronolog/records'
+import { MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
@@ -109,21 +113,29 @@ export function readCommittedVfsFile(file: CommittedVfsFile): Uint8Array {
   return out
 }
 
+/** A fault inside the content tree under `root`: the run loads that tree whole before it restarts. */
+export function missingInTree(root: string): (hash: string) => never {
+  return hash => { throw new MissingContentTreeError(hash, root) }
+}
+
+/** A committed file's content; a missing node of it loads the whole file (`MissingContentTreeError`). */
 export function openCommittedVfsFile(
-  cas: ContentAddressedStore, entry: VfsEntry | null,
-  partition: CasPartition | 'any', onMissingCas: (hash: string) => never,
+  cas: ContentAddressedStore, entry: VfsEntry | null, partition: CasPartition | 'any',
 ): CommittedVfsFile | undefined {
   if (entry?.kind !== 'file' || !entry.size) return undefined
   const ref = contentRef(entry)
   if (ref !== null) {
     if (!CAS_REF_RE.test(ref)) throw new Error('WASI_PROC_V3_REF_FILE_INVALID')
-    const blob = openBlobDagSync(cas, parseCasRef(ref), partition, onMissingCas)
+    const root = parseCasRef(ref)
+    const blob = openBlobDagSync(cas, root, partition, missingInTree(root))
     if (blob.byteLength !== entry.size) throw new Error('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
     return blob
   }
   if (!entry.pageRoot) return undefined
+  const root = parseCasRef(entry.pageRoot)
+  const onMissingCas = missingInTree(root)
   const file = new MerklePageFile({
-    dbRoot: parseCasRef(entry.pageRoot),
+    dbRoot: root,
     cas,
     partition: partition === 'any' ? 'public' : partition,
     allowedReadPartitions: partition === 'any' ? ['public', 'private'] : [partition],
@@ -132,4 +144,166 @@ export function openCommittedVfsFile(
   })
   if (file.byteLength !== entry.size) throw new Error('WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH')
   return file
+}
+
+export function isWasmMagic(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 4 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d
+}
+
+/**
+ * Load what a WASI run faulted on before it runs again. A fault inside a content tree a run reads
+ * as a whole (a mounted package, a drive file, a program) loads that tree breadth first in
+ * batches (`hydrateTree`), once per run attempt loop (`hydrated` remembers the roots), into the
+ * nodes the run retains (`retainReads({ wholeTrees: true })`, bounded by the store's
+ * `maxRetainedBytes`): a cold run restarts once per tree instead of once per node. A tree larger
+ * than the bound is loaded up to it, and a later fault in it loads that node and its read-ahead.
+ * Any other fault loads the node and its read-ahead. Loading never changes what a run reads, so
+ * its output and read set are the same however warm the store is.
+ */
+export async function loadWasiFault(
+  cas: ContentAddressedStore, error: MissingDependencyError, partition: CasPartition | 'any', hydrated: Set<string>,
+): Promise<boolean> {
+  if (error instanceof MissingContentTreeError && !hydrated.has(error.treeRoot)) {
+    hydrated.add(error.treeRoot)
+    await cas.hydrateTree(error.treeRoot, partition)
+  }
+  // A tree too large to hold whole still loads its root's other links with each fault.
+  const siblingsOf = error.parent ?? (error instanceof MissingContentTreeError ? error.treeRoot : undefined)
+  return cas.ensureLoaded(error.hash, partition, siblingsOf === undefined ? {} : { siblingsOf })
+}
+
+function parentDir(p: string): string {
+  if (p === '/') return '/'
+  const idx = p.lastIndexOf('/')
+  return idx <= 0 ? '/' : p.slice(0, idx)
+}
+
+interface PkgFileIndex {
+  /** The mounted ref's hash: every node a read of this package faults on is in its tree. */
+  readonly root: string
+  readonly files: Map<string, string>
+  readonly dirs: Set<string>
+  libRoot?: string
+}
+
+function indexFiles(idx: PkgFileIndex, entries: Readonly<Record<string, string>>, prefix = ''): void {
+  for (const [path, ref] of Object.entries(entries)) {
+    // Decoded package and tree keys are normalized relative POSIX paths.
+    const full = prefix + '/' + path
+    idx.files.set(full, parseCasRef(ref))
+    for (let dir = parentDir(full); !idx.dirs.has(dir); dir = parentDir(dir)) idx.dirs.add(dir)
+  }
+}
+
+export type PackageMountNode =
+  | { readonly kind: 'dir'; readonly ino: number }
+  | { readonly kind: 'file'; readonly ino: number; readonly reader: BlobDagReader }
+
+/**
+ * The immutable `/pkg/<name>` view a process sees: each named `chronolog-pkg/v1`, `chronolog-tree/v1`
+ * or executable blob, read-only and content-addressed. The view is fixed by the name -> ref map a
+ * run is given (its descriptor's and its inputs' packages), so a read here depends on those bytes
+ * alone: it is never a drive read and never invalidates on a drive edit. Both one-shot runs and
+ * resumable proc-tree processes mount packages through this one view. Paths are relative to
+ * `/pkg` (`/` is the mount itself).
+ */
+export class PackageMounts {
+  readonly #cas: ContentAddressedStore
+  readonly #partition: CasPartition | 'any'
+  readonly #packages: Readonly<Record<string, string>>
+  readonly #pathInodes: boolean
+  readonly #indexes = new Map<string, PkgFileIndex>()
+
+  constructor(options: {
+    readonly cas: ContentAddressedStore
+    readonly partition: CasPartition | 'any'
+    readonly packages: Readonly<Record<string, string>>
+    /** Inodes derived from each path (`packageInodes: 'path-v1'`) rather than the original positional ones. */
+    readonly pathInodes: boolean
+  }) {
+    this.#cas = options.cas
+    this.#partition = options.partition
+    this.#packages = options.packages
+    this.#pathInodes = options.pathInodes
+  }
+
+  /** The mounted package names, sorted. */
+  names(): string[] {
+    return Object.keys(this.#packages).sort()
+  }
+
+  // Header-search tools identify files by (device, inode). Keep file stat
+  // and readdir in sync, independent of access order and graph pagination.
+  // Requests predating this opt-in keep their original observable values.
+  #inode(path: string, legacy: number): number {
+    return this.#pathInodes ? 2 ** 48 + Number.parseInt(digestStr('/pkg' + path).slice(0, 12), 16) : legacy
+  }
+
+  #index(name: string, rel: string): PkgFileIndex | null {
+    let idx = this.#indexes.get(name)
+    if (idx === undefined) {
+      if (!Object.hasOwn(this.#packages, name)) return null
+      const hash = parseCasRef(this.#packages[name]!)
+      const node = this.#cas.getSyncView(hash, this.#partition)
+      if (node === null) return missingInTree(hash)(hash)
+      idx = { root: hash, files: new Map(), dirs: new Set(['/']) }
+      const pkg = tryDecodePackageNode(node.bytes)
+      if (pkg !== null) {
+        indexFiles(idx, pkg.files)
+        if (pkg.tool?.libRoot !== undefined) {
+          idx.dirs.add('/lib')
+          idx.libRoot = parseCasRef(pkg.tool.libRoot)
+        }
+      } else if (isWasmMagic(node.bytes)) {
+        idx.files.set('/' + name + '.wasm', hash)
+      } else {
+        try {
+          indexFiles(idx, decodeTreeNode(node.bytes).entries)
+        } catch {
+          // Chunked executable. Validate the blob structure at first file access.
+          idx.files.set('/' + name + '.wasm', hash)
+        }
+      }
+      this.#indexes.set(name, idx)
+    }
+    if (idx.libRoot !== undefined && (rel === '/lib' || rel.startsWith('/lib/'))) {
+      const lib = this.#cas.getSyncView(idx.libRoot, this.#partition)
+      if (lib === null) return missingInTree(idx.root)(idx.libRoot)
+      indexFiles(idx, decodeTreeNode(lib.bytes).entries, '/lib')
+      delete idx.libRoot
+    }
+    return idx
+  }
+
+  /** The node at `sub` (normalized, relative to `/pkg`), or null when there is none. */
+  stat(sub: string): PackageMountNode | null {
+    if (sub === '/') return { kind: 'dir', ino: 3 }
+    const parts = sub.slice(1).split('/')
+    const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
+    const idx = this.#index(parts[0]!, rel)
+    if (idx === null) return null
+    if (idx.dirs.has(rel)) return { kind: 'dir', ino: this.#inode(sub, 4) }
+    const hash = idx.files.get(rel)
+    if (hash === undefined) return null
+    return { kind: 'file', ino: this.#inode(sub, 5), reader: openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.root)) }
+  }
+
+  /** The sorted entries of the directory `sub`, or null when it is not one. */
+  readdir(sub: string): { readonly name: string; readonly kind: 'file' | 'dir'; readonly ino: number }[] | null {
+    if (sub === '/') return this.names().map((name, i) => ({ name, kind: 'dir' as const, ino: this.#inode('/' + name, 100 + i) }))
+    const parts = sub.slice(1).split('/')
+    const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
+    const idx = this.#index(parts[0]!, rel)
+    if (idx === null || !idx.dirs.has(rel)) return null
+    const prefix = rel === '/' ? '/' : `${rel}/`
+    const seen = new Map<string, 'file' | 'dir'>()
+    for (const d of idx.dirs) {
+      if (d !== rel && d.startsWith(prefix) && !d.slice(prefix.length).includes('/')) seen.set(d.slice(prefix.length), 'dir')
+    }
+    for (const f of idx.files.keys()) {
+      if (f.startsWith(prefix) && !f.slice(prefix.length).includes('/')) seen.set(f.slice(prefix.length), 'file')
+    }
+    return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, kind], i) => ({ name, kind, ino: this.#inode(sub + '/' + name, 200 + i) }))
+  }
 }

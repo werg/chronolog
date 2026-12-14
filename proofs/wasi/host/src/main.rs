@@ -18,7 +18,7 @@
 //! entries, listings and page-file nodes the run opened, and the recorded log/SQL answers and
 //! account lookups. Modules are paths (relative to the request) or `base64:` inline bytes.
 
-use chronolog_wasi_proof_core::host::{Executable, UserAnswer};
+use chronolog_wasi_proof_core::host::{Executable, Limits, UserAnswer};
 use chronolog_wasi_proof_core::statement::Invocation;
 use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 use std::process::ExitCode;
@@ -110,6 +110,20 @@ fn user_answer(v: &serde_json::Value) -> Result<UserAnswer, String> {
     })
 }
 
+/// A package's `tool.limits` (`{ maxFuel?, maxMemoryBytes? }`), absent when it sets none.
+fn limits(v: &serde_json::Value) -> Result<Limits, String> {
+    if v.is_null() {
+        return Ok(Limits::default());
+    }
+    let field = |k: &str| -> Result<Option<u64>, String> {
+        match &v[k] {
+            serde_json::Value::Null => Ok(None),
+            n => n.as_u64().map(Some).ok_or_else(|| format!("limits.{k}")),
+        }
+    };
+    Ok(Limits { max_memory_bytes: field("maxMemoryBytes")?, max_fuel: field("maxFuel")? })
+}
+
 /// Decode a `chronolog-wasi-proof-input/v2` object (written by `runWasiProcessForProof`).
 pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(Invocation, Vec<u8>), String> {
     if v["format"].as_str() != Some("chronolog-wasi-proof-input/v2") {
@@ -135,8 +149,10 @@ pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(I
             bin: e["bin"].as_str().ok_or("executable.bin")?.to_string(),
             module: module_bytes(e["module"].as_str().ok_or("executable.module")?, base)?,
             env: string_map(&e["env"]),
+            limits: limits(&e["limits"])?,
         });
     }
+    inv.program_limits = limits(&v["programLimits"])?;
     inv.writes = v["writes"].as_array().map(|w| w.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let drive = &v["drive"];
     inv.drive.mounted = drive["mounted"].as_bool().unwrap_or(false);

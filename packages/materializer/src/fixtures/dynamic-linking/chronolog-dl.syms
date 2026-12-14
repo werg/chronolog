@@ -1,0 +1,4 @@
+dlopen
+dlsym
+dlclose
+dlerror

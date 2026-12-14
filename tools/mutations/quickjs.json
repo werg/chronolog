@@ -48,6 +48,14 @@
     "test": "serves chronolog:blob blob@2 with read, and blob-stat@1 with size only"
   },
   {
+    "id": "quickjs-limit-code-from-wording",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "          const code = raised === 'out-of-memory'\n",
+    "replace": "          const code = /out of memory|memory limit/i.test(detail)\n",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "takes a limit code only from QuickJS's own limit errors, never from an error the program words alike"
+  },
+  {
     "id": "quickjs-mldsa-message-untyped",
     "source": "packages/materializer/src/quickjs-sandbox.ts",
     "find": "              else throw new Error('crypto:message_invalid')\n",

@@ -212,6 +212,14 @@ export interface GuestLimits {
   readonly perLog?: number
   /** Largest guest fact, in encoded bytes (a larger one is refused as `quota`). */
   readonly maxFactBytes?: number
+  /**
+   * Facts per window for a key new to the log: one with no counted guest fact dated between
+   * `2 * newKeyMs` and `newKeyMs` before the fact (at most `perKey`). A banned guest that comes
+   * back under a fresh key starts here. Off while `newKeyMs` is 0 (the default).
+   */
+  readonly perNewKey?: number
+  /** How long a key counts as new (at most ten windows; 0, the default: no newcomer limit). */
+  readonly newKeyMs?: number
 }
 
 export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
@@ -220,6 +228,8 @@ export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
   perAccount: 60,
   perLog: 600,
   maxFactBytes: 64 * 1024,
+  perNewKey: 5,
+  newKeyMs: 0,
 })
 
 /**
@@ -376,6 +386,63 @@ function guestCredential(
   if (c === null) return null
   if (timeMs + GUEST_ATTESTATION_CLOCK_SKEW_MS < c.issuedAtMs || timeMs > c.expiresAtMs) return null
   return credentialVerifies(genesis, authorHex, c) ? c.accountId : null
+}
+
+/** A guest's sign-in as one of its accepted guest facts carried it (`guestStanding` gave an account). */
+export interface SignedInGuest {
+  readonly account: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+}
+
+/**
+ * The sign-in `fact` carries, for a fact whose guest standing named an account (the caller has
+ * checked the credential): null when it carries none.
+ */
+export function signedInGuestOf(fact: Pick<SignedFact, 'parts'>): SignedInGuest | null {
+  const c = credentialOf(fact)
+  return c === null ? null : { account: c.accountId, issuedAtMs: c.issuedAtMs, expiresAtMs: c.expiresAtMs }
+}
+
+/** Of two sign-ins of one signer, the one that lasts longer. */
+export function laterSignedInGuest(a: SignedInGuest | null | undefined, b: SignedInGuest): SignedInGuest {
+  return a == null || b.expiresAtMs > a.expiresAtMs ? b : a
+}
+
+/**
+ * Whether a signer that is no reader may use signals as a signed-in guest at `nowMs`: the log opens
+ * writes to guests, the signer's accepted guest facts carried a valid sign-in (`known`) whose
+ * window holds `nowMs`, and neither its key nor its account is banned. The relay and every device
+ * decide this alike; a signer with no such sign-in is refused.
+ */
+export function signedInGuestMaySignal(
+  regs: AuthorityRegisters,
+  signerHex: string,
+  known: SignedInGuest | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!opensWrites(regs) || known == null) return false
+  if (regs.banned.has(signerHex) || regs.banned.has(accountBanSubject(known.account))) return false
+  return nowMs + GUEST_ATTESTATION_CLOCK_SKEW_MS >= known.issuedAtMs && nowMs <= known.expiresAtMs
+}
+
+/**
+ * Whether a guest `signerHex` may send signals under `regs`: never where no grant opens writes to
+ * keys that have not joined (`opensWrites`), or once its key, or the account of the sign-in it
+ * holds, is banned; then anyone where `@anyone` holds `write`, else a signed-in guest within its
+ * sign-in's window (`signedInGuestMaySignal`). The ban comes first: a page anyone may write
+ * refuses a banned key's presence, drafts and live input too.
+ */
+export function guestMaySignal(
+  regs: AuthorityRegisters,
+  signerHex: string,
+  known: SignedInGuest | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!opensWrites(regs)) return false
+  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false
+  if (opensWrites(regs, ANYONE)) return true
+  return signedInGuestMaySignal(regs, signerHex, known, nowMs)
 }
 
 /**
@@ -1170,6 +1237,8 @@ export function parseGuestLimits(raw: unknown): GuestLimits | null {
     if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
     out[k] = value
   }
+  // A new key is judged by its facts of the last `2 * newKeyMs`: at most ten windows, so a checkpoint carries few
+  if ((out.newKeyMs ?? DEFAULT_GUEST_LIMITS.newKeyMs) > 10 * (out.windowMs ?? DEFAULT_GUEST_LIMITS.windowMs)) return null
   return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)))
 }
 

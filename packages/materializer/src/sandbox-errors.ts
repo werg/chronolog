@@ -3,6 +3,7 @@ import type { MerklePageSize } from '@chronolog/records'
 
 const MISSING_DEP_BRAND = Symbol.for('chronolog.MissingDependencyError')
 const MISSING_PAGE_FILE_BRAND = Symbol.for('chronolog.MissingPageFileError')
+const MISSING_CONTENT_TREE_BRAND = Symbol.for('chronolog.MissingContentTreeError')
 const OP_TIMEOUT_BRAND = Symbol.for('chronolog.OperationalTimeoutError')
 const UNSUPPORTED_RUNTIME_BRAND = Symbol.for('chronolog.UnsupportedReducerRuntimeError')
 const UNSUPPORTED_SCOPE_BRAND = Symbol.for('chronolog.UnsupportedInterpretationScopeError')
@@ -58,6 +59,22 @@ export class MissingPageFileError extends MissingDependencyError {
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (MISSING_PAGE_FILE_BRAND in value || Object.prototype.isPrototypeOf.call(MissingPageFileError.prototype, value))
+  }
+}
+
+/**
+ * A read inside a content tree a WASI run reads as a whole (a mounted package, a drive file, a
+ * program) hit an unloaded node. The run loads the tree under `treeRoot` in batches
+ * (`hydrateTree`) before it restarts, so a cold run restarts once per tree, not once per node.
+ */
+export class MissingContentTreeError extends MissingDependencyError {
+  readonly [MISSING_CONTENT_TREE_BRAND] = true
+  constructor(hash: string, readonly treeRoot: string) {
+    super(hash, 'cas')
+    this.name = 'MissingContentTreeError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (MISSING_CONTENT_TREE_BRAND in value || Object.prototype.isPrototypeOf.call(MissingContentTreeError.prototype, value))
   }
 }
 

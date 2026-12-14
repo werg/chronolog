@@ -1,0 +1,514 @@
+[
+  {
+    "id": "lazy-trust-executes",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    } else if (policy.mode !== 'execute') {\n      const taken = await this.#fromClaims(",
+    "replace": "    } else if (policy.mode === 'claims-only') {\n      const taken = await this.#fromClaims(",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-descriptor-closure",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (node === null && this.#options.fetchClaimNodes !== undefined) {",
+    "replace": "      if (node === null && this.#options.fetchClaimNodes === undefined) {",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-verify-without-content",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (fresh.length === 0 || tried.size >= 4096) throw err",
+    "replace": "        throw err",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-trusted-counted-executed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps'",
+    "replace": "a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'executedSteps' : 'provenSteps'",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-claimed-shown-executed",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      else if (a.basis === 'claimed') {\n        claimed++",
+    "replace": "      else if (a.basis === 'proven') {\n        claimed++",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-overturn-not-refolded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (!this.#overturnedDomains.has(domain)) return\n        await this.#rebuildDomainEngineNow(domain)\n        this.#overturnedDomains.delete(domain)\n        this.#notifyChange([domain])",
+    "replace": "        return",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica shows a false claim until forced, then overturns it and reaches the eager state, also after reopening"
+  },
+  {
+    "id": "lazy-has-fetches-closure",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        await this.session.fetchContent([rootOf(target)], undefined, { links: false }).catch(() => 0)",
+    "replace": "        await this.session.fetchContent([rootOf(target)]).catch(() => 0)",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read"
+  },
+  {
+    "id": "lazy-range-fetches-closure",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await this.fetchContent([hash], undefined, { links: false })\n    }\n  }",
+    "replace": "      await this.fetchContent([hash])\n    }\n  }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read"
+  },
+  {
+    "id": "lazy-change-hashes-state",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "get revision() { return (revision ??= revisionAt()) } }",
+    "replace": "revision: revisionAt() }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-paused-view-derives",
+    "source": "packages/peer-session/src/live-view.ts",
+    "find": "const changed = (): void => { if (paused) missed = true; else invalidate() }",
+    "replace": "const changed = (): void => { invalidate() }",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-tail-from-start",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "for (let i = last ? end - count : start; out.length < count; i++)",
+    "replace": "for (let i = start; out.length < count; i++)",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-hints-import-map",
+    "source": "packages/peer-session/src/log-builtin-hints.ts",
+    "find": "hash => this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }))",
+    "replace": "hash => this.#o.session.fetchContent([hash]))",
+    "suite": "packages/peer-session/src/log-builtin-hints.test.ts",
+    "test": "declared: the scan fetches only the modules the program imports, each alone, never the rest of its import map"
+  },
+  {
+    "id": "lazy-hints-trust-declared",
+    "source": "packages/peer-session/src/log-builtin-hints.ts",
+    "find": "builtins.provider('chronolog:machine') !== undefined && policy.mode === 'execute' && builtins.prefetching",
+    "replace": "builtins.provider('chronolog:machine') !== undefined && policy.mode !== 'claims-only' && builtins.prefetching",
+    "suite": "packages/peer-session/src/log-builtin-hints.test.ts",
+    "test": "a run in the boot tail fetches the images when this device executes, not under trust even when it attests"
+  },
+  {
+    "id": "lazy-hints-attest-runs",
+    "source": "packages/peer-session/src/log-builtin-hints.ts",
+    "find": "    const runsHere = policy.mode === 'execute'\n",
+    "replace": "    const runsHere = policy.mode === 'execute' || this.#o.derive?.attest === true\n",
+    "suite": "packages/peer-session/src/log-builtin-hints.test.ts",
+    "test": "a run in the boot tail fetches the images when this device executes, not under trust even when it attests"
+  },
+  {
+    "id": "lazy-save-data-2g",
+    "source": "packages/materializer/src/builtin-runtime.ts",
+    "find": "connection?.saveData === true || connection?.effectiveType === '2g' || connection?.effectiveType === 'slow-2g'",
+    "replace": "connection?.saveData === true",
+    "suite": "packages/materializer/src/builtin-runtime.test.ts",
+    "test": "saves data by default when the device asks to, or on a 2G connection"
+  },
+  {
+    "id": "lazy-proof-reads-module",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (named.bytes === undefined && !named.packaged) {",
+    "replace": "if (named.bytes === undefined) {",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "names a program's module from its package node alone, and reads at most a raw module's first chunk"
+  },
+  {
+    "id": "lazy-bisect-inclusive-after",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (c > 0 || (inclusive && c === 0)) hi = mid",
+    "replace": "if (c >= 0) hi = mid",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
+  },
+  {
+    "id": "lazy-joined-answer-uncut",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "others.flatMap(a => a.nodes).filter(n => wanted.has(n.hash) && keep(n))",
+    "replace": "others.flatMap(a => a.nodes).filter(n => keep(n))",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "answers a reader that joined another request in flight with only the nodes it asked for"
+  },
+  {
+    "id": "lazy-pending-lost-on-fault",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps a pending step pending when running it stops for content, and fetches a lone descriptor's nodes before its run"
+  },
+  {
+    "id": "lazy-lone-descriptor-unfetched",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (fetchProgram === undefined || !this.#descriptorAlone.has(fn) || this.#programFetched.has(fn)) return",
+    "replace": "    return",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps a pending step pending when running it stops for content, and fetches a lone descriptor's nodes before its run"
+  },
+  {
+    "id": "lazy-acting-step-deferred",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": " &&\n              !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),",
+    "replace": ",",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-act-runs-nothing",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (hashes.size > 0) await this.#resolvePendingNow(domain, [...hashes])\n      // A step of another topic that the fold stops at blocks the target too, as for a write here\n      await this.#actOnPending(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-acting-fold-stops",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.#interrupted.get(domain)?.reason === 'derivation-pending' && this.demand.held().some(l => l.acting && l.domain === domain)) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-observe-keeps-acting",
+    "source": "packages/peer-session/src/log-demand.ts",
+    "find": "  observe(): void { this.#acting = false }",
+    "replace": "  observe(): void { void this.#acting }",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-released-lease-held",
+    "source": "packages/peer-session/src/log-demand.ts",
+    "find": "    this.demand.leases.delete(this)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released"
+  },
+  {
+    "id": "lazy-disproof-ignored",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue",
+    "replace": "if (this.#disproved.has(key)) continue",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-unstored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            this.#store?.putDisproof({ disproof: o.disproof, domain: binding.domain, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, claimers: o.claimers })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-unrestored",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-preview-size-unchecked",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "node.links.length !== 0 || node.bytes.byteLength !== preview.bytes ||",
+    "replace": "node.links.length !== 0 ||",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-preview-unwritten-topic",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "if (previewProblem(p) !== null || !written.has(p.topic) || out.has(p.topic)) continue",
+    "replace": "if (previewProblem(p) !== null || out.has(p.topic)) continue",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-preview-oversized",
+    "source": "packages/peer-session/src/log-previews.ts",
+    "find": "p.bytes < 1 || p.bytes > PREVIEW_MAX_BYTES) return 'bytes'",
+    "replace": "p.bytes < 1) return 'bytes'",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-disproof-sibling-unfolded",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "anchored.has(domain) || disproved.has(domain)) {",
+    "replace": "anchored.has(domain)) {",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-held-answer",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "(a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined",
+    "replace": "(a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-kept-fold",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "        if (disproved.has(domain)) session.dropFolds(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-zk-eager",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    let zkVerifier: WasiProcessReceiptVerifier | undefined\n",
+    "replace": "    let zkVerifier: WasiProcessReceiptVerifier | undefined = options.zkVerifier === undefined ? undefined : await wasiProcessReceiptVerifier(typeof options.zkVerifier === 'function' ? await options.zkVerifier() : options.zkVerifier)\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "loads the pinned verifier on a run's first zk_verify only, and answers as a run with it loaded up front"
+  },
+  {
+    "id": "lazy-zk-pending-faults",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        if (shared.zkLoadable) throw new ZkVerifierPendingError()\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "loads the pinned verifier on a run's first zk_verify only, and answers as a run with it loaded up front"
+  },
+  {
+    "id": "lazy-simulation-not-reused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }\n",
+    "replace": "    return submission\n",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between"
+  },
+  {
+    "id": "lazy-simulation-stale-reused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission",
+    "replace": "if (simulationKey(submission) !== sim.key) return submission",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between"
+  },
+  {
+    "id": "lazy-fact-verify-all",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table)",
+    "replace": "table.verifyClaimed()",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-pending-uncounted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "overturned: this.#overturned, pending: this.#pending.size,",
+    "replace": "overturned: this.#overturned, pending: 0,",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-fact-behind-unbadged",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return this.#interrupted.has(found.domain) ? { factId, domain: found.domain, basis: 'pending', claimers: [], steps: [] } : null",
+    "replace": "return null",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-fuel-uncounted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-kept-steps-lost",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#restoreSteps(snapshot.steps)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps each fact's badge with the fold across a reopen, and folds again to verify one of them"
+  },
+  {
+    "id": "lazy-kept-verify-unfolded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (!this.#foldedHere.has(factId) && this.#keptSteps.has(factId)) {\n      await this.#withDomainLock(",
+    "replace": "    if (false) {\n      await this.#withDomainLock(",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps each fact's badge with the fold across a reopen, and folds again to verify one of them"
+  },
+  {
+    "id": "lazy-overturn-unbadged",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": ": this.#overturnedKeys.has(execKey) ? 'overturned' : this.#verified.has(execKey)",
+    "replace": ": this.#verified.has(execKey)",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client"
+  },
+  {
+    "id": "lazy-client-leases-kept",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "    for (const l of leases.values()) l.release()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client"
+  },
+  {
+    "id": "lazy-proof-recheck-kept",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (this.#answers.get(execKey) === a) { this.#answers.delete(execKey); this.#validIn.delete(execKey) }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "is adopted as a derivation answer while its reads hold, and run again when they do not"
+  },
+  {
+    "id": "lazy-process-fuel-uncounted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)\n      const usage = (res.output as { usage?: UsageVector } | null)?.usage\n      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)\n",
+    "replace": "      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-hot-pages-unrecorded",
+    "source": "packages/materializer/src/machine-bridge.ts",
+    "find": "        if (ram.file === null) return -1\n        this.#touch(offset >>> 0, out.byteLength)\n",
+    "replace": "        if (ram.file === null) return -1\n",
+    "suite": "packages/materializer/src/machine-hot-pages.test.ts",
+    "test": "a run records the pages it touched as advice outside its output and read set; a cold replica that has it fetches just those pages, runs once, and folds the same output with the same fuel"
+  },
+  {
+    "id": "lazy-hot-pages-unprefetched",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-hot-pages.test.ts",
+    "test": "a run records the pages it touched as advice outside its output and read set; a cold replica that has it fetches just those pages, runs once, and folds the same output with the same fuel"
+  },
+  {
+    "id": "lazy-hot-pages-next-unhinted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (hint !== undefined) for (const root of contentResourceHashes([output])) remember(this.#hintRefs, root, hint)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-hot-pages.test.ts",
+    "test": "the next step resumes from the root a claimed answer named: its run prefetches by that claim's advice"
+  },
+  {
+    "id": "lazy-hot-pages-whole-subtree",
+    "source": "packages/records/src/merkle-pages.ts",
+    "find": "      for (const page of pages) {\n        const slot = Math.floor(page / stride) % MERKLE_FANOUT\n",
+    "replace": "      for (const page of depth === manifest.depth ? pages : Array.from({ length: MERKLE_FANOUT }, (_, i) => pages[0]! - (pages[0]! % (stride * MERKLE_FANOUT)) + i * stride)) {\n        const slot = Math.floor(page / stride) % MERKLE_FANOUT\n",
+    "suite": "packages/materializer/src/machine-hot-pages.test.ts",
+    "test": "a prefetch asks one request per level for exactly the named pages, and skips pages it holds or that are zero"
+  },
+  {
+    "id": "lazy-hot-pages-claim-unparsed",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}) })",
+    "replace": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}) })",
+    "suite": "packages/materializer/src/machine-hot-pages.test.ts",
+    "test": "a signed claim carries the advice beside its read set, and the claim index keeps it"
+  },
+  {
+    "id": "lazy-hot-pages-unbounded",
+    "source": "packages/materializer/src/machine-hot-pages.ts",
+    "find": "      if (list.length + (count as number) > MACHINE_HOT_PAGES_MAX) return null\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-hot-pages.test.ts",
+    "test": "advice nodes are bounded and parsed strictly"
+  },
+  {
+    "id": "lazy-progress-unthrottled",
+    "source": "packages/peer-session/src/log-content-progress.ts",
+    "find": "      if (last !== undefined && now - last < CONTENT_PROGRESS_INTERVAL_MS) return\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "reports each read at most every interval and always its end; tracks nothing without a listener"
+  },
+  {
+    "id": "lazy-progress-held-reported",
+    "source": "packages/peer-session/src/log-content-progress.ts",
+    "find": "    if (fetched) this.#cold.add(root)\n",
+    "replace": "    this.#cold.add(root)\n",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "a tree read whole reports its leaves' bytes as they arrive, under its root, only when something was cold"
+  },
+  {
+    "id": "lazy-progress-interior-counted",
+    "source": "packages/peer-session/src/log-content-progress.ts",
+    "find": "    if (links.length === 0) this.#received.set(root",
+    "replace": "    this.#received.set(root",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "a tree read whole reports its leaves' bytes as they arrive, under its root, only when something was cold"
+  },
+  {
+    "id": "lazy-progress-untotalled",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined)",
+    "replace": "await this.session.fetchContent([rootOf(target)], undefined, undefined)",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "a cold blob read reports up to its declared size, a held one nothing, and a page client hears the owner's reads while it listens"
+  },
+  {
+    "id": "lazy-wasi-hot-pages-unprefetched",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      await this.#prefetchPages(keys, await this.#quantumMemoryRoot(request.inputs))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
+  },
+  {
+    "id": "lazy-wasi-hot-pages-next-unhinted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (d.profile === MACHINE_PROFILE || (d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs))) {",
+    "replace": "    if (d.profile === MACHINE_PROFILE) {",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "the next quantum resumes from the checkpoint a claimed answer named: its run prefetches by that claim's advice"
+  },
+  {
+    "id": "lazy-wasi-hot-pages-unclaimed",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      return { output: res.output, reads: reads as JsonValue, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }",
+    "replace": "      return { output: res.output, reads: reads as JsonValue }",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
+  },
+  {
+    "id": "lazy-resident-build-key-plain-transform",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler",
+    "replace": "    profile: { transform: WASM_CONTINUATION_TRANSFORM, compiler",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "compiles the residency check only when asked: a new transform version, with a separate program identity"
+  },
+  {
+    "id": "lazy-resident-build-taken-for-plain",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "program.format === (o.residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM) &&",
+    "replace": "(program.format === WASM_CONTINUATION_TRANSFORM || program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM) &&",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "compiles the residency check only when asked: a new transform version, with a separate program identity"
+  },
+  {
+    "id": "lazy-kept-fold-outputs-dropped",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (outputs.length > 0) this.#keptOutputs.set(id, outputs)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  }
+]

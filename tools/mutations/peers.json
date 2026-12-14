@@ -42,7 +42,7 @@
   {
     "id": "peers-relay-frame-unauthorized",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "      if (!this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')\n",
+    "find": "      if (!await this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
@@ -66,7 +66,7 @@
   {
     "id": "peers-newcomer-unanswered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) this.changed()",
+    "find": "    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) { this.#own = null; this.changed() }",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence through the relay: a newcomer hears of a member at once, long before the member's next refresh"
@@ -136,10 +136,18 @@
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
   },
   {
+    "id": "peers-presence-overpruned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "(this.presence.member(route.peer, route.session)?.links ?? []).filter(d => covered.has(d))",
+    "replace": "(this.presence.member(route.peer, route.session)?.links ?? []).filter(() => true)",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
+  },
+  {
     "id": "peers-signal-forged-remembered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    if (!this.#remember(frame))",
-    "replace": "    } catch {\n      this.#remember(unchecked)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    if (!this.#remember(frame))",
+    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    return this.#admit(frame, source)",
+    "replace": "    } catch {\n      this.#remember(unchecked)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    return this.#admit(frame, source)",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked"
   },
@@ -214,38 +222,6 @@
     "replace": "return entry.publicFact !== undefined ? [entry.publicFact] : []",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "folds a stored authority fact only under the id it is stored at: a corrupted record admits no one"
-  },
-  {
-    "id": "peers-lockbox-suite-unchecked",
-    "source": "packages/peer-session/src/log-session-identity.ts",
-    "find": "  if (params.lockbox.suite !== KEY_BOX_SUITE_MLKEM) throw new Error('LOCKBOX_SUITE_UNSUPPORTED')\n",
-    "replace": "",
-    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
-    "test": "binds a group lockbox to its suite: a box moved to another suite is refused"
-  },
-  {
-    "id": "peers-lockbox-suite-unbound",
-    "source": "packages/peer-session/src/log-session-identity.ts",
-    "find": "    suite: params.lockbox.suite,\n",
-    "replace": "",
-    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
-    "test": "binds a group lockbox to its suite: a box moved to another suite is refused"
-  },
-  {
-    "id": "peers-genesis-classical-creator",
-    "source": "packages/peer-session/src/log-session-genesis.ts",
-    "find": "  if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw",
-    "replace": "  if (false) throw",
-    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
-    "test": "refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one"
-  },
-  {
-    "id": "peers-presence-overpruned",
-    "source": "packages/peer-session/src/log-signals.ts",
-    "find": "(this.presence.member(route.peer, route.session)?.links ?? []).filter(d => covered.has(d))",
-    "replace": "(this.presence.member(route.peer, route.session)?.links ?? []).filter(() => true)",
-    "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
   },
   {
     "id": "peers-held-peer-answered-every-hello",
@@ -400,14 +376,6 @@
     "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
   },
   {
-    "id": "peers-addressed-link-fails-on-relay",
-    "source": "packages/peer-session/src/log-signals.ts",
-    "find": "if (sent.size > 0) { await this.#relay(frame, toKey).catch(() => undefined); return }",
-    "replace": "if (sent.size > 0) { await this.#relay(frame, toKey); return }",
-    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
-    "test": "an addressed signal a link took resolves with the relay down, though another session of the device is unreachable"
-  },
-  {
     "id": "peers-page-connections-by-device",
     "source": "packages/peer-session/src/worker-transport.ts",
     "find": "const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`",
@@ -494,6 +462,438 @@
     "replace": "        void named",
     "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
     "test": "a fresh member whose key arrives after its first sync starts the private domain from the checkpoint, whatever a peer offers first"
+  },
+  {
+    "id": "peers-relay-signals-for-unsigned-guest",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    return guestMaySignal(log.authority, principalHex, held, this.#now())",
+    "replace": "    return opensWrites(log.authority)",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-relay-signals-after-sign-in-expiry",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    return guestMaySignal(log.authority, principalHex, held, this.#now())",
+    "replace": "    return held !== null",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-relay-forgets-sign-in",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (next !== held) this.#put(key, next)",
+    "replace": "        if (next === held) this.#put(key, next)",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-device-signals-for-unsigned-guest",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())",
+    "replace": "    return opensWrites(regs)",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
+  },
+  {
+    "id": "peers-unclaimed-deferred-forever",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs",
+    "replace": "    return true",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs a step still unclaimed when its grace passes, or before a final read"
+  },
+  {
+    "id": "peers-unclaimed-deferred-without-grace",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs",
+    "replace": "    return since === undefined ? true : defer.now() - since < defer.forMs",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs a step still unclaimed when its grace passes, or before a final read"
+  },
+  {
+    "id": "peers-own-step-deferred",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            applies: (factId: string | undefined): boolean => factId !== undefined && this.#othersFact(binding.domain, factId) &&",
+    "replace": "            applies: (factId: string | undefined): boolean => factId !== undefined &&",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-pending-step-unresolved",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        throw new FoldInterruptedError({ reason: 'derivation-pending', derivation: keys.drvHash })",
+    "replace": "        return",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-late-claim-folds-from-start",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          void this.#rebuildDomainEngine(domain).then(() => this.#notifyChange([domain]), () => {})",
+    "replace": "          this.#settledEngines.delete(domain)\n          this.#liveFolds.delete(domain)\n          void this.#rebuildDomainEngine(domain).then(() => this.#notifyChange([domain]), () => {})",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-write-over-pending-step",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-claims-act-on-pending-step",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)",
+    "replace": "    await session.actOnPending(domain)",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-simulation-over-pending-step",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await this.#withDomainLock(params.domain, () => this.#actOnPending(params.domain))",
+    "replace": "      void params",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "stops before another device's unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it"
+  },
+  {
+    "id": "peers-release-over-pending-step",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "    await session.actOnPending(domain)\n    for (const table of session.derivationTables.get(domain) ?? []) {",
+    "replace": "    for (const table of session.derivationTables.get(domain) ?? []) {",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "runs a step still unclaimed when its grace passes, or before a final read"
+  },
+  {
+    "id": "peers-final-read-unverified-by-default",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  const fallback = release === 'final' ? 'always' : 'never'",
+    "replace": "  const fallback = 'never'",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic"
+  },
+  {
+    "id": "peers-checkpoint-verified-by-default",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  const fallback = release === 'final' ? 'always' : 'never'",
+    "replace": "  const fallback = 'always'",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic"
+  },
+  {
+    "id": "peers-domain-policy-over-topic",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  return own(setting.topics, topic) ?? own(setting.domains, domain) ?? setting.default ?? fallback",
+    "replace": "  return own(setting.domains, domain) ?? own(setting.topics, topic) ?? setting.default ?? fallback",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic"
+  },
+  {
+    "id": "peers-shared-table-loosest-policy",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "  return policies.reduce((a, b) => rank(b) > rank(a) ? b : a, 'never')",
+    "replace": "  return policies.reduce((a, b) => rank(b) < rank(a) ? b : a, 'never')",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "takes the most specific verification policy, and checks its shape"
+  },
+  {
+    "id": "peers-pending-interruption-unnamed",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "    if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "names the derivation a pending fold waits for, and only for that reason"
+  },
+  {
+    "id": "peers-content-requests-unshared",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const inFlight = this.#contentInFlight.get(h)",
+    "replace": "      const inFlight = undefined as Promise<ContentAnswer> | undefined",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "fetches a node once for concurrent readers"
+  },
+  {
+    "id": "peers-query-without-fault-in",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (hash === null || tried.has(hash) || cas === undefined || host === null || tried.size >= 4096) throw err",
+    "replace": "        throw err",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "fetches content a read reaches for when it reads it, and nothing else"
+  },
+  {
+    "id": "peers-public-checkpoint-inlines-content",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "    out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))\n    return { nodes: out, externalPublicRoots: [...roots].sort() }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
+  },
+  {
+    "id": "peers-side-build-claims-ignored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (claimed === null) return undefined\n",
+    "replace": "        if (claimed === null || this.#ownBuilds.size >= 0) return undefined\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-unverified",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined\n",
+    "replace": "        void seed\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-not-claimed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (this.#deriveOptions?.attest === true && domainLabel(this.#specOf(domain)) === 'public') this.#pendingBuildClaims.set(key, { domain, programRef, format })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-not-persisted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        this.#store?.putBuild(key, programRef)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-overturn-unreported",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "never takes a claimed build that is not the build its key names: the device compiles and reports it"
+  },
+  {
+    "id": "peers-build-untrusted-signer-taken",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "peers-build-disputed-taken",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const only = byOutput.size === 1 ? [...byOutput][0]! : null\n",
+    "replace": "    const only = byOutput.size >= 1 ? [...byOutput][0]! : null\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "peers-build-claimed-without-attest",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "this.#deriveOptions?.attest === true && domainLabel(this.#specOf(domain)) === 'public'",
+    "replace": "domainLabel(this.#specOf(domain)) === 'public'",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "peers-build-own-not-restored",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "peers-build-own-not-first",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (own !== undefined) return own.slice('cas:sha256-'.length)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "peers-build-threshold-ignored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    return only !== null && only[1].size >= policy.threshold ?",
+    "replace": "    return only !== null && only[1].size >= 1 ?",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "peers-session-closure-answer-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          if (!allowed.has(n.hash)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
+  },
+  {
+    "id": "peers-bounded-closure-answer-unlinked",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "!(requested.has(item.hash) || (closure && linked.has(item.hash)))",
+    "replace": "!(requested.has(item.hash) || closure)",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "refuses a closure answer that carries a node no admitted node links, or counts past the node limit"
+  },
+  {
+    "id": "peers-bounded-closure-uncounted",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "      if (!requested.has(item.hash) && !discovered.has(item.hash)) unasked++\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "refuses a closure answer that carries a node no admitted node links, or counts past the node limit"
+  },
+  {
+    "id": "peers-host-closure-ignored",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (options?.closure === true) {",
+    "replace": "        if (options?.closure === false) {",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
+  },
+  {
+    "id": "peers-time-travel-moment-before-its-fact",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "!(base && r.t <= base.throughMs) && compareAuthored(r, cut) <= 0)",
+    "replace": "!(base && r.t <= base.throughMs) && compareAuthored(r, cut) < 0)",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-runs-unanswered-steps",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          policy: { mode: 'claims-only', ...trusted },\n",
+    "replace": "          policy: { mode: 'execute' },\n",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-live-fold-not-reused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        consider(valid, () => held.engine)\n",
+    "replace": "        void valid\n",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-cost-uncounted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#costs.add('pastFoldedFacts', refolded)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-reads-uncounted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const past = await this.#pastProgramsReady()\n    this.#costs.add('pastReads')\n    const engines",
+    "replace": "    const past = await this.#pastProgramsReady()\n    const engines",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-before-genesis-admitted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (createdAtMs !== undefined && cut.t < createdAtMs) {",
+    "replace": "if (createdAtMs !== undefined && cut.t < createdAtMs - 1) {",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-branch-follows-now",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (options.at !== undefined && options.follow === true) throw",
+    "replace": "    if (options.at !== undefined && options.follow === true && options.shared === true) throw",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-time-travel-branch-over-pending-step",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (at.pending !== null) {\n      throw Object.assign(new Error(`BRANCH_AT_PENDING",
+    "replace": "    if (at.pending !== null && at.pending.factId === '') {\n      throw Object.assign(new Error(`BRANCH_AT_PENDING",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-relay-signal-ban-unchecked",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (log.authority.banned.has(principalHex)) return false\n",
+    "replace": "",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
+  },
+  {
+    "id": "peers-guest-signal-anyone-before-ban",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false\n  if (opensWrites(regs, ANYONE)) return true\n",
+    "replace": "  if (opensWrites(regs, ANYONE)) return true\n  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false\n",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
+  },
+  {
+    "id": "peers-presence-of-banned-kept",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#host.mayUseSignals(device)) return undefined\n",
+    "replace": "",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
+  },
+  {
+    "id": "peers-time-travel-reused-engine-runs-steps",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#swapPrograms(engine, domain, this.#modulePrograms, past)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "folds a step after a kept copy of the live fold with the past programs, so it waits instead of running"
+  },
+  {
+    "id": "peers-time-travel-read-then-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        : !view.can(me, 'read', this.logId, cut.t) ? 'then' as const : null",
+    "replace": "        : null",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read"
+  },
+  {
+    "id": "peers-time-travel-read-now-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const access = !view.can(me, 'read', this.logId, Number.MAX_SAFE_INTEGER) ? 'now' as const",
+    "replace": "      const access = !view.can(me, 'read', this.logId, cut.t) ? 'now' as const",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read"
+  },
+  {
+    "id": "peers-lockbox-suite-unchecked",
+    "source": "packages/peer-session/src/log-session-identity.ts",
+    "find": "  if (params.lockbox.suite !== KEY_BOX_SUITE_MLKEM) throw new Error('LOCKBOX_SUITE_UNSUPPORTED')\n",
+    "replace": "",
+    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
+    "test": "binds a group lockbox to its suite: a box moved to another suite is refused"
+  },
+  {
+    "id": "peers-lockbox-suite-unbound",
+    "source": "packages/peer-session/src/log-session-identity.ts",
+    "find": "    suite: params.lockbox.suite,\n",
+    "replace": "",
+    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
+    "test": "binds a group lockbox to its suite: a box moved to another suite is refused"
+  },
+  {
+    "id": "peers-genesis-classical-creator",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw",
+    "replace": "  if (false) throw",
+    "suite": "packages/verify/src/post-quantum-key-policy.test.ts",
+    "test": "refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one"
+  },
+  {
+    "id": "peers-addressed-link-fails-on-relay",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (sent.size > 0) { await this.#relay(frame, toKey).catch(() => undefined); return }",
+    "replace": "if (sent.size > 0) { await this.#relay(frame, toKey); return }",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "an addressed signal a link took resolves with the relay down, though another session of the device is unreachable"
   },
   {
     "id": "peers-content-json-accepted",
@@ -714,8 +1114,8 @@
   {
     "id": "peers-link-frame-reshared",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "if (entry.expiresAtMs > now && frame.signed) out.push(frame.bytes)",
-    "replace": "if (entry.expiresAtMs > now) out.push(frame.bytes)",
+    "find": "      } else if (frame.signed) out.push(frame.bytes)\n",
+    "replace": "      } else out.push(frame.bytes)\n",
     "suite": "packages/peer-session/src/log-link.test.ts",
     "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
   },
@@ -842,7 +1242,7 @@
   {
     "id": "peers-keyid-unknown-not-held",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "        this.#unresolved.push({ bytes, peer, expiresAtMs: error.expiresAtMs })\n",
+    "find": "        this.#unresolved.push({ bytes, source, expiresAtMs: error.expiresAtMs })\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-key-ids.test.ts",
     "test": "an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first"
@@ -966,5 +1366,173 @@
     "replace": "    const signerId = signerHex\n",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-time-travel-past-checkpoint-unused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    for (const c of [...(base ? [base] : []), ...(this.#pastCheckpoints.get(domain) ?? [])]) {",
+    "replace": "    for (const c of [...(base ? [base] : [])]) {",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-time-travel-withdrawn-checkpoint-start",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (c.throughMs > cut.t || (c !== base && (c.withdrawn ?? 0) < withdrawn)) continue",
+    "replace": "      if (c.throughMs > cut.t) continue",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-time-travel-before-base-served",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (cut.id === AFTER_EVERY_FACT && this.#checkpointStart(domain, cut)?.throughMs === cut.t) continue",
+    "replace": "      continue",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-time-travel-past-checkpoint-unchecked",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "      const { header, nodes, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })",
+    "replace": "      const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)\n      const claim = { stateRoot: checkpointStateRoot(headerText) }\n      domain = header.domain",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-checkpoint-rebase-keeps-stale-fold",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "        session.forgetFolds(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-retention.test.ts",
+    "test": "a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from"
+  },
+  {
+    "id": "peers-time-travel-rebase-forgets-old-base",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "          if (previous !== undefined) session.keepPastCheckpoint(previous)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-retention.test.ts",
+    "test": "a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from"
+  },
+  {
+    "id": "peers-checkpoint-reinstall-forgets-folds",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "        const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })\n",
+    "replace": "        const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })\n        session.forgetFolds(domain)\n",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold"
+  },
+  {
+    "id": "peers-tab-frame-forwarded-to-links",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (typeof source === 'object' && !this.#paused) void this.#route(frame, source.link, null).catch(() => undefined)\n",
+    "replace": "    if (source !== 'relay' && !this.#paused) void this.#route(frame, typeof source === 'object' ? source.link : signalMember(frame.author, frame.session), null).catch(() => undefined)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
+  },
+  {
+    "id": "peers-tab-own-frame-not-posted",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    const frame = this.#paused ? null : await this.#send(draft, to)\n    this.#toSiblings(draft, frame)\n",
+    "replace": "    const frame = this.#paused ? null : await this.#send(draft, to)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
+  },
+  {
+    "id": "peers-tab-hello-unanswered",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      const frames = this.presence.siblingFrames()\n      if (frames === null) this.presence.changed()\n      else for (const bytes of frames) this.#postSiblings(bytes)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
+  },
+  {
+    "id": "peers-network-pause-leaves-mesh-linked",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "  async pause(): Promise<void> {\n    if (this.#paused || this.#stop.signal.aborted) return\n",
+    "replace": "  async pause(): Promise<void> {\n    if (this.#paused || this.#stop.signal.aborted || this.#links.size > 0) return\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-pause-relays-signals",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    const frame = this.#paused ? null : await this.#send(draft, to)\n",
+    "replace": "    const frame = await this.#send(draft, to)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-pause-status-online",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',\n",
+    "replace": "      network: this.session.online ? 'online' : 'offline',\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-resume-keeps-mesh-paused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    this.#mesh?.resume()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-network-online-while-paused-syncs",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    this.session.setOnline(online && !this.#paused)\n",
+    "replace": "    this.session.setOnline(online)\n",
+    "suite": "packages/peer-session/src/log-network-pause.test.ts",
+    "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
+  },
+  {
+    "id": "peers-app-stream-message-unsplit",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "      const count = Math.max(1, Math.ceil(bytes.byteLength / PACKET_PAYLOAD))\n      for (let index = 0; index < count; index++) {\n        const part = bytes.subarray(index * PACKET_PAYLOAD, Math.min(bytes.byteLength, (index + 1) * PACKET_PAYLOAD))\n",
+    "replace": "      const count = 1\n      for (let index = 0; index < count; index++) {\n        const part = bytes\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "sends a message up to the stream limit in packets the peer takes, and receives it whole"
+  },
+  {
+    "id": "peers-app-stream-parts-in-arrival-order",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "    entry.parts[index] = part\n",
+    "replace": "    entry.parts[entry.have] = part\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "puts interleaved and reordered packets of an unordered stream together, and drops a message missing one"
+  },
+  {
+    "id": "peers-app-stream-incomplete-delivered",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "      if (partial.size > MAX_PARTIAL_MESSAGES) partial.delete(partial.keys().next().value!)\n",
+    "replace": "      if (partial.size > MAX_PARTIAL_MESSAGES) { const oldest = partial.keys().next().value!; const stale = partial.get(oldest)!; partial.delete(oldest); assemble(stale.flags, stale.parts.filter(p => p !== undefined)) }\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "puts interleaved and reordered packets of an unordered stream together, and drops a message missing one"
+  },
+  {
+    "id": "peers-app-stream-text-as-bytes",
+    "source": "packages/transport-webrtc/src/renegotiation.ts",
+    "find": "      const flags = typeof data === 'string' ? PACKET_TEXT : 0\n",
+    "replace": "      const flags = 0\n",
+    "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
+    "test": "sends a message up to the stream limit in packets the peer takes, and receives it whole"
+  },
+  {
+    "id": "peers-tab-link-frame-unsigned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#siblingsHeard) return\n    this.#postSiblings(this.#sign(fields).bytes)\n",
+    "replace": "    if (!this.#siblingsHeard) return\n",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "what went to links alone, unsigned, reaches a sibling tab signed once; a lone tab signs nothing for the channel"
+  },
+  {
+    "id": "peers-tab-lone-signs",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#siblingsHeard) return\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "what went to links alone, unsigned, reaches a sibling tab signed once; a lone tab signs nothing for the channel"
   }
 ]

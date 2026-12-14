@@ -15,7 +15,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
+import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -23,13 +23,16 @@ import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chron
 import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
-import { importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65 } from '@chronolog/protocol'
+import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
+import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
+import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
+import type { ContentProgress } from './log-content-progress.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -53,6 +56,7 @@ import {
   NOTICE_MAX_ENTRIES,
   NOTICE_TAG_HEX,
   LogSession,
+  type FactAttestation,
   familyRootOf,
   createPseudonym,
   generateEpochKey,
@@ -77,7 +81,7 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality, FactStatus, StartingEpochKey } from './log-session-types.js'
+import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
 
@@ -259,6 +263,14 @@ export interface LogSimulation {
     readonly fuel: number
   }[]
   readonly states: Readonly<Record<string, unknown>>
+  /**
+   * The operation id and author time the simulation ran under: the caller's, or ones chosen for it.
+   * A `submit` of the same updates right after (no `operationId` or `authorTimeMs`, nothing written
+   * or received since) takes them, so its steps are the ones this simulation already ran. Absent
+   * for a branch's simulation.
+   */
+  readonly operationId?: string
+  readonly authorTimeMs?: number
 }
 
 export interface LogSubmission {
@@ -301,6 +313,22 @@ export interface LogSubmission {
    * here a `cas:` reference it should read (one whose node is on the log).
    */
   readonly content?: readonly string[]
+  /**
+   * Abort this write while this device prepares it: before signing, and after each local run of
+   * its derivations (`attest: true`). It then rejects with the signal's reason and leaves no fact
+   * and no claim; nothing it computed is recorded. A one-shot run in progress stops at once when
+   * the session has a run lane (`derive.runLane`, which terminates the run's worker); otherwise it
+   * finishes before the abort takes effect. A job step is bounded by its slice (`polls:
+   * 'io+fuel'`). Once the write is stored the signal has no effect. Never part of the fact.
+   */
+  readonly signal?: AbortSignal
+  /**
+   * A small picture of what the author saw when writing (a window's thumbnail), at most
+   * `PREVIEW_MAX_BYTES`, on a topic the write updates (the first by default; public domains only).
+   * Stored as public content and signed into the write by reference: readers fetch it only when they
+   * show it (`app.previews`). It is never state.
+   */
+  readonly preview?: { readonly bytes: Uint8Array; readonly mediaType: string; readonly topic?: string }
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -365,6 +393,7 @@ export interface LogChange {
   readonly changedTopics: readonly string[]
   /** `store`: taken from the device store another session (a sibling tab) wrote. */
   readonly source: LogChangeSource
+  /** The revision the change made; computed (a hash of the state) when first read, so read it in the listener. */
   readonly revision: LogRevision
 }
 
@@ -390,6 +419,14 @@ export interface LogReadView {
   readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
   can(capability: string, principalHex?: string): boolean
   release(): void
+}
+
+/** A read of a past moment (`LogApplicationSession.readViewAt`): the view, the moment it shows, and what it cost. */
+export interface LogMomentView extends LogReadView {
+  readonly at: LogMoment
+  readonly cost: LogMomentCost
+  /** Each member's capabilities at the moment (`can` answers from these). */
+  readonly grants: Readonly<Record<string, readonly string[]>>
 }
 
 /** One update of a write a revision folded (`LogReadView.readEvents`). */
@@ -434,7 +471,7 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
-export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember } from './log-signals.js'
+export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember, LogSignalSiblings, LogSignalSiblingsFactory } from './log-signals.js'
 export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
 
 /**
@@ -479,9 +516,12 @@ export interface LogPresenceApi {
   readonly state: unknown
   /** Start publishing this device's presence without a state. */
   start(): void
-  /** The latest unexpired presence of every other device (offline ones until they expire). */
+  /**
+   * The latest unexpired presence of every device but this session (offline ones until they
+   * expire), this device's other sessions (tabs) merged into its own entry.
+   */
   list(): readonly LogPresenceEntry[]
-  /** Other devices online now. */
+  /** Devices online now other than this session: this device too while another of its tabs is online. */
   online(): readonly LogPresenceEntry[]
   get(device: string): LogPresenceEntry | undefined
   /** Each session's presence (a device's tabs and processes each publish their own; `list` merges them per device). */
@@ -517,6 +557,20 @@ export interface LogPeersApi {
    * TURN credentials were renewed. Open links keep theirs.
    */
   setIce(ice: LogPeersIce | undefined): void
+}
+
+/**
+ * `app.network`: take this session off the network and back. While paused it holds no peer links
+ * and dials no one, keeps no signal stream, syncs nothing with the service, and sends its signals
+ * and presence to its sibling sessions on this machine alone; writes stay queued
+ * (`status.pendingOperations`) and the state stays readable. `resume` links, announces and syncs
+ * again. `status.network` says which it is.
+ */
+export interface LogNetworkApi {
+  /** Resolves once every peer link closed. */
+  pause(): Promise<void>
+  resume(): void
+  readonly paused: boolean
 }
 
 export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
@@ -623,7 +677,17 @@ export interface LogApplicationStatus {
   readonly phase: 'ready' | 'closed'
   /** The fold's state is readable (always, once open). */
   readonly database: 'ready'
+  /** Whether this session syncs with the service (false while offline or paused). */
   readonly online: boolean
+  /**
+   * `paused` after `app.network.pause()` (no links, no signal stream, no sync), `offline` after
+   * `setOnline(false)` (no sync with the service), else `online`.
+   */
+  readonly network: 'online' | 'offline' | 'paused'
+  /** Peer links open now (0 without the `peers` option, and while paused). */
+  readonly links: number
+  /** Whether the service's signal stream is open (signals, presence and change notices arrive on it). */
+  readonly signalStream: boolean
   /** Writes authored here the service has not settled yet. */
   readonly pendingOperations: number
   readonly lastSyncAtMs: number | null
@@ -646,9 +710,10 @@ export interface LogApplicationStatus {
   readonly missingKeys: readonly { readonly group: string; readonly epoch: number }[]
   /**
    * Domains whose fold stopped before a fact on a fault of this device (`LogSession.interruptedFolds`):
-   * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), or
-   * after a host fault. The state shows what came before that fact; every sync tries again. Empty
-   * while nothing waits.
+   * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), after
+   * a host fault, or on a step of another device nobody has claimed yet (`derivation-pending`,
+   * `derivation` names it: show it as pending). The state shows what came before that fact; every
+   * sync tries again. Empty while nothing waits.
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
 
@@ -666,14 +731,16 @@ const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence',
 ])
-const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs'])
+const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
+  'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
+])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'minIntervalMs', 'serviceWaitMs'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
 ])
 const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(['baseMs', 'maxMs'])
-const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs'])
-const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['domain', 'shared', 'scratchpad', 'follow', 'onRebase'])
+const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs', 'siblings'])
+const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['domain', 'shared', 'scratchpad', 'follow', 'at', 'onRebase'])
 
 /** Refuse `LogApplicationSession.open` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): void {
@@ -757,8 +824,13 @@ export interface OpenLogApplicationOptions {
    * page's `endpoint`. Off by default. See docs/PAGE_PEERS.md.
    */
   readonly peers?: LogPeersOptions
-  /** Presence (`app.presence`): how long a published state lives (default 30 s; refreshed every third of it). */
-  readonly presence?: { readonly ttlMs?: number }
+  /**
+   * Presence (`app.presence`): how long a published state lives (default 30 s; refreshed every third
+   * of it). `siblings`: the channel this session's signals and presence reach the device's other
+   * sessions on this machine by (tabs of a browser profile; default the platform's
+   * `BroadcastChannel`, null for none).
+   */
+  readonly presence?: { readonly ttlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null }
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -829,8 +901,11 @@ function concatParts(parts: readonly Uint8Array[]): Uint8Array {
 
 const FACT_ID = /^[0-9a-f]{64}$/u
 
-/** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
-function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirrorClient {
+/**
+ * A content mirror over the log service's public content (`getContent`, asked through `request`:
+ * the session's shared requests): ciphertext for private content.
+ */
+function logContentMirror(request: (hashes: readonly string[]) => ReturnType<LogServiceApi['getContent']>, logId: string): CasMirrorClient {
   const MAX_BATCH = 8
   type Read = { hash: string; resolve(node: MirrorCasNode | null): void; reject(error: unknown): void }
   const inFlight = new Map<string, Promise<MirrorCasNode | null>>()
@@ -839,7 +914,7 @@ function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirror
   const fetchBatch = async (batch: Read[]) => {
     try {
       while (batch.length > 0) {
-        const { nodes, absent } = await hostOf().getContent(logId, batch.map(r => r.hash), { encodings: ['deflate-raw'] })
+        const { nodes, absent } = await request(batch.map(r => r.hash))
         const budget = { inflated: 0 }
         const remaining: Read[] = []
         for (const read of batch) {
@@ -878,7 +953,7 @@ function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirror
       return read
     },
     async fetchSubgraph(hash) {
-      const got = await hostOf().getContent(logId, [hash], { encodings: ['deflate-raw'] })
+      const got = await request([hash])
       const budget = { inflated: 0 }
       return got.nodes.flatMap(n => {
         const bytes = normalizeVerifiedCasNode(n.hash, n.encoded, undefined, budget)
@@ -899,10 +974,23 @@ const keyringError = (code: string, reason: string): Error => Object.assign(new 
 
 const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : isPrivateContentReference(ref) ? ref.id : ref.hash)
 
+export interface LogContentGetOptions extends ContentGetOptions {
+  /** First byte to read (public blobs). */
+  readonly offset?: number
+  /** Bytes to read from `offset` (public blobs). */
+  readonly length?: number
+}
+
 /** Content of a log: put here and on the log service (ciphertext for private content), read from either. */
 export interface LogContent {
   put(input: ContentPutInput, options?: ContentPutOptions): Promise<BlobReference>
-  get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
+  /**
+   * The bytes of public or private content. With `offset` or `length` (public blobs only), just
+   * those bytes, fetching only the nodes on their path: a file's header costs a few small nodes,
+   * not the file. A range past the end returns fewer bytes.
+   */
+  get(target: BlobReference | string, options?: LogContentGetOptions): Promise<Uint8Array | null>
+  /** Whether the content is here or on the log service; asks the service for its root node only. */
   has(target: BlobReference | string): Promise<boolean>
   pin(target: BlobReference | string): Promise<void>
   unpin(target: BlobReference | string): Promise<void>
@@ -1014,7 +1102,10 @@ export class LogApplicationSession {
         },
       },
     })
-    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(() => this.session.host ?? options.host, options.genesis.logId)]))
+    const logId = options.genesis.logId
+    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(hashes => this.session.host !== null
+      ? this.session.requestContent(hashes)
+      : options.host.getContent(logId, hashes, { encodings: ['deflate-raw'] }), logId)]))
     const store = this.#contentStore
     const publish = async (root: string): Promise<void> => {
       this.#unpublished.add(root)
@@ -1032,13 +1123,28 @@ export class LogApplicationSession {
         return ref
       },
       get: async (target, getOptions) => {
+        if (getOptions?.offset !== undefined || getOptions?.length !== undefined) {
+          if (isPrivateContentReference(target)) throw new Error('CONTENT_RANGE_PUBLIC_ONLY')
+          const offset = getOptions.offset ?? 0
+          // Without `length`, to the end (at most `maxBytes`)
+          const length = getOptions.length ?? getOptions.maxBytes ?? Number.MAX_SAFE_INTEGER
+          return this.session.readContentRange(rootOf(target), offset, length)
+        }
         const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true }).catch(() => null)
         if (local !== null) return local
-        // Fetch the content's nodes (and everything they link) from the log service, then read here
-        await this.session.fetchContent([rootOf(target)]).catch(() => 0)
+        // Fetch the content's nodes (and everything they link) from the log service, then read here;
+        // a public blob's reference declares its size, so its progress has a total
+        const total = typeof target === 'object' && target.profile === 'chronolog-blob-v2' ? target.bytes : undefined
+        await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined).catch(() => 0)
         return store.get(target, getOptions ?? {})
       },
-      has: async target => (await store.has(target)) || (await this.session.fetchContent([rootOf(target)]).then(() => store.has(target), () => false)),
+      // Whether the log holds it: its root node alone answers, never what the root links
+      has: async target => {
+        if (await store.has(target)) return true
+        await this.session.fetchContent([rootOf(target)], undefined, { links: false }).catch(() => 0)
+        // A private manifest is read here to answer; a public blob's root is enough
+        return isPrivateContentReference(target) ? store.has(target) : (await cas.get(rootOf(target), 'public')) !== null
+      },
       pin: target => store.pin(target),
       unpin: target => store.unpin(target),
       isPinned: target => store.isPinned(target),
@@ -1065,7 +1171,11 @@ export class LogApplicationSession {
       for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
       this.#idleStreak = 0
       this.#revision += 1
-      const change: LogChange = { kind: 'materialized', changedTopics: [...topics], source, revision: this.revision }
+      // The revision hashes the whole state: only a listener that reads it pays for it
+      const counter = this.#revision
+      let revision: LogRevision | undefined
+      const revisionAt = () => this.#revisionAt(counter)
+      const change: LogChange = { kind: 'materialized', changedTopics: [...topics], source, get revision() { return (revision ??= revisionAt()) } }
       for (const l of this.#changeListeners) {
         try {
           l(change)
@@ -1210,6 +1320,14 @@ export class LogApplicationSession {
         return connectLogPeer(app, { ...common, ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}) })
       },
     }, options)
+    // `status.links` follows the links
+    let links = 0
+    this.#mesh.onChange(peers => {
+      if (peers.length === links || this.#closed) return
+      links = peers.length
+      this.#emitStatus()
+    })
+    if (this.#paused) void this.#mesh.pause()
   }
 
   /**
@@ -1293,9 +1411,13 @@ export class LogApplicationSession {
 
   /** The current state's revision. */
   get revision(): LogRevision {
+    return this.#revisionAt(this.#revision)
+  }
+
+  #revisionAt(counter: number): LogRevision {
     const stateRoot = this.session.computeStateRoot()
     return {
-      digest: `${this.logId.slice(0, 16)}:${stateRoot.slice(0, 16)}:${this.#revision}`,
+      digest: `${this.logId.slice(0, 16)}:${stateRoot.slice(0, 16)}:${counter}`,
       stateRoot,
       basis: { state: this.session.pendingCount > 0 ? 'provisional' : 'settled' },
     }
@@ -1304,17 +1426,39 @@ export class LogApplicationSession {
   /** One coherent, immutable snapshot: topic states, queries, and capability checks stay pinned to this cut. */
   readView(): Promise<LogReadView> {
     const snapshot = this.session.captureSnapshot()
-    const revision: LogRevision = {
+    return Promise.resolve(this.#viewOf(snapshot, {
       digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:${this.#revision}`,
       stateRoot: snapshot.stateRoot,
       basis: { state: snapshot.pendingCount > 0 ? 'provisional' : 'settled' },
-    }
+    }))
+  }
+
+  /**
+   * The application as it stood at a past moment (`LogSession.snapshotAt`): just after a write
+   * (`{ factId }`) in this device's fold order, or at a time (`{ atMs }`). Built from the nearest
+   * fold this device kept, its checkpoint or genesis, with the answers it recorded and the claims
+   * it trusts: it never runs a guest step, and a step it cannot answer shows as pending
+   * (`at.pending`). `cost` counts what it reused and folded again. Refuses with
+   * `TIME_TRAVEL_UNKNOWN_FACT`, `TIME_TRAVEL_BEFORE_HISTORY` or `TIME_TRAVEL_NO_ACCESS`.
+   */
+  async readViewAt(target: LogMomentTarget): Promise<LogMomentView> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const { snapshot, at, cost } = await this.session.snapshotAt(target)
+    const view = this.#viewOf(snapshot, {
+      digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:at:${at.authorTimeMs}`,
+      stateRoot: snapshot.stateRoot,
+      basis: { state: at.final ? 'settled' : 'provisional' },
+    })
+    return { ...view, at, cost, grants: snapshot.authorityGrants ?? {} }
+  }
+
+  #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
     const topics = Object.freeze([...snapshot.topicToDomain.keys()].sort())
     const selfHex = this.publicKeyHex
     let released = false
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
-    return Promise.resolve({
+    return {
       applicationId: this.applicationId,
       revision,
       stateRoot: snapshot.stateRoot,
@@ -1370,7 +1514,7 @@ export class LogApplicationSession {
           this.session.releaseSnapshot(snapshot.pinId)
         }
       },
-    })
+    }
   }
 
   // --- reads ---
@@ -1388,15 +1532,75 @@ export class LogApplicationSession {
   }
 
   /** Ask a topic's program (`query(state, input, ctx)`). */
+  /** What this session paid since it opened (`LogSession.costs`, docs/LAZY_REPLICAS.md). */
+  costs(): ReturnType<LogSession['costs']> {
+    return this.session.costs()
+  }
+
+  /**
+   * Hear how far each cold content read is: `{ ref, received, total?, done }` (`ContentProgress`),
+   * for "Downloading 12 MB of 40 MB" while a package or blob streams in. `total` only when known.
+   * Throttled; display only (`LogSession.onContentProgress`). Returns the unsubscribe.
+   */
+  onContentProgress(listener: (progress: ContentProgress) => void): () => void {
+    return this.session.onContentProgress(listener)
+  }
+
+  /**
+   * How the derivation answers behind a result were obtained: for one fact (`{ factId }`, a badge
+   * on what it folded to: `LogSession.factAttestation`, null when this session did not fold it), or
+   * counted over a topic, a domain or the whole log (`LogSession.attestation`).
+   */
+  attestation(target: { readonly factId: string }): FactAttestation | null
+  attestation(target?: string | { readonly topic?: string; readonly domain?: string }): DerivationAttestation
+  attestation(target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }): DerivationAttestation | FactAttestation | null {
+    if (typeof target === 'object' && target.factId !== undefined) return this.session.factAttestation(target.factId)
+    if (typeof target === 'string') return this.session.attestation({ topic: target })
+    return this.session.attestation(target === undefined ? {} : { ...(target.topic === undefined ? {} : { topic: target.topic }), ...(target.domain === undefined ? {} : { domain: target.domain }) })
+  }
+
+  /** Claims this session found contradicted (`LogSession.derivationEvidence`), oldest first. */
+  get derivationEvidence(): LogSession['derivationEvidence'] {
+    return this.session.derivationEvidence
+  }
+
+  /**
+   * Previews writes carry (`LogSubmission.preview`): `list(topic, { author })`, the `latest` one,
+   * and `read(preview)` for its bytes, fetched alone and only then. Call `read` when the preview
+   * shows (a visible summary); a hidden one costs nothing.
+   */
+  readonly previews = {
+    list: (topic: string, options: { readonly author?: string } = {}): readonly LogPreview[] =>
+      this.session.previews({ topic, ...(options.author !== undefined ? { authorHex: options.author } : {}) }),
+    latest: (topic: string, options: { readonly author?: string } = {}): LogPreview | null =>
+      this.previews.list(topic, options).at(-1) ?? null,
+    read: (preview: PreviewAttachment): Promise<Uint8Array | null> => this.session.readPreview(preview),
+  }
+
+  /**
+   * What the user needs now (`LogSession.demand`): `demand.observe({ topic })` while a window shows
+   * it, `lease.act()` while the user interacts (steps waiting for a claim run now), `release()` when
+   * it closes, and `demand.verify({ topic })` for the user's Verify.
+   */
+  get demand(): LogSession['demand'] {
+    return this.session.demand
+  }
+
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
     const domain = this.session.domainOfTopic(topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     return (await this.session.query(domain, topic, input)) as T
   }
 
-  onChange(listener: (change: LogChange) => void): () => void {
-    this.#changeListeners.add(listener)
-    return () => this.#changeListeners.delete(listener)
+  /**
+   * Called on each change of the application's state; with `topics`, only on changes that touch
+   * one of them (a feed sharing a domain with other traffic wakes for its own topics alone).
+   */
+  onChange(listener: (change: LogChange) => void, options: { readonly topics?: readonly string[] } = {}): () => void {
+    const topics = options.topics === undefined || options.topics.length === 0 ? null : new Set(options.topics)
+    const call = topics === null ? listener : (change: LogChange) => { if (change.changedTopics.some(t => topics.has(t))) listener(change) }
+    this.#changeListeners.add(call)
+    return () => this.#changeListeners.delete(call)
   }
 
   // --- writes ---
@@ -1409,6 +1613,7 @@ export class LogApplicationSession {
    * write happens once on this device however often it is submitted, concurrently or later.
    */
   submit(submission: LogSubmission): Promise<LogOperation> {
+    submission = this.#fromSimulation(submission)
     const operationId = submission.operationId
     if (operationId === undefined) return this.#submit(submission)
     const inFlight = this.#submitting.get(operationId)
@@ -1420,6 +1625,7 @@ export class LogApplicationSession {
 
   async #submit(submission: LogSubmission): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
+    submission.signal?.throwIfAborted()
     const operationId = submission.operationId
     if (operationId !== undefined) {
       if (!COMMAND_ID_RE.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
@@ -1457,6 +1663,16 @@ export class LogApplicationSession {
     if ((submission.target ?? this.#writeTarget) === 'family' && publicDomain) {
       target = familyTarget(this.genesis)
     }
+    let preview: PreviewAttachment | undefined
+    if (submission.preview !== undefined) {
+      const { bytes, mediaType, topic = first.topic } = submission.preview
+      if (!publicDomain) throw Object.assign(new Error(`PREVIEW_PRIVATE_DOMAIN:${domain}`), { code: 'PREVIEW_PRIVATE_DOMAIN' })
+      if (bytes.byteLength < 1 || bytes.byteLength > PREVIEW_MAX_BYTES) throw Object.assign(new Error('PREVIEW_TOO_LARGE'), { code: 'PREVIEW_TOO_LARGE' })
+      // One leaf (it is at most one chunk), put here and on the log service before the write names it
+      const ref = `cas:sha256-${await this.cas.put(bytes, [], 'public')}`
+      await this.session.publishContent([ref.slice('cas:sha256-'.length)])
+      preview = { topic, ref, bytes: bytes.byteLength, mediaType }
+    }
     const authored = await this.session.authorCommand({
       domain,
       topic: first.topic,
@@ -1470,6 +1686,8 @@ export class LogApplicationSession {
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+      ...(preview !== undefined ? { previews: [preview] } : {}),
     })
     this.#hints?.authored([first, ...rest])
     const record: StoredOperation = {
@@ -1493,14 +1711,33 @@ export class LogApplicationSession {
     return this.#operation(id, record)
   }
 
+  /** The last simulation with an id and time chosen for it, until a submit takes or passes it. */
+  #simulated: { readonly key: string; readonly domain: string; readonly operationId: string; readonly authorTimeMs: number } | null = null
+
+  /**
+   * A submit right after a matching simulation (`LogSimulation.operationId`) takes its id and
+   * author time: the same request, so the steps the simulation ran answer it. Any other submit, or
+   * one after anything was authored or held since, leaves the simulation behind.
+   */
+  #fromSimulation(submission: LogSubmission): LogSubmission {
+    const sim = this.#simulated
+    this.#simulated = null
+    if (sim === null || submission.operationId !== undefined || submission.authorTimeMs !== undefined) return submission
+    if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission
+    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }
+  }
+
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
    * No fact is stored or sent. With explicit `operationId` and `authorTimeMs`, a matching submit
-   * reuses this simulation’s intent and any still-valid local derivation answers.
+   * reuses this simulation’s intent and any still-valid local derivation answers. With `signal`,
+   * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
+   * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
+    submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !COMMAND_ID_RE.test(submission.operationId)) {
       throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
     }
@@ -1513,15 +1750,23 @@ export class LogApplicationSession {
     }
     this.#checkAssumptions(domain, submission.assumes)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
+    // Without the caller's, an id and a time chosen here: the matching submit can run as this did
+    const chosen = submission.operationId === undefined && submission.authorTimeMs === undefined
+    const operationId = submission.operationId ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
+    const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
+    this.#simulated = null
     const { outcomes, topicStates } = await this.session.simulateCommand({
-      domain, parts,
-      ...(submission.operationId !== undefined ? { commandId: submission.operationId } : {}),
+      domain, parts, commandId: operationId, authorTimeMs,
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
         ? { target: familyTarget(this.genesis) } : {}),
-      ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
+    submission.signal?.throwIfAborted()
+    const key = chosen ? simulationKey(submission) : null
+    if (key !== null) this.#simulated = { key, domain, operationId, authorTimeMs }
     return {
+      operationId, authorTimeMs,
       outcomes: outcomes.map((o, i) => ({
         topic: o.topic, command: parts[i]?.command ?? null,
         outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
@@ -1593,11 +1838,17 @@ export class LogApplicationSession {
    * arrives behind a cursor is not on later pages, so a UI rereads from its last final place).
    * `final: true` lists final commands only, whose outcomes never change. Facts this device cannot
    * read yet are not listed until it can.
+   *
+   * `tail: true` gives the last `limit` matching commands instead, with `next` past everything held
+   * now and `more` when older ones exist: a chat shows its tail, then on each change reads
+   * `history({ topics, cursor: next })` for only what is new. Both cost the commands they return
+   * and the ones the filter skips on the way, never the history before the cursor.
    */
-  history({ topics, cursor, limit = 50, final: finalOnly = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean } = {}): LogHistoryPage {
+  history({ topics, cursor, limit = 50, final: finalOnly = false, tail = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean; readonly tail?: boolean } = {}): LogHistoryPage {
     const max = Math.max(1, Math.min(256, Math.floor(limit)))
-    const places = decodeHistoryCursor(cursor)
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
+    if (tail) return this.#historyTail(wanted, max, finalOnly)
+    const places = decodeHistoryCursor(cursor)
     const merged: LogHistoryCommand[] = []
     /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
     const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
@@ -1638,6 +1889,36 @@ export class LogApplicationSession {
     for (const [domain, place] of Object.entries(scanned)) if (!cut.has(domain)) next[domain] = place
     for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId }
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
+  }
+
+  /** The last `max` commands matching `wanted`, and a cursor past everything held now. */
+  #historyTail(wanted: ReadonlySet<string> | null, max: number, finalOnly: boolean): LogHistoryPage {
+    const placeOf = (c: SettledCommand) => ({ authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId })
+    const matches = (c: SettledCommand) => wanted === null || c.parts.some(part => wanted.has(part.topic))
+    const found: LogHistoryCommand[] = []
+    const ends: HistoryPlaces = {}
+    for (const { domain } of this.genesis.domains) {
+      // Newest first: provisional commands sort after the final ones of their domain
+      const mine: LogHistoryCommand[] = []
+      if (!finalOnly) {
+        const provisional = this.session.provisionalCommands(domain)
+        if (provisional.length > 0) ends[domain] = placeOf(provisional[provisional.length - 1]!)
+        for (let i = provisional.length - 1; i >= 0 && mine.length <= max; i--) if (matches(provisional[i]!)) mine.push({ ...provisional[i]!, final: false })
+      }
+      let before: { authorTimeMs: number; factId: string } | undefined
+      while (mine.length <= max) {
+        const page = this.session.finalCommands(domain, { ...(before !== undefined ? { before } : {}), limit: 256, last: true })
+        if (page.length === 0) break
+        ends[domain] ??= placeOf(page[page.length - 1]!)
+        for (let i = page.length - 1; i >= 0 && mine.length <= max; i--) if (matches(page[i]!)) mine.push({ ...page[i]!, final: true })
+        if (page.length < 256) break
+        before = placeOf(page[0]!)
+      }
+      found.push(...mine)
+    }
+    found.sort((a, b) => (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0) ||
+      (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0))
+    return { commands: found.slice(-max), next: encodeHistoryCursor(ends), more: found.length > max }
   }
 
   /** A domain's finality here (docs/FINALITY.md); by default the default domain's. */
@@ -2310,27 +2591,37 @@ export class LogApplicationSession {
   }
 
   /**
-   * Withdraw every settled fact this device holds by `subject`: a key (hex) or `account:<id>` (the
-   * account a guest's credential names). Returns the ids withdrawn. Pair with `ban` to stop more.
+   * Withdraw the facts this device holds by `subject`: a key (hex) or `account:<id>` (the account a
+   * guest's credential names). Final facts always; with `provisional`, also those not final yet
+   * (its current fold's), so an administrator undoes a vandal at once instead of after finality.
+   * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). Returns
+   * the ids withdrawn. Pair with `ban` to stop more: a ban judges a fact at its own date, so a key
+   * may still deliver facts dated before its ban over a peer link while they are within the slack;
+   * a sweep from `banTime - slackMs` with `provisional` catches them, and once the slack has passed
+   * no fact dated before the ban is taken any more (docs/FINALITY.md#bans-and-withdrawal).
    */
-  async withdrawBy(subject: string): Promise<readonly string[]> {
+  async withdrawBy(subject: string, options: { readonly sinceMs?: number; readonly provisional?: boolean } = {}): Promise<readonly string[]> {
     const account = subject.startsWith('account:') ? subject.slice('account:'.length) : null
     if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
-    const ids: string[] = []
+    const since = options.sinceMs ?? Number.NEGATIVE_INFINITY
+    const ids = new Set<string>()
+    const take = (c: SettledCommand) => {
+      if (c.withdrawn === true || (c.authorTimeMs ?? 0) < since) return
+      if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.add(c.factId)
+    }
     for (const { domain } of this.genesis.domains) {
       let after: { authorTimeMs: number; factId: string } | undefined
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
-        for (const c of page) {
-          if (c.withdrawn === true) continue
-          if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.push(c.factId)
-        }
+        for (const c of page) take(c)
         if (page.length < 256) break
         after = { authorTimeMs: page[page.length - 1]!.authorTimeMs ?? 0, factId: page[page.length - 1]!.factId }
       }
+      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)
     }
-    if (ids.length > 0) await this.withdraw(ids)
-    return ids
+    const out = [...ids].sort()
+    if (out.length > 0) await this.withdraw(out)
+    return out
   }
 
 
@@ -3300,6 +3591,9 @@ export class LogApplicationSession {
       phase: this.#closed ? 'closed' : 'ready',
       database: 'ready',
       online: this.session.online,
+      network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',
+      links: this.#mesh?.list().length ?? 0,
+      signalStream: this.#pushed,
       pendingOperations: this.session.pendingCount,
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
@@ -3336,7 +3630,7 @@ export class LogApplicationSession {
     const status = this.status
     for (const l of this.#statusListeners) l(status)
     // Who may signal and who is a reader follow the authority this sync may have advanced
-    const authority = this.session.authority?.size ?? 0
+    const authority = (this.session.authority?.size ?? 0) + this.session.signedInGuestsVersion
     if (authority !== this.#authoritySeen) {
       this.#authoritySeen = authority
       this.#signalEngine?.authorityChanged()
@@ -3346,10 +3640,50 @@ export class LogApplicationSession {
 
   #authoritySeen = -1
 
+  /** Sync with the service (true) or not (false); while the network is paused, takes effect on `resume`. */
   setOnline(online: boolean): void {
-    this.session.setOnline(online)
+    this.#wantOnline = online
+    this.session.setOnline(online && !this.#paused)
     this.#emitStatus()
-    if (online) this.#kick(0)
+    if (online && !this.#paused) this.#kick(0)
+  }
+
+  #wantOnline = true
+  #paused = false
+  #networkApi: LogNetworkApi | null = null
+
+  get network(): LogNetworkApi {
+    if (this.#networkApi !== null) return this.#networkApi
+    const app = this
+    return this.#networkApi = {
+      pause: () => app.#pauseNetwork(),
+      resume: () => { app.#resumeNetwork() },
+      get paused() { return app.#paused },
+    }
+  }
+
+  async #pauseNetwork(): Promise<void> {
+    if (this.#paused || this.#closed) return
+    this.#paused = true
+    this.session.setOnline(false)
+    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#signalEngine?.setPaused(true)
+    // Ends the open signal stream (or its retry wait); the loop does not start again while paused
+    this.#signalWatchStop?.abort()
+    this.#emitStatus()
+    await this.#mesh?.pause()
+    this.#emitStatus()
+  }
+
+  #resumeNetwork(): void {
+    if (!this.#paused || this.#closed) return
+    this.#paused = false
+    this.session.setOnline(this.#wantOnline)
+    this.#signalEngine?.setPaused(false)
+    this.#mesh?.resume()
+    if (this.#relayWanted()) this.#startSignalLoop()
+    this.#emitStatus()
+    if (this.#wantOnline) this.#kick(0)
   }
 
   /** The root log of this log's fork family (itself unless it is a copy). */
@@ -3564,9 +3898,11 @@ export class LogApplicationSession {
     return out
   }
 
-  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content. */
+  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content or a fault. */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.interruptedFolds.size > 0
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 ||
+      // A step left pending for a late claim is no work undone: the claim, or the user, moves it
+      [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
   }
 
   /** The group keys this device waits for (`LogApplicationStatus.missingKeys`). */
@@ -3704,6 +4040,30 @@ export class LogApplicationSession {
         this.#mesh?.reconcileDomain(spec.domain)
       }
     }
+  }
+
+  /**
+   * Keep published checkpoints as starting points for reads of the past (`readViewAt`): fetch each
+   * bundle and hand it to the session, which checks it as it checks a checkpoint to start from. A
+   * read at or after one starts from it rather than from the genesis, and a read at its exact cut
+   * (`{ atMs: checkpoint.throughMs }`) is served even before this device's own checkpoint.
+   * Returns the domains kept and the ones refused, with why.
+   */
+  async keepPastCheckpoints(checkpoints: readonly BootCheckpoint[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+    const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
+    const refused: { domain: string; reason: string }[] = []
+    for (const checkpoint of checkpoints) {
+      if (checkpoint.bundle === undefined) { refused.push({ domain: checkpoint.claim.domain, reason: 'CHECKPOINT_BUNDLE_UNAVAILABLE' }); continue }
+      try {
+        const bundle = await this.#readBundle(checkpoint, false)
+        if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+        candidates.push({ checkpoint, bundle })
+      } catch (err) {
+        refused.push({ domain: checkpoint.claim.domain, reason: err instanceof Error ? err.message : String(err) })
+      }
+    }
+    const res = await this.session.addPastCheckpoints(candidates)
+    return { kept: res.kept, refused: [...refused, ...res.refused] }
   }
 
   async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
@@ -3863,21 +4223,33 @@ export class LogApplicationSession {
         return sent.then(() => undefined)
       },
       wakeRelay: () => app.#startSignalLoop(),
-    }, this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {})
+    }, {
+      ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
+      ...(this.#openOptions.presence?.siblings !== undefined ? { siblings: this.#openOptions.presence.siblings } : {}),
+    })
+    if (this.#paused) this.#signalEngine.setPaused(true)
     return this.#signalEngine
   }
 
   #relayChain: Promise<void> = Promise.resolve()
 
-  /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
+  /**
+   * Who may send signals here, as the relay admits them, judged by the latest authority: a reader;
+   * on a log whose signal domain is public and a guest key or account not banned, anyone where
+   * anyone may write, or a signed-in guest within the window of the sign-in its guest facts folded
+   * here carried (`guestMaySignal`). Frames and presence from anyone else are dropped. This device
+   * too, when it writes as a guest.
+   */
   #mayUseSignals(author: string): boolean {
     if (this.isReader(author)) return true
     // This device before it read the log's authority from anywhere (a cold device the service does
     // not answer): it cannot know its own admission yet, so it announces itself; every receiver (and
     // the relay) judges its frames by its own authority, so a link that brings the authority starts
     if (author === this.publicKeyHex && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true
+    if (domainLabel(logSignalDomain(this.genesis)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
-    return domainLabel(logSignalDomain(this.genesis)) === 'public' && regs !== undefined && opensWrites(regs, ANYONE)
+    if (regs === undefined) return false
+    return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())
   }
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */
@@ -3915,7 +4287,7 @@ export class LogApplicationSession {
 
   /** Whether the relay loop has something to deliver to (signals, presence or change notices) over a connection that carries signals. */
   #relayWanted(): boolean {
-    return this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
+    return !this.#paused && this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
   }
 
   /**
@@ -3935,6 +4307,7 @@ export class LogApplicationSession {
   #setPushed(pushed: boolean): void {
     if (this.#pushed === pushed) return
     this.#pushed = pushed
+    if (!this.#closed) this.#emitStatus()
     // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
     if (pushed) this.#kick(0)
     else if (this.#intervalMs > 0 && this.#syncing === null && this.#timer === null) this.#kick(this.#fallbackDelay())
@@ -4176,6 +4549,10 @@ export class LogApplicationSession {
     assertKnownOptions(options, LOG_BRANCH_OPTIONS, 'LogApplicationSession.branch')
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
+    // A branch from a past moment starts from that moment and stays there: following the log
+    // would rebase it onto now
+    if (options.at !== undefined && options.follow === true) throw Object.assign(new Error('BRANCH_AT_FOLLOW_UNSUPPORTED'), { code: 'BRANCH_AT_FOLLOW_UNSUPPORTED' })
+    const at = options.at === undefined ? undefined : await this.session.branchBaseAt(domain, options.at)
     if (options.shared === true) {
       if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
       // The branch starts from what this device shows now, its base named in the child's genesis;
@@ -4187,6 +4564,7 @@ export class LogApplicationSession {
         lifetime: 'ephemeral',
         baseCut: 'current',
         following: options.follow === true ? { domain } : 'none',
+        ...(at !== undefined ? { at } : {}),
       })
       if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
       const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
@@ -4224,7 +4602,7 @@ export class LogApplicationSession {
       return this.#wrapSharedBranch(domain, child, forked.childGenesis)
     }
 
-    const engine = await this.session.openBranch(domain, { scratchpad: options.scratchpad === true })
+    const engine = await this.session.openBranch(domain, { scratchpad: options.scratchpad === true, ...(at !== undefined ? { base: at.engine } : {}) })
     const pending: LogBranchEntry[] = []
     const listeners = new Set<() => void>()
     let closed = false
@@ -4261,7 +4639,7 @@ export class LogApplicationSession {
       return result
     }
     let rebasing: Promise<unknown> = Promise.resolve()
-    const unsubParent = (options.follow ?? options.scratchpad !== true)
+    const unsubParent = (options.follow ?? (options.scratchpad !== true && at === undefined))
       ? this.onChange(() => {
           if (closed) return
           rebasing = rebasing.then(() => doRebase()).catch(() => undefined)
@@ -4274,12 +4652,14 @@ export class LogApplicationSession {
       get pending() { return [...pending] },
       submit: async (submission): Promise<LogBranchSubmitResult> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        submission.signal?.throwIfAborted()
         await rebasing
         this.#checkAssumptions(domain, submission.assumes)
         const parts = checkUpdates(submission.updates)
         const res = await engine.apply(parts, {
           ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
           ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         })
         const mapped = mapBranchOutcomes(parts, res.outcomes)
         if (res.accepted) {
@@ -4308,12 +4688,14 @@ export class LogApplicationSession {
       topicState: topic => engine.topicState(topic),
       simulate: async (submission): Promise<LogSimulation> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        submission.signal?.throwIfAborted()
         await rebasing
         this.#checkAssumptions(domain, submission.assumes)
         const parts = checkUpdates(submission.updates)
         const res = await engine.simulate(parts, {
           ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
           ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         })
         return { outcomes: mapBranchOutcomes(parts, res.outcomes), states: res.topicStates }
       },
@@ -4564,6 +4946,13 @@ export class LogApplicationSession {
     this.#sandbox.dispose()
     this.#emitStatus()
   }
+}
+
+/** What makes a submission the one a simulation ran: its updates and assumptions (null: not JSON). */
+function simulationKey(submission: Pick<LogSubmission, 'updates' | 'assumes'>): string | null {
+  try {
+    return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), assumes: submission.assumes ?? null } as unknown as JsonValue)
+  } catch { return null }
 }
 
 /** A grant subject as the authority names it: a device key given in hex becomes its `pid:`. */

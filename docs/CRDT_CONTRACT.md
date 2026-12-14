@@ -131,14 +131,14 @@ A domain that needs an order agreed by a committee, not the order its authors si
 On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint that an owner or admin of the log claimed. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`, format `chronolog-checkpoint/v2`; a bundle, or a base a device stored from one, of any other format is unreadable: a reader refuses the bundle, and a device drops such a base and folds the domain again from the start) holds three things:
 - the domain's fold state (`DomainFoldEngine.exportState`), with each topic's and each author's last write (`lastOps`, `authorLastOps`);
 - the authority registers at the height the domain statement links;
-- the content nodes the state references.
+- the content the state references: for a private domain, its nodes; for a public domain, only its roots (`externalPublicRoots`). The publisher puts that content on the log before it publishes the checkpoint, and a reader fetches a node when something reads it (a fold, a query), with a bounded read-ahead. A first-time visitor therefore downloads fold state and references, not the process checkpoints, memory images and programs the state names.
 
 Its root, `checkpointStateRoot`, is the hash of the header, and the claim signs that root (`signCheckpointClaim`). A reader (`installCheckpoints`) accepts the checkpoint only if all of these hold:
 - the domain statement is in the sequencer's chain at the claimed height and position;
 - the registers commit to the `authorityRoot` that the linked authority statement signed;
 - the claimer is an owner or admin in those registers;
 - the bundle hashes to the claimed root;
-- the bundle's content is complete.
+- a private bundle's content is complete (a public bundle names roots the log holds).
 
 After that, the authority view and the domain fold go on from the checkpoint, and the device store keeps the checkpoint for reopen (`putAuthorityBase`, `putDomainBase`). The trust is explicit and bounded. A reader trusts that the log's owners and admins folded honestly; they can already change the log's rules and bindings, so no new party is trusted. A reader that wants independent computation replays from the genesis (`checkpoints: { trust: 'none' }`; Paranoid pages do this). The kernel snapshots below describe the separate `TopicKernel` engine. Their replay-before-use rule does not apply to page logs.
 

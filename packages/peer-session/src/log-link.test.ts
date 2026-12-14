@@ -5,8 +5,8 @@ import { describe, expect, it } from 'vitest'
 import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, type LinkKeys, type LinkParty } from './log-link.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { connectLogPeer, logPeerSignaling } from './log-rtc.js'
-import { encodeLinkSignalFrame, signLogSignalFrame } from './log-signal-frame.js'
-import { LOG_PRESENCE_TOPIC, LogSignals } from './log-signals.js'
+import { encodeLinkSignalFrame, isLinkSignalFrame, signLogSignalFrame } from './log-signal-frame.js'
+import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignal, type LogSignalSiblings, type LogSignalSiblingsFactory } from './log-signals.js'
 import { createLogIdentity } from './log-session.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogApplicationSession } from './log-application.js'
@@ -334,6 +334,76 @@ describe('links between members', () => {
     expect(await signals.receiveFromLink(signed, author.publicKeyHex, session)).toBe(true)
     await expect.poll(() => onward.length, { timeout: 2_000 }).toBe(1)
     expect(signals.presence.frames()).toEqual([signed])
+    lifetime.abort()
+  })
+})
+
+/** A sibling channel in memory: what one session posts reaches every other session made by it. */
+function siblingHub(): LogSignalSiblingsFactory {
+  const open = new Set<LogSignalSiblings>()
+  return () => {
+    const channel: LogSignalSiblings = {
+      onmessage: null,
+      postMessage: message => { for (const other of open) if (other !== channel) queueMicrotask(() => other.onmessage?.({ data: message })) },
+      close: () => { open.delete(channel) },
+    }
+    open.add(channel)
+    return channel
+  }
+}
+
+describe('link frames and sibling tabs', () => {
+  it('what went to links alone, unsigned, reaches a sibling tab signed once; a lone tab signs nothing for the channel', async () => {
+    const logId = '1'.repeat(64)
+    const [device, peer] = [createLogIdentity(), createLogIdentity()]
+    const lifetime = new AbortController()
+    const tab = (siblings: LogSignalSiblingsFactory) => new LogSignals({
+      logId, publicKeyHex: device.publicKeyHex, signingSeed: device.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, resolveKey: () => null,
+      seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
+      relay: async () => undefined, wakeRelay: () => undefined,
+    }, { presenceTtlMs: 30_000, siblings })
+    // A tab linked to the peer's one session, whose presence says it is in the room
+    const linked = async (signals: LogSignals) => {
+      const onLink: Uint8Array[] = []
+      const session = 'b'.repeat(32)
+      signals.attachRoute({ peer: peer.publicKeyHex, session, trySend: async frame => { onLink.push(frame); return true } })
+      const now = Date.now()
+      const presence = signLogSignalFrame(peer.signingSeed, {
+        logId, author: peer.publicKeyHex, session, seq: 1, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
+        body: { kind: 'clear', text: encodeLogWire({ v: 1, online: true, state: null, topics: ['room'], links: [] }) },
+      })
+      expect(await signals.receiveFromLink(presence.bytes, peer.publicKeyHex, session)).toBe(true)
+      signals.presence.start()
+      await expect.poll(() => onLink.length, { timeout: 2_000 }).toBeGreaterThan(0)
+      return onLink
+    }
+
+    // A lone tab: its frames go to the link unsigned, and nothing is signed for the channel
+    const lone = tab(siblingHub())
+    const loneLink = await linked(lone)
+    const loneBefore = lone.diagnostics()
+    await lone.send('room', 'alone')
+    expect(isLinkSignalFrame(loneLink.at(-1)!)).toBe(true)
+    expect(lone.diagnostics().linkOnly - loneBefore.linkOnly).toBe(1)
+    expect(lone.diagnostics().signed - loneBefore.signed).toBe(0)
+
+    // Two tabs of one device: the second opens and says hello, so the first signs what its link carried unsigned
+    const hub = siblingHub()
+    const first = tab(hub)
+    const onLink = await linked(first)
+    const second = tab(hub)
+    const heard: LogSignal[] = []
+    void (async () => { for await (const s of second.subscribe({ topics: ['room'], signal: lifetime.signal })) heard.push(s) })()
+    // The second tab holds the first's presence from the channel, as a checked frame
+    await expect.poll(() => second.presence.member(device.publicKeyHex, first.session)?.online, { timeout: 2_000 }).toBe(true)
+    const before = first.diagnostics()
+    await first.send('room', 'to the room')
+    expect(isLinkSignalFrame(onLink.at(-1)!)).toBe(true)
+    expect(first.diagnostics().linkOnly - before.linkOnly).toBe(1)
+    expect(first.diagnostics().signed - before.signed).toBe(1)
+    await expect.poll(() => heard.map(s => [s.payload, s.via]), { timeout: 2_000 }).toEqual([['to the room', 'tab']])
+    expect(second.diagnostics().dropped.forged).toBe(0)
     lifetime.abort()
   })
 })

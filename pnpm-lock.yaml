@@ -194,6 +194,9 @@ importers:
       '@jitl/quickjs-ng-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
+      binaryen:
+        specifier: 123.0.0
+        version: 123.0.0
       quickjs-emscripten-core:
         specifier: 0.32.0
         version: 0.32.0

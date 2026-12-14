@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { HostFaultError } from './sandbox-errors.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { casRef, putBlobDag } from '@chronolog/records'
+import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { CAS_BLOB_CHUNK_BYTES, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -199,11 +199,20 @@ describe('a proved drive, pipe and child-process run', () => {
     const proof = await provedCertificate(st)
     const request = { fn: st.fn, inputs: st.inputs, context: st.context }
     const claimsOnly = { policy: { mode: 'claims-only' as const, trustedSigners: new Set<string>(), threshold: 1 }, processProofs: { verifierWasm } }
-    const proven = table(st, [proof], claimsOnly)
+    const held = [proof]
+    const proven = table(st, held, claimsOnly)
     await proven.t.resolve(request)
     expect(proven.rejected).toEqual([])
     const answer = proven.t.known(request)!
     expect(answer.basis).toBe('proven')
+    // Its badge names the receipt, and checking it again on demand adopts it again
+    expect(proven.t.step(answer.keys.execKey)).toEqual({ drvHash: answer.keys.drvHash, basis: 'proven', claimers: [], proofRef: proof.proof.receiptRef })
+    expect(await proven.t.recheckProofs()).toEqual({ checked: 1, failed: 0 })
+    expect(proven.t.known(request)).toBe(answer)
+    // A proof no longer to be had fails the check: the answer is dropped, to be answered another way
+    held.length = 0
+    expect(await proven.t.recheckProofs()).toEqual({ checked: 1, failed: 1 })
+    expect(proven.t.known(request)).toBeUndefined()
     // The same answer, output and read-set roots as running it.
     const executed = table(st, [])
     await executed.t.resolve(request)
@@ -222,6 +231,29 @@ describe('a proved drive, pipe and child-process run', () => {
       }
     }
   }, 120_000)
+
+  it('names a program\'s module from its package node alone, and reads at most a raw module\'s first chunk', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // The package names a module this replica does not hold: binding a proof needs only its name
+    const absent = 'ab'.repeat(32)
+    const pkg = await putPackageDag(cas, { runtime: 'wasi-proc-v3', fileRefs: { 'bin/tool.wasm': casRef(absent) }, tool: { bin: { tool: 'bin/tool.wasm' }, env: { MODE: 'x' } } }, 'public')
+    expect(resolveExecutableIdentity(cas, pkg.ref, 'public', 'tool')).toEqual({ wasmHash: absent, toolEnv: { MODE: 'x' } })
+    expect(() => resolveExecutableWasm(cas, pkg.ref, 'public', 'tool')).toThrow()
+    // A raw module of three chunks with only its root and first chunk here
+    const wasm = new Uint8Array(3 * CAS_BLOB_CHUNK_BYTES)
+    wasm.set([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
+    const blob = await putBlobDag(cas, wasm, 'public')
+    const root = (await cas.get(blob.hash, 'public'))!
+    const partial = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    partial.putSync(root.bytes, root.links, 'public')
+    const first = (await cas.get(root.links[0]!, 'public'))!
+    partial.putSync(first.bytes, first.links, 'public')
+    expect(resolveExecutableIdentity(partial, casRef(blob.hash), 'public')).toEqual({ wasmHash: blob.hash })
+    expect(() => resolveExecutableWasm(partial, casRef(blob.hash), 'public')).toThrow()
+    // Not Wasm: refused, as running it would refuse it
+    const text = await putBlobDag(cas, utf8('not wasm'), 'public')
+    expect(() => resolveExecutableIdentity(cas, casRef(text.hash), 'public')).toThrow('PKG_NODE_INVALID')
+  })
 
   it('answers a derivation that verifies a proof in-process with the same verdict on every replica', async () => {
     const st = await scenarioStore(scenario('pipeline'))
@@ -260,6 +292,28 @@ describe('a proved drive, pipe and child-process run', () => {
     await expect(bare.t.resolve(bare.request)).rejects.toThrow(HostFaultError)
     expect(bare.t.known(bare.request)).toBeUndefined()
   }, 300_000)
+
+  it('loads the pinned verifier on a run\'s first zk_verify only, and answers as a run with it loaded up front', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = async (name: string) => casRef((await putBlobDag(cas, new Uint8Array(readFileSync(new URL(`../../../proofs/wasi/fixtures/wat/${name}.wasm`, import.meta.url))), 'public')).hash)
+    let loads = 0
+    const loader = () => { loads++; return Promise.resolve({ verifierWasm }) }
+    const run = (program: string, zkVerifier?: Parameters<typeof executeWasiProcV3>[0]['zkVerifier']) => executeWasiProcV3({
+      cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: ZK_VERIFY_FUEL * 2 },
+      inputs: { args: ['verify'] }, context: {}, partition: 'public', ...(zkVerifier === undefined ? {} : { zkVerifier }),
+    })
+    // A run that never calls zk_verify never loads it
+    expect((await run(await put('exit'), loader)).output).toMatchObject({ exitCode: 3 })
+    expect(loads).toBe(0)
+    // The first call loads it once; the run starts again and answers as an eager run does, fuel included
+    const verify = await put('verify')
+    const lazy = await run(verify, loader)
+    expect(loads).toBe(1)
+    expect(lazy).toEqual(await run(verify, { verifierWasm }))
+    expect(lazy.output).toMatchObject({ exitCode: 0 })
+    // With none, the call faults rather than answering
+    await expect(run(verify)).rejects.toThrow(HostFaultError)
+  }, 120_000)
 
   it('verifies inside a process within the default fuel through chronolog_proc.zk_verify', async () => {
     const st = await scenarioStore(scenario('pipeline'))

@@ -15,13 +15,13 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
-import { ANYONE, can as canOn, PAGE } from '@chronolog/authority'
+import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
@@ -34,7 +34,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, checkPresenceChain, decodePresenceTick, isPresenceTick, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -96,6 +96,8 @@ const EntryKeys = {
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
   /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
   guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
+  /** The latest sign-in a guest's accepted facts carried (`SignedInGuest`), by signer: who may use signals as a signed-in guest. */
+  signedInGuest: (logId: string, signerHex: string) => `${LogStoreKeys.log(logId)}sg/${signerHex}`,
 } as const
 
 /** What a `publish_export` request describes: the whole view, or `changes` to its latest cut (O(changed) for the service). */
@@ -1459,7 +1461,7 @@ export class LogService {
         if (isExecutionClaim) {
           claimIntentIds.push(typeof part.tuple[5] === 'string' && /^[0-9a-f]{64}$/u.test(part.tuple[5]) ? part.tuple[5] : null)
         }
-        if (part.relation !== 'credential' && part.relation !== 'guest_name' && !isExecutionClaim) return undefined
+        if (part.relation !== 'credential' && part.relation !== 'guest_name' && part.relation !== 'preview' && !isExecutionClaim) return undefined
         continue
       }
       if (part.kind !== 'command') return undefined
@@ -1506,15 +1508,18 @@ export class LogService {
     const withdrawn = log.authority.withdrawn
     const held: GuestQuotaItem[] = []
     const prefix = EntryKeys.guests(logId)
-    for (const row of await this.#scanRange(prefix, logTimeKey(from), logTimeKey(to))) {
+    // The window, and before it the look back that says whether a key is new (counted as they stand)
+    const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
+    for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
       if (c.id === factId || withdrawn.has(c.id)) continue
       const regs = await this.#registersBefore(log, c.t)
-      if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits) })
+      if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits), ...(c.t < from ? { decided: true as const } : {}) })
     }
     const l = item.limits
-    const crowded = held.length >= 2 * l.perLog || held.filter(h => h.key === item.key).length >= 2 * l.perKey ||
-      (item.account !== null && held.filter(h => h.account === item.account).length >= 2 * l.perAccount)
+    const inWindow = held.filter(h => h.t >= from)
+    const crowded = inWindow.length >= 2 * l.perLog || inWindow.filter(h => h.key === item.key).length >= 2 * l.perKey ||
+      (item.account !== null && inWindow.filter(h => h.account === item.account).length >= 2 * l.perAccount)
     if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
       return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
     }
@@ -1566,11 +1571,17 @@ export class LogService {
     }
     const facts = new Map<string, number>()
     const from = bucket * limits.windowMs
-    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(from), logTimeKey(from + limits.windowMs))) {
+    const own: number[] = []
+    const since = Math.max(0, Math.min(from, nowMs - guestQuotaLookBackMs(limits)))
+    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(since), logTimeKey(from + limits.windowMs))) {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
+      if (c.key === keyHex) own.push(c.t)
+      if (c.t < from) continue
       for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
     }
-    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, limits.perKey]]
+    // A new key uploads at its newcomer rate too
+    const perKey = guestQuotaNewKey(own, nowMs, limits) ? Math.min(limits.perKey, limits.perNewKey) : limits.perKey
+    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, perKey]]
     if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
     for (const [who, max] of counted) {
       if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
@@ -1778,6 +1789,16 @@ export class LogService {
       outerNoticeHeader,
       ...(params.publicFact !== undefined ? { publicFact: params.publicFact } : {}),
       ...(params.encryptedEnvelope !== undefined ? { encryptedEnvelope: params.encryptedEnvelope } : {}),
+    }
+    // A signed-in guest's accepted fact lets it use signals for its sign-in's window
+    if (guest?.account != null) {
+      const signedIn = signedInGuestOf(params.publicFact!)
+      if (signedIn !== null) {
+        const key = EntryKeys.signedInGuest(logId, senderHex)
+        const held = await this.#get<SignedInGuest>(key)
+        const next = laterSignedInGuest(held, signedIn)
+        if (next !== held) this.#put(key, next)
+      }
     }
     batch.set(factId, pendingEntry)
     return pendingEntry
@@ -2683,6 +2704,12 @@ export class LogService {
           const id = computeFactId(fact)
           const item = await this.#guestQuotaItemAt(log, id, fact)
           if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+          // And the sign-ins the restored guest facts carried (signals)
+          const signedIn = item?.account != null ? signedInGuestOf(fact) : null
+          if (signedIn !== null) {
+            const key = EntryKeys.signedInGuest(logId, bytesToHex(fact.author))
+            this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
+          }
         }
       }
       for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
@@ -2899,12 +2926,15 @@ export class LogService {
    * Public content of a log by hash: the nodes held, and the hashes it does not hold. With
    * `encodings: ['deflate-raw']` a node stored compressed comes back as its compressed body
    * (`encodeCasBody`), which the caller inflates and hash-checks; the answer's byte budget counts
-   * plain bytes either way.
+   * plain bytes either way. With `closure: true` the answer goes on, while its byte budget lasts,
+   * with what the answered nodes link, breadth first (a node after the one linking it), so a
+   * reader fetching a whole tree gets it in about one answer per budget; a linked node the log
+   * does not hold is left out, never reported absent.
    */
   getContent(
     logId: string,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[] },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#run(async () => {
       await this.#getLog(logId)
@@ -2912,19 +2942,36 @@ export class LogService {
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
       const absent: string[] = []
+      const sent = new Set<string>()
+      const linked: string[] = []
       let bytes = 0, plainBytes = 0
-      for (const hash of hashes) {
-        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
+      const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
         const got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getTransferBody(hash, compression)
-        if (got === null) {
-          absent.push(hash)
-          continue
-        }
+        if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
-          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) break
+          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
         nodes.push({ hash, encoded: got.body, partition: 'public' })
+        sent.add(hash)
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength
+        if (options?.closure === true) {
+          const node = await this.cas.get(hash, 'public')
+          if (node !== null) for (const link of node.links) if (linked.length < 16 * LOG_SERVICE_CONTENT_CLOSURE_NODES) linked.push(link)
+        }
+        return 'added'
+      }
+      for (const hash of hashes) {
+        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
+        if (sent.has(hash)) continue
+        const added = await add(hash)
+        if (added === 'absent') absent.push(hash)
+        if (added === 'full') return { nodes, absent }
+      }
+      // Bounded by the byte budget, and by the node count a 2 MiB answer of small nodes reaches.
+      for (let at = 0; at < linked.length && nodes.length < hashes.length + LOG_SERVICE_CONTENT_CLOSURE_NODES; at++) {
+        const hash = linked[at]!
+        if (sent.has(hash)) continue
+        if (await add(hash) === 'full') break
       }
       return { nodes, absent }
     })
@@ -2965,10 +3012,21 @@ export class LogService {
     return ring
   }
 
-  #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): boolean {
+  /**
+   * Readers use signals. On a log whose signal domain is public, anyone but a banned key may
+   * listen, and a guest may send where guests may write unless its key or its sign-in's account is
+   * banned: anyone where anyone may, or a signed-in guest within the window of the sign-in its
+   * accepted facts carried (`guestMaySignal`).
+   */
+  async #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): Promise<boolean> {
     if (this.#isSuspended(log, principalHex)) return false
     if (this.#allows(log, principalHex, 'read', log.genesis.logId)) return true
-    return (action === 'signal_poll' || opensWrites(log.authority, ANYONE)) && domainLabel(logSignalDomain(log.genesis)) === 'public'
+    if (domainLabel(logSignalDomain(log.genesis)) !== 'public') return false
+    // A banned key is refused before any guest rule, `@anyone` included
+    if (log.authority.banned.has(principalHex)) return false
+    if (action === 'signal_poll') return true
+    const held = await this.#get<SignedInGuest>(EntryKeys.signedInGuest(log.genesis.logId, principalHex))
+    return guestMaySignal(log.authority, principalHex, held, this.#now())
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */
@@ -2978,7 +3036,7 @@ export class LogService {
     if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
     const signerHex = bytesToHex(request.signer)
-    if (!this.#canUseSignals(log, signerHex, action)) throw new Error('SIGNAL_UNAUTHORIZED')
+    if (!await this.#canUseSignals(log, signerHex, action)) throw new Error('SIGNAL_UNAUTHORIZED')
     const ring = this.#ring(request.logId)
     const nonceKey = `${signerHex}:${request.nonce}`
     if (ring.nonces.has(nonceKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
@@ -3007,7 +3065,7 @@ export class LogService {
       if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
       // An addressed frame goes to the one it names; a group frame may be handed to any one member
       if (f.to !== null && (to === null || f.to !== signalRecipientDigest(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
-      if (!this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
+      if (!await this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
       const ring = this.#ring(logId)
       const replayKey = `frame:${f.id}`
       if (ring.nonces.has(replayKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
@@ -3035,7 +3093,7 @@ export class LogService {
    * request freshness window, that hashes back to that step. A relay that lost the chain (it
    * restarted, or the anchor aged out) answers `SIGNAL_CHAIN_UNKNOWN` and the sender anchors anew.
    */
-  #checkPresenceTick(log: HostLogState, bytes: Uint8Array, to: string | null): { readonly author: string; readonly topic: string; readonly ring: SignalRing } {
+  async #checkPresenceTick(log: HostLogState, bytes: Uint8Array, to: string | null): Promise<{ readonly author: string; readonly topic: string; readonly ring: SignalRing }> {
     let tick: PresenceTick
     try { tick = decodePresenceTick(bytes, log.genesis.logId) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
     if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
@@ -3048,7 +3106,7 @@ export class LogService {
     const at = chain.issuedAtMs + tick.step * chain.stepMs
     if (tick.step > chain.steps || Math.abs(now - at) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
     if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')
-    if (!this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
+    if (!await this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
     chain.step = tick.step
     chain.value = tick.value
     return { author: chain.author, topic: LOG_PRESENCE_TOPIC, ring }
@@ -3139,7 +3197,7 @@ export class LogService {
   async signalFor(logId: string, principalHex: string, signal: RelayedSignal): Promise<RelayedSignal | null> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      return this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+      return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
     })
   }
 

@@ -20,11 +20,16 @@ export interface BuiltinNeed {
   readonly incomplete: boolean
 }
 
+/** Fetch one node (not what it links) into the store a walk reads. */
+export type NodeFetcher = (hash: string) => Promise<unknown>
+
 /**
  * Walk module references (`cas:` refs or import-map specifiers resolved by `resolve`) and add the
  * provided builtins they use to `found`: a package's declared `builtins`, a source's import specifiers.
+ * With `fetchNode`, a module missing here is fetched alone as the walk reaches it, so only the
+ * modules the entry imports are fetched, never the rest of its import map.
  */
-async function walkModules(cas: ContentAddressedStore, queue: string[], resolve: (spec: string) => string | undefined, found: Set<ProvidedBuiltin>): Promise<BuiltinNeed> {
+async function walkModules(cas: ContentAddressedStore, queue: string[], resolve: (spec: string) => string | undefined, found: Set<ProvidedBuiltin>, fetchNode?: NodeFetcher): Promise<BuiltinNeed> {
   let incomplete = false
   const visited = new Set<string>()
   const done = (): boolean => found.size === SCANNED.length
@@ -36,7 +41,11 @@ async function walkModules(cas: ContentAddressedStore, queue: string[], resolve:
     if (direct !== undefined) { found.add(direct); continue }
     const ref = tryParseCasRef(item) !== null ? item : resolve(item)
     if (ref === undefined || !ref.startsWith('cas:sha256-')) continue
-    const node = await cas.get(ref.slice(11), 'any')
+    let node = await cas.get(ref.slice(11), 'any')
+    if (node === null && fetchNode !== undefined) {
+      await fetchNode(ref.slice(11)).catch(() => {})
+      node = await cas.get(ref.slice(11), 'any')
+    }
     if (node === null) { incomplete = true; continue }
     const pkg = tryDecodePackageNode(node.bytes)
     if (pkg !== null) {
@@ -62,12 +71,12 @@ async function walkModules(cas: ContentAddressedStore, queue: string[], resolve:
  * The provided builtins one page-log binding's program uses: those its module closure imports,
  * among those the binding grants (`granted`, the runtime defaults when it names none).
  */
-export async function moduleBuiltins(cas: ContentAddressedStore, module: string, imports: Readonly<Record<string, string>>, granted: Readonly<Record<string, string>>): Promise<BuiltinNeed> {
+export async function moduleBuiltins(cas: ContentAddressedStore, module: string, imports: Readonly<Record<string, string>>, granted: Readonly<Record<string, string>>, fetchNode?: NodeFetcher): Promise<BuiltinNeed> {
   const found = new Set<ProvidedBuiltin>()
   try {
     const queue = [module]
     if (tryParseCasRef(module) === null && Object.hasOwn(imports, module)) queue.push(imports[module]!)
-    const walked = await walkModules(cas, queue, spec => Object.hasOwn(imports, spec) ? imports[spec] : undefined, found)
+    const walked = await walkModules(cas, queue, spec => Object.hasOwn(imports, spec) ? imports[spec] : undefined, found, fetchNode)
     return { builtins: new Set([...walked.builtins].filter(b => Object.hasOwn(granted, b))), incomplete: walked.incomplete }
   } catch {
     return { builtins: new Set(), incomplete: true }

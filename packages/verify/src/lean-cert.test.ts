@@ -84,7 +84,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
     const coreTheorems = inventory['chronolog-core.export']!
-    expect(coreTheorems.length).toBeGreaterThanOrEqual(60)
+    expect(coreTheorems.length).toBeGreaterThanOrEqual(63)
     expect(coreTheorems).toEqual(expect.arrayContaining([
       'Chronolog.Core.zero_key_fold_noninterference',
       'Chronolog.Core.revoked_standby_takeover_permanently_rejected',

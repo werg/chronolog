@@ -25,6 +25,7 @@
 - [Datalog formal specification](DATALOG_SPEC.md): normative semantics, canonical CBOR encoding, Biscuit-style syntax, prolly-tree proof keys and multi-evaluator parity contract for `@chronolog/datalog`.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
+- [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.
 - [Sub-linear group key rotation](SUBLINEAR_GROUP_ROTATION.md): how tree key groups remove a member with O(log N) work instead of re-encrypting for everyone.
 - [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
 - [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, the signature census of a page, and the design for pages of tens of members.
@@ -37,6 +38,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
+- [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
 - [Consensus engines](CONSENSUS_ENGINES.md) (kept, not yet wired): the Raft and Malachite cores, their durable step journal and lazily loaded WASI reactor, as future producers for `settled-sequence` domains.
 

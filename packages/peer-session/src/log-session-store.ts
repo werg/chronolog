@@ -31,6 +31,15 @@ export interface StoredQuotaRefusal {
   readonly requeued: boolean
 }
 
+/** A claim this device disproved by running it: never taken again, also after a reopen. */
+export interface StoredDisproof {
+  readonly disproof: string
+  readonly domain: string
+  readonly drvHash: string
+  readonly claimedOutputRoot: string
+  readonly claimers: readonly string[]
+}
+
 export type { LogCheckpointBase }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
@@ -44,6 +53,8 @@ export interface LoadedSessionState {
    * claim and where its bundle is. Not trusted on reading back: a peer it is sent to checks it.
    */
   readonly peerCheckpoints: ReadonlyMap<string, LogCheckpoint>
+  /** Published checkpoints kept as starting points for reads of the past (unreadable ones as null). */
+  readonly pastCheckpoints: readonly { readonly domain: string; readonly throughMs: number; readonly base: LogCheckpointBase | null }[]
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
@@ -51,7 +62,10 @@ export interface LoadedSessionState {
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
+  readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
+  /** Builds this device made: build key (`buildKey`) to stored program. */
+  readonly builds: ReadonlyMap<string, string>
 }
 
 export class LogSessionStore {
@@ -152,9 +166,12 @@ export class LogSessionStore {
 
   putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${seg(domain)}`, record) }
   dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
+  /** A published checkpoint kept as a starting point for reads of the past. */
+  putPastCheckpoint(domain: string, throughMs: number, record: CheckpointBaseRecord): void { this.#put(`pc/${seg(domain)}/${throughMs}`, record) }
+  dropPastCheckpoint(domain: string, throughMs: number): void { this.#del(`pc/${seg(domain)}/${throughMs}`) }
 
   /** The checkpoint this device offers peers for `domain`, replacing the one before. */
-  putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`pc/${seg(domain)}`, checkpoint) }
+  putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`po/${seg(domain)}`, checkpoint) }
 
   /** This device's own fold of a domain, replacing the one before. */
   putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
@@ -188,6 +205,11 @@ export class LogSessionStore {
     this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
   }
 
+  /** Keep a claim this device disproved by running it (`DerivationOverturn.disproof`). */
+  putDisproof(record: StoredDisproof): void {
+    this.#put(`dc/${seg(record.disproof)}`, record)
+  }
+
   deleteOutbox(factId: string): void {
     this.#del(`o/${factId}`)
   }
@@ -200,6 +222,11 @@ export class LogSessionStore {
     this.#del(`k/${seg(group)}/${pad(epoch)}`)
   }
 
+  /** A build this device made (`buildKey` to the stored program). */
+  putBuild(key: string, programRef: string): void {
+    this.#put(`b/${key}`, programRef)
+  }
+
   async load(): Promise<LoadedSessionState | null> {
     await this.flush()
     const genesisBytes = await this.#store.get(this.#prefix + 'g')
@@ -208,12 +235,15 @@ export class LogSessionStore {
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
     const checkpointBases = new Map<string, LogCheckpointBase | null>()
+    const pastCheckpoints: { domain: string; throughMs: number; base: LogCheckpointBase | null }[] = []
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
     const peerCheckpoints = new Map<string, LogCheckpoint>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
+    const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
+    const builds = new Map<string, string>()
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
       const value = decodeKernelCbor(e.value)
@@ -222,7 +252,8 @@ export class LogSessionStore {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
-        case 'pc': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
+        case 'po': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
+        case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'f': {
@@ -238,8 +269,14 @@ export class LogSessionStore {
         case 'q':
           quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
+        case 'dc':
+          disproofs.push(value as StoredDisproof)
+          break
         case 'k':
           groupKeys.push(value as LoadedSessionState['groupKeys'][number])
+          break
+        case 'b':
+          if (typeof value === 'string' && /^[0-9a-f]{64}$/u.test(parts[1] ?? '') && /^cas:sha256-[0-9a-f]{64}$/u.test(value)) builds.set(parts[1]!, value)
           break
         default:
           break
@@ -248,12 +285,14 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, anchors, checkpointBases, peerCheckpoints, foldSnapshots, serviceCursors,
+      received, anchors, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,
       quotaRefusals,
+      disproofs,
       groupKeys,
+      builds,
     }
   }
 }

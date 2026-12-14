@@ -10,11 +10,15 @@ import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
 export interface LogSessionPersistenceAccess {
+  /** Builds this device made, by build key. */
+  readonly ownBuilds: Map<string, string>
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
   /** The checkpoints this device offers peers (`LogSession.peerCheckpoint`). */
   readonly peerCheckpoints: Map<string, LogCheckpoint>
+  /** Keep a checked checkpoint as a starting point for reads of the past. */
+  keepPastCheckpoint(base: LogCheckpointBase): void
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
@@ -29,9 +33,13 @@ export interface LogSessionPersistenceAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
+  /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
+  readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
   restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
   rebuildDomainEngine(domain: string): Promise<void>
+  /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
+  dropFolds(domain: string): void
   readonly setGroupKey: LogSession['setGroupKey']
   changeSource: LogChangeSource
   notifyChange(domains: readonly string[]): void
@@ -57,12 +65,15 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   assertGenesisV2(genesis)
   if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.genesis = genesis
+  for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
     if (k.pseudonymSeed !== undefined) session.pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
     let byEpoch = session.groupKeys.get(k.group)
     if (!byEpoch) session.groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
     byEpoch.set(k.epoch, k.key)
   }
+  // Before any fold: a claim disproved in an earlier session is never shown again
+  for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
@@ -72,6 +83,12 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     }
     // Offered to peers as stored: a peer checks the claim and the bundle itself
     for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
+    // A kept starting point for the past this version cannot read, or whose state no longer hashes
+    // to its root, is dropped
+    for (const { domain, throughMs, base } of loaded.pastCheckpoints) {
+      if (base !== null && base.format === LOG_CHECKPOINT_FORMAT && base.logId === session.logId && base.domain === domain && base.throughMs === throughMs) session.keepPastCheckpoint(base)
+      else session.store?.dropPastCheckpoint(domain, throughMs)
+    }
     session.takeStoredAnchors(loaded.anchors)
     for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
   for (const [domain,facts] of loaded.facts) {
@@ -131,6 +148,13 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       return true
     }
     const authorityAdvanced = advance(AUTHORITY_DOMAIN) || anchored.has(AUTHORITY_DOMAIN)
+    // A claim a sibling disproved is not taken here either: its domain folds again without it
+    const disproved = new Set<string>()
+    for (const d of loaded.disproofs) {
+      if (typeof d.disproof !== 'string' || session.disproved.has(d.disproof)) continue
+      session.disproved.add(d.disproof)
+      disproved.add(d.domain)
+    }
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
       const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
@@ -141,7 +165,8 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
         session.ingestClaims(f)
         added++
       }
-      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain)) {
+      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain)) {
+        if (disproved.has(domain)) session.dropFolds(domain)
         await session.rebuildDomainEngine(domain)
         changed.push(domain)
       }

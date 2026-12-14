@@ -23,6 +23,7 @@ import type {
   LogMember,
   LogOperationInspection,
   LogReadView,
+  LogMomentView,
   LogRevision,
   LogPeerInfo,
   LogPresenceEntry,
@@ -40,7 +41,13 @@ import type {
   LogBranchRebaseResult,
   LogBranchSubmitResult,
 } from './log-branch.js'
-import type { DomainLogGenesis, LogHistoryExport, LogHistoryRequest } from './log-session.js'
+import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
+import type { DerivationEvidence } from './log-session-types.js'
+import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
+import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
+import type { LogPreview, PreviewAttachment } from './log-previews.js'
+import type { ContentProgress } from './log-content-progress.js'
+import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
@@ -98,6 +105,7 @@ type OwnerMessage =
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'signal'; readonly subscription: number; readonly signal: LogSignal }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[]; readonly members: readonly LogPresenceMember[] }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'peers'; readonly enabled: boolean; readonly peers: readonly LogPeerInfo[] }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'contentProgress'; readonly progress: ContentProgress }
 
 /**
  * Methods an application adds to its owner (called as `extensions.call(name, args)`), with the
@@ -113,16 +121,19 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'readView.open', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
+  'snapshot', 'query', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
-  'releases', 'routes', 'history', 'exportHistory', 'simulate',
+  'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
   'jetDiagnostics',
+  // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
+  'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
+  'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -194,10 +205,32 @@ export function serveLogApplication(
     ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
     pending: opened.pending,
   })
+  /** Leases this attachment holds (released when it detaches). */
+  const leases = new Map<number, DemandLease>()
+  let stopProgress: (() => void) | undefined
+  let nextLeaseId = 1
+  const lease = (id: number) => {
+    const found = leases.get(id)
+    if (found === undefined) throw Object.assign(new Error('DEMAND_LEASE_RELEASED'), { code: 'DEMAND_LEASE_RELEASED' })
+    return found
+  }
+  const holdLease = (held: DemandLease): WireLease => {
+    const id = nextLeaseId++
+    leases.set(id, held)
+    return { id, domain: held.domain, topic: held.topic ?? null, acting: held.acting }
+  }
   const op = async (operationId: string) => {
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
     return found
+  }
+  /** This client's calls that it may abort, by its token. */
+  const aborts = new Map<number, AbortController>()
+  const withAbort = async <T>(token: unknown, run: (signal: { readonly signal?: AbortSignal }) => Promise<T>): Promise<T> => {
+    if (typeof token !== 'number') return run({})
+    const controller = new AbortController()
+    aborts.set(token, controller)
+    try { return await run({ signal: controller.signal }) } finally { aborts.delete(token) }
   }
   const methods: Record<string, (...args: never[]) => unknown> = {
     snapshot: (): Snapshot => {
@@ -214,8 +247,11 @@ export function serveLogApplication(
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
     jetDiagnostics: () => session.jetDiagnostics(),
-    'readView.open': async () => {
-      const view = await session.readView()
+    // Starting points for reads of the past: kept on this device only, the newest few per domain
+    'pastCheckpoints.keep': (checkpoints: readonly BootCheckpoint[]) => session.keepPastCheckpoints(checkpoints),
+    // A past moment (`readViewAt`) when `target` names one
+    'readView.open': async (target?: LogMomentTarget) => {
+      const view: LogReadView & Partial<Pick<LogMomentView, 'at' | 'cost' | 'grants'>> = target === undefined ? await session.readView() : await session.readViewAt(target)
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
@@ -235,7 +271,9 @@ export function serveLogApplication(
         importedViewRoots: view.importedViewRoots,
         topics: view.topics,
         states,
-        grants: grantsOf(session),
+        // A past view's capability checks answer as of its moment
+        grants: view.grants ?? grantsOf(session),
+        ...(view.at !== undefined ? { at: view.at, cost: view.cost } : {}),
       }
     },
     'readView.query': async (viewId: number, topic: string, input: unknown) => {
@@ -291,14 +329,15 @@ export function serveLogApplication(
       logBranches.set(id, opened)
       return wireLogBranch(id, opened)
     },
-    'branch.submit': async (id: number, submission: Parameters<LogBranch['submit']>[0]) => {
+    'branch.submit': (id: number, submission: Parameters<LogBranch['submit']>[0], token?: number) => withAbort(token, async signal => {
       const b = logBranch(id)
-      const result = await b.submit(submission)
+      const result = await b.submit({ ...submission, ...signal })
       return { result, pending: b.pending }
-    },
+    }),
     'branch.query': (id: number, topic: string, input: unknown) => logBranch(id).query(topic, input),
     'branch.topicState': (id: number, topic: string) => logBranch(id).topicState(topic),
-    'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0]) => logBranch(id).simulate(submission),
+    'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0], token?: number) =>
+      withAbort(token, signal => logBranch(id).simulate({ ...submission, ...signal })),
     'branch.rebase': async (id: number) => {
       const b = logBranch(id)
       const result = await b.rebase()
@@ -315,7 +354,7 @@ export function serveLogApplication(
       await b?.close()
       return true
     },
-    submit: async (submission: LogSubmission) => wire(await session.submit(submission)),
+    submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...submission, ...signal }))),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
@@ -333,6 +372,8 @@ export function serveLogApplication(
     rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
     sync: () => session.sync(),
     setOnline: (online: boolean) => session.setOnline(online),
+    'network.pause': () => session.network.pause(),
+    'network.resume': () => session.network.resume(),
     'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
     'content.get': (target: BlobReference | string, getOptions?: ContentGetOptions) => session.content.get(target, getOptions),
     'content.has': (target: BlobReference | string) => session.content.has(target),
@@ -361,7 +402,13 @@ export function serveLogApplication(
     releases: () => session.releases(),
     history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
     exportHistory: (request: LogHistoryRequest) => session.exportHistory(request),
-    simulate: (submission: Parameters<LogApplicationSession['simulate']>[0]) => session.simulate(submission),
+    simulate: (submission: Parameters<LogApplicationSession['simulate']>[0], token?: number) =>
+      withAbort(token, signal => session.simulate({ ...submission, ...signal })),
+    // A client's AbortSignal for a submit or simulate it made with `token` (a port cannot carry one).
+    'call.abort': (token: number) => {
+      aborts.get(token)?.abort(new DOMException('The operation was aborted.', 'AbortError'))
+      return true
+    },
     routes: () => session.routes(),
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
     unpublishRelease: (branch: string) => session.unpublishRelease(branch),
@@ -389,6 +436,27 @@ export function serveLogApplication(
     'presence.list': () => session.presence.list(),
     'presence.members': () => session.presence.members(),
     'peers.list': () => ({ enabled: session.peers.enabled, peers: session.peers.list() }),
+    attestation: (target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }) =>
+      typeof target === 'object' && target.factId !== undefined ? session.attestation({ factId: target.factId }) : session.attestation(target),
+    costs: (): SessionCosts => plainCosts(session.costs()),
+    // Progress goes to a client only while it listens: a session tracks none while nobody does
+    'contentProgress.watch': (on: boolean) => {
+      stopProgress?.()
+      stopProgress = on ? session.onContentProgress(progress => post({ protocol: LOG_OWNER_PROTOCOL, event: 'contentProgress', progress })) : undefined
+    },
+    derivationEvidence: () => session.derivationEvidence,
+    'previews.list': (topic: string, previewOptions?: { readonly author?: string }) => session.previews.list(topic, previewOptions),
+    'previews.read': (preview: PreviewAttachment) => session.previews.read(preview),
+    'demand.observe': (target: DemandTarget) => holdLease(session.demand.observe(target)),
+    'demand.act': async (target: DemandTarget) => holdLease(await session.demand.act(target)),
+    'demand.verify': (target?: DemandTarget) => session.demand.verify(target),
+    'demand.checkProof': (target?: DemandTarget) => session.demand.checkProof(target),
+    'lease.act': (id: number) => lease(id).act(),
+    'lease.observe': (id: number) => { lease(id).observe() },
+    'lease.release': (id: number) => {
+      leases.get(id)?.release()
+      leases.delete(id)
+    },
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -420,6 +488,7 @@ export function serveLogApplication(
   const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
   return () => {
     port.removeEventListener('message', onMessage)
+    stopProgress?.()
     stopChange()
     stopStatus()
     stopExtension?.()
@@ -435,7 +504,23 @@ export function serveLogApplication(
     branches.clear()
     for (const b of logBranches.values()) void b.close()
     logBranches.clear()
+    for (const l of leases.values()) l.release()
+    leases.clear()
   }
+}
+
+/** A lease as it crosses the port: the owner holds it under `id`. */
+interface WireLease { readonly id: number; readonly domain: string; readonly topic: string | null; readonly acting: boolean }
+
+/** A lease the owner holds for this client (`LogDemand`): the same calls, each a round trip. */
+export interface RemoteDemandLease {
+  readonly domain: string
+  readonly topic: string | undefined
+  readonly acting: boolean
+  readonly released: boolean
+  act(): Promise<void>
+  observe(): Promise<void>
+  release(): Promise<void>
 }
 
 /** A submitted write as a client sees it. */
@@ -456,11 +541,12 @@ export interface RemoteLogBranch {
   readonly genesis?: DomainLogGenesis
   readonly logId?: string
   readonly pending: readonly LogBranchEntry[]
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest'>): Promise<LogBranchSubmitResult>
+  /** With `signal`: an abort asks the owner to abort it, as `LogBranch.submit` does. */
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
   write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   topicState<T = unknown>(topic: string): Promise<T | undefined>
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
   rebase(): Promise<LogBranchRebaseResult>
   publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly RemoteLogOperation[]>
   close(): Promise<void>
@@ -479,6 +565,10 @@ export interface RemoteLogApplication {
   topicLastOpId(topic: string): string | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   readView(): Promise<LogReadView>
+  /** `LogApplicationSession.readViewAt`, served by the owner. */
+  readViewAt(target: LogMomentTarget): Promise<LogMomentView>
+  /** `LogApplicationSession.keepPastCheckpoints`, on the owner's device. */
+  keepPastCheckpoints(checkpoints: readonly BootCheckpoint[]): ReturnType<LogApplicationSession['keepPastCheckpoints']>
   onChange(listener: (change: LogChange) => void): () => void
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
   write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
@@ -563,10 +653,37 @@ export interface RemoteLogApplication {
   }
   /** Diagnostics for any `JetRegistry` attached to the owner's session. */
   jetDiagnostics(): Promise<ReturnType<LogApplicationSession['jetDiagnostics']>>
+  /** How a fact's result, or the answers behind a topic, domain or the log, were obtained (`LogApplicationSession.attestation`). */
+  attestation(target: { readonly factId: string }): Promise<FactAttestation | null>
+  attestation(target?: string | { readonly topic?: string; readonly domain?: string }): Promise<DerivationAttestation>
+  /** What the owner's session paid since it opened (`LogApplicationSession.costs`). */
+  costs(): Promise<SessionCostSnapshot>
+  /** Claims the owner's session found contradicted (`LogApplicationSession.derivationEvidence`). */
+  derivationEvidence(): Promise<readonly DerivationEvidence[]>
+  /** Previews writes carry (`LogApplicationSession.previews`); `read` only while one shows. */
+  readonly previews: {
+    list(topic: string, options?: { readonly author?: string }): Promise<readonly LogPreview[]>
+    latest(topic: string, options?: { readonly author?: string }): Promise<LogPreview | null>
+    read(preview: PreviewAttachment): Promise<Uint8Array | null>
+  }
+  /**
+   * What the user needs now, held by the owner's session (`LogApplicationSession.demand`): leases
+   * this client holds are released when it closes or detaches.
+   */
+  readonly demand: {
+    observe(target: DemandTarget): Promise<RemoteDemandLease>
+    act(target: DemandTarget): Promise<RemoteDemandLease>
+    verify(target?: DemandTarget): Promise<VerifyResult>
+    checkProof(target?: DemandTarget): Promise<{ readonly checked: number; readonly failed: number }>
+  }
   readonly status: LogApplicationStatus
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
+  /** The owner's cold content reads as they stream in (`LogApplication.onContentProgress`). */
+  onContentProgress(listener: (progress: ContentProgress) => void): () => void
   sync(): Promise<void>
   setOnline(online: boolean): Promise<void>
+  /** The owner session's `network` (`LogNetworkApi`): `paused` follows `status.network`. */
+  readonly network: { pause(): Promise<void>; resume(): Promise<void>; readonly paused: boolean }
   close(): void
 }
 
@@ -605,6 +722,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   let status: LogApplicationStatus
   const changeListeners = new Set<(change: LogChange) => void>()
   const statusListeners = new Set<(status: LogApplicationStatus) => void>()
+  const progressListeners = new Set<(progress: ContentProgress) => void>()
   const extensionListeners = new Set<(message: unknown) => void>()
   const signalListeners = new Map<number, (signal: LogSignal) => void>()
   let nextSubscription = 1
@@ -646,6 +764,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         peersEnabled = m.enabled
         peerList = m.peers
         each(peerListeners, peerList)
+      } else if (m.event === 'contentProgress') {
+        each(progressListeners, m.progress)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
         grants = m.grants
@@ -670,6 +790,24 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
       port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args } satisfies Request)
     })
+  }
+
+  /**
+   * A submit or simulate with an AbortSignal: an abort asks the owner to abort it, and the call
+   * still answers as the owner ends it, so an abort that came too late (the write is stored) is no
+   * failure.
+   */
+  let nextAbort = 1
+  const abortableCall = <T>(method: string, payload: { readonly signal?: AbortSignal }, ...before: unknown[]): Promise<T> => {
+    const { signal, ...rest } = payload
+    if (signal === undefined) return call<T>(method, ...before, rest)
+    if (signal.aborted) return Promise.reject(signal.reason)
+    const token = nextAbort++
+    const onAbort = () => { void call('call.abort', token).catch(() => undefined) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    return call<T>(method, ...before, rest, token)
+      .catch((error: unknown) => { throw signal.aborted ? signal.reason : error })
+      .finally(() => signal.removeEventListener('abort', onAbort))
   }
 
   const timeoutMs = options.timeoutMs ?? 30_000
@@ -739,7 +877,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         return pendingEntries
       },
       submit: async submission => {
-        const after = await live<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission)
+        if (closed) throw Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })
+        // With a signal, an abort asks the owner to abort it, as the session's submit does.
+        const after = await abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission, opened.id)
         pendingEntries = after.pending
         return after.result
       },
@@ -754,7 +894,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       },
       query: <T>(topic: string, input: unknown = null) => live<T>('branch.query', topic, input),
       topicState: <T>(topic: string) => live<T | undefined>('branch.topicState', topic),
-      simulate: submission => live<LogSimulation>('branch.simulate', submission),
+      simulate: submission => closed
+        ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' }))
+        : abortableCall<LogSimulation>('branch.simulate', submission, opened.id),
       rebase: async () => {
         const after = await live<{ result: LogBranchRebaseResult; pending: readonly LogBranchEntry[] }>('branch.rebase')
         pendingEntries = after.pending
@@ -773,6 +915,84 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     }
   }
 
+  const openView = async (target?: LogMomentTarget): Promise<LogReadView | LogMomentView> => {
+    const opened = await call<{
+      readonly id: number
+      readonly applicationId: string
+      readonly lastOps: Readonly<Record<string, string | null>>
+      readonly revision: LogRevision
+      readonly stateRoot: string
+      readonly authorityRoot: string | null
+      readonly bindingsRoot: string
+      readonly importedViewRoots: Readonly<Record<string, string>>
+      readonly topics: readonly string[]
+      readonly states: Readonly<Record<string, unknown>>
+      readonly grants: Readonly<Record<string, readonly string[]>>
+      readonly at?: LogMomentView['at']
+      readonly cost?: LogMomentView['cost']
+    }>('readView.open', ...(target === undefined ? [] : [target]))
+    let released = false
+    const capturedTopics = Object.freeze([...opened.topics])
+    return {
+      applicationId: opened.applicationId,
+      revision: opened.revision,
+      stateRoot: opened.stateRoot,
+      authorityRoot: opened.authorityRoot,
+      bindingsRoot: opened.bindingsRoot,
+      importedViewRoots: opened.importedViewRoots,
+      topics: capturedTopics,
+      topic: <T>(name: string) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const value = opened.states[name]
+        return (value === undefined ? undefined : structuredClone(value)) as T | undefined
+      },
+      query: <T>(topic: string, input: unknown = null) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<T>('readView.query', opened.id, topic, input),
+      topicLastOpId: (topic: string) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return opened.lastOps[topic] ?? null
+      },
+      readEvents: (readOptions?: LogReadEventsOptions) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
+      can: (capability: string, principalHex = first.publicKeyHex) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const list = opened.grants[principalHex]
+        return list !== undefined && list.includes(capability)
+      },
+      release: () => {
+        if (released) return
+        released = true
+        void call('readView.release', opened.id).catch(() => {})
+      },
+      ...(opened.at !== undefined ? { at: opened.at, cost: opened.cost!, grants: opened.grants } : {}),
+    }
+  }
+
+  const remoteLease = (w: WireLease): RemoteDemandLease => {
+    let acting = w.acting, released = false
+    return {
+      domain: w.domain,
+      topic: w.topic ?? undefined,
+      get acting() { return acting && !released },
+      get released() { return released },
+      act: async () => {
+        if (released) throw Object.assign(new Error('DEMAND_LEASE_RELEASED'), { code: 'DEMAND_LEASE_RELEASED' })
+        acting = true
+        await call('lease.act', w.id)
+      },
+      observe: async () => { acting = false; await call('lease.observe', w.id) },
+      release: async () => {
+        if (released) return
+        released = true
+        await call('lease.release', w.id)
+      },
+    }
+  }
   const client: RemoteLogApplication = {
     logId: first.logId,
     applicationId: first.logId,
@@ -788,62 +1008,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     },
     query,
     jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
-    async readView() {
-      const opened = await call<{
-        readonly id: number
-        readonly applicationId: string
-        readonly lastOps: Readonly<Record<string, string | null>>
-        readonly revision: LogRevision
-        readonly stateRoot: string
-        readonly authorityRoot: string | null
-        readonly bindingsRoot: string
-        readonly importedViewRoots: Readonly<Record<string, string>>
-        readonly topics: readonly string[]
-        readonly states: Readonly<Record<string, unknown>>
-        readonly grants: Readonly<Record<string, readonly string[]>>
-      }>('readView.open')
-      let released = false
-      const capturedTopics = Object.freeze([...opened.topics])
-      return {
-        applicationId: opened.applicationId,
-        revision: opened.revision,
-        stateRoot: opened.stateRoot,
-        authorityRoot: opened.authorityRoot,
-        bindingsRoot: opened.bindingsRoot,
-        importedViewRoots: opened.importedViewRoots,
-        topics: capturedTopics,
-        topic: <T>(name: string) => {
-          if (released) throw new Error('READ_VIEW_RELEASED')
-          const value = opened.states[name]
-          return (value === undefined ? undefined : structuredClone(value)) as T | undefined
-        },
-        query: <T>(topic: string, input: unknown = null) =>
-          released
-            ? Promise.reject(new Error('READ_VIEW_RELEASED'))
-            : call<T>('readView.query', opened.id, topic, input),
-        topicLastOpId: (topic: string) => {
-          if (released) throw new Error('READ_VIEW_RELEASED')
-          if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-          return opened.lastOps[topic] ?? null
-        },
-        readEvents: (readOptions?: LogReadEventsOptions) =>
-          released
-            ? Promise.reject(new Error('READ_VIEW_RELEASED'))
-            : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
-        can: (capability: string, principalHex = first.publicKeyHex) => {
-          if (released) throw new Error('READ_VIEW_RELEASED')
-          const list = opened.grants[principalHex]
-          return list !== undefined && list.includes(capability)
-        },
-        release: () => {
-          if (released) return
-          released = true
-          void call('readView.release', opened.id).catch(() => {})
-        },
-      }
-    },
+    readView: () => openView(),
+    readViewAt: target => openView(target) as Promise<LogMomentView>,
+    keepPastCheckpoints: checkpoints => call<Awaited<ReturnType<LogApplicationSession['keepPastCheckpoints']>>>('pastCheckpoints.keep', checkpoints),
     onChange,
-    submit: async submission => operation(await call('submit', submission))!,
+    submit: async submission => operation(await abortableCall<WireOperation>('submit', submission))!,
     write: async (topic, command, input, writeOptions) =>
       operation(await call('submit', { updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }))!,
     operations: {
@@ -891,7 +1060,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
     exportHistory: request => call('exportHistory', request),
-    simulate: submission => call('simulate', submission),
+    simulate: submission => abortableCall<LogSimulation>('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: branch => call('unpublishRelease', branch),
@@ -1038,8 +1207,37 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         statusListeners.delete(listener)
       }
     },
+    onContentProgress(listener) {
+      // The owner sends progress while this client has a listener
+      if (progressListeners.size === 0) void call('contentProgress.watch', true).catch(() => {})
+      progressListeners.add(listener)
+      return () => {
+        if (!progressListeners.delete(listener) || progressListeners.size > 0) return
+        void call('contentProgress.watch', false).catch(() => {})
+      }
+    },
+    attestation: ((target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }) =>
+      call('attestation', target)) as RemoteLogApplication['attestation'],
+    costs: async () => costSnapshot(await call<SessionCosts>('costs')),
+    derivationEvidence: () => call('derivationEvidence'),
+    previews: {
+      list: (topic, previewOptions) => call('previews.list', topic, previewOptions),
+      latest: async (topic, previewOptions) => (await call<readonly LogPreview[]>('previews.list', topic, previewOptions)).at(-1) ?? null,
+      read: preview => call('previews.read', preview),
+    },
+    demand: {
+      observe: async target => remoteLease(await call<WireLease>('demand.observe', target)),
+      act: async target => remoteLease(await call<WireLease>('demand.act', target)),
+      verify: target => call('demand.verify', target),
+      checkProof: target => call('demand.checkProof', target),
+    },
     sync: () => call('sync'),
     setOnline: online => call('setOnline', online),
+    network: {
+      pause: () => call('network.pause'),
+      resume: () => call('network.resume'),
+      get paused() { return status.network === 'paused' },
+    },
     close() {
       if (lifetime.signal.aborted) return
       lifetime.abort(new Error('LOG_OWNER_CLOSED'))

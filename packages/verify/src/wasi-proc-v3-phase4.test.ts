@@ -24,7 +24,7 @@ import {
 } from '@chronolog/peer-session'
 import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -205,7 +205,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
   it('suspends and resumes chronolog/proc across Merkle-paged quanta, O(1) CoW forks, and syncs to trusting replica', async context => {
     clearPureWasiProcV3Memo()
     const rawWasm = wasmFromWat(LOOP_SUM_WAT)
-    const compiled = await compileWasmContinuationPrototype(rawWasm, {
+    const compiled = await compileWasmContinuation(rawWasm, {
       maxMemoryBytes: 256 * 1024,
       stackMemoryBytes: 64 * 1024,
     })
@@ -399,7 +399,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         ;; 6. exit 0
         (call $proc_exit (i32.const 0))))`
 
-    const compiled = await compileWasmContinuationPrototype(wasmFromWat(wasiGuestWat), {
+    const compiled = await compileWasmContinuation(wasmFromWat(wasiGuestWat), {
       maxMemoryBytes: 256 * 1024,
       stackMemoryBytes: 64 * 1024,
       allowWasi: true,
@@ -587,7 +587,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         (drop (call $fd_close (local.get $fd)))
       )
     )`)
-    const prog = await compileWasmContinuationPrototype(rawWasm, { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true })
+    const prog = await compileWasmContinuation(rawWasm, { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     // The service signs the anchors: writes are final SLACK_MS after their author time
@@ -606,7 +606,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
       profile: WASI_PROC_V3_PROFILE,
       program: progRef,
-      maxMemoryBytes: 65536,
+      // A descriptor admits a resident program compiled for at most its memory cap.
+      maxMemoryBytes: 256 * 1024,
       maxFuel: 2_000_000,
     })
     await app.session.bindTopic({
@@ -775,7 +776,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         )
       )
     `
-    const compiled = await compileWasmContinuationPrototype(wasmFromWat(wat), {
+    const compiled = await compileWasmContinuation(wasmFromWat(wat), {
       maxMemoryBytes: 256 * 1024,
       stackMemoryBytes: 64 * 1024,
       allowWasi: true,

@@ -106,8 +106,8 @@
   {
     "id": "guests-decider-reuse-revoked-quorum",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined",
-    "replace": "if (a === undefined) return undefined",
+    "find": "if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined",
+    "replace": "if (a === undefined || this.#disprovedSince(a)) return undefined",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "requires a current claim quorum on both warm reuse and cold continuation after an account ban"
   },
@@ -222,6 +222,94 @@
     "replace": "if (false && (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId))) void this.#rebuildDomainEngine(domain)",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
+  },
+  {
+    "id": "guests-quota-new-key-ignored",
+    "source": "packages/peer-session/src/log-guest-quota.ts",
+    "find": "    const fresh = guestQuotaNewKey(times, item.t, l)\n",
+    "replace": "    const fresh = false\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a key new to the log writes at the newcomer rate (perNewKey) until it has written for newKeyMs; an established key keeps perKey: the service and an owner's replica agree"
+  },
+  {
+    "id": "guests-quota-new-key-established-at-once",
+    "source": "packages/peer-session/src/log-guest-quota.ts",
+    "find": "  return n > 0 && !(times ?? []).some(u => u >= t - 2 * n && u <= t - n)",
+    "replace": "  return n > 0 && !(times ?? []).some(u => u >= t - 2 * n && u <= t)",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "limits a key per window to perNewKey until one of its counted facts is between newKeyMs and twice that old, and again after a longer pause"
+  },
+  {
+    "id": "guests-quota-new-key-never-lapses",
+    "source": "packages/peer-session/src/log-guest-quota.ts",
+    "find": "  return n > 0 && !(times ?? []).some(u => u >= t - 2 * n && u <= t - n)",
+    "replace": "  return n > 0 && !(times ?? []).some(u => u <= t - n)",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "limits a key per window to perNewKey until one of its counted facts is between newKeyMs and twice that old, and again after a longer pause"
+  },
+  {
+    "id": "guests-quota-decided-judged-again",
+    "source": "packages/peer-session/src/log-guest-quota.ts",
+    "find": "    if (item.decided !== true) {\n",
+    "replace": "    {\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "counts a decided fact (a checkpoint carries it) as it stands, so the look back holds across a checkpoint"
+  },
+  {
+    "id": "guests-quota-checkpoint-look-back-uncarried",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      return guestQuotaWindow(t, limits).to > throughMs || t + guestQuotaLookBackMs(limits) >= throughMs",
+    "replace": "      return guestQuotaWindow(t, limits).to > throughMs",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a checkpoint carries the facts that say a key is no longer new, past their window: a device booted from it keeps an established key at perKey"
+  },
+  {
+    "id": "guests-quota-service-look-back-unscanned",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))\n",
+    "replace": "    const since = from\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a key new to the log writes at the newcomer rate (perNewKey) until it has written for newKeyMs; an established key keeps perKey: the service and an owner's replica agree"
+  },
+  {
+    "id": "guests-quota-new-key-long-window",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if ((out.newKeyMs ?? DEFAULT_GUEST_LIMITS.newKeyMs) > 10 * (out.windowMs ?? DEFAULT_GUEST_LIMITS.windowMs)) return null\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "takes newKeyMs of at most ten windows"
+  },
+  {
+    "id": "guests-upload-new-key-at-per-key",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const perKey = guestQuotaNewKey(own, nowMs, limits) ? Math.min(limits.perKey, limits.perNewKey) : limits.perKey\n",
+    "replace": "    const perKey = limits.perKey\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a key new to the log uploads at the newcomer rate (perNewKey) too; with no newcomer limit, at perKey"
+  },
+  {
+    "id": "guests-withdraw-by-provisional-ignored",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
+  },
+  {
+    "id": "guests-withdraw-by-since-ignored",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (c.withdrawn === true || (c.authorTimeMs ?? 0) < since) return\n",
+    "replace": "      if (c.withdrawn === true) return\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
+  },
+  {
+    "id": "guests-withdraw-by-provisional-always",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)\n",
+    "replace": "      for (const c of this.session.provisionalCommands(domain)) take(c)\n",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
   },
   {
     "id": "guests-decider-untagged-claim-as-machine",

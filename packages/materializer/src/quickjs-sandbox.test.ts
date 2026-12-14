@@ -149,6 +149,17 @@ describe('QuickJsSandbox ctx', () => {
     } })
   })
 
+  it('takes a limit code only from QuickJS\'s own limit errors, never from an error the program words alike', async () => {
+    const { sandbox, input } = await setup(`
+      export default { reduce() { throw new Error('out of memory') } };
+      export const memoryLimit = { reduce() { throw new Error('memory limit reached') } };
+      export const deep = { reduce() { const f = n => f(n + 1) + 1; return { ok: true, state: f(0) }; } };
+    `)
+    expect(await sandbox.invoke(input())).toEqual({ ok: false, code: 'reducer:crash', detail: 'out of memory' })
+    expect(await sandbox.invoke(input({ exportName: 'memoryLimit' }))).toEqual({ ok: false, code: 'reducer:crash', detail: 'memory limit reached' })
+    expect(await sandbox.invoke(input({ exportName: 'deep' }))).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
+  })
+
   it('binds page-log grants, views and effect identity to each invocation', async context => {
     const { sandbox, input } = await setup(`
       export default { reduce(state, tx, ctx) {

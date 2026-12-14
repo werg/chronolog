@@ -60,17 +60,6 @@ describe('float-free instrumentation', () => {
     expect(WebAssembly.validate(instrumentWasmModule(source, strict).bytes)).toBe(true)
   })
 
-  it('keeps saved depth after both grow locals in the exception profile', () => {
-    const source = fixture([0x1f, 0x40, 0, 0x0b, 0x41, 1, 0x40, 0])
-    const { bytes } = instrumentWasmModule(source, { ...strict, allowExceptions: true })
-    expect(localTypes(bytes)).toEqual([0x7f, 0x7f, 0x7f])
-    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes))
-    const fuel = exports.__chronolog_fuel as WebAssembly.Global
-    fuel.value = 100n
-    expect((exports.f as () => number)()).toBe(1)
-    expect((exports.__chronolog_depth as WebAssembly.Global).value).toBe(0)
-  })
-
   it.each([0x7c, 0x7d])('rejects value type %i throughout the module', t => {
     const literal = t === 0x7d ? [0x43, 0, 0, 0, 0] : [0x44, 0, 0, 0, 0, 0, 0, 0, 0]
     rejects(fixture([0x41, 0], [1, 1, t]))

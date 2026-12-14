@@ -125,11 +125,22 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   DerivedCommands: [
     ['letting a banned key or account decide', 'CanDecide(s) == ~s.banned /\\ s.holdsDecide', 'CanDecide(s) == s.holdsDecide', 'NoBannedClaim'],
     ['a sign-in deciding without a verified credential', ' /\\ (s.viaSignIn => s.verifiedCredential)', '', 'SignInRequiresCredential'],
-    ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
+    ['releasing a claim before its challenge window closes', 'basis[r] = "claimed" /\\ effectVerify = "never" /\\ closed /\\ ~challenged', 'basis[r] = "claimed" /\\ effectVerify = "never"', 'NoReleaseFromChallengeableClaim'],
+    ['releasing an effect from a claim under the default always policy', 'effectVerify = "never" /\\ closed /\\ ~challenged', 'closed /\\ ~challenged', 'NoReleaseFromChallengeableClaim'],
+    ['publishing a checkpoint on a claim under always', 'basis[r] = "claimed" /\\ checkpointVerify = "never" /\\ ~challenged', 'basis[r] = "claimed" /\\ ~challenged', 'CheckpointUnderAlwaysExecuted'],
     ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
     ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],
     ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
     ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider \\/ challenged)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider \\/ challenged)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
+  ],
+  LazyReplicas: [
+    ['executing a step a claim answers', '  /\\ ~claimed\n  /\\ (demand = "act" \\/ graceOver)', '  /\\ (demand = "act" \\/ graceOver)', 'NoExecutionOverAcceptableClaim'],
+    ['running an unclaimed step nobody needs', '  /\\ (demand = "act" \\/ graceOver)\n  /\\ out\'', '  /\\ out\'', 'UnclaimedRunsOnNeed'],
+    ['verifying a claim the policy did not select', '/\\ basis["lazy"] = "claimed" /\\ Selected', '/\\ basis["lazy"] = "claimed"', 'VerifiesOnlySelected'],
+    ['fetching content nobody observes', '  /\\ demand # "none"\n  /\\ fetched\'', '  /\\ fetched\'', 'FetchOnlyOnDemand'],
+    ['releasing a pending step', '/\\ ~released[r] /\\ basis[r] \\in {"claimed", "executed"}', '/\\ ~released[r] /\\ basis[r] # "none"', 'PendingNeverReleased'],
+    ['releasing a claimed answer under always', '  /\\ (policy = "always" => basis[r] = "executed")\n', '', 'AlwaysReleasesExecuted'],
+    ['keeping a contradicted claim after verifying it', '/\\ basis["lazy"] = "claimed" /\\ Selected\n  /\\ out\' = [out EXCEPT !["lazy"] = Truth]', '/\\ basis["lazy"] = "claimed" /\\ Selected\n  /\\ out\' = out', 'ExecutedAgree'],
   ],
   ProcCheckpointHistory: [
     ['retaining expired checkpoints', "retained' = Window(step')", "retained' = retained \\cup {step'}", 'BoundedHistory'],
@@ -164,6 +175,16 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a refused fact counted over a link', 'Vetoed(r) == {f \\in held[r] : AT[f] <= sealed /\\ f \\notin svc}', 'Vetoed(r) == {}', 'FinalIsServiceLog'],
     // The service storing a fact past the limit (an in-memory meter that restarted)
     ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
+  ],
+  GuestSignals: [
+    // The relay or a device learning a sign-in from a fact the fold refused (or one only held)
+    ['a sign-in no accepted fact carried', '/\\ f \\in accepted \\ seen[o]', '/\\ f \\in Facts \\ seen[o]', 'OnlyAcceptedSignIns'],
+    ['a sign-in that signals past its expiry', '/\\ now <= Expires[kept[o]]', '', 'NoSignalPastExpiry'],
+    // Keeping the sign-in folded last: the relay and a device that folded in other orders disagree
+    ['the last sign-in folded kept instead of the longest', 'Later(a, b) == IF a = None \\/ Expires[b] > Expires[a] THEN b ELSE a', 'Later(a, b) == b', 'ObserversAgree'],
+    ['a banned signed-in signer that signals', 'MaySignal(o) == open /\\ ~banned /\\ (mode = "anyone" \\/ SignedInHolds(o))', 'MaySignal(o) == open /\\ ((~banned /\\ mode = "anyone") \\/ SignedInHolds(o))', 'OnlyAcceptedSignIns'],
+    // The anyone rule checked before the ban (U-M1): a banned anonymous key still signals
+    ['a banned anonymous signer that signals where anyone writes', 'MaySignal(o) == open /\\ ~banned /\\ (mode = "anyone" \\/ SignedInHolds(o))', 'MaySignal(o) == open /\\ (mode = "anyone" \\/ (~banned /\\ SignedInHolds(o)))', 'NoBannedSignal'],
   ],
   GuestQuotaCuts: [
     // A quota refusal committed past the shared cut: an earlier fact the lagging domain later refuses as late releases it
@@ -211,13 +232,26 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   PageLogFold: [
     // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
-    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
-    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
+    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ named' = \"nothing\"\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
+    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
     ['a checkpoint past where the fold stands', "/\\ cp' = cursorB\n", "/\\ cp' = N\n", 'CheckpointDecided'],
     // The stall: one writer names content nobody publishes, and every fold waits on it forever
     ['settling a fact whose declared content the service lacks', 'IF Reads(sub + 1) /\\ ~pub THEN "refused" ELSE "settled"', '"settled"', 'SettledContentHeld'],
-    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
-    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
+    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ Tree \\subseteq heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ Tree \\subseteq heldB)', 'NoWaitOnUnpublished'],
+    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ Tree \\subseteq heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
+    // Closure answers: a host stuffing a reader with content nothing it asked for links
+    ['a closure answer admitted with nodes nothing in it links', "/\\ heldB' = IF S \\subseteq Linked(S) THEN heldB \\cup S ELSE heldB", "/\\ heldB' = heldB \\cup S", 'HeldOnlyLinked'],
+    ['a reader admitting only the requested root of a closure answer', 'm == S \\cap UNION {Links(n) : n \\in r}', 'm == {}', 'HonestAnswerAdmitted'],
+    // A fold interruption that names only the missing node: one restart per node of the tree
+    ['an interruption that does not name the tree its missing node belongs to', 'named\' = IF fault THEN "fault" ELSE "tree"', 'named\' = IF fault THEN "fault" ELSE "node"', 'WaitNamesTree'],
+  ],
+  PendingFold: [
+    // A late claim that folds the domain again from its start (every fact before it runs again)
+    ['a late claim folding from the start', "  /\\ UNCHANGED <<basis, pos, folds, ran, claimAtRun, act, grace, attested, released>>", "  /\\ pos' = 0 /\\ UNCHANGED <<basis, folds, ran, claimAtRun, act, grace, attested, released>>", 'FoldsOnce'],
+    ['folding on past a pending step', "        /\\ act \\/ grace\n        /\\ basis' = [basis EXCEPT ![f] = \"executed\"]", "        /\\ basis' = IF act \\/ grace THEN [basis EXCEPT ![f] = \"executed\"] ELSE basis", 'FoldedPrefixAnswered'],
+    ['running a step a claim answers', "     \\/ /\\ basis[f] = \"none\" /\\ ~claimed[f]", "     \\/ /\\ basis[f] = \"none\"", 'UnclaimedRunsOnNeed'],
+    ['a write claiming what it computed on a pending fold', "  /\\ pos = N\n  /\\ attested' = TRUE", "  /\\ attested' = TRUE", 'AttestOnWholeFold'],
+    ['releasing a result that rests on a pending step', "  /\\ pos = N\n  /\\ released' = TRUE", "  /\\ released' = TRUE", 'ReleaseWhole'],
   ],
   PeerFactDelivery: [
     // Peers carrying finality: a member final past the statements it holds, through the facts it holds
@@ -270,6 +304,33 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ RoleCaps(r) \\cap GatedCaps # {}))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ RoleCaps(r) \\cap GatedCaps # {})', 'NoUnilateralGovernance'],
     // Approvers that are holders of a capability day-to-day admission grants (`holders:write`)
     ['approvers holding a day-to-day capability', 'Eligible(M, d) == (d \\in M /\\ Acct(d) \\in ApproverAccounts) = TRUE', 'Eligible(M, d) == (d \\in M /\\ (Acct(d) \\in ApproverAccounts \\/ "write" \\in Caps(d))) = TRUE', 'NoUnilateralGovernance'],
+  ],
+  ChildProcesses: [
+    ['a child budget past what the job has left', "/\\ cBudget' = IF pkg < Left THEN pkg ELSE Left\n  /\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ cBudget' = pkg\n  /\\ reserved' = pkg", 'WithinBudget'],
+    ['a child run without a reservation', "/\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ reserved' = 0", 'ReservedCoversChild'],
+    ['a job that never pays what its child used', "/\\ pUsed' = pUsed + cUsed'", "/\\ pUsed' = pUsed", 'WithinBudget'],
+    ['a reservation kept after the child ended', "  /\\ reserved' = 0\n  /\\ pUsed' = pUsed + cUsed'", "  /\\ UNCHANGED reserved\n  /\\ pUsed' = pUsed + cUsed'", 'Released'],
+    ['a job left waiting for a child that ended', 'ELSE IF pStatus = "waiting" THEN IF pQueued > 0', 'ELSE IF FALSE THEN IF pQueued > 0', 'NoWaitOnEnded'],
+    ['Ctrl-C that reaches only the job', "/\\ cQueued' = IF pStatus = \"waiting\" /\\ cStatus = \"running\" THEN cQueued + 1 ELSE cQueued", "/\\ cQueued' = cQueued", 'ChainGetsCtrlC'],
+    ['a shared budget used up that spares the job', "/\\ pStatus' = IF how = \"xcpu\" /\\ ~own THEN \"ended\"", "/\\ pStatus' = IF FALSE THEN \"ended\"", 'SharedEndsBoth'],
+  ],
+  ProcessPipes: [
+    ['a write that does not wake a waiting reader', "buf' = buf + 1 /\\ sent' = sent + 1 /\\ WakeR", "buf' = buf + 1 /\\ sent' = sent + 1 /\\ UNCHANGED r", 'NoLostWakeup'],
+    ['a writer that ends without waking its reader', "/\\ w' = [w EXCEPT ![i] = \"ended\"] /\\ WakeR\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", "/\\ w' = [w EXCEPT ![i] = \"ended\"] /\\ UNCHANGED r\n  /\\ UNCHANGED <<buf, sent, got, rHolds>>\n\nKillWriter", 'NoLostWakeup'],
+    ['a fork that does not hold its process\'s write end', 'AnyWriter == \\E i \\in W : Holds(i)', 'AnyWriter == Holds(1)', 'EofAtEnd'],
+    ['end of file while a writer holds its end', 'ELSE IF AnyWriter THEN r\' = "wait"', 'ELSE IF FALSE THEN r\' = "wait"', 'EofAtEnd'],
+    ['a write past the pipe\'s capacity', 'ELSE IF buf < Cap THEN', 'ELSE IF buf <= Cap THEN', 'WithinCap'],
+    ['a killed reader that does not wake its writers', "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ w' = WakeW(w)\n  /\\ UNCHANGED <<buf, sent, got>>\n\nNext", "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ UNCHANGED w\n  /\\ UNCHANGED <<buf, sent, got>>\n\nNext", 'NoLostWakeup'],
+    ['a step given up although no writer can add a byte', '/\\ r = "run" /\\ buf > 0 /\\ buf < Cap /\\ AnyWriter', '/\\ r = "run" /\\ buf > 0 /\\ AnyWriter', 'NoLostWakeup'],
+    ['a killed reader that keeps its end', "/\\ r \\notin {\"ended\"}\n  /\\ r' = \"ended\" /\\ rHolds' = FALSE", "/\\ r \\notin {\"ended\"}\n  /\\ r' = \"ended\" /\\ rHolds' = rHolds", 'EndedHoldsNothing'],
+  ],
+  QuantumSignals: [
+    ['a signal delivered while a slice runs', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "running"} /\\ queued < MaxSignals', 'NothingWaitsBehindWork'],
+    ['a step past its slice', '/\\ status = "running" /\\ work < Limit /\\ since < Slice', '/\\ status = "running" /\\ work < Limit', 'BoundedStep'],
+    ['a boundary that is not a slice count', '/\\ status = "running" /\\ since >= Slice', '/\\ status = "running" /\\ since >= 1', 'LandsAtBoundary'],
+    ['a finished process taking signals', 'status \\in {"stopped"} /\\ queued < MaxSignals', 'status \\in {"stopped", "exited"} /\\ queued < MaxSignals', 'FinishedTakesNone'],
+    ['an ignored signal ending the program', "status' = next /\\ queued' = 0 /\\ handled' = handled + 1", "status' = \"exited\" /\\ queued' = 0 /\\ handled' = handled + 1", 'OnlyHandledEnds'],
+    ['a raised signal left queued behind running code', 'ELSE IF queued > 0 /\\ handler = "raise" THEN', 'ELSE IF FALSE THEN', 'NothingWaitsBehindWork'],
   ],
   ReplaySequencePages: [
     ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],
@@ -330,12 +391,19 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
+  DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 250_000 },
+  GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
+  LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
+  PendingFold: { maxStates: 100_000, maxDepth: 14, minStates: 350 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  ChildProcesses: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  ProcessPipes: { maxStates: 100_000, maxDepth: 48, minStates: 50 },
+  QuantumSignals: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 1_800 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
   // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's

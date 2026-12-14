@@ -8,6 +8,7 @@ import { computeCasHash } from '@chronolog/records'
  *
  *     import { derive } from 'chronolog:derive'
  *     const out = derive({ fn, inputs, context })
+ *     const { output, reads } = derive({ fn, inputs, context, reads: true })
  *
  * `fn` names a descriptor (a CAS reference whose profile says how it runs, see `machine-derivation`);
  * `inputs` are the derivation's inputs (its identity: the claim key); `context` is state the run
@@ -20,6 +21,9 @@ import { computeCasHash } from '@chronolog/records'
  * eligible claim valid for this context, or executing it), and the invocation runs again. Every
  * path gives the same output for an honest claim; the guest is charged for the request and the
  * output only, so its fuel does not depend on which path a replica took.
+ *
+ * With `reads: true` it returns `{ output, reads }`: the answer's read set (`DeriveReadSet`), the
+ * same whether this replica ran the derivation or took a claim, and charged like the output.
  */
 export const DERIVE_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
@@ -28,25 +32,64 @@ const _parse = JSON.parse, _stringify = JSON.stringify, _TypeError = TypeError;
 delete _h.deriveRun;
 export function derive(request) {
   if (request === null || typeof request !== 'object' || typeof request.fn !== 'string') throw new _TypeError('DERIVE_REQUEST_INVALID');
-  return _parse(_derive(_stringify({ fn: request.fn, inputs: request.inputs ?? null, context: request.context ?? null })));
+  const wire = { fn: request.fn, inputs: request.inputs ?? null, context: request.context ?? null };
+  if (request.reads === true) wire.reads = true;
+  return _parse(_derive(_stringify(wire)));
 }
 `
 
 export const DERIVE_BUILTIN_DESCRIPTOR = JSON.stringify({
   builtin: 'chronolog:derive',
-  version: 1,
+  version: 2,
   shim: DERIVE_MODULE_SHIM,
   key: 'chronolog-drv/v2 { profile from the descriptor, fn, inputs: [{ name: "inputs", ref: cas(canonicalJson(inputs)) }], params: {}, limits from the descriptor }',
   context: 'not in the key; an executed answer is cached per (key, cas(canonicalJson(context)))',
-  metering: 'hostBytesFuel(request bytes + output bytes) + one host call',
+  metering: 'hostBytesFuel(request bytes + answer bytes) + one host call',
+  reads: 'with reads: true, the answer is { output, reads }: the read set as the replica verified it, never part of the key',
   pending: 'uncatchable: the invocation ends, its host resolves the request, the invocation runs again',
 })
-export const DERIVE_BUILTIN_ID = `chronolog:derive@1:${bytesToHex(sha256Sync(utf8(DERIVE_BUILTIN_DESCRIPTOR)))}`
+export const DERIVE_BUILTIN_ID = `chronolog:derive@2:${bytesToHex(sha256Sync(utf8(DERIVE_BUILTIN_DESCRIPTOR)))}`
 
 export interface DeriveRequest {
   readonly fn: string
   readonly inputs: JsonValue
   readonly context: JsonValue
+  /** Answer `{ output, reads }` with the read set (`DeriveReadSet`). Not part of any key. */
+  readonly reads?: boolean
+}
+
+/**
+ * One path a derivation looked up in the drive of its context, by what is there: its kind, the
+ * content address its bytes are stored under (a blob root, or a page root at the file's page
+ * size; null for a directory or an empty file), its size, and a symlink's target. Never the inode,
+ * version or modification time: the same bytes written again later give the same entry.
+ */
+export interface DeriveReadEntry {
+  readonly kind: 'file' | 'dir' | 'symlink'
+  readonly contentRef: string | null
+  readonly size: number
+  readonly target?: string
+}
+
+/**
+ * What a derivation read (`derive({ ..., reads: true })`): each drive path it looked up (null: not
+ * there), and whether it read nothing of its context or the log (`pure`). Built from the answer's
+ * stored read set and the request's context, which the replica checked against each other, so an
+ * executing and a trusting replica report the same. At most `MAX_DERIVE_READ_ENTRIES` paths.
+ * A descriptor whose read set names no drive paths (a pinned process, a machine) reports none.
+ */
+export interface DeriveReadSet {
+  readonly entries: Readonly<Record<string, DeriveReadEntry | null>>
+  readonly pure: boolean
+}
+
+/** The most paths a `DeriveReadSet` names: a stored read set is at most 64 KiB, so it never holds more. */
+export const MAX_DERIVE_READ_ENTRIES = 1024
+
+/** A host's answer: the output, and the read set when the request asked for it. */
+export interface DeriveAnswer {
+  readonly output: JsonValue
+  readonly reads?: DeriveReadSet | null
 }
 
 /** What a request is: its derivation (the claim key) and its context's hash (with the key, the execution key). */
@@ -105,8 +148,13 @@ export interface DeriveRefusal { readonly error: string }
  * A guest use also identifies its fact for the invocation's attestation collector.
  */
 export interface DeriveHost {
-  answer(request: DeriveRequest, view?: DeriveView, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
-  resolve(request: DeriveRequest, view?: DeriveView, scheduling?: DeriveScheduling): Promise<void>
+  answer(request: DeriveRequest, view?: DeriveView, factId?: string): DeriveAnswer | DeriveRefusal | undefined
+  /**
+   * Learn the answer (a claim, a proof, or a run here), for the fold of `factId`. May instead
+   * interrupt the fold (`FoldInterruptedError`): `derivation-pending` when this replica leaves an
+   * unclaimed step of another device's fact unexecuted for now. The guest never sees either.
+   */
+  resolve(request: DeriveRequest, view?: DeriveView, factId?: string, scheduling?: DeriveScheduling): Promise<void>
 }
 
 /**

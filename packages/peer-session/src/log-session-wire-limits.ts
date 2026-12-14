@@ -57,6 +57,9 @@ export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024
  */
 export const LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES = 8 * LOG_SERVICE_CONTENT_BATCH_BYTES
 
+/** Most nodes a `getContent` answer with `closure: true` carries, and links it queues, besides the requested ones. */
+export const LOG_SERVICE_CONTENT_CLOSURE_NODES = 4096
+
 /** True when a caller's options or request body list `deflate-raw` among the node encodings it reads. */
 export function acceptsDeflate(options: unknown): boolean {
   const encodings = options !== null && typeof options === 'object' ? (options as { encodings?: unknown }).encodings : undefined

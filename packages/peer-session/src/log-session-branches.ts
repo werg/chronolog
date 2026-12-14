@@ -73,6 +73,8 @@ export interface LogSessionBranchesAccess {
   guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   declarations(fact: Pick<UnsignedFact, 'label' | 'parts'>, extra?: readonly string[]): readonly string[]
   readonly simulatedNonces: Map<string, Uint8Array>
+  /** Writes this device prepares that an abort may stop, by fact id. */
+  readonly abortable: Map<string, AbortSignal>
   suppressPendingAttestations: number
   fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
@@ -171,6 +173,8 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
       const fact = decodeSignedFact(encodeSignedFact(signFact({ ...core, nonce }, session.identity.signingSeed)))
       const engine = base.clone()
       session.suppressPendingAttestations++
+      const factId = computeFactId(fact)
+      if (options.signal !== undefined) session.abortable.set(factId, options.signal)
       let outcomes: readonly CommandOutcomeRecord[]
       try {
         ;({ outcomes } = await session.fold(engine, {
@@ -180,14 +184,19 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
           statementTimeMs: nowMs,
           isSettled: false,
         }))
+      } catch (error) {
+        // A run the abort stopped fails the fold: the simulation rejects with the reason.
+        options.signal?.throwIfAborted()
+        throw error
       } finally {
         session.suppressPendingAttestations--
+        if (options.signal !== undefined) session.abortable.delete(factId)
       }
       if (cacheKey !== null && outcomes.length > 0) {
         session.simulatedNonces.set(cacheKey, nonce)
         if (session.simulatedNonces.size > 64) session.simulatedNonces.delete(session.simulatedNonces.keys().next().value!)
       }
-      return { ...view(engine), factId: computeFactId(fact), outcomes }
+      return { ...view(engine), factId, outcomes }
     },
   }
 }
@@ -195,9 +204,11 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
 export interface SessionOpenBranchOptions {
   /** Scratch writes go to a disposable CAS overlay. */
   readonly scratchpad?: boolean
+  /** The engine the branch starts from (default: the domain's live engine), e.g. a past moment's. */
+  readonly base?: DomainFoldEngine
 }
-const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad'])
-const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['scope', 'lifetime', 'baseCut', 'following', 'forkMode', 'domain', 'cleanForkSql'])
+const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad', 'base'])
+const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['scope', 'lifetime', 'baseCut', 'following', 'forkMode', 'at', 'domain', 'cleanForkSql'])
 const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
 
 /**
@@ -229,6 +240,9 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
+          // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
+          ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
+          abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),
           isDeterministicCode: isDeterministicSandboxCode,
         })
       },
@@ -240,7 +254,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()
-    const live = session.engines.get(domain)!
+    // A branch from a past moment resets to that moment, never to the log as it is now
+    const live = options.base ?? session.engines.get(domain)!
     if (scratchPrograms === null) {
       await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
       return live.clone()
@@ -296,8 +311,9 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
   ) => {
+    options?.signal?.throwIfAborted()
     const { fact, nowMs } = buildFact(parts, options)
     const base = session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries()))
     const authority: AuthorityOracle = scratchPrograms === null ? base : {
@@ -308,6 +324,10 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         (engine.getBinding(topic) === undefined ? undefined : { account: base.account?.(session.identity.publicKeyHex, position) ?? null }),
     }
     const scratchpad = scratchPrograms !== null
+    const factId = computeFactId(fact)
+    // Its runs may stop at the signal's abort (a one-shot run on a run lane stops at once).
+    const signal = options?.signal
+    if (signal !== undefined) session.abortable.set(factId, signal)
     if (!scratchpad) session.suppressPendingAttestations++
     try {
       const { outcomes } = await session.fold(engine, {
@@ -317,8 +337,15 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         statementTimeMs: nowMs,
         isSettled: false,
       }, undefined, scratchPrograms !== null ? { cas: scratchPrograms.options.cas, signal: abort.signal } : undefined)
-      return { factId: computeFactId(fact), outcomes }
+      // An abort while it folded rejects it: the caller keeps nothing of the fold.
+      signal?.throwIfAborted()
+      return { factId, outcomes }
+    } catch (error) {
+      // A run the abort stopped fails the fold: the batch rejects with the reason.
+      signal?.throwIfAborted()
+      throw error
     } finally {
+      if (signal !== undefined) session.abortable.delete(factId)
       if (!scratchpad) session.suppressPendingAttestations--
     }
   }
@@ -575,8 +602,8 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   // and the tail this fold holds beyond it, so every participant replays the same base. Never the
   // final cut alone, which trails what the creator sees by the settlement window (or forever).
   const forkMode = options.forkMode ?? 'full-history'
-  const { base, tail } = currentForkBase(session, domainName)
-  const baseEngine = await foldForkBase(session, base, tail)
+  const { base, tail } = options.at ?? currentForkBase(session, domainName)
+  const baseEngine = options.at?.engine ?? await foldForkBase(session, base, tail)
   const parentThroughMs = base.finalThroughMs ?? 0
 
   let cleanForkResult: CleanForkReconstructionResult | undefined

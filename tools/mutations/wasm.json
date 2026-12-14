@@ -1,13 +1,5 @@
 [
   {
-    "id": "wasm-skip-exception-landing-depth-restore",
-    "source": "packages/materializer/src/wasm-instrumentation.ts",
-    "find": "else {\n        closeSegment()\n        out.push(...restoreDepth)\n      }",
-    "replace": "else {\n        closeSegment()\n      }",
-    "suite": "packages/verify/src/wasm-exceptions.test.ts",
-    "test": "restores exact depth over 2,000 recursive unwinds"
-  },
-  {
     "id": "wasm-inflate-raw-limit-off-by-one",
     "source": "packages/records/src/cas-body-encoding.ts",
     "find": "if (out.byteLength > limit) throw",
@@ -66,8 +58,8 @@
   {
     "id": "wasm-process-proof-fuel-off-by-one",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)",
-    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint) + 1",
+    "find": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)",
+    "replace": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor) + 1",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "charges the exact fuel the runtime meter consumed, across query restarts"
   },
@@ -106,7 +98,7 @@
   {
     "id": "wasm-zk-verify-uncharged",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "      shared.fuel.charge(ZK_VERIFY_FUEL)\n",
+    "find": "      chargeUnits(ZK_VERIFY_FUEL)\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "verifies inside a process within the default fuel through chronolog_proc.zk_verify"
@@ -114,8 +106,8 @@
   {
     "id": "wasm-process-proof-adopt-unbound-executables",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
-    "replace": "    if (casRef(exec.wasmHash) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
+    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||",
+    "replace": "    if (casRef(exec.wasmHash) !== e.module ||",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "runs instead when a proof does not bind or verify, and a claims-only replica waits"
   },
@@ -130,8 +122,8 @@
   {
     "id": "wasm-derivation-zk-verifier-not-forwarded",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n",
-    "replace": "",
+    "find": "      ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),\n",
+    "replace": "      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),\n",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "answers a derivation that verifies a proof in-process with the same verdict on every replica"
   },
@@ -248,6 +240,982 @@
     "test": "is not provable under posix/v1 when stdout goes by reference"
   },
   {
+    "id": "wasm-quantum-pkg-fd-narrowed-away",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (saved.builtin || pkg !== null || allowed(saved.path)) {",
+    "replace": "      if (saved.builtin || allowed(saved.path)) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint"
+  },
+  {
+    "id": "wasm-quantum-pkg-truncate-allowed",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (trunc) return 69\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint"
+  },
+  {
+    "id": "wasm-quantum-monotonic-clock-runs-back",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs",
+    "replace": "const clockMs = init.timeMs",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
+  },
+  {
+    "id": "wasm-quantum-cpu-clock-restarts-each-step",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    return (init.fuel.used + startFuel - (left < 0n ? 0n : left)) * 1_000n",
+    "replace": "    return (startFuel - (left < 0n ? 0n : left)) * 1_000n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
+  },
+  {
+    "id": "wasm-slices-every-function-unstoppable",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "      if (!current.runs) for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())",
+    "replace": "      for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-mark-never-set",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "  if (slice instanceof WebAssembly.Global) slice.value = threshold\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-mark-checkpointed",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": " || global.name === WASM_CONTINUATION_SLICE) continue",
+    "replace": ") continue",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-no-raise-at-boundary",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "signals === null ? poll() : module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))])",
+    "replace": "poll())])",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
+  },
+  {
+    "id": "wasm-slices-signal-after-the-resumed-slice",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "functionExport(instance, 'asyncify_stop_rewind')(); boundary(); return }",
+    "replace": "functionExport(instance, 'asyncify_stop_rewind')(); return }",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "ends a program without a handler at the next boundary by the signal's default action"
+  },
+  {
+    "id": "wasm-slices-signal-not-at-the-stop",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    if (remaining > threshold && options.shouldYield?.() !== true) return\n    boundary()\n",
+    "replace": "    if (remaining > threshold && options.shouldYield?.() !== true) return\n",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "ends a program without a handler at the next boundary by the signal's default action"
+  },
+  {
+    "id": "wasm-slices-default-action-over-own-handling",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    !WebAssembly.Module.imports(module).some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event'))",
+    "replace": "    true",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
+  },
+  {
+    "id": "wasm-slices-ignored-signal-ends",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (!(signo > 0 && signo < 65) || SIGNALS_NOT_ENDING.has(signo)) continue",
+    "replace": "      if (!(signo > 0 && signo < 65)) continue",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "ends a program without a handler at the next boundary by the signal's default action"
+  },
+  {
+    "id": "wasm-slices-proof-of-a-step",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "  if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "leaves a sliced step out of process proofs, which prove a whole run"
+  },
+  {
+    "id": "wasm-children-waitpid-not-a-wait",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": " ?? (sliced ? SLICED_WAIT_IMPORTS.get(`${info.module}.${info.base}`) : undefined)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-always-inline",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "init.processes !== undefined && sharesStdio(child)",
+    "replace": "init.processes !== undefined && false",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-wait-does-not-stop",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (!(options & 1)) this.host.waitChild?.(pid)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-output-dropped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (typeof d.data === 'string') (d.fd === 2 ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-run-lane-not-used",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined",
+    "replace": "undefined",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-abort-ignored",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "const onAbort = (): void => { settle(() => { reject(signal.reason) }, false) }",
+    "replace": "const onAbort = (): void => undefined",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-aborted-worker-kept",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "settle(() => { reject(signal.reason) }, false)",
+    "replace": "settle(() => { reject(signal.reason) }, true)",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "options.signal?.throwIfAborted()\n    throw error",
+    "replace": "throw error",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-preview-not-abortable",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "      if (options.signal !== undefined) session.abortable.set(factId, options.signal)\n",
+    "replace": "",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-run-lane-preview-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "        options.signal?.throwIfAborted()\n        throw error",
+    "replace": "        throw error",
+    "suite": "packages/verify/src/wasi-run-lane.test.ts",
+    "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
+  },
+  {
+    "id": "wasm-pipes-read-does-not-wait",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (rc === 6 && depth === 0 && ext.waitsElsewhere(fd)) {",
+    "replace": "if (false) {",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pipes-child-ends-closed-at-spawn",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "      ep.refs++\n      this.#pins.push(ep.id)\n    }\n    return stdio",
+    "replace": "    }\n    return stdio",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pipes-full-write-not-a-wait",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": ", ['wasi_snapshot_preview1.fd_write', 'eagain']",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "wasm-pipes-unbounded",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "ep.shared !== undefined ? SHARED_PIPE_CAPACITY : PIPE_CAPACITY",
+    "replace": "PIPE_CAPACITY",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "wasm-pipes-writers-elsewhere-ignored",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "      if (pipe?.writersElsewhere === true) { w.refs++; this.#pins.push(w.id) }\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pids-child-sees-namespace-ids",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "new ExtDescriptors(fds, undefined, init.procIds?.pid ?? 1, init.procIds?.ppid ?? 0)",
+    "replace": "new ExtDescriptors(fds)",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "wasm-pids-tree-floor-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (init.procIds !== undefined) ext.reservePids(init.procIds.nextPid)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "wasm-spawn-unreaped-children-unbounded",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "this.children.size >= MAX_CHILDREN || ",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "wasm-pipes-inline-wait-not-given-up",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (rc === 6 && depth > 0 && ext.waitCanEnd(fd, write)) throw new QuantumPipeRewind(startFuel - ((fuel.value as bigint) + fuelFloor))\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
+    "id": "wasm-pipes-given-up-for-a-pipe-of-the-same-step",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "return start !== undefined && (write ? start > 0 : start < SHARED_PIPE_CAPACITY)",
+    "replace": "return true",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
+    "id": "wasm-passed-fd-closed-in-child",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (!rc && to > 2) child.passed.add(to)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
+    "id": "wasm-passed-non-pipe-fd-made-a-process",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (passed.length > MAX_PASSED_FDS || passed.some(fd => fd < FIRST_PASSED_FD || !child.handles.has(fd))) return null",
+    "replace": "if (passed.length > MAX_PASSED_FDS) return null",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
+    "id": "wasm-quantum-cold-memory-one-node-per-retry",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "resumes a process with a 30 MiB memory image from a cold store"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-query-without-permission",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-query-without-permission",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-exec-without-permission",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-request-free",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    chargeHost(req.bytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-request-free",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    chargeCall(req.bytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-answer-dropped-at-checkpoint",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "          dirty: entry.dirty, dataBase64: bytesToBase64(entry.data),\n",
+    "replace": "          dirty: entry.dirty, dataBase64: entry.kind === 'chronolog' ? '' : bytesToBase64(entry.data),\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it"
+  },
+  {
+    "id": "wasm-chronolog-device-resident-query-unrecorded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it"
+  },
+  {
+    "id": "wasm-chronolog-device-http-wait-unreported",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "            httpRequest = { ...entry.http, id: entry.http.id as string }\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "waits on the owner's receipt like await_http and reads a stored response body, the same on replay and on a trusting replica"
+  },
+  {
+    "id": "wasm-chronolog-device-http-body-unchecked",
+    "source": "packages/materializer/src/wasi-chronolog-device.ts",
+    "find": "  if (sha256Hex(bytes) !== receipt.sha256) return fail('http:body_mismatch')\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "waits on the owner's receipt like await_http and reads a stored response body, the same on replay and on a trusting replica"
+  },
+  {
+    "id": "wasm-chronolog-device-oneshot-http",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (req.call === 'http') return { error: 'chronolog:unavailable' }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
+  },
+  {
+    "id": "wasm-eh-lowering-call-unchecked",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "        if (ctx.mayThrow(callee)) checkAfterCall()\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-indirect-callee-never-throws",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "if (scan.throws || scan.indirect || scan.callees",
+    "replace": "if (scan.throws || scan.callees",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-escape-returns",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "0x42, 0x00, 0x52, 0x04, 0x40, 0x00, 0x0b, 0x0b)",
+    "replace": "0x42, 0x00, 0x52, 0x04, 0x40, 0x01, 0x0b, 0x0b)",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-catch-any-tag",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "...encodeS64(BigInt(ctx.tags[tag]!.code)), 0x51)",
+    "replace": "...encodeS64(BigInt(ctx.tags[tag]!.code)), 0x51, 0x1a, 0x41, 0x01)",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-caught-stays-in-flight",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "const clear = (): void => { out.push(0x42, 0x00, 0x24, ...g) }",
+    "replace": "const clear = (): void => { out.push(0x01) }",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-null-reference-thrown",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "out.push(0x22, ...s, 0x50, 0x04, 0x40, 0x00, 0x0b,",
+    "replace": "out.push(0x22, ...s, 0x50, 0x04, 0x40, 0x01, 0x0b,",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-delegate-to-own-handler",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "        unwindTo(target.unwind)\n",
+    "replace": "        unwindTo(f.outer!)\n",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-any-tag-payload",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "if (type.results.length !== 0 || type.params.length > 1 || (type.params.length === 1 && type.params[0] !== I32)) {",
+    "replace": "if (type.results.length !== 0) {",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "refuses exception_tag_type (1)"
+  },
+  {
+    "id": "wasm-eh-oneshot-native-exceptions",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": ": allowExceptions ? lowerWasmExceptions(bytes) : bytes",
+    "replace": ": bytes",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run"
+  },
+  {
+    "id": "wasm-dl-unresolved-symbol-binds",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "if (provider === undefined || (imp.module === 'env' && provider >= index)) {",
+    "replace": "if (provider !== undefined && imp.module === 'env' && provider >= index) {",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "reports a missing library and an unresolved symbol through dlerror, and keeps running"
+  },
+  {
+    "id": "wasm-dl-reserved-import-allowed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "if (RESERVED_IMPORT.test(name)) throw new DynamicLinkError(`reserved import ${module}.${name}`)",
+    "replace": "if (RESERVED_IMPORT.test(name) && kind === 0) throw new DynamicLinkError(`reserved import ${module}.${name}`)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "refuses a side module: reserved import env.__chronolog_fuel"
+  },
+  {
+    "id": "wasm-dl-side-tag-allowed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "    } else if (s.id === 13) {\n      throw new DynamicLinkError('side module defines an exception tag')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "refuses a side module: side module defines an exception tag"
+  },
+  {
+    "id": "wasm-dl-data-not-copied",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "for (const segment of p.side.data) memory.set(segment.bytes, memoryBase + segment.offset)",
+    "replace": "for (const segment of p.side.data) void segment",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-new-slot-for-main-function",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "      if (own !== undefined) { this.#slotOf.set(key, own); return own }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-restore-skips-slots",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "      this.#table.set(index, this.#function(provider, name))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-side-env-call-unchecked",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "mayThrow: callee => mayThrow.has(callee) || envFunctions.has(callee), globalShift,",
+    "replace": "mayThrow: callee => mayThrow.has(callee), globalShift,",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-every-main-export-traps",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "if (linking === 'side' || (linking === 'main' && (name === undefined || !DYNAMIC_ENTRIES.has(name)))) return f",
+    "replace": "if (linking === 'side') return f",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-main-tags-by-index",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "tags.push({ arity, code: exported === undefined ? index + 1 : sharedTagCode(exported) })",
+    "replace": "tags.push({ arity, code: index + 1 })",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-resident-child-no-loader",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory) } : {}),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
+  },
+  {
+    "id": "wasm-dl-resident-child-missing-wasi",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "program.compileSide !== undefined ? completeWasiImports(program.module, childImports) : childImports)",
+    "replace": "childImports)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
+  },
+  {
+    "id": "wasm-dl-stored-build-other-profile",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "\n        side.profile?.optimize !== program.profile?.optimize) {",
+    "replace": "\n        false) {",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-restore-commitment-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "        if (programCommitment(sideProgram(record.hash, linking.stored?.(record.hash))) !== restored.commitments[i]) fail('CHECKPOINT_LINK')\n",
+    "replace": "        sideProgram(record.hash, linking.stored?.(record.hash))\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-checkpoint-builds-unlinked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      linkHash = await cas.put(encodeCanonicalCbor([decoded[12], libraries]), libraries.map(parseCasRef), partition)",
+    "replace": "      linkHash = await cas.put(encodeCanonicalCbor([decoded[12], []]), [], partition)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-checkpoint-library-count",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "refs.length > MAX_LOADED_MODULES || ",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-side-build-other-profile",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: main.profile.optimize,",
+    "replace": "maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: 'none',",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-too-many-modules-allowed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "    if (first + plan.length > MAX_LOADED_MODULES) throw new DynamicLinkError(`${root.path}: too many loaded libraries`)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "refuses a library beyond the most one process loads"
+  },
+  {
+    "id": "wasm-dl-cold-program-refused",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "        if (!isModuleRefusal(error)) throw error\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "fails a dlopen when the compiler refuses the library, and never when the device fails while building it"
+  },
+  {
+    "id": "wasm-cc-asyncify-unoptimized",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "      if (optimize !== 'none') pin(optimize === 'size' ? 2 : 1)\n      module.runPasses(['asyncify'])",
+    "replace": "      module.runPasses(['asyncify'])",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "keeps every function frame small on a program with thousands of call sites that may stop"
+  },
+  {
+    "id": "wasm-cc-function-cleanup-skipped",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "        if (!imported(binaryen.getFunctionInfo(fn))) module.runPassesOnFunction(fn, passes)",
+    "replace": "        void fn",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "keeps every function frame small on a program with thousands of call sites that may stop"
+  },
+  {
+    "id": "wasm-cc-io-waits-unconditionally",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "              module.if(blocked(), interruptible ? module.if(module.call(signals!, [], binaryen.i32), interrupt(), waited) : waited),",
+    "replace": "              interruptible ? module.if(module.call(signals!, [], binaryen.i32), interrupt(), waited) : waited,",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "stops a polls:io program only where a read would block, and makes the read again once resumed"
+  },
+  {
+    "id": "wasm-cc-io-fuel-polls",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "              if (polls === 'fuel') return module.block(null, [expression, poll()])",
+    "replace": "              return module.block(null, [expression, poll()])",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "stops a polls:io program only where a read would block, and makes the read again once resumed"
+  },
+  {
+    "id": "wasm-cc-signal-not-interrupting",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "const interrupt = (): binaryen.ExpressionRef => module.local.set(result, module.i32.const(EINTR))",
+    "replace": "const interrupt = (): binaryen.ExpressionRef => module.nop()",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "raises a queued signal where the program waits, and the interrupted read answers EINTR"
+  },
+  {
+    "id": "wasm-cc-raise-kept",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "        module.removeExport(WASM_CONTINUATION_SIGNAL_EXPORT)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "raises a queued signal where the program waits, and the interrupted read answers EINTR"
+  },
+  {
+    "id": "wasm-dl-side-dl-unbound",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "        if (imp.module === 'env' && imp.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name)) return HOST_PROVIDER\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
+    "id": "wasm-dl-side-dl-signature-unchecked",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "        const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)",
+    "replace": "        const allowedDl = options.linking === 'main' && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
+    "id": "wasm-dl-main-needs-dlopen",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "      if (kind === 0 && module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)) return true",
+    "replace": "      if (kind === 0 && module === 'env' && name === 'dlopen') return true",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
+    "id": "wasm-side-build-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken\n",
+    "replace": "      if (taken !== undefined) built = taken\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-not-kept",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition), WASM_CONTINUATION_BUILD_FORMAT)\n",
+    "replace": "      void side\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-key-unbound-limits",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    limits: { maxMemoryBytes, stackMemoryBytes, maxCounterBytes },\n",
+    "replace": "    limits: { stackMemoryBytes, maxCounterBytes },\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-store-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    const stored = builds?.find(key)\n",
+    "replace": "    const stored = undefined as string | undefined\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-malformed-faults",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      try { taken = storedSideBuild(cas, stored, partition) } catch (error) { if (error instanceof MissingDependencyError) throw error }\n",
+    "replace": "      taken = storedSideBuild(cas, stored, partition)\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-continuation-build-key-unbound-polls",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },\n",
+    "replace": "    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, optimize, allowWasi, side },\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "wasm-continuation-build-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (program !== undefined && isContinuationBuildOf(program, sourceHash, compile)) return { key, program, programRef, compiled: false }\n",
+    "replace": "    if (program !== undefined) return { key, program, programRef, compiled: false }\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "wasm-continuation-build-check-ignores-polls",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "    program.profile.polls === o.polls && program.profile.optimize === o.optimize &&\n",
+    "replace": "    program.profile.optimize === o.optimize &&\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "builds a main program through the session: own build, then trusted claims, verified or compiled under the same rules"
+  },
+  {
+    "id": "wasm-run-io-tree-fault-one-node",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "await cas.hydrateTree(error.treeRoot, partition)",
+    "replace": "void error.treeRoot",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "loads a package and a drive file larger than the cache in batches, and a package past the retained bound file by file, with the warm run's output and reads"
+  },
+  {
+    "id": "wasm-run-io-missing-outside-erofs",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (full !== '/') return creat ? 69 : 44",
+    "replace": "if (full !== '/') return 69",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "answers ENOENT for a missing path a program probes, EROFS only for a create, in both hosts"
+  },
+  {
+    "id": "wasm-run-io-drive-spawn-unscoped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (!allowed(path)) return ERRNO_NOTCAPABLE",
+    "replace": "if (path === '') return ERRNO_NOTCAPABLE",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "runs the same programs in a resident process, and refuses a drive file outside its scope"
+  },
+  {
+    "id": "wasm-run-io-package-name-plus",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._+-]{1,64}$/u",
+    "replace": "export const WASI_PACKAGE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "refuses a package name or command outside the name grammar"
+  },
+  {
+    "id": "wasm-run-io-read-ahead-fills-retained",
+    "source": "packages/records/src/cas.ts",
+    "find": "if (this.#retainedBytes + node.bytes.byteLength <= this.#retainLimit() / 2) this.#retain(hash, node, partition)",
+    "replace": "this.#retain(hash, node, partition)",
+    "suite": "packages/materializer/src/wasi-proc-v3-run-io.test.ts",
+    "test": "loads a package and a drive file larger than the cache in batches, and a package past the retained bound file by file, with the warm run's output and reads"
+  },
+  {
+    "id": "wasm-limits-child-budget-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return maxFuel !== undefined && maxFuel < shared.fuel.remaining - parent.floor\n",
+    "replace": "  return maxFuel !== undefined && maxFuel < 0\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-signal-status-dropped",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8",
+    "replace": "(result.exitCode & 255) << 8",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-memory-unclamped",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return Math.min(limits?.maxMemoryBytes ?? descriptor.maxMemoryBytes, descriptor.maxMemoryBytes)\n",
+    "replace": "  return limits?.maxMemoryBytes ?? descriptor.maxMemoryBytes\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-memory-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      const memory = wasiProgramMemory(descriptor, exec.limits)\n",
+    "replace": "      const memory = descriptor.maxMemoryBytes\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-resident-child-memory-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      const memory = wasiProgramMemory(descriptor, limits)\n",
+    "replace": "      const memory = descriptor.maxMemoryBytes\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-resident-budget-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < left",
+    "replace": "const own = program.maxFuel !== undefined && BigInt(program.maxFuel) < 0n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-shared-budget-stops-child",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err\n",
+    "replace": "    if (!(err instanceof ProgramFuelLimitError)) throw err\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "gives each spawned program its own package's limits at any depth, clamped to the descriptor's caps"
+  },
+  {
+    "id": "wasm-limits-kill-overcharged",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      shared.fuel.chargeResource('wasmOps', cap)\n",
+    "replace": "      shared.fuel.chargeResource('wasmOps', cap - rem)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "charges the parent exactly the budget of a child that used it"
+  },
+  {
+    "id": "wasm-limits-resident-kill-overcharged",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "parent.fuel.value = left - budget + (own && rest < 0n ? 0n : rest)",
+    "replace": "parent.fuel.value = left - budget + rest",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "charges the parent exactly the budget of a child that used it"
+  },
+  {
+    "id": "wasm-limits-root-budget-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "childBudget(shared, RUN_BUDGET, exec.maxFuel))",
+    "replace": "RUN_BUDGET)",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "bounds the program a one-shot run starts by its package's fuel budget"
+  },
+  {
+    "id": "wasm-limits-root-stop-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          if (res.signal !== undefined) {\n",
+    "replace": "          if (res.signal === -1) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "bounds the program a one-shot run starts by its package's fuel budget"
+  },
+  {
+    "id": "wasm-limits-proof-executable-unbound",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "      return { bin: e.bin, env: { ...e.env }, ...(limits === undefined ? {} : { limits: { ...limits } }), module: e.module, package: e.package }\n",
+    "replace": "      return { bin: e.bin, env: { ...e.env }, module: e.module, package: e.package }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-budget"
+  },
+  {
+    "id": "wasm-limits-proof-root-unbound",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "    ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-root-budget"
+  },
+  {
+    "id": "wasm-limits-proof-root-floor-dropped",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)\n",
+    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
+  },
+  {
+    "id": "wasm-limits-proof-adopt-unchecked",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": " ||\n        stableJson((limitsDoc(exec.limits) ?? null) as JsonValue) !== stableJson((limitsDoc(e.limits) ?? null) as JsonValue)) {\n",
+    "replace": ") {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
+  },
+  {
+    "id": "wasm-spawn-child-trap-parent-fuel-stale",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))\n      } finally { syncFuelToWasm() }\n",
+    "replace": "        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))\n        syncFuelToWasm()\n      } finally { /* a child that ends the run leaves the parent's counter as it was */ }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-memory"
+  },
+  {
+    "id": "wasm-posix-spawn-child-trap-parent-fuel-stale",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        }, depth + 1, childBudget(shared, budget, child.maxFuel))\n      } finally { syncFuelToWasm() }\n",
+    "replace": "        }, depth + 1, childBudget(shared, budget, child.maxFuel))\n      } finally { /* a child that ends the run leaves the parent's counter as it was */ }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-memory-pipe"
+  },
+  {
+    "id": "wasm-limits-grow-refusal-outcome",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {\n",
+    "replace": "        if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === -1) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "is a host fault in both hosts, not the program's outcome"
+  },
+  {
+    "id": "wasm-limits-resident-grow-refusal-outcome",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "          if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value !== 0) {\n",
+    "replace": "          if ((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === -1) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "is a host fault in both hosts, not the program's outcome"
+  },
+  {
+    "id": "wasm-limits-manifest-page-unchecked",
+    "source": "packages/records/src/cas-objects.ts",
+    "find": "      (maxMemoryBytes as number) % WASM_PAGE_BYTES !== 0 || ",
+    "replace": "",
+    "suite": "packages/records/src/cas-objects.test.ts",
+    "test": "pins per-program limits in the package and refuses limits a run could not apply"
+  },
+  {
+    "id": "wasm-limits-resident-root-unadmitted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-limits-binding-admits-oversized",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (memory !== undefined) assertContinuationProgramAdmitted(memory, d.maxMemoryBytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-limits-admission-refuses-cap",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  if (programMaxMemoryBytes > descriptorMaxMemoryBytes) throw",
+    "replace": "  if (programMaxMemoryBytes >= descriptorMaxMemoryBytes) throw",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "admits a continuation program within the descriptor's memory cap and refuses one compiled for more"
+  },
+  {
+    "id": "wasm-continuation-rejection-from-message",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  return 'wasi:run_failed'\n}\n",
+    "replace": "  return `wasi:${err instanceof Error ? err.message.toLowerCase() : 'run_failed'}`\n}\n",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome and digest for a continuation step whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
+    "id": "wasm-continuation-trap-from-message",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  if (err instanceof WebAssembly.RuntimeError) return 'wasi:wasm_continuation_guest_trap'\n",
+    "replace": "  if (err instanceof WebAssembly.RuntimeError) return `wasi:${err.message.toLowerCase()}`\n",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome and digest for a continuation step whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
+    "id": "wasm-reducer-crash-detail-from-message",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "detail: err instanceof WebAssembly.RuntimeError ? 'trap' : 'host_error', ...withUsage }",
+    "replace": "detail: err instanceof Error ? err.message : String(err), ...withUsage }",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome for a pure Wasm reducer whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
+    "id": "wasm-reducer-engine-stack-as-outcome",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "      if (isHostStackOverflow(err)) throw new HostFaultError('wasm: engine stack exhausted', { cause: err })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/engine-neutral-failures.test.ts",
+    "test": "records one outcome for a pure Wasm reducer whatever engine words its failure, and leaves the engine's stack to the device"
+  },
+  {
     "id": "wasm-allow-float-opcodes",
     "source": "packages/materializer/src/wasm-instrumentation.ts",
     "find": "if (policy.forbidFloats) rejectFloatOpcode(op)",
@@ -322,8 +1290,8 @@
   {
     "id": "wasm-quantum-compile-signal-swallowed",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "    if (err instanceof MissingDependencyError || err instanceof PendingWasmCompileError) throw err\n",
-    "replace": "    if (err instanceof MissingDependencyError) throw err\n",
+    "find": "    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError || err instanceof PendingWasmCompileError) throw err\n",
+    "replace": "    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError) throw err\n",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path"
   },
@@ -414,5 +1382,157 @@
     "replace": "  const first = guardedCasOf as unknown as { byOwner?: Map<object, ContentAddressedStore> }\n  first.byOwner ??= new Map()\n  let guard = first.byOwner.get(owner)\n  if (guard === undefined) first.byOwner.set(owner, (guard = createGuard(base, sink)))\n",
     "suite": "packages/materializer/src/wasi-process-derive.test.ts",
     "test": "tables on one thread share the runner but each reads only its own store"
+  },
+  {
+    "id": "wasm-poll-event-signal-default-action",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": " || (i.module === 'chronolog_proc' && i.name === 'poll_event'))",
+    "replace": ")",
+    "suite": "packages/verify/src/wasi-proc-v3-phase4.test.ts",
+    "test": "runs WASI + Asyncify continuations inside chronolog/proc-tree with halt/permission specs, await_input, deliver, catchable signals, and O(1) CoW fork"
+  },
+  {
+    "id": "wasm-lazy-load-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "          if (!reachable(load.ptr)) return expression\n",
+    "replace": "          return expression\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-store-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "          if (!reachable(store.ptr, store.value)) return expression\n",
+    "replace": "          return expression\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-bulk-source-unchecked",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "            residentRange(dest, size), residentRange(source, size), expression], binaryen.none)",
+    "replace": "            residentRange(dest, size), expression], binaryen.none)",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-miss-is-quantum-boundary",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    missing = absent\n    startUnwind()\n",
+    "replace": "    suspended = true\n    startUnwind()\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a miss under polls: fuel stops and goes on in the same instance: no quantum boundary, no fuel, no checkpoint"
+  },
+  {
+    "id": "wasm-lazy-miss-charges-fuel",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    missing = absent\n    startUnwind()\n",
+    "replace": "    missing = absent\n    globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value = (globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value as bigint) - 1n\n    startUnwind()\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a miss under polls: fuel stops and goes on in the same instance: no quantum boundary, no fuel, no checkpoint"
+  },
+  {
+    "id": "wasm-lazy-host-reads-untouched",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  const u8 = (): Uint8Array => residency === undefined ?",
+    "replace": "  const u8 = (): Uint8Array => true ?",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-untouched-page-written",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "            if (prevPage === undefined) continue\n",
+    "replace": "            if (prevPage === undefined) { pf.writeFrom(off, nextPage); dirty.push(off / CHECKPOINT_PAGE_SIZE); continue }\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-charges-pages-filled",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    pageReads: prevMemory !== null ? Math.ceil(prevMemory.byteLength / CHECKPOINT_PAGE_SIZE) : 0,",
+    "replace": "    pageReads: lazyAbsent !== undefined ? lazyAbsent.filter(flag => flag === 0).length : prevMemory !== null ? Math.ceil(prevMemory.byteLength / CHECKPOINT_PAGE_SIZE) : 0,",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-io-miss-unwinds",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    if (!missStops || nested > 0) throw new WasmContinuationPagesMissingError(absent)\n",
+    "replace": "    if (nested > 0) throw new WasmContinuationPagesMissingError(absent)\n",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: io) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-resume-eager",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {",
+    "replace": "    if (resident && options.memory === 'lazy' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
+  },
+  {
+    "id": "wasm-lazy-missing-node-restarts",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "  static override [Symbol.hasInstance](value: unknown): boolean {\n    return typeof value === 'object' && value !== null && PAGES_MISSING_BRAND in value\n  }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "a page no device can supply stops the step as a missing node, never as an outcome"
+  },
+  {
+    "id": "wasm-lazy-reads-unrecorded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    lazyAbsent?.forEach((flag, page) => { if (flag === 0) pages.add(page) })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
+    "test": "records the pages a quantum filled or wrote as advice outside its output"
+  },
+  {
+    "id": "wasm-derive-reads-entry-by-version",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return { kind: e.kind, contentRef, size: e.size ?? 0, ...(e.kind === 'symlink'",
+    "replace": "  return { kind: e.kind, contentRef, size: e.size ?? 0, version: e.version ?? 0, ...(e.kind === 'symlink'",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-derive-reads-missing-path-dropped",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      return { entries: describe(), pure: r.pure }",
+    "replace": "      return { entries: Object.fromEntries(Object.entries(describe()).filter(([, e]) => e !== null)), pure: r.pure }",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-derive-reads-claimed-unreported",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    const reads = d.profile === WASI_PROC_V3_PROFILE\n",
+    "replace": "    const reads = d.profile === WASI_PROC_V3_PROFILE && a.claimers.length === 0\n",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-derive-reads-content-undeclared",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "contentResourceHashes([answer.output, request.reads === true ? answer.reads ?? null : null])",
+    "replace": "contentResourceHashes([answer.output])",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-build-claims-latest-first",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        return [...first.values()].sort((a, b) => order(a) - order(b) ||",
+    "replace": "        return [...first.values()].sort((a, b) => order(b) - order(a) ||",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "wasm-build-claims-one-per-build",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          const id = `${c.signerHex}:${c.outputRoot}`\n",
+    "replace": "          const id = c.outputRoot\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
   }
 ]

@@ -38,12 +38,47 @@ sequence. A local Node pass with a browser skip does not establish browser equiv
 
 ## Automatic control-stack suspension
 
-The [offline compiler](../tools/prototypes/compile-wasm-continuation.ts) accepts ordinary Wasm
-without guest yield calls. It applies the existing deterministic metering, NaN and weighted
-call-depth instrumentation, adds a polling import after each hard-fuel check, then runs the pinned
-Binaryen 123 Asyncify transformation. Asyncify's `asyncify-in-secondary-memory` mode puts its
-serialized control stack in a separate memory, so it cannot collide with the guest's heap, C
-stack, `memory.size` or `memory.grow`.
+The [compiler](../packages/materializer/src/wasm-continuation-compiler.ts),
+`compileWasmContinuation(bytes, options)` (exported from `@chronolog/peer-session/kernel`),
+accepts ordinary Wasm without guest yield calls. It lowers exceptions, applies the existing
+deterministic metering, NaN and weighted call-depth instrumentation, adds the stop points, then
+runs the pinned Binaryen 123 Asyncify transformation. Asyncify's `asyncify-in-secondary-memory`
+mode puts its serialized control stack in a separate memory, so it cannot collide with the guest's
+heap, C stack, `memory.size` or `memory.grow`. Binaryen loads on first use.
+
+Options:
+
+- `maxMemoryBytes`; `stackMemoryBytes`, the Asyncify stack (default 256 KiB), which must hold the
+  frames between the entry and the deepest stop, or the quantum fails with
+  `WASM_CONTINUATION_STACK_EXHAUSTED`; `allowWasi`.
+- `polls`: `fuel` (default) stops after any fuel check, so a process runs in bounded quanta. `io`
+  stops only where the program waits: a `fd_read` or `poll_oneoff` that would block (`EAGAIN`) or an
+  `await_input` that finds nothing stops, then calls again once resumed, and `sched_yield` stops
+  after its call. A quantum then runs until the program waits or exits, and Asyncify instruments
+  only the functions that can reach such a call. `io+fuel` stops where the program waits, as
+  `io` does, and also at the first fuel check once its quantum's fuel is used, so a program that
+  never waits still runs in bounded quanta. The program makes that test itself, against a slice
+  mark the host sets each quantum (`__chronolog_continuation_slice`, never in a checkpoint), so
+  only a quantum's last check calls the host. A function with no loop and no call that can run
+  long gets no such stop: it cannot run long, and Asyncify leaves it as it was. Use it for jobs
+  ([stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program)).
+- Under `io` and `io+fuel`, a program that exports its libc `raise(signo)` (and does not take
+  signals itself through `wasi_ext.sig_next`) gets its signals where it waits: a wait that would
+  block first raises each queued signal (CPython's handler raises KeyboardInterrupt on SIGINT) and
+  answers `EINTR`. Under `io+fuel` it also raises them where it resumes after a fuel stop. The
+  export is removed.
+- A program that takes no signals (neither `raise` nor `sig_next`) gets each signal's default
+  action from the host at a quantum boundary, under every `polls`: see
+  [stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program).
+- `optimize`: `fast` (and `auto`) runs Asyncify at optimization level 1, which merges each
+  function's temporaries before Asyncify adds the code that saves every local, and then cleans each
+  function on its own, so memory stays bounded by the largest function. Without it a function
+  with thousands of call sites keeps a local per site, and the engine's frame for it can exceed its
+  stack. `size` also folds code and merges duplicate functions. `none` skips both.
+- `side`: compile a side module (docs/WASI_DYNAMIC_LINKING.md).
+
+The program records its `profile` (the compiler, `polls` and `optimize`), from which a process
+builds the side modules it loads, and which its checkpoints commit to.
 
 The [runtime](../packages/materializer/src/wasm-continuation-prototype.ts) creates a fresh
 `WebAssembly.Instance` for every quantum. It transfers both memories and every mutable numeric
@@ -63,7 +98,8 @@ The supported subset is deliberately explicit:
 | Guest host imports, imported memory and shared memory | Rejected before execution |
 | Mutable tables, reference values and external-reference tables | Rejected before execution |
 | Passive data/element segments, `memory.init` and `data.drop` | Rejected before execution |
-| Wasm start functions, SIMD, threads, exceptions, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
+| Exceptions, standard and legacy | Lowered to ordinary Wasm before instrumentation; the in-flight exception is a mutable global ([exceptions](WASI_PROCESSES.md#exceptions)) |
+| Wasm start functions, SIMD, threads, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
 
 Both memories require an engine with Wasm MultiMemory support. A private-stack overflow, guest
 trap, depth exhaustion or hard-fuel failure returns no continuation. The caller's supplied
@@ -220,7 +256,7 @@ compare generated inventories with real engine imports, exports and live global 
 The unpublished API makes the policy mandatory:
 
 ```ts
-const program = await compileWasmContinuationPrototype(wasmBytes, {
+const program = await compileWasmContinuation(wasmBytes, {
   maxMemoryBytes: 16 * 1024 * 1024,
   stackMemoryBytes: 256 * 1024,
   maxCounterBytes: 32,
@@ -285,6 +321,8 @@ reserves each interrupted slice separately. A kernel return acknowledges only it
 own reservation; work already done in a signal handler survives the return.
 
 ## Checkpoint identity and trust
+
+A compiled program is a build with a key (`continuationBuildKey`): devices keep, claim and take builds instead of compiling them again, under the rules in [Dynamic linking](WASI_DYNAMIC_LINKING.md) (builds as claimed derivations).
 
 The canonical checkpoint array commits to its format, prepared program, entry and exact argument
 bits, fuel policy and cap, previous quantum allowance, transition index and cumulative work. It

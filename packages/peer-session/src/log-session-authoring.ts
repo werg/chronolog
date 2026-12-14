@@ -29,8 +29,10 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedPartContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
+import { previewPart, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
+import { claimContext } from './log-session-derivations.js'
 import { encodeLogWire } from './log-wire.js'
 import {
   type NotificationViewSpec,
@@ -60,9 +62,11 @@ export interface LogSessionAuthoringAccess {
   readonly simulatedNonces: Map<string, Uint8Array>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
-  attestDerivations(domain: string, fact: SignedFact, nowMs: number): Promise<Map<string, DerivationAnswer>>
+  attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
+  /** Run the steps left pending that the domain's fold waits on (this device acts on it), folding on. */
+  actOnPending(domain: string): Promise<void>
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
   readonly latestForeignCut: Map<string, ForeignImportCut>
@@ -120,6 +124,11 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    */
   readonly content?: readonly string[]
   /**
+   * Previews of what the author saw, each on a topic the write commands (public domains only): a
+   * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
+   */
+  readonly previews?: readonly PreviewAttachment[]
+  /**
    * Attest the write's derivations (`chronolog:derive`):
    * - `true`: fold it once before signing, run every derivation it asks for, and carry a signed
    *   execution claim for each in the fact itself.
@@ -129,6 +138,14 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    *   asynchronously via `publishAttestations()`. Falls back to normal local fold when offline.
    */
   readonly attest?: boolean | 'deferred'
+  /**
+   * Abort this write while it is prepared on this device: checked before signing and after each
+   * local run of its derivations (`attest: true`), before anything is stored or sent. An aborted
+   * write rejects with the signal's reason and leaves no fact and no claim. A one-shot run in
+   * progress stops at once on a run lane (`modules.derive.runLane`: its worker is terminated);
+   * otherwise it finishes first (a sliced job step is bounded by its slice) and its answer is dropped.
+   */
+  readonly signal?: AbortSignal
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -151,6 +168,12 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
     opensWrites(session.authorityView.latest().registers)
   const credential = session.guestCredentialParts(spec)
+  const previewParts = (params.previews ?? []).map(p => {
+    // Preview content is public: a private domain's would show what its readers alone may see
+    if (domainLabel(spec) !== 'public') throw new Error(`PREVIEW_PRIVATE_DOMAIN:${params.domain}`)
+    if (p.topic !== params.topic && !(params.more ?? []).some(m => m.topic === p.topic)) throw new Error(`PREVIEW_TOPIC_NOT_WRITTEN:${p.topic}`)
+    return previewPart(p)
+  })
   const unsigned: UnsignedFact = {
       v: 1,
       author: session.identity.publicKey,
@@ -169,6 +192,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
         },
         // Further commands in the same domain commit with the first, or not at all
         ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: m.input })),
+        ...previewParts,
         ...credential,
       ],
       ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
@@ -183,6 +207,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
     ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.signal !== undefined ? { signal: params.signal } : {}),
   })
 }
 
@@ -236,6 +261,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly overrideNoticeTags?: readonly string[]
   /** Content ids declared beyond what the parts carry (`#declarations`). */
   readonly content?: readonly string[]
+  /** Abort before the fact is stored (`authorCommand`'s `signal`). */
+  readonly signal?: AbortSignal
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -247,6 +274,12 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     const content = declarations(session, u, additionalContent)
     return content.length > 0 ? { ...u, content } : u
   }
+  options.signal?.throwIfAborted()
+  // A run the abort stopped fails the fold that asked for it: the write rejects with the reason.
+  const attest = (f: SignedFact) => session.attestDerivations(domain, f, options.nowMs, options.signal).catch((error: unknown) => {
+    options.signal?.throwIfAborted()
+    throw error
+  })
   const deferExecution = options.attest === 'deferred' && session.service !== null && session.online
   // The preflight and final fold see the same canonical key order. Otherwise a reducer
   // deriving from JSON.stringify(input) could attest a different run than readers request.
@@ -263,23 +296,26 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   }
   let fact = decodeSignedFact(encodeSignedFact(await signAuthored(session, candidate)))
   const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
+    // A command folds on the state every replica reaches: the steps this replica left pending
+    // before it run now (the user acts on the domain). Claims and other assertions act on nothing.
+    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)
     let separateClaims: FactPart[] | null = null
     // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
     // command): whether this device may decide is asked of that target, never the command's own
     const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
     if (options.attest === true && session.canIAttest(claimSource, options.nowMs)) {
-      const executions = await session.attestDerivations(domain, fact, options.nowMs)
+      const executions = await attest(fact)
       if (executions.size > 0) {
         const intentId = computeIntentId(fact)
         const claims = [...executions.values()].map(a => buildClaimPart({
           kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
-          runtime: a.profile, intentId, context: { reads: a.readsRoot },
+          runtime: a.profile, intentId, context: claimContext(a),
         }))
         if (fact.target.kind === 'log') {
           fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), session.identity.signingSeed)))
           // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
           // it to the index, live fold or outbox. Stable requests reuse their executed answers.
-          const confirmed = await session.attestDerivations(domain, fact, options.nowMs)
+          const confirmed = await attest(fact)
           if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
             const b = confirmed.get(key)
             return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot
@@ -293,6 +329,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
         }
       }
     }
+    // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
+    options.signal?.throwIfAborted()
     // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
     // in canonical order), never the caller's objects
     fact = decodeSignedFact(encodeSignedFact(fact))

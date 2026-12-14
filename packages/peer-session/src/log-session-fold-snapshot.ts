@@ -41,6 +41,21 @@ export interface LogFoldSnapshot {
   readonly settled: FoldSnapshotPart
   /** The live engine, when it held provisional facts: every final fact, then the first `count` provisional ones. */
   readonly live?: FoldSnapshotPart
+  /**
+   * How each folded fact's derivation steps were obtained when it was kept (`factAttestation` after
+   * a reopen): per fact id, its steps, each naming its claimers by index into `claimers`.
+   */
+  readonly steps?: KeptFactSteps
+}
+
+/** Per-fact derivation steps kept with a fold (claimer keys listed once). */
+export interface KeptFactSteps {
+  readonly claimers: readonly string[]
+  /**
+   * Each step's answer as the fold used it (`readsRoot`, `outputRoot`): what a warm reopen holds
+   * without folding again (`LogSession.derivationOutputs`, `attestation`).
+   */
+  readonly facts: Readonly<Record<string, readonly { readonly drvHash: string; readonly basis: string; readonly claimers: readonly number[]; readonly proofRef?: string; readonly readsRoot?: string; readonly outputRoot?: string }[]>>
 }
 
 /** What the fold of a list of facts depends on besides the facts: the authority up to the last one. */

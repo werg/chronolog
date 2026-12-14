@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 
 const PAGE = 65_536
@@ -44,11 +44,11 @@ describe('isolated Wasm continuation compiler and codec', () => {
     ['external reference table', '(module (table 1 externref) (func (export "run")))', 'WASM_CONTINUATION_UNSUPPORTED:reference_table'],
     ['passive element segment', '(module (table 1 funcref) (func $f) (elem func $f) (func (export "run") (call $f)))', 'WASM_CONTINUATION_UNSUPPORTED:passive_element_segment'],
   ])('rejects %s before running any guest code', async (_label, wat, error) => {
-    await expect(compileWasmContinuationPrototype(wasm(wat), { maxMemoryBytes: PAGE })).rejects.toThrow(error)
+    await expect(compileWasmContinuation(wasm(wat), { maxMemoryBytes: PAGE })).rejects.toThrow(error)
   })
 
   it('instruments ordinary loops and keeps zero-page guest memory separate from its private stack', async () => {
-    const program = await compileWasmContinuationPrototype(wasm(LOOP), { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(wasm(LOOP), { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
     const fine = await finish(program, 1)
     const uninterrupted = await finish(program, 100_000)
     expect(fine.pauses).toBeGreaterThan(5)
@@ -64,7 +64,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
 
   it('pins compiler settings and restores the caller settings without changing transformed bytes', async () => {
     const bytes = wasm(LOOP)
-    const expected = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
+    const expected = await compileWasmContinuation(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
     const previousIgnore = binaryen.getPassArgument('asyncify-ignore-indirect')
     const previousLevel = binaryen.getOptimizeLevel()
     const previousDebug = binaryen.getDebugInfo()
@@ -72,7 +72,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
       binaryen.setPassArgument('asyncify-ignore-indirect', '1')
       binaryen.setOptimizeLevel(3)
       binaryen.setDebugInfo(true)
-      const actual = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
+      const actual = await compileWasmContinuation(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
       expect(actual).toEqual(expected)
       expect(binaryen.getPassArgument('asyncify-ignore-indirect')).toBe('1')
       expect(binaryen.getOptimizeLevel()).toBe(3)
@@ -97,7 +97,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
           (then (local.set $child (call $deep (i32.sub (local.get $n) (i32.const 1))))))
         ${result})
       (func (export "run") (result i64) (call $deep (i32.const 80))))`)
-    const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
+    const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
     let checkpoint: Uint8Array | undefined
     let failed = false
     for (let step = 0; step < 256; step++) {

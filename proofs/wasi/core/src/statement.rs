@@ -12,9 +12,10 @@
 //! ```
 //!
 //! - `preState` = H(`chronolog-wasi-pre-state/v2`, salt || stableJson({args, cwd, env, executables,
-//!   intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, queriesLog, timeMs, writes})):
-//!   the invocation, the descriptor's package map, every package program a child may run (its
-//!   module root and tool environment) and the topics the run may write.
+//!   intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog,
+//!   timeMs, writes})): the invocation, the descriptor's package map, every package program a
+//!   child may run (its module root, tool environment and limits, when its package sets any), the
+//!   root package's limits (when it sets any) and the topics the run may write.
 //! - `input` = H(`chronolog-wasi-input/v1`, salt || stdin).
 //! - `reads` = H(`chronolog-wasi-reads/v1`, salt || stableJson(reads)): the read set the run
 //!   observed (`{entries, dirs, log, pure, users?}` as `executeWasiProcV3` records it), for every
@@ -27,7 +28,7 @@
 //! H is Chronolog's domain-separated SHA-256.
 
 use crate::cas::{blob_dag_hash, cas_ref, domain_hasher, hex};
-use crate::host::{Executable, UserAnswer};
+use crate::host::{Executable, Limits, UserAnswer};
 use crate::json::Json;
 use crate::vfs::{CasNode, DriveWitness, VfsEntry};
 use alloc::collections::BTreeMap;
@@ -55,6 +56,8 @@ pub struct Invocation {
     pub queries_log: bool,
     pub packages: Vec<(String, String)>,
     pub executables: Vec<Executable>,
+    /// The limits of the run's first program (its package's `tool.limits`).
+    pub program_limits: Limits,
     pub writes: Vec<String>,
     pub drive: DriveWitness,
     /// Recorded answers by `canonicalJson([topic, query])`.
@@ -70,9 +73,30 @@ fn obj(entries: Vec<(&str, Json)>) -> Json {
     Json::Object(entries.into_iter().map(|(k, v)| (String::from(k), v)).collect())
 }
 
+/// `{ maxFuel?, maxMemoryBytes? }`, or `None` when a package sets no limits: the pre-state of a
+/// run without limits is the one it was before limits existed.
+fn limits_json(l: &Limits) -> Option<Json> {
+    if l.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    if let Some(f) = l.max_fuel {
+        entries.push(("maxFuel", Json::Int(f as i64)));
+    }
+    if let Some(m) = l.max_memory_bytes {
+        entries.push(("maxMemoryBytes", Json::Int(m as i64)));
+    }
+    Some(obj(entries))
+}
+
 impl Invocation {
     pub fn env_list(&self) -> Vec<String> {
         crate::host::env_list(&self.cwd, &self.env)
+    }
+
+    /// The run's first program's memory maximum (`wasiProgramMemory`).
+    pub fn program_memory(&self) -> u64 {
+        self.program_limits.max_memory_bytes.unwrap_or(self.max_memory_bytes).min(self.max_memory_bytes)
     }
 
     pub fn pre_state_doc(&self) -> String {
@@ -81,7 +105,7 @@ impl Invocation {
         let mut writes = self.writes.clone();
         writes.sort_by(|a, b| crate::json::js_cmp(a, b));
         writes.dedup();
-        obj(alloc::vec![
+        let mut doc = obj(alloc::vec![
             ("args", str_list(&self.args)),
             ("cwd", Json::Str(self.cwd.clone())),
             ("env", str_list(&self.env_list())),
@@ -91,12 +115,16 @@ impl Invocation {
                     executables
                         .iter()
                         .map(|e| {
-                            obj(alloc::vec![
+                            let mut entries = alloc::vec![
                                 ("bin", Json::Str(e.bin.clone())),
                                 ("env", Json::Object(e.env.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
-                                ("module", Json::Str(cas_ref(&blob_dag_hash(&e.module)))),
-                                ("package", Json::Str(e.package.clone())),
-                            ])
+                            ];
+                            if let Some(l) = limits_json(&e.limits) {
+                                entries.push(("limits", l));
+                            }
+                            entries.push(("module", Json::Str(cas_ref(&blob_dag_hash(&e.module)))));
+                            entries.push(("package", Json::Str(e.package.clone())));
+                            obj(entries)
                         })
                         .collect(),
                 ),
@@ -110,8 +138,11 @@ impl Invocation {
             ("queriesLog", Json::Bool(self.queries_log)),
             ("timeMs", Json::Int(self.time_ms)),
             ("writes", str_list(&writes)),
-        ])
-        .canonical_string()
+        ]);
+        if let (Some(l), Json::Object(entries)) = (limits_json(&self.program_limits), &mut doc) {
+            entries.push((String::from("programLimits"), l));
+        }
+        doc.canonical_string()
     }
 
     pub fn pre_state_digest(&self) -> [u8; 32] {
@@ -128,10 +159,10 @@ impl Invocation {
         h.finalize().into()
     }
 
-    /// Wire encoding of the private guest input: `CWPI2`, then length-prefixed fields.
+    /// Wire encoding of the private guest input: `CWPI3`, then length-prefixed fields.
     pub fn encode(&self, module: &[u8]) -> Vec<u8> {
         let mut w = Wire(Vec::with_capacity(256 + module.len() + self.stdin.len()));
-        w.raw(b"CWPI2");
+        w.raw(b"CWPI3");
         w.bytes(module);
         w.strs(&self.args);
         w.pairs(&self.env);
@@ -150,7 +181,9 @@ impl Invocation {
             w.str(&e.bin);
             w.bytes(&e.module);
             w.pairs(&e.env);
+            w.limits(&e.limits);
         }
+        w.limits(&self.program_limits);
         w.strs(&self.writes);
         w.raw(&[u8::from(self.drive.mounted)]);
         w.u32(self.drive.entries.len() as u32);
@@ -218,7 +251,7 @@ impl Invocation {
     /// Decode [`Invocation::encode`]; returns the invocation and the root module bytes.
     pub fn decode(bytes: &[u8]) -> Option<(Invocation, Vec<u8>)> {
         let mut r = WireReader { b: bytes, p: 0 };
-        if r.take(5)? != b"CWPI2" {
+        if r.take(5)? != b"CWPI3" {
             return None;
         }
         let module = r.bytes()?.to_vec();
@@ -232,8 +265,9 @@ impl Invocation {
         inv.queries_log = r.flag()?;
         inv.packages = r.pairs()?;
         for _ in 0..r.u32()? {
-            inv.executables.push(Executable { package: r.string()?, bin: r.string()?, module: r.bytes()?.to_vec(), env: r.pairs()? });
+            inv.executables.push(Executable { package: r.string()?, bin: r.string()?, module: r.bytes()?.to_vec(), env: r.pairs()?, limits: r.limits()? });
         }
+        inv.program_limits = r.limits()?;
         inv.writes = r.strs()?;
         inv.drive.mounted = r.flag()?;
         for _ in 0..r.u32()? {
@@ -323,6 +357,10 @@ impl Wire {
             self.str(v);
         }
     }
+    fn limits(&mut self, l: &Limits) {
+        self.opt_int(l.max_memory_bytes.map(|n| n as i64));
+        self.opt_int(l.max_fuel.map(|n| n as i64));
+    }
     fn opt_int(&mut self, n: Option<i64>) {
         match n {
             None => self.raw(&[0]),
@@ -381,6 +419,9 @@ impl<'a> WireReader<'a> {
     }
     fn opt_int(&mut self) -> Option<Option<i64>> {
         Some(if self.flag()? { Some(self.i64()?) } else { None })
+    }
+    fn limits(&mut self) -> Option<Limits> {
+        Some(Limits { max_memory_bytes: self.opt_int()?.map(|n| n as u64), max_fuel: self.opt_int()?.map(|n| n as u64) })
     }
     fn opt_str(&mut self) -> Option<Option<String>> {
         Some(if self.flag()? { Some(self.string()?) } else { None })

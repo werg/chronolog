@@ -3,6 +3,7 @@ export {
   QuickJsSandbox,
   WasmSandbox,
   instrumentWasmModule,
+  lowerWasmExceptions,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_DEPTH_GLOBAL_EXPORT,
   executeWasiProcV3,
@@ -25,6 +26,14 @@ export {
   putWasiProcV3Descriptor,
   readWasiProcV3Descriptor,
   putWasmContinuationProgram,
+  compileWasmContinuation,
+  compileWasmContinuationSync,
+  loadWasmContinuationCompiler,
+  WASM_CONTINUATION_SIGNAL_EXPORT,
+  WASM_CONTINUATION_COMPILER,
+  type WasmContinuationCompileOptions,
+  type WasmContinuationProgram,
+  type ContinuationProfile,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
   DerivationNotVerifiableError,
@@ -129,6 +138,8 @@ export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) 
 }
 
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
+/** The key a build of a program is stored and claimed under (`ProgramBuilds.find`, `built` and `claims`). */
+export { buildKey, BUILD_FORMAT_PREFIX, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim } from '@chronolog/materializer'
 
 export {
   detectHostJetAbi,

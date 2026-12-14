@@ -132,6 +132,35 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(run).toHaveBeenCalledTimes(4)
   })
 
+  it('reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between', async context => {
+    const { app } = await setup(context, true)
+    const run = vi.fn(processRunner.createWasiProcessDescriptorRunner())
+    const spy = vi.spyOn(processRunner, 'createWasiProcessDescriptorRunner').mockReturnValue(run)
+    context.onTestFinished(() => { spy.mockRestore() })
+    const simulation = await app.simulate({ updates: updates('implicit') })
+    expect(simulation.operationId).toMatch(/^sim\./u)
+    expect(run).toHaveBeenCalledTimes(1)
+    const write = await app.submit({ updates: updates('implicit') })
+    expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
+    // The same request: its run answered the write, and the state is what the simulation showed
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(await app.query('process', null)).toEqual(simulation.states['process'])
+    expect(await app.operations.get(simulation.operationId!)).not.toBeNull()
+
+    // A write in between: the simulation's time no longer sorts last, so the submit is a new request
+    const stale = await app.simulate({ updates: updates('stale') })
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(await (await app.submit({ updates: updates('between') })).finalized()).toMatchObject({ outcome: 'accepted' })
+    const after = await app.submit({ updates: updates('stale') })
+    expect(await after.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.operations.get(stale.operationId!)).toBeNull()
+    expect(run).toHaveBeenCalledTimes(4)
+    // Other updates than simulated: no reuse either
+    await app.simulate({ updates: updates('one') })
+    expect(await (await app.submit({ updates: updates('two') })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(run).toHaveBeenCalledTimes(6)
+  })
+
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
     const { app } = await setup(context, true)
     const submission = { operationId: 'stable-request', attest: true }
@@ -156,18 +185,21 @@ describe('application submissions with same-fact derivation claims', () => {
     const candidate = await app.session.openCandidate('os')
     const { host, programHash } = fixture
     const getContent = host.getContent.bind(host)
-    let simulated = false
+    let simulated: Promise<unknown> | undefined
+    let programFetches = 0
     const hook = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
-      if (!simulated && hashes.includes(programHash)) {
-        simulated = true
-        const run = await candidate.simulate(updates('simulation'))
-        expect(run.topicState('process')).toMatchObject({ text: 'echo\0simulation' })
+      if (hashes.includes(programHash)) programFetches++
+      if (simulated === undefined && hashes.includes(programHash)) {
+        // A simulation while the preflight waits for the program: it waits on the same request
+        simulated = candidate.simulate(updates('simulation')).then(run => run.topicState('process'))
+        await new Promise(resolve => setTimeout(resolve, 10))
       }
       return getContent(logId, hashes, options)
     })
     context.onTestFinished(() => hook.mockRestore())
     const operation = await app.submit({ operationId: 'isolated', updates: updates('author'), attest: true })
-    expect(simulated).toBe(true)
+    expect(await simulated).toMatchObject({ text: 'echo\0simulation' })
+    expect(programFetches).toBe(1)
     await app.sync()
     const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
     expect(extractClaimAssertions(fact)).toHaveLength(1)

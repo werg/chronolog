@@ -9,8 +9,10 @@ import type { ComputePriority, JetRegistry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import type { QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { WasiProcessDescriptor } from './wasi-process-derivation.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import type { ProgramBuilds } from './program-builds.js'
 
 /** One derivation run: plain data (it is posted to a reducer worker as it is). */
 export type DerivationJob =
@@ -43,12 +45,20 @@ export interface DerivationJobEnv {
   readonly priority?: ComputePriority
   /** The asking call waits on this run: a pooled host never queues it (`DeriveScheduling.nested`). */
   readonly nested?: boolean
+  /** On this thread only: the verifier's loader, for a job that names none (loaded on its first `zk_verify`). */
+  readonly zkVerifier?: () => Promise<WasiProcessVerifierSource>
+  /** On this thread only: side module builds kept beyond one run (`ProgramBuilds`). */
+  readonly builds?: ProgramBuilds
+  /** On this thread only: fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
+  readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
 }
 
 /** A run's answer: its output, and for `wasi-proc-v3` what it read (`reads`, a plain record). */
 export interface DerivationJobResult {
   readonly output: JsonValue
   readonly reads?: JsonValue
+  /** The pages a resident program's quantum touched (advice for a later resume, never output). */
+  readonly workingSet?: QuantumWorkingSet
 }
 
 /** The `wasi-process` runner, created once per thread (its compiled modules serve every table). */
@@ -72,10 +82,12 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(env.queryTopic === undefined ? {} : { queryTopic: env.queryTopic }),
       ...(env.jetRegistry === undefined ? {} : { jetRegistry: env.jetRegistry }),
       ...(job.auditMode === undefined ? {} : { auditMode: job.auditMode }),
-      ...(job.zkVerifier === undefined ? {} : { zkVerifier: job.zkVerifier }),
+      ...(job.zkVerifier !== undefined ? { zkVerifier: job.zkVerifier } : env.zkVerifier !== undefined ? { zkVerifier: env.zkVerifier } : {}),
+      ...(env.builds === undefined ? {} : { builds: env.builds }),
+      ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
     })
-    return { output: res.output, reads: res.reads as unknown as JsonValue }
+    return { output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
   }
   const load = wasiProcessRunner ??= import('./wasi-process-derive-runner.js').then(m => m.createWasiProcessDescriptorRunner())
   void load.catch(() => { if (wasiProcessRunner === load) wasiProcessRunner = undefined })

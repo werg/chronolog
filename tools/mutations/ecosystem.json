@@ -72,6 +72,174 @@
     "test": "rejects malformed or out-of-scope drive writes even without a vfsAllow ceiling"
   },
   {
+    "id": "ecosystem-children-input-to-job",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (target !== existing) return deliverTo(",
+    "replace": "if (false) return deliverTo(",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-signal-leader-only",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "for (const p of chain) cur.procs[p.pid] = queueSignal(cur.procs[p.pid], sig, signo, tx, nowMs);",
+    "replace": "cur.procs[existing.pid] = queueSignal(cur.procs[existing.pid], sig, signo, tx, nowMs);",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-tty-signal-dropped",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "for (const signo of signals) next = queueSignal(next, signalName(signo), signo, tx, nowMs);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-orphaned-on-kill",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (child && child.command && !ended(child)) kill(child);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
+  },
+  {
+    "id": "ecosystem-children-parent-not-woken",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "    return runChained(cur, next, tx, ctx, events, chain);",
+    "replace": "    return { ok: true };",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "ecosystem-children-reservation-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "reserved: (reservedFuel(parent) - BigInt(child.reservation ?? '0')).toString(),",
+    "replace": "reserved: parent.reserved ?? '0',",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-unpaid",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "fuelUsed: (BigInt(parent.fuelUsed) + BigInt(child.fuelUsed)).toString(),",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-package-budget-ignored",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const own = spawn.maxFuel !== undefined && BigInt(spawn.maxFuel) < left;",
+    "replace": "const own = false;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-shared-budget-spares-parent",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (signo === SIGXCPU && !child.ownBudget) return killGroup(",
+    "replace": "if (false) return killGroup(",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-children-budget-fails-fact",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (proc.command && (ran.code === 'proc:fuel_budget'",
+    "replace": "if (false && (ran.code === 'proc:fuel_budget'",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU"
+  },
+  {
+    "id": "ecosystem-pipes-no-wake",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const woke = wakePipes(cur, pipesChanged, self.pid, tx, ctx, events, chain);",
+    "replace": "const woke = { ok: true };",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "ecosystem-pipes-killed-keeps-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "for (const id of applyPipes(cur, cur.procs[p.pid], null)) changed.add(id);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "ecosystem-pipes-ended-keeps-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "writers: write && !done ? [...without(before.writers), proc.pid].sort() : without(before.writers),",
+    "replace": "writers: write ? [...without(before.writers), proc.pid].sort() : without(before.writers),",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "ecosystem-pipes-others-unknown",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "writersElsewhere: pipe.writers.some(p => p !== pid)",
+    "replace": "writersElsewhere: false",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "ecosystem-pids-tree-counter-not-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "numberPids(cur, self, out);",
+    "replace": "void 0;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "ecosystem-pids-parent-always-job",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const ppid = proc.guestPid === undefined ? 0 : (cur.procs[proc.parentPid]?.guestPid ?? 1);",
+    "replace": "const ppid = proc.guestPid === undefined ? 0 : 1;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "ecosystem-fork-drops-pipe-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (source === existing) holdPipesOf(cur, pid, childPid);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
+  },
+  {
+    "id": "ecosystem-fork-shares-its-process-pid",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(guestPid !== undefined ? { guestPid } : {}),",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
+  },
+  {
+    "id": "ecosystem-pipes-given-up-step-drops-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (out.rewound === true) return { ok: true };",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
+    "id": "ecosystem-passed-fd-refused",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "((s.fd >= 0 && s.fd <= 2) || (s.fd >= 4 && s.fd < 1024))",
+    "replace": "(s.fd >= 0 && s.fd <= 2)",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
+    "id": "ecosystem-given-up-first-step-loses-stdio",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(proc.checkpointRoot === null && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),",
+    "replace": "...(proc.step === 0 && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",
@@ -118,5 +286,77 @@
     "replace": "",
     "suite": "packages/materializer/src/vfs-prolly.test.ts",
     "test": "refuses a change to a file whose blob is another size, unreadable or missing, leaving it as it was"
+  },
+  {
+    "id": "ecosystem-proc-step-drops-packages",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(proc.packages ? { packages: proc.packages } : {}),",
+    "replace": "",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "gives a process its spawn packages as step inputs and keeps them in its identity and its forks"
+  },
+  {
+    "id": "ecosystem-proc-members-admits-guests",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "  if (rule === 'members') return tx.guest === undefined && ctx.can('writer', tx.author);\\n",
+    "replace": "  if (rule === 'members') return ctx.can('writer', tx.author);\\n",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "takes members at spawn: a guest is refused even with a writer grant, a member is not"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-anyone",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "      if (!checkPermission('owner', existing, tx, ctx)) {\\n        return { ok: false, code: 'proc:permissions_denied' };",
+    "replace": "      if (!canWrite(ctx, tx)) {\\n        return { ok: false, code: 'proc:permissions_denied' };",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-children-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "        for (const c of p.children) if (cur.procs[c] && cur.procs[c].command && !ended(cur.procs[c])) apply(cur.procs[c]);\\n",
+    "replace": "",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-unchecked-rule",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "        if (!rule) return { ok: false, code: 'proc:invalid_permissions' };\\n        permissions[k] = rule;",
+    "replace": "        permissions[k] = rule ?? raw[k];",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-proc-set-permissions-after-end",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "      if (ended(existing)) return { ok: false, code: 'proc:terminated' };\\n      const raw = input.permissions",
+    "replace": "      const raw = input.permissions",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow"
+  },
+  {
+    "id": "ecosystem-vfs-page-root-with-data",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "ref !== undefined || data !== null)) {",
+    "replace": "ref !== undefined)) {",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "copies a file by reference to its pages: the copy reads the same bytes and writes none of them again"
+  },
+  {
+    "id": "ecosystem-vfs-page-root-over-limit",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "pf.close();\\n        }\\n        if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };\\n        pageRoot = input.pageRoot;",
+    "replace": "pf.close();\\n        }\\n        pageRoot = input.pageRoot;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "copies a file by reference to its pages: the copy reads the same bytes and writes none of them again"
+  },
+  {
+    "id": "ecosystem-vfs-page-root-default-page-size",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "          pageSize = pf.pageSize();\\n        } finally {\\n          pf.close();\\n        }\\n        if (policy.max",
+    "replace": "        } finally {\\n          pf.close();\\n        }\\n        if (policy.max",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "copies a file by reference to its pages: the copy reads the same bytes and writes none of them again"
   }
 ]

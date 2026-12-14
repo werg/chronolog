@@ -1,6 +1,7 @@
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it, type TestContext } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, putWasmContinuationProgram,
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -8,7 +9,7 @@ import {
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
-import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
+import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine.
  * Every step acts on the provisional state: nothing here waits for it to pass (no finality waits). */
@@ -43,15 +44,21 @@ function fence(row: ProcessRow) {
   return { consumedStepId: stepId, expectedCheckpointRoot: checkpointRoot, incarnation }
 }
 
-async function fixture(context: TestContext, wat: string, limits: Record<string, JsonValue> = {}) {
+interface FixtureProgram {
+  readonly maxMemoryBytes?: number
+}
+
+async function fixture(context: TestContext, wat: string | Uint8Array, limits: Record<string, JsonValue> = {}, options: FixtureProgram = {}) {
   clearPureWasiProcV3Memo()
-  const m = binaryen.parseText(wat)
-  m.setFeatures(binaryen.Features.All)
-  const bytes = m.emitBinary()
-  m.dispose()
-  const program = await compileWasmContinuationPrototype(bytes, {
-    maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true,
-  })
+  let bytes = wat
+  if (typeof bytes === 'string') {
+    const m = binaryen.parseText(bytes)
+    m.setFeatures(binaryen.Features.All)
+    bytes = m.emitBinary()
+    m.dispose()
+  }
+  const memory = { maxMemoryBytes: options.maxMemoryBytes ?? 256 * 1024, stackMemoryBytes: 64 * 1024 }
+  const program = await compileWasmContinuation(bytes, { ...memory, allowWasi: true })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
@@ -67,7 +74,7 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
   const std = await seedStandardModules(app.cas)
   const descriptor = await putWasiProcV3Descriptor(app.cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-    program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: 256 * 1024, maxFuel: 100_000,
+    program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: 100_000,
   })
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
@@ -320,6 +327,76 @@ const scopedGuest = [
 const ceiling = { vfsAllow: ['/mnt/bot/'], topicWrites: ['vfs', 'db/bot'], fuelBudget: 2000 }
 const run = { entry: 'run', wasi: true, args: [128, 13, 0] }
 
+/** A job that asks over `/dev/chronolog` and prints the SHA-256 of the whole answer it reads. */
+function deviceHttpGuest(line: string) {
+  const bytes = utf8(line)
+  return `(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "sha256" (func $sha (param i32 i32 i32) (result i32)))
+    (memory (export "memory") 4)
+    (data (i32.const 100) "dev/chronolog")
+    (data (i32.const 1024) "${Array.from(bytes, b => `\\${b.toString(16).padStart(2, '0')}`).join('')}")
+    (func (export "_start") (local $at i32) (local $rc i32)
+      (if (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 13) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0))
+        (then (unreachable)))
+      (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const ${bytes.byteLength}))
+      (if (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)) (then (unreachable)))
+      (local.set $at (i32.const 65536))
+      (block $done (loop $more
+        (i32.store (i32.const 8) (local.get $at)) (i32.store (i32.const 12) (i32.const 65536))
+        (local.set $rc (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+        ;; AGAIN until the receipt arrives: the job suspends, and the read is retried after it resumes.
+        (br_if $more (i32.eq (local.get $rc) (i32.const 6)))
+        (if (local.get $rc) (then (unreachable)))
+        (br_if $done (i32.eqz (i32.load (i32.const 24))))
+        (local.set $at (i32.add (local.get $at) (i32.load (i32.const 24))))
+        (br $more)))
+      (drop (call $sha (i32.const 65536) (i32.sub (local.get $at) (i32.const 65536)) (i32.const 512)))
+      (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 64))
+      (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24)))))`
+}
+
+describe('proc-tree HTTP through /dev/chronolog', () => {
+  it('waits on the owner\'s receipt like await_http and reads a stored response body, the same on replay and on a trusting replica', async context => {
+    const call = { call: 'http', request: { id: request.id, url: request.url, method: request.method } }
+    const { app, get, send, sign, requestDigest, reopen } = await fixture(context, deviceHttpGuest(`${JSON.stringify(call)}\n`))
+    expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    // The device's wait is the import's: the same request, reported the same way.
+    const waiting = await get()
+    expect(waiting).toMatchObject({ status: 'waiting', httpRequest: request, waitReason: 'http:weather', nextDeadlineMs: null })
+    // A body too large to inline (100 KiB, two blob chunks) comes as a stored blob.
+    const body = Uint8Array.from({ length: 100 * 1024 }, (_, i) => (i * 7 + (i >> 9)) & 0xff)
+    const content = await app.content.put(body, { visibility: 'public' }) as { readonly hash: string }
+    const sha256 = bytesToHex(sha256Sync(body))
+    const receipt = (fields: Record<string, JsonValue>) => sign({
+      id: request.id, requestDigest: requestDigest(request), origin: 'https://example.org', approval: 'origin', via: 'direct',
+      status: 200, headers: { 'content-type': 'application/octet-stream' }, fetchedAtMs: 10,
+      bodyRef: `cas:sha256-${content.hash}`, content, sha256, ...fields,
+    })
+    const deliver = (data: JsonValue, row: ProcessRow, pid = 'a') =>
+      ({ pid, kind: 'http', requestId: request.id, data, step: true, fence: fence(row) })
+    expect(await send('deliver', deliver(receipt({}), waiting))).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    const head = utf8(`${JSON.stringify({ value: { status: 200, headers: { 'content-type': 'application/octet-stream' }, sha256, length: body.byteLength } })}\n`)
+    const answer = new Uint8Array(head.byteLength + body.byteLength)
+    answer.set(head)
+    answer.set(body, head.byteLength)
+    expect(done).toMatchObject({ status: 'exited', httpRequest: null, stdout: bytesToHex(sha256Sync(answer)) })
+    // Nearest refusal: a receipt whose bytes are not the ones it names gives the job an error, not them.
+    const fork = await get('b')
+    expect(await send('deliver', deliver(receipt({ sha256: 'ab'.repeat(32) }), fork, 'b'))).toMatchObject({ outcome: 'accepted' })
+    expect(await get('b')).toMatchObject({ status: 'exited', stdout: bytesToHex(sha256Sync(utf8(`${JSON.stringify({ error: 'http:body_mismatch' })}\n`))) })
+    // Replicas that start from nothing, executing and trusting, end with the same bytes.
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      expect(await cold.query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
+    }
+  })
+})
+
 describe('process capability attenuation', () => {
   it('checks resolved VFS segments, exact topic grants and the binding ceiling', async context => {
     const { send, get } = await fixture(context, scopedGuest, { capabilities: ceiling })
@@ -373,5 +450,91 @@ describe('process capability attenuation', () => {
     expect(await write('other')).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('vfs:topic_denied') })
     expect(await get()).toBeNull()
     expect(await write('vfs')).toMatchObject({ outcome: 'accepted' })
+  })
+})
+
+describe('proc-tree C++ exceptions', () => {
+  it('forks a process while an exception unwinds, resumes both, and replays them on executing and trusting replicas', async context => {
+    const cxx = readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url))
+    const { get, send, reopen } = await fixture(context, cxx)
+    const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
+    expect(await send('spawn', { entry: '_start', wasi: true, tty: { cols: 80, rows: 24, raw: true } })).toMatchObject({ outcome: 'accepted' })
+    expect(await get()).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: 'start\n' })
+    // The program throws, and a destructor waits for input while the exception unwinds through it.
+    expect(await input('a')).toMatchObject({ outcome: 'accepted' })
+    const unwinding = await get()
+    expect(unwinding).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: 'start\n' })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    for (const data of 'bc') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    expect(done).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'start\ncleanup:b\ncaught:c\nint ok\n' })
+    // The fork resumes the same exception from the checkpoint. Nearest refusal: input that has
+    // the handler rethrow it out of main traps, so that delivery is refused and the fork stays put.
+    expect(await input('x', 'b')).toMatchObject({ outcome: 'accepted' })
+    const handling = await get('b')
+    expect(handling).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: 'start\ncleanup:x\n' })
+    expect(await input('!', 'b')).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:wasi:wasm_continuation_guest_trap' })
+    expect(await get('b')).toEqual(handling)
+    expect(await input('y', 'b')).toMatchObject({ outcome: 'accepted' })
+    const fork = await get('b')
+    expect(fork).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'start\ncleanup:x\ncaught:y\nint ok\n' })
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      for (const [pid, row] of [['a', done], ['b', fork]] as const) {
+        expect(await cold.query('procs', { query: 'get', arguments: { pid } })).toEqual(row)
+      }
+    }
+  })
+})
+
+describe('proc-tree dynamic linking', () => {
+  it('loads libraries written to the drive after spawn, forks while one waits, and replays on executing and trusting replicas', async context => {
+    const file = (name: string) => new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))
+    const { app, get, send, reopen } = await fixture(context, file('main.wasm'), {}, { maxMemoryBytes: 1024 * 1024 })
+    const std = await seedStandardModules(app.cas)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    await app.sync()
+    const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
+    expect(await send('spawn', {
+      entry: '_start', wasi: true, env: { LD_LIBRARY_PATH: '/mnt/lib' }, tty: { cols: 80, rows: 24, raw: true },
+    })).toMatchObject({ outcome: 'accepted' })
+    // Nearest refusal: before the library is on the drive, its dlopen fails and the process goes on.
+    expect(await input('a')).toMatchObject({ outcome: 'accepted' })
+    const missing = 'start\ndlopen liba.so: liba.so: cannot open shared object file\n'
+    expect(await get()).toMatchObject({ status: 'waiting', stdout: missing })
+    // The libraries arrive after spawn, as a package install writes them; the process builds them
+    // from their bytes when it loads them.
+    for (const name of ['liba.so', 'libb.so', 'libthrow.so', 'libunresolved.so']) {
+      const op = await app.submit({ updates: [{ topic: 'vfs', input: { command: 'writeFile', arguments: { path: `/lib/${name}`, base64: bytesToBase64(file(name)) } } }] })
+      await app.sync()
+      expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+    }
+    // libb waits for input inside its own frame; fork there.
+    for (const data of 'ab') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
+    const loaded = `${missing}a: liba count=1007 main_counter=101\n`
+    expect(await get()).toMatchObject({ status: 'waiting', waitReason: 'stdin', stdout: loaded })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    for (const data of 'Xtq') expect(await input(data)).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    expect(done).toMatchObject({
+      status: 'exited', exitCode: 0,
+      stdout: `${loaded}b: liba got X a_count=1008\nb_entry=52 same=1\nmain caught 10\ncatcher=-8\n`,
+    })
+    // The fork has the same modules at the same addresses. Its dlopen of a library with an
+    // unresolved symbol fails and changes nothing; the loaded modules still work.
+    for (const data of 'Yuaq') expect(await input(data, 'b')).toMatchObject({ outcome: 'accepted' })
+    const fork = await get('b')
+    expect(fork).toMatchObject({
+      status: 'exited', exitCode: 0,
+      stdout: `${loaded}b: liba got Y a_count=1008\nb_entry=52 same=1\n` +
+        'dlopen libunresolved.so: /mnt/lib/libunresolved.so: symbol not found: nobody_defines_this\n' +
+        'a: liba count=1008 main_counter=101\n',
+    })
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      for (const [pid, row] of [['a', done], ['b', fork]] as const) {
+        expect(await cold.query('procs', { query: 'get', arguments: { pid } })).toEqual(row)
+      }
+    }
   })
 })

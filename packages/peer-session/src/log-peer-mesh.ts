@@ -18,6 +18,9 @@
  * sessions are what the ring orders. A rendezvous names the session it dials (`log-rtc.ts`). A
  * device's own sessions stay in the ring but never link each other: the relay never hands a
  * device's frames to the device, so they could not meet.
+ *
+ * A paused mesh (`pause`, from `app.network.pause()`) closes every link, abandons the dials in
+ * flight, answers no hello and dials no one until `resume`, which links the neighbourhood again.
  */
 import { backoffMs } from './backoff.js'
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
@@ -192,6 +195,9 @@ export class LogPeerMesh {
   #wanted = new Map<string, string[]>()
   readonly #stop = new AbortController()
   readonly #unsubscribe: (() => void)[] = []
+  /** Aborted by `pause`: ends the dials in flight (a new one is made on `resume`). */
+  #pauseStop = new AbortController()
+  #paused = false
 
   constructor(host: LogPeerMeshHost, options: LogPeersOptions = {}) {
     this.#host = host
@@ -248,6 +254,38 @@ export class LogPeerMesh {
     for (const link of this.#links.values()) link.facts.reconcile(domain)
   }
 
+  /** Whether the mesh is paused (`pause`): no links, no dials. */
+  get paused(): boolean { return this.#paused }
+
+  /**
+   * Close every link and dial no one until `resume`: dials in flight are abandoned, hellos go
+   * unanswered, and `connect` refuses (`LOG_NETWORK_PAUSED`). Resolves once the links closed.
+   */
+  async pause(): Promise<void> {
+    if (this.#paused || this.#stop.signal.aborted) return
+    this.#paused = true
+    this.#pauseStop.abort(Object.assign(new Error('LOG_NETWORK_PAUSED'), { code: 'LOG_NETWORK_PAUSED' }))
+    this.#wanted = new Map()
+    this.#queue.length = 0
+    for (const timer of this.#holds.values()) clearTimeout(timer)
+    this.#holds.clear()
+    this.#answeredInHold.clear()
+    this.#accepted.clear()
+    const links = [...this.#links]
+    for (const [peer, link] of links) this.#retire(peer, link)
+    await Promise.all(links.map(([, link]) => link.connection.close().catch(() => undefined)))
+    this.#emit()
+  }
+
+  /** Link the neighbourhood again after `pause`, with no backoff left from before it. */
+  resume(): void {
+    if (!this.#paused || this.#stop.signal.aborted) return
+    this.#paused = false
+    this.#pauseStop = new AbortController()
+    this.#failures.clear()
+    this.#reconcileSoon()
+  }
+
   /** This session as a member of the mesh. */
   get #self(): string {
     return signalMember(this.#host.publicKeyHex, this.#host.signals.session)
@@ -286,6 +324,7 @@ export class LogPeerMesh {
    */
   connect(peer: string, options: { readonly signal?: AbortSignal; readonly session?: string } = {}): Promise<LogPeerLinkConnection> {
     if (peer === this.#host.publicKeyHex) return Promise.reject(new Error('LOG_RTC_SELF'))
+    if (this.#paused) return Promise.reject(Object.assign(new Error('LOG_NETWORK_PAUSED'), { code: 'LOG_NETWORK_PAUSED' }))
     if (!this.#host.isReader(peer)) return Promise.reject(Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' }))
     if (options.session !== undefined && !/^[0-9a-f]{32}$/u.test(options.session)) return Promise.reject(Object.assign(new Error('LOG_RTC_SESSION_INVALID'), { code: 'LOG_RTC_SESSION_INVALID' }))
     const key = options.session === undefined ? peer : signalMember(peer, options.session)
@@ -336,8 +375,8 @@ export class LogPeerMesh {
   // ── who to link ──
 
   #computeWanted(): Map<string, string[]> {
-    // A device that may not signal (a visitor) cannot rendezvous: it links no one
-    if (!this.#host.signals.canSend) return new Map()
+    // A device that may not signal (a visitor) cannot rendezvous, and a paused one dials no one: it links no one
+    if (this.#paused || !this.#host.signals.canSend) return new Map()
     const device = this.#host.publicKeyHex
     const me = this.#self
     // Online sessions of readers, this device's other sessions included: they hold their places in
@@ -460,7 +499,7 @@ export class LogPeerMesh {
 
   #heardDial(s: LogSignal): void {
     const body = (s.payload as { body?: { kind?: unknown }; peerNonce?: unknown; peerSession?: unknown } | null)
-    if (body?.body?.kind !== 'hello' || body.peerNonce !== null || !this.#host.signals.canSend) return
+    if (body?.body?.kind !== 'hello' || body.peerNonce !== null || this.#paused || !this.#host.signals.canSend) return
     // The hello dials another session of this device (the relay hands each of them the frame)
     if (body.peerSession !== undefined && body.peerSession !== this.#host.signals.session) return
     if (s.authorId === this.#host.publicKeyHex || !this.#host.isReader(s.authorId)) return
@@ -495,14 +534,15 @@ export class LogPeerMesh {
     this.#dialing.add(peer)
     if (!answering) this.#inFlight += 1
     const stop = new AbortController()
-    const signal = AbortSignal.any([stop.signal, this.#stop.signal])
+    const paused = this.#pauseStop.signal
+    const signal = AbortSignal.any([stop.signal, this.#stop.signal, paused])
     try {
       const connection = await this.#host.connect(device, session, signal)
-      if (this.#stop.signal.aborted || this.#links.has(peer)) { await connection.close(); return }
+      if (this.#stop.signal.aborted || paused.aborted || this.#links.has(peer)) { await connection.close(); return }
       this.#failures.delete(peer)
       this.#open(device, session, connection, answering)
     } catch (error) {
-      if (this.#stop.signal.aborted) return
+      if (this.#stop.signal.aborted || paused.aborted) return
       this.#diag.failed += 1
       // The peer restarted its side: its next hello starts a fresh attempt here (`#heardDial`)
       if ((error as { code?: unknown } | null)?.code !== 'LOG_RTC_PEER_RESTARTED') this.#hold(peer)
