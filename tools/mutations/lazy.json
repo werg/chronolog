@@ -1,0 +1,50 @@
+[
+  {
+    "id": "lazy-trust-executes",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    } else if (policy.mode !== 'execute') {\n      const taken = await this.#fromClaims(",
+    "replace": "    } else if (policy.mode === 'claims-only') {\n      const taken = await this.#fromClaims(",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-descriptor-closure",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (node === null && this.#options.fetchClaimNodes !== undefined) {",
+    "replace": "      if (node === null && this.#options.fetchClaimNodes === undefined) {",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-verify-without-content",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (fresh.length === 0 || tried.size >= 4096) throw err",
+    "replace": "        throw err",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-trusted-counted-executed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps'",
+    "replace": "a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'executedSteps' : 'provenSteps'",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-claimed-shown-executed",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      else if (a.basis === 'claimed') {\n        claimed++",
+    "replace": "      else if (a.basis === 'proven') {\n        claimed++",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
+    "id": "lazy-overturn-not-refolded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (!this.#overturnedDomains.has(domain)) return\n        await this.#rebuildDomainEngineNow(domain)\n        this.#overturnedDomains.delete(domain)\n        this.#notifyChange([domain])",
+    "replace": "        return",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica shows a false claim until forced, then overturns it and reaches the eager state, also after reopening"
+  }
+]

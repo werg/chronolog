@@ -141,8 +141,9 @@ export interface DerivationTableOptions {
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
-   * Fetch missing claimed-answer JSON nodes (`readsRoot` / `outputRoot` alone, without walking
-   * their linked page trees) from the log host before giving up on eligible claims in `trust` mode.
+   * Fetch the named nodes alone, without what they link, from the log host: a descriptor this
+   * table reads, and the claimed-answer JSON nodes (`readsRoot` / `outputRoot`) before giving up on
+   * eligible claims in `trust` mode.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
   readonly partition?: CasPartition
@@ -157,12 +158,35 @@ export interface DerivationTableOptions {
   readonly onEquivocation?: (signerHex: string, drvHash: string, readsRoot: string) => void
   /** A claimed answer `verifyClaimed` contradicted. */
   readonly onOverturn?: (overturn: DerivationOverturn) => void
+  /** A claimed answer was run here to check it (`verifyClaimed`, `verifyRequest`), matching or not. */
+  readonly onVerify?: (answer: DerivationAnswer) => void
+  /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
+  readonly onRun?: (profile: DerivationDescriptor['profile']) => void
   /**
    * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
    * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
    * the fold. Default: every failure is a fault.
    */
   readonly isDeterministicCode?: (code: string) => boolean
+}
+
+/**
+ * How the answers a table holds were obtained: what an application shows as the topic's attestation
+ * state ("signed, not replayed") and what a budget test counts.
+ */
+export interface DerivationAttestation {
+  /** Answers run here (not counting claimed answers later run to check them). */
+  readonly executed: number
+  /** Answers taken from eligible claims and not run here. */
+  readonly claimed: number
+  /** Answers taken from a process proof. */
+  readonly proven: number
+  /** Claimed answers run here that matched their claim. */
+  readonly verified: number
+  /** Claimed answers run here that contradicted their claim. */
+  readonly overturned: number
+  /** The signers of the claimed answers not run here. */
+  readonly claimers: readonly string[]
 }
 
 export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
@@ -209,6 +233,9 @@ export class DerivationTable implements DeriveHost {
   /** A newer view may displace a claim that already contributed to a provisional fold. */
   readonly #displaced = new Set<DerivationAnswer>()
   readonly #disproved = new Set<string>()
+  /** Execution keys whose claimed answer this replica ran and confirmed. */
+  readonly #verified = new Set<string>()
+  #overturned = 0
   /**
    * The pinned process-proof verifier behind `chronolog_proc.zk_verify` in the `wasi-proc-v3`
    * runs this table executes (`processProofs`). Without it a run that calls `zk_verify` faults:
@@ -323,7 +350,13 @@ export class DerivationTable implements DeriveHost {
       const hash = CAS_REF.exec(fn)?.[1]
       if (hash === undefined) throw new Error('DERIVE_DESCRIPTOR_REF_INVALID')
       const partition = this.#options.partition ?? 'public'
-      const node = await this.#options.cas.get(hash, partition)
+      let node = await this.#options.cas.get(hash, partition)
+      // The descriptor alone: a replica that takes a claim never needs the program it names, so
+      // fetch the node by itself before the fold's fault path would fetch all it links
+      if (node === null && this.#options.fetchClaimNodes !== undefined) {
+        await this.#options.fetchClaimNodes([hash]).catch(() => {})
+        node = await this.#options.cas.get(hash, partition)
+      }
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
@@ -495,12 +528,32 @@ export class DerivationTable implements DeriveHost {
     const executed = await this.#executed(d, a.request, a.keys, a.view)
     if (this.#answers.get(a.keys.execKey) === a) this.#learn(executed)
     this.#displaced.delete(a)
+    this.#options.onVerify?.(a)
     // An incomplete read set could make a matching output get reused in a later, different view.
-    if (executed.outputRoot === a.outputRoot && (a.view === undefined || executed.readsRoot === a.readsRoot)) return null
+    if (executed.outputRoot === a.outputRoot && (a.view === undefined || executed.readsRoot === a.readsRoot)) {
+      this.#verified.add(a.keys.execKey)
+      return null
+    }
+    this.#overturned++
     if (a.view !== undefined) this.#disproved.add(claimKey(a.keys, a.readsRoot, a.outputRoot))
     const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
     this.#options.onOverturn?.(overturn)
     return overturn
+  }
+
+  /** How the answers this table holds were obtained (`DerivationAttestation`). */
+  attestation(): DerivationAttestation {
+    let executed = 0, claimed = 0, proven = 0, verified = 0
+    const claimers = new Set<string>()
+    for (const [execKey, a] of this.#answers) {
+      if (a.basis === 'proven') proven++
+      else if (a.basis === 'claimed') {
+        claimed++
+        for (const c of a.claimers) claimers.add(c)
+      } else if (this.#verified.has(execKey)) verified++
+      else executed++
+    }
+    return { executed, claimed, proven, verified, overturned: this.#overturned, claimers: [...claimers].sort() }
   }
 
   /**
@@ -745,6 +798,7 @@ export class DerivationTable implements DeriveHost {
       if (runner === undefined) throw new FoldInterruptedError({
         reason: 'host-fault', detail: `CONTINUATION_RUNNER_UNAVAILABLE:${request.fn}`,
       })
+      this.#options.onRun?.(d.profile)
       const cas = this.#options.cas
       const prepared = await prepareContinuation(cas, request, this.#options.logId, this.#executedSteps, maxReplaySteps)
       for (const edge of prepared.replay) {
@@ -757,6 +811,7 @@ export class DerivationTable implements DeriveHost {
       const output = await checkedContinuationOutput(cas, await runner(cas, d, prepared.inputs), prepared)
       return { output, reads: { context: null } }
     }
+    this.#options.onRun?.(d.profile)
     if (d.profile === WASI_PROC_V3_PROFILE) {
       const sb = this.#options.sandbox as { readonly jetRegistry?: JetRegistry; readonly auditMode?: boolean }
       const keys = this.#keys(request, d)

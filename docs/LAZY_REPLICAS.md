@@ -4,8 +4,9 @@ A replica pays for what its user looks at or acts on, and for nothing else. This
 rule, the one demand model Chronolog uses to follow it, and an audit of where Chronolog still does
 work nobody asked for. Paths are under `packages/` unless given in full.
 
-Status: the bounded model has landed. The session APIs below are the agreed design; the plan at the
-end says what lands in which order.
+Status: the bounded models, cost counters, attestation state, explicit verify and the
+lazy-against-eager harness have landed. Leases and verification policy are the agreed design; the
+plan at the end says what lands in which order.
 
 ## The rule
 
@@ -116,9 +117,11 @@ checkpoint under `always` rests only on executed answers.
 Applications show how a value was obtained, and tests check budgets, through the session itself.
 
 ```ts
-session.attestation({ topic })   // { executed, claimed, proven, pending, verified, overturned, claimers }
-session.costs()                  // a snapshot of counters since open
-session.costs().since(mark)      // the difference from an earlier snapshot
+app.attestation('procs')          // { executed, claimed, proven, verified, overturned, claimers }
+session.attestation({ domain })   // the same for a domain, or the whole log with no target
+const mark = app.costs()          // counters since open
+app.costs().since(mark)           // what happened since the mark
+await session.verify({ topic })   // run every claimed answer behind the topic: { verified, overturned }
 ```
 
 The counter names match the kit's lazy harness:
@@ -133,7 +136,7 @@ The counter names match the kit's lazy harness:
 | `executedSteps` | Derivations run here |
 | `trustedSteps` | Derivations taken from an eligible claim |
 | `provenSteps` | Derivations taken from a proof |
-| `pendingSteps` | Derivations folded pending (no claim yet, nobody needs them) |
+| `pendingSteps` | Derivations folded pending (no claim yet, nobody needs them); counted once deferral lands |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 
@@ -188,7 +191,13 @@ Compiling CPython takes about seven minutes, so this matters more than any singl
   The model adds the demand transitions next to `DerivedCommands.tla`, which keeps the eligibility
   rules (deciders, read sets, bans). The two compose: eligibility decides whether a claim is
   acceptable, and this model decides when work happens.
-- **Lazy against eager.** This is a required comparison variant
+- **Lazy against eager.** `compareLazyEager` (`peer-session/src/lazy-replica-harness.ts`) runs it on
+  any fixture: it opens both replicas, checks the lazy one's costs against the budget, forces it
+  (`verify()`), compares the digests (state root, each domain's fold state, every part outcome
+  with its fuel, every derivation output) and does it again after both reopen.
+  `lazy-replicas.test.ts` applies it to a WASI process log (no guest run, no program fetched) and to
+  a log whose writer claimed a false answer (shown until forced, then overturned). The `lazy`
+  mutation group names a witness for each guard. This is a required comparison variant
   ([verification guide](VERIFICATION.md#review-by-variant)). One log is folded by an eager replica
   (`execute`, observing everything) and by a lazy one (`trust`, no leases). The lazy replica's
   costs must stay within the declared background budget. When it is then forced (observe and act
@@ -232,6 +241,9 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 |---|---|---|
 | `peer-session/src/log-session-checkpoints.ts:74-137` `contentClosure` | A public checkpoint inlines up to 2 MiB of content its state names: process checkpoints, memory, programs (U1) | DX14j: public checkpoints carry references only |
 | `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | DX14j for the fetch path. Page-level restore needs a lazy-memory protocol in the continuation runtime: later |
+| `materializer/src/derivation-table.ts` `#descriptor` | A trusting replica missing a step's descriptor faulted it in through the fold, which fetches all it links: the program too | fixed: the table fetches the descriptor node alone |
+| `peer-session/src/log-session-derivations.ts` `verifyForRelease` | Verifying a claimed answer outside a fold had no way to fetch the program or state the run reads; it worked only because the fold had fetched them already | fixed: verification faults content in as the fold does |
+| Disproved claims | A replica that overturned a claim trusts it again after a reopen, until it verifies again | later: keep disproved claims in the store, as rejected snapshots are |
 | `peer-session/src/log-session.ts:1170-1241` | Concurrent folds fetch the same nodes twice (U2) | DX14j (one in-flight map); every request then goes through it and is counted |
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
 | `peer-session/src/log-application.ts:931` `content.has` | Fetches the target's whole linked closure to answer yes or no | fix now: fetch the root alone |
@@ -256,12 +268,11 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `peer-session/src/live-view.ts:104` | A live view re-derives on every change and cannot pause (U12) | fix now: `pause()`/`resume()`, re-deriving once on resume; topic filter on changes |
 | `peer-session/src/log-session-persistence.ts:79,92` | Reopen checks every fold snapshot and rebuilds every domain | later: restore the observed domains first |
 | `peer-session/src/log-application.ts:3311` `#checkpointIfDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy (DX14j U3) |
-| No counters or attestation API (U13) | Apps and tests instrument `WebAssembly` globally | fix now: `session.costs()`, `session.attestation()` |
+| No counters or attestation API (U13) | Apps and tests instrument `WebAssembly` globally | fixed: `costs()`, `attestation()`, `verify()` (`peer-session/src/log-costs.ts`) |
 
 ## Plan
 
-1. Counters and attestation state in the session, and the lazy-against-eager harness on the
-   existing derive fixtures. These only observe, so they land first.
+1. Done: counters, attestation state, explicit verify and the lazy-against-eager harness.
 2. After DX14j's U1 to U4 land: leases (`session.demand`), the `act` trigger for pending steps,
    per-topic verification policy and explicit verify, built on DX14j's `verify` and
    `deferUnclaimedMs`.

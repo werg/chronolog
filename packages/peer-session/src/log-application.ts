@@ -1242,6 +1242,16 @@ export class LogApplicationSession {
   }
 
   /** Ask a topic's program (`query(state, input, ctx)`). */
+  /** What this session paid since it opened (`LogSession.costs`, docs/LAZY_REPLICAS.md). */
+  costs(): ReturnType<LogSession['costs']> {
+    return this.session.costs()
+  }
+
+  /** How the derivation answers behind a topic (or the whole log) were obtained (`LogSession.attestation`). */
+  attestation(topic?: string): ReturnType<LogSession['attestation']> {
+    return this.session.attestation(topic === undefined ? {} : { topic })
+  }
+
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
     const domain = this.session.domainOfTopic(topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)

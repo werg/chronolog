@@ -1,0 +1,111 @@
+import type { LogServiceApi } from './log-service-runtime.js'
+
+/**
+ * What a session has paid since it opened (docs/LAZY_REPLICAS.md): the network, guest runs and
+ * folds its user's demand caused. A lazy replica keeps these near zero for what nobody observes;
+ * tests assert budgets on them and pages show them.
+ */
+export interface SessionCosts {
+  /** Content requests sent to the log service. */
+  readonly fetches: number
+  /** Content nodes received. */
+  readonly nodes: number
+  /** Bytes of the content nodes received, as sent (possibly compressed). */
+  readonly bytes: number
+  /** Bytes of checkpoint bundles received to start domains from. */
+  readonly checkpointBytes: number
+  /** Guest runs started (a WASI process, a machine or a continuation step), retries included. */
+  readonly instantiations: number
+  /** Derivation answers this replica learned by running them (verification runs included). */
+  readonly executedSteps: number
+  /** Derivation answers taken from an eligible claim. */
+  readonly trustedSteps: number
+  /** Derivation answers taken from a process proof. */
+  readonly provenSteps: number
+  /** Derivations folded unanswered: no claim yet and nobody here needs them. */
+  readonly pendingSteps: number
+  /** Claimed answers run here to check them. */
+  readonly verifiedSteps: number
+  /** Claimed answers whose check contradicted them. */
+  readonly overturnedSteps: number
+  /** Reducer program invocations (fold, query, authorize and the like). */
+  readonly reducerCalls: number
+  /** Facts folded into a domain with its reducers (refolds count again). */
+  readonly foldedFacts: number
+}
+
+export type SessionCostName = keyof SessionCosts
+
+const NAMES: readonly SessionCostName[] = Object.freeze([
+  'fetches', 'nodes', 'bytes', 'checkpointBytes', 'instantiations', 'executedSteps', 'trustedSteps',
+  'provenSteps', 'pendingSteps', 'verifiedSteps', 'overturnedSteps', 'reducerCalls', 'foldedFacts',
+])
+
+/** A snapshot of the costs, and the difference from an earlier snapshot. */
+export interface SessionCostSnapshot extends SessionCosts {
+  since(earlier: SessionCosts): SessionCosts
+}
+
+function snapshot(values: SessionCosts): SessionCostSnapshot {
+  const since = (earlier: SessionCosts): SessionCosts =>
+    Object.freeze(Object.fromEntries(NAMES.map(n => [n, values[n] - earlier[n]])) as unknown as SessionCosts)
+  return Object.freeze({ ...values, since })
+}
+
+/** The counters a session keeps. Only the session adds to them. */
+export class CostMeter {
+  readonly #values: Record<SessionCostName, number> = Object.fromEntries(NAMES.map(n => [n, 0])) as Record<SessionCostName, number>
+
+  add(name: SessionCostName, n = 1): void {
+    this.#values[name] += n
+  }
+
+  snapshot(): SessionCostSnapshot {
+    return snapshot({ ...this.#values })
+  }
+}
+
+/** Costs that stay at or under each named limit; the names it exceeds, with the actual values. */
+export function overBudget(costs: SessionCosts, budget: Partial<SessionCosts>): Partial<SessionCosts> {
+  const over: Partial<Record<SessionCostName, number>> = {}
+  for (const [name, limit] of Object.entries(budget) as [SessionCostName, number][]) {
+    if (costs[name] > limit) over[name] = costs[name]
+  }
+  return over
+}
+
+/**
+ * The log service as the session uses it, counting each content request and what it brought.
+ * Every other member is the service's own, called on the service.
+ */
+export function meteredHost(host: LogServiceApi, meter: CostMeter): LogServiceApi {
+  const getContent: LogServiceApi['getContent'] = async (...args) => {
+    meter.add('fetches')
+    const got = await host.getContent(...args)
+    meter.add('nodes', got.nodes.length)
+    meter.add('bytes', got.nodes.reduce((n, node) => n + node.encoded.byteLength, 0))
+    return got
+  }
+  return new Proxy(host, {
+    get(target, prop) {
+      if (prop === 'getContent') return getContent
+      const value = Reflect.get(target, prop, target) as unknown
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+    },
+  })
+}
+
+/** A sandbox that reports each invocation before running it on the given sandbox. */
+export function meteredSandbox<T extends { invoke(...args: never[]): unknown }>(sandbox: T, onInvoke: () => void): T {
+  const invoke = (...args: Parameters<T['invoke']>): unknown => {
+    onInvoke()
+    return (sandbox.invoke as (...a: Parameters<T['invoke']>) => unknown).apply(sandbox, args)
+  }
+  return new Proxy(sandbox, {
+    get(target, prop) {
+      if (prop === 'invoke') return invoke
+      const value = Reflect.get(target, prop, target) as unknown
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+    },
+  })
+}

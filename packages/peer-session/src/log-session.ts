@@ -18,10 +18,12 @@ import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type {
+  DerivationAttestation,
   DerivationClaimIndex,
   DerivationTable,
   DerivationAnswer,
 } from '@chronolog/materializer/derivation-table'
+import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -289,6 +291,8 @@ export class LogSession {
   }
 
   readonly #host: LogServiceApi | null
+  /** What this session paid since it opened (`costs()`). */
+  readonly #costs = new CostMeter()
   readonly #now: () => number
   /**
    * The trust axes this session acts under: each is the stronger of what the log's genesis sets
@@ -364,6 +368,92 @@ export class LogSession {
   /** What claims this session saw contradicted: disputes, equivocations, overturned answers. */
   readonly #derivationEvidence: DerivationEvidence[] = []
 
+  /** The topic each derivation table answers for. */
+  readonly #tableTopics = new WeakMap<DerivationTable, string>()
+
+  /** What this session paid since it opened: content fetched, guest runs, steps by basis, folds. */
+  costs(): SessionCostSnapshot {
+    return this.#costs.snapshot()
+  }
+
+  /**
+   * How the derivation answers this replica holds were obtained, for one topic, one domain or the
+   * whole log: run here, taken from claims (and whose), from proofs, and which claims it checked.
+   */
+  attestation(target: { readonly domain?: string; readonly topic?: string } = {}): DerivationAttestation {
+    let executed = 0, claimed = 0, proven = 0, verified = 0, overturned = 0
+    const claimers = new Set<string>()
+    for (const [domain, tables] of this.#derivationTables) {
+      if (target.domain !== undefined && domain !== target.domain) continue
+      for (const table of tables) {
+        if (target.topic !== undefined && this.#tableTopics.get(table) !== target.topic) continue
+        const a = table.attestation()
+        executed += a.executed
+        claimed += a.claimed
+        proven += a.proven
+        verified += a.verified
+        overturned += a.overturned
+        for (const c of a.claimers) claimers.add(c)
+      }
+    }
+    return { executed, claimed, proven, verified, overturned, claimers: [...claimers].sort() }
+  }
+
+  /**
+   * Run here every claimed answer behind a topic, a domain or the whole log (the user's Verify),
+   * whatever the verification policy. A claim the run contradicts is reported
+   * (`derivationEvidence`) and its domain folds again. Returns how many answers it ran and how many
+   * of them it overturned. A replica that never executes (`claims-only`) runs nothing.
+   */
+  async verify(target: { readonly domain?: string; readonly topic?: string } = {}): Promise<{ readonly verified: number; readonly overturned: number }> {
+    let verified = 0, overturned = 0
+    for (const domain of [...this.#derivationTables.keys()].sort()) {
+      if (target.domain !== undefined && domain !== target.domain) continue
+      await this.#withDomainLock(domain, async () => {
+        for (const table of this.#derivationTables.get(domain) ?? []) {
+          if (!table.executes || !table.hasClaimed) continue
+          if (target.topic !== undefined && this.#tableTopics.get(table) !== target.topic) continue
+          const run = await this.#withContent(() => table.verifyClaimed())
+          verified += run.verified + run.overturned.length
+          overturned += run.overturned.length
+        }
+        if (!this.#overturnedDomains.has(domain)) return
+        await this.#rebuildDomainEngineNow(domain)
+        this.#overturnedDomains.delete(domain)
+        this.#notifyChange([domain])
+      })
+    }
+    return { verified, overturned }
+  }
+
+  /**
+   * Run `work` (executing derivations outside a fold: verification), fetching from the log the
+   * content it reaches for and does not hold, as the fold does, and running it again. A replica that
+   * trusted a claim holds none of the step's program or state until it runs the step here. A node
+   * the log does not hold, or one already fetched for, fails the work.
+   */
+  async #withContent<T>(work: () => Promise<T>): Promise<T> {
+    const tried = new Set<string>()
+    for (;;) {
+      try { return await work() } catch (err) {
+        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown } : {}
+        const missing = err instanceof FoldInterruptedError && err.reason === 'missing-content' ? [...err.missing, ...err.trees]
+          : rec.code === 'MISSING_DEPENDENCY' && typeof rec.hash === 'string' ? [typeof rec.treeRoot === 'string' ? rec.treeRoot : rec.hash] : []
+        const fresh = missing.filter(h => !tried.has(h))
+        if (fresh.length === 0 || tried.size >= 4096) throw err
+        for (const h of fresh) tried.add(h)
+        await this.fetchContent(fresh)
+      }
+    }
+  }
+
+  /** The derivation answers this replica holds, by derivation: the output it uses and how it knows it. */
+  derivationOutputs(): readonly { readonly drvHash: string; readonly outputRoot: string; readonly readsRoot: string; readonly basis: DerivationAnswer['basis'] }[] {
+    return [...this.#derivationAnswers.values()]
+      .map(a => ({ drvHash: a.keys.drvHash, outputRoot: a.outputRoot, readsRoot: a.readsRoot, basis: a.basis }))
+      .sort((a, b) => a.drvHash < b.drvHash ? -1 : a.drvHash > b.drvHash ? 1 : a.readsRoot < b.readsRoot ? -1 : a.readsRoot > b.readsRoot ? 1 : 0)
+  }
+
   /** Claims this session found contradicted (the evidence a challenge carries), oldest first. */
   get derivationEvidence(): readonly DerivationEvidence[] {
     return [...this.#derivationEvidence]
@@ -399,7 +489,7 @@ export class LogSession {
   constructor(options: LogSessionOptions) {
     this.logId = options.logId
     this.identity = options.identity
-    this.#host = options.host ?? null
+    this.#host = options.host === undefined ? null : meteredHost(options.host, this.#costs)
     if (options.genesis !== undefined) {
       if (options.genesis.logId !== options.logId || computeGenesisLogId(options.genesis) !== options.logId) throw new Error('SESSION_GENESIS_MISMATCH')
       this.#genesis = options.genesis
@@ -417,7 +507,7 @@ export class LogSession {
     this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
       cas: modules.cas,
-      sandbox: modules.sandbox,
+      sandbox: meteredSandbox(modules.sandbox, () => this.#costs.add('reducerCalls')),
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
       deriveHost: binding => {
         const descriptors = bindingDerivations(binding)
@@ -439,7 +529,10 @@ export class LogSession {
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
+          onRun: () => this.#costs.add('instantiations'),
+          onVerify: () => this.#costs.add('verifiedSteps'),
           onAnswer: a => {
+            this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             this.#derivationAnswers.set(a.keys.execKey, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed fact once authoring completes.
@@ -462,6 +555,7 @@ export class LogSession {
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
           onOverturn: o => {
+            this.#costs.add('overturnedSteps')
             // Verification can stop on the next answer. Invalidate now, before that await.
             this.#settledEngines.delete(binding.domain)
             this.#liveFolds.delete(binding.domain)
@@ -472,6 +566,7 @@ export class LogSession {
         let tables = this.#derivationTables.get(binding.domain)
         if (tables === undefined) this.#derivationTables.set(binding.domain, tables = new Set())
         tables.add(table)
+        this.#tableTopics.set(table, binding.topic)
         return table
       },
     })
@@ -1053,6 +1148,7 @@ export class LogSession {
       readonly rebase?: ReadonlySet<string>
     },
   ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+    for (const c of candidates) this.#costs.add('checkpointBytes', c.bundle.byteLength)
     return installCheckpoints(this.#checkpointsAccess, candidates, options)
   }
 
@@ -1614,6 +1710,7 @@ export class LogSession {
    * asked for again.
    */
   async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult> {
+    this.#costs.add('foldedFacts', params.facts.length)
     const fetch = fetchMissing ?? ((hashes: readonly string[]) => this.fetchContent(hashes))
     let windows = fetchMissing === undefined && engine.label === 'public' ? 16 : 0
     const outcomes: CommandOutcomeRecord[] = []
@@ -3909,6 +4006,7 @@ export class LogSession {
     return this.#derivationAccessView = {
       claimFacts: this.#claimFacts,
       now: this.#now,
+      withContent: work => this.#withContent(work),
       get derivationClaims() { return session.#derivationClaims },
       set derivationClaims(value) { session.#derivationClaims = value },
       get claimBacklog() { return session.#claimBacklog },
