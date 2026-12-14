@@ -74,8 +74,8 @@
   {
     "id": "finality-late-write-folded",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": ".filter(r => decisions?.get(r.id) !== 'refused' && !(base && r.t <= base.throughMs))",
-    "replace": ".filter(r => !(base && r.t <= base.throughMs))",
+    "find": ".filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))",
+    "replace": ".filter(r => !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "refuses a fact backdated behind a closed window, the same way on every replica"
   },

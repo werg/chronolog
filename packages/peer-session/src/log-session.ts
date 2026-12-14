@@ -2330,10 +2330,13 @@ export class LogSession {
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
     const refused = this.#refusedWrites.get(factId)
     if (refused !== undefined) return refused
+    // Past the guest limits: for good at or before the cut, provisionally past it (log-guest-quota.ts)
+    if (this.#quotaRefused.has(factId)) {
+      for (const [domain, facts] of this.#knownFacts) if (facts.has(factId)) return { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
+    }
     // Refused as late by its domain's signers, or as dated before the log's genesis (docs/FINALITY.md): it never enters the log
     for (const [domain, decided] of this.#decisions) {
       if (decided.decisions.get(factId) !== 'refused') continue
-      if (this.#quotaRefused.has(factId)) return { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
       const fact = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts().get(factId) : this.#knownFacts.get(domain)?.get(factId)
       if (fact !== undefined && this.#genesis !== null && (fact.authorTime ?? 0) < this.#genesis.createdAtMs) {
         return { domain, code: 'before_genesis', reason: 'authored before the log was created' }
@@ -2915,6 +2918,8 @@ export class LogSession {
 
   /** Guest facts refused as `quota` by the latest decision (log-guest-quota.ts). */
   #quotaRefused = new Set<string>()
+  /** Public domains whose guest facts the latest count moved, to fold again. */
+  readonly #quotaMoved = new Set<string>()
   /** Each public domain's latest committed decisions as its verifier made them, without the guest limits (`#decideRaw`). */
   readonly #verifierDecisions = new Map<string, ReadonlyMap<string, FactDecision>>()
   readonly #guestItems = new Map<string, { readonly regs: object; readonly item: GuestQuotaItem | null }>()
@@ -2965,21 +2970,59 @@ export class LogSession {
     // refusals are never undone, so when nothing is past a limit counting the facts it refused before
     // this decision, nothing is past one counting those it refuses in it either (fewer facts, smaller
     // counts): decide once, with nothing excluded
-    let excluded = guestQuotaExcluded(itemsOf(d => this.#verifierDecisions.get(d)))
-    if (excluded.size > 0) {
-      // Else decide each domain without exclusions first (a trial: its evidence is absorbed, its
-      // decisions are not applied), then count without the facts that trial refused
-      const trials = new Map(publics.map(d => [d, this.#decideRaw(d, authority, null, false)?.decisions] as const))
-      excluded = guestQuotaExcluded(itemsOf(d => trials.get(d)))
-    }
-    this.#quotaRefused = excluded
-    const results = new Map(publics.flatMap(d => { const r = this.#decideRaw(d, authority, excluded); return r === null ? [] : [[d, r] as const] }))
     // One cut for them all: the least of theirs (a checkpoint's own cut stands). A domain with no
     // verifier (`'none'`) is never final and holds no one back
-    let cut: number | null = Number.POSITIVE_INFINITY
-    for (const [d, r] of results) if (this.#settlement(d) !== null) cut = cut === null || r.finalThroughMs === null ? null : Math.min(cut, r.finalThroughMs)
+    const sharedCut = (decided: ReadonlyMap<string, DomainDecisions | null>): number | null => {
+      let cut: number | null = Number.POSITIVE_INFINITY
+      for (const [d, r] of decided) if (r !== null && this.#settlement(d) !== null) cut = cut === null || r.finalThroughMs === null ? null : Math.min(cut, r.finalThroughMs)
+      return cut
+    }
+    let counted = itemsOf(d => this.#verifierDecisions.get(d))
+    let refusedNow = guestQuotaExcluded(counted)
+    // The window the guest limits decide in for good: at or before the cut the evidence reaches
+    // without exclusions, where every timely fact of every public domain is held and decided, so
+    // the count is the evidence's alone. Past it a fact counted now may yet be displaced by an
+    // earlier one arriving late: it is refused only provisionally (`#quotaRefused`: kept out of the
+    // live fold and of listings) and left undecided, never shown accepted first and refused later
+    let window: number | null = null
+    if (refusedNow.size > 0) {
+      // Decide each domain without exclusions first (a trial: its evidence is absorbed, its
+      // decisions are not applied), then count without the facts that trial refused
+      const trials = new Map(publics.map(d => [d, this.#decideRaw(d, authority, null, false)] as const))
+      counted = itemsOf(d => trials.get(d)?.decisions)
+      refusedNow = guestQuotaExcluded(counted)
+      window = sharedCut(trials)
+    }
+    // A change in another public domain's facts (a late earlier guest fact) moves this one's: fold again
+    for (const id of [...refusedNow].filter(id => !this.#quotaRefused.has(id)).concat([...this.#quotaRefused].filter(id => !refusedNow.has(id)))) {
+      for (const d of publics) if (d !== domain && this.#knownFacts.get(d)?.has(id) === true) this.#quotaMoved.add(d)
+    }
+    this.#quotaRefused = refusedNow
+    if (this.#quotaMoved.size > 0 && this.#closing === null) {
+      const moved = [...this.#quotaMoved]
+      this.#quotaMoved.clear()
+      queueMicrotask(() => { for (const d of moved) void this.#rebuildDomainEngine(d).catch(() => undefined) })
+    }
+    const timeOf = new Map(counted.map(i => [i.id, i.t]))
+    // The committed exclusions: the provisional ones at or before the window. The limits count in
+    // authored order `(t, id)`, so whether a fact is past one depends only on the facts authored
+    // before it in its window: for a fact at or before the window those are all in the window, and
+    // this intersection is exactly the count of the closed window alone
+    const excluded = new Set(window === null ? [] : [...refusedNow].filter(id => (timeOf.get(id) ?? Number.POSITIVE_INFINITY) <= window))
+    const results = new Map(publics.flatMap(d => { const r = this.#decideRaw(d, authority, excluded); return r === null ? [] : [[d, r] as const] }))
+    let cut = sharedCut(results)
+    // Nothing past the window is final yet: its guest facts are not counted for good
+    if (refusedNow.size > 0) cut = cut === null || window === null ? null : Math.min(cut, window)
     let out: DomainDecisions | null = null
-    for (const [d, r] of results) {
+    for (const [d, r0] of results) {
+      // A guest fact past the cut stays undecided, whatever the verifier decided
+      let r = r0
+      for (const [id, t] of timeOf) {
+        if ((cut === null || t > cut) && r.decisions.get(id) === 'accepted') {
+          if (r === r0) r = { ...r0, decisions: new Map(r0.decisions) }
+          ;(r.decisions as Map<string, unknown>).delete(id)
+        }
+      }
       const floor = this.#checkpointBases.get(d)?.throughMs ?? null
       const decided = this.#ratchet(d, { ...r, finalThroughMs: cut === null ? floor : floor === null ? cut : Math.max(cut, floor) })
       this.#decisions.set(d, decided)
@@ -3787,7 +3830,8 @@ export class LogSession {
     const base = this.#checkpointBases.get(domain)
     const rows = [...this.#knownFacts.get(domain)!]
       .map(([id, fact]) => ({ id, fact, t: fact.authorTime ?? 0 }))
-      .filter(r => decisions?.get(r.id) !== 'refused' && !(base && r.t <= base.throughMs))
+      // A guest fact past the limits is out of the fold, provisionally while past the cut
+      .filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))
     rows.sort((a, b) => compareAuthored(a, b))
     // The final prefix: every fact at or before the cut is decided (refused ones are out) and held
     const final = through === null ? [] : rows.filter(r => r.t <= through)
@@ -4549,8 +4593,9 @@ export class LogSession {
         // A write dated above every quiet bound needs no verifier call (no statement can list it yet)
         const t = this.#knownFacts.get(domain)?.get(factId)?.authorTime
         if (t !== undefined && t !== null) this.#verifiers.noteAuthored(domain, factId, t)
-        // A write dated behind a closed window is refused at once (it never folds), as every replica will
-        if (this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)
+        // A write dated behind a closed window is refused at once (it never folds), as every replica
+        // will; so is one past the guest limits, provisionally while it is past the cut
+        if (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId)) void this.#rebuildDomainEngine(domain)
         this.#emitPeerFacts({ domain, factIds: [factId], source: 'author' })
       },
       authorNow: domain => this.#authorNow(domain),

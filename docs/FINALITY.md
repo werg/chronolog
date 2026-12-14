@@ -257,6 +257,23 @@ the cut (a signer listing it does not hold the cut back), and a member signing a
 does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
 so while a log takes guest writes its public domains share one final cut: the least of theirs.
 
+**The closed window.** A quota decision is made for good only at or before the shared cut. There,
+every timely fact of every public domain is held and decided, so the count is a function of the
+evidence alone. Past the cut a guest fact counted now may still be displaced by an earlier-authored
+one that arrives late in a domain whose cut lags. So each replica keeps two views:
+- **Provisional:** counted over every held fact. A fact past a limit is kept out of the live fold
+  and of listings, and `refusalOf` reports it as `quota` at once. This is how a guest's third write
+  in a window is refused immediately, before any cut.
+- **Committed:** the provisional refusals at or before the shared cut. These go to the verifier,
+  which never proposes them, and into the decision map as `refused`. The limits count in authored
+  order, and a fact's standing depends only on the facts authored before it in its window. So for a
+  fact at or before the cut, this equals counting the closed window alone.
+
+A guest fact past the shared cut stays undecided in the decision map, whatever a leading domain's
+verifier decided, and its status shows `provisional`. It is never shown accepted and then refused,
+or refused and then accepted. Replicas that received the facts in different orders reach the same
+decisions. A change in the provisional count folds the other public domains again.
+
 The quota decision is made before any fold and only removes facts from what folds, so every way a
 device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
 past a limit is shown at once, then folded out and written again), a fold again from an engine kept
@@ -645,7 +662,11 @@ Chronolog OS and Tendriller migrate as follows.
   a third write is re-authored and lands in the next window, also when the device restarts between
   the refusal and the re-author; the service keeps refusing after a
   reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
-  writing offline at once converge on the account's earliest facts. `on every fold path` compares
+  writing offline at once converge on the account's earliest facts. `guest limits across public domains whose cuts
+  differ`: an earlier guest fact arriving late in the lagging domain displaces a later one the
+  leading domain's verifier already passed, and one the lagging domain refuses as late releases it.
+  In both, the later fact is refused provisionally at once, stays undecided until the shared cut
+  passes it, is never decided both ways, and a replica that got the facts in another order ends equal. `on every fold path` compares
   the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
   write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
   device booted from a checkpoint reopening from its kept fold.

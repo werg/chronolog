@@ -1066,3 +1066,118 @@ class CrashPointStore extends MemoryBytesStore {
     this.crashed = copy
   }
 }
+
+describe('guest limits across public domains whose cuts differ', () => {
+  const WINDOW = 10_000
+  /**
+   * Two public domains open to signed-in guests, one write per key in a window: `app` finalized by
+   * the owner's device, `side` by a notary device of its own, so `side`'s cut can lag behind.
+   */
+  async function twoDomains() {
+    const clock = { t: 1_000_000 }
+    const now = () => clock.t
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const [owner, notary] = [createLogIdentity(), createLogIdentity()]
+    const policy = { slackMs: 1_000, intervalMs: 0 } as const
+    const genesis = await createLog(host, {
+      finality: { signers: { roles: ['owner'] }, ...policy },
+      creator: owner,
+      grants: [],
+      domains: [
+        { domain: 'app', isDefaultDomain: true, topics: ['book'] },
+        { domain: 'side', topics: ['note'], finality: notaryPolicy(notary.publicKeyHex, policy) },
+      ],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(SIGNED_BOOK), [], 'public')}`
+    for (const [domain, topic] of [['app', 'book'], ['side', 'note']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+    const open = async (identity: ReturnType<typeof createLogIdentity>) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
+      await app.sync()
+      return app
+    }
+    const owned = await open(owner)
+    clock.t += 10
+    await openGuests(owned, 'signed-in', ['book', 'note'], { perKey: 1, perAccount: 1, perLog: 100, windowMs: WINDOW })
+    const watcher = await open(notary)
+    clock.t = Math.ceil((clock.t + 1) / WINDOW) * WINDOW + 100
+    // One guest's facts, signed as its device would: G in `side` authored before F in `app`
+    const visitor = createLogIdentity()
+    const guestFact = (topic: string, text: string, authorTime: number) => signFact({
+      v: 1, author: visitor.publicKey, authorTime, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic, command: 'sign', input: text },
+        credentialPart('acct:visitor', host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: authorTime - 5 }))],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+    }, visitor.signingSeed)
+    const g = guestFact('note', 'g', clock.t + 10)
+    const f = guestFact('book', 'f', clock.t + 20)
+    clock.t += 30
+    return { clock, host, owned, watcher, open, genesis, f, g, F: computeFactId(f), G: computeFactId(g) }
+  }
+  /** The owner signs `app` and the notary signs `side` as far as their clocks allow, and both sync. */
+  const sign = async (clock: { t: number }, ...apps: LogApplicationSession[]) => {
+    clock.t += 1_500
+    for (const app of apps) { await app.session.publishAnchors(); await app.sync() }
+    for (const app of apps) await app.sync()
+  }
+  const state = (app: LogApplicationSession, F: string) => ({ status: app.session.factStatus('app', F), refusal: app.session.refusalOf(F)?.code ?? null })
+
+  for (const late of [false, true]) {
+    it(late
+      ? 'an earlier guest fact the lagging domain refuses as late releases the later one: refused provisionally meanwhile, never decided refused, and accepted once the shared cut passes it'
+      : 'an earlier guest fact arriving late in the lagging domain displaces a later one the leading domain already decided: provisional until the shared cut passes both, never accepted first, and refused for good there', async () => {
+      const { clock, owned, watcher, open, f, g, F, G } = await twoDomains()
+      const seen: ReturnType<typeof state>[] = []
+      // F reaches everyone; only the owner signs: `app`'s cut passes F, `side`'s does not
+      await owned.session.ingestPeerFacts('app', [f])
+      await owned.sync()
+      await watcher.sync()
+      await sign(clock, owned)
+      // `app`'s own verifier passed F, the shared cut did not
+      expect(owned.session.finalityRecord('app').finalThroughMs).toBeGreaterThanOrEqual(f.authorTime!)
+      expect(owned.session.finality('app').finalThroughMs ?? 0).toBeLessThan(f.authorTime!)
+      seen.push(state(owned, F))
+      // G arrives at the owner's device: counted first, it pushes F past the limit, provisionally
+      await owned.session.ingestPeerFacts('side', [g])
+      seen.push(state(owned, F))
+      expect(seen.at(-1)).toEqual({ status: 'provisional', refusal: 'quota' })
+      expect(await owned.query<string[]>('book', null)).toEqual([])
+      // The notary lists G (or, never having seen it, closes its window without it, over a member's
+      // later note); the shared cut passes both
+      if (!late) await watcher.session.ingestPeerFacts('side', [g])
+      await owned.write('note', 'sign', 'member')
+      await owned.sync()
+      await watcher.sync()
+      await sign(clock, owned, watcher)
+      await sign(clock, owned, watcher)
+      seen.push(state(owned, F))
+      expect(owned.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(f.authorTime!)
+      // Never decided one way and then the other: undecided until the cut, then for good
+      const decided = seen.filter(s => s.status === 'accepted' || s.status === 'final' || s.status === 'refused').map(s => s.status === 'refused' ? 'refused' : 'accepted')
+      expect(new Set(decided).size).toBe(1)
+      expect(seen.at(-1)!.status === 'refused' ? 'refused' : 'accepted').toBe(late ? 'accepted' : 'refused')
+      // G itself: refused as late by the notary that never saw it, else taken
+      if (late) expect(owned.session.factStatus('side', G)).toBe('refused')
+      else expect(['accepted', 'final']).toContain(owned.session.factStatus('side', G))
+      // Decided for good: more statements later change nothing (a fact refused as quota stays counted, and refused)
+      const settled = state(owned, F)
+      await sign(clock, owned, watcher)
+      expect(state(owned, F)).toEqual(settled)
+      expect(settled.refusal).toBe(late ? null : 'quota')
+      // A replica that got G before anything else, then the rest, ends the same
+      const fresh = await open(createLogIdentity())
+      await fresh.session.ingestPeerFacts('side', [g])
+      await fresh.session.ingestPeerFacts('app', [f])
+      await fresh.sync()
+      for (const id of [F, G]) {
+        const domain = id === F ? 'app' : 'side'
+        expect([fresh.session.factStatus(domain, id), fresh.session.refusalOf(id)?.code ?? null]).toEqual([owned.session.factStatus(domain, id), owned.session.refusalOf(id)?.code ?? null])
+      }
+      expect(await fresh.query<string[]>('book', null)).toEqual(await owned.query<string[]>('book', null))
+      expect(await fresh.query<string[]>('note', null)).toEqual(await owned.query<string[]>('note', null))
+      await Promise.all([owned.close(), watcher.close(), fresh.close()])
+    }, 120_000)
+  }
+})

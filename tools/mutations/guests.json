@@ -218,8 +218,8 @@
   {
     "id": "guests-quota-tip-append-kept",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "if (this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
-    "replace": "if (false && this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
+    "find": "if (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId)) void this.#rebuildDomainEngine(domain)",
+    "replace": "if (false && (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId))) void this.#rebuildDomainEngine(domain)",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
   },
@@ -242,9 +242,33 @@
   {
     "id": "guests-quota-refusal-uncounted",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "let excluded = guestQuotaExcluded(itemsOf(d => this.#verifierDecisions.get(d)))",
-    "replace": "let excluded = guestQuotaExcluded(itemsOf(d => this.#decisions.get(d)?.decisions))",
+    "find": "let counted = itemsOf(d => this.#verifierDecisions.get(d))",
+    "replace": "let counted = itemsOf(d => this.#decisions.get(d)?.decisions)",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
-    "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
+    "test": "an earlier guest fact arriving late in the lagging domain displaces a later one the leading domain already decided: provisional until the shared cut passes both, never accepted first, and refused for good there"
+  },
+  {
+    "id": "guests-quota-excluded-beyond-cut",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "[...refusedNow].filter(id => (timeOf.get(id) ?? Number.POSITIVE_INFINITY) <= window)",
+    "replace": "[...refusedNow]",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "an earlier guest fact the lagging domain refuses as late releases the later one: refused provisionally meanwhile, never decided refused, and accepted once the shared cut passes it"
+  },
+  {
+    "id": "guests-quota-beyond-cut-shown-accepted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if ((cut === null || t > cut) && r.decisions.get(id) === 'accepted') {",
+    "replace": "        if (false) {",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "an earlier guest fact arriving late in the lagging domain displaces a later one the leading domain already decided: provisional until the shared cut passes both, never accepted first, and refused for good there"
+  },
+  {
+    "id": "guests-quota-other-domain-not-refolded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      for (const d of publics) if (d !== domain && this.#knownFacts.get(d)?.has(id) === true) this.#quotaMoved.add(d)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "an earlier guest fact arriving late in the lagging domain displaces a later one the leading domain already decided: provisional until the shared cut passes both, never accepted first, and refused for good there"
   }
 ]
