@@ -204,6 +204,12 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   inspect(outputName(entryOut[0]));
 }
 
+// One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
+// Worker hold several wasm instances and verification memos, and a workerd host installs only one
+const mldsaCopies = Object.entries(runtimeModules)
+  .filter(([, mod]) => mod.inputs.includes('packages/protocol/src/mldsa65-wasm.ts')).map(([path]) => path);
+assert(mldsaCopies.length === 1, `The session artifact must embed ML-DSA-65 once, found ${mldsaCopies.length}: ${mldsaCopies.join(', ')}`);
+
 // Include compiled sqlite-cas.wasm + manifest for zero-node-gyp deterministic SQLite-CAS in Node, Browser & Cloudflare Workers!
 const sqliteWasmPath = join(root, 'packages/sqlite-cas/wasm/sqlite-cas.wasm');
 const sqliteManifestPath = join(root, 'packages/sqlite-cas/wasm/manifest.json');

@@ -27,10 +27,16 @@ export interface WorkerWebRtcConnection extends FramedPeerConnection {
   /** The connection's reliable application lane (`chronolog.data`), relayed from the page. */
   readonly data: PeerFrameLane
   getRoute(): Promise<WebRtcRoute>
-  attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string }): InBandSignalingHandle
+  attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string; readonly peerSession?: string }): InBandSignalingHandle
 }
+/**
+ * A connection the page holds, listed once the Worker authenticated its peer: the device key and
+ * the session of it (a device's tabs and processes each link on their own; null when the Worker
+ * named none).
+ */
 export interface PagePeerHandle {
   readonly peerId: string
+  readonly peerSession: string | null
   readonly connectionId: string
   readonly transportKind: 'direct'
   readonly media: PeerMediaController
@@ -38,7 +44,8 @@ export interface PagePeerHandle {
   readonly signal: AbortSignal
 }
 export interface WorkerWebRtcServer {
-  getPeer(peerId: string): PagePeerHandle | undefined
+  /** The connection to `peerSession` of `peerId`; without a session, the one of its sessions listed first. */
+  getPeer(peerId: string, peerSession?: string | null): PagePeerHandle | undefined
   peers(): readonly PagePeerHandle[]
   onPeer(listener: (event: { readonly type: 'connected' | 'disconnected'; readonly peer: PagePeerHandle }) => void): () => void
   close(): Promise<void>
@@ -48,6 +55,9 @@ type Wire = Record<string, unknown>
 const clients = new WeakMap<ApplicationWorkerEndpoint, Set<string>>()
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f-]{36}$/u.test(id)
 const validPeerId = isSigningPublicKeyHex
+const validPeerSession = (session: unknown): session is string | undefined => session === undefined || (typeof session === 'string' && /^[0-9a-f]{32}$/u.test(session))
+/** Connections are listed per session of a device. */
+const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`
 const payload = ({ type: _type, id: _id, from: _from, ...value }: Wire): Wire => value
 const envelope = (data: unknown, from: string): Wire | null => {
   const value = message(data)
@@ -125,9 +135,8 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
       inBand?.close(); inBand = undefined
       if (peerHandle !== undefined) {
         const retired = peerHandle; peerHandle = undefined
-        if (authenticatedPeers.get(retired.peerId)?.connectionId === id) {
-          authenticatedPeers.delete(retired.peerId)
-        }
+        const key = peerKey(retired.peerId, retired.peerSession)
+        if (authenticatedPeers.get(key)?.connectionId === id) authenticatedPeers.delete(key)
         notifyPeer('disconnected', retired)
       }
       lifetime.abort(reason); incoming.end(reason); sent.reject(reason); signalingClosed.reject(reason)
@@ -158,8 +167,9 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
         }
         if (input.action === 'sent' && sendRequested && !sendAcknowledged) { sendAcknowledged = true; sent.resolve(); return }
         if (input.action === 'signaling-closed' && closeRequested && !closeAcknowledged) { closeAcknowledged = true; signalingClosed.resolve(); return }
-        if (input.action === 'authenticated' && rtc !== undefined && inBand === undefined && validPeerId(input.peerId) && typeof input.polite === 'boolean') {
+        if (input.action === 'authenticated' && rtc !== undefined && inBand === undefined && validPeerId(input.peerId) && validPeerSession(input.peerSession) && typeof input.polite === 'boolean') {
           const peerId = input.peerId
+          const peerSession = input.peerSession ?? null
           inBand = rtc.session.attachInBandSignaling({
             polite: input.polite,
             async send(rtcMessage) {
@@ -169,13 +179,14 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
           })
           peerHandle = Object.freeze({
             peerId,
+            peerSession,
             connectionId: id,
             transportKind: 'direct' as const,
             media: rtc.session.media,
             streams: rtc.session.streams,
             signal: lifetime.signal,
           })
-          authenticatedPeers.set(peerId, peerHandle)
+          authenticatedPeers.set(peerKey(peerId, peerSession), peerHandle)
           notifyPeer('connected', peerHandle)
           return
         }
@@ -258,7 +269,11 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
   endpoint.addEventListener('message', receive); options.signal?.addEventListener('abort', abort, { once: true })
   if (options.signal?.aborted === true) abort()
   return {
-    getPeer: peerId => authenticatedPeers.get(peerId),
+    getPeer: (peerId, peerSession) => {
+      if (peerSession !== undefined && peerSession !== null) return authenticatedPeers.get(peerKey(peerId, peerSession))
+      for (const handle of authenticatedPeers.values()) if (handle.peerId === peerId) return handle
+      return undefined
+    },
     peers: () => [...authenticatedPeers.values()],
     onPeer(listener) {
       peerListeners.add(listener)
@@ -403,9 +418,9 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
       },
       attachInBandSignaling(binding) {
         if (lifetime.signal.aborted) throw new Error('APPLICATION_RTC_CLOSED')
-        if (!validPeerId(binding.peerId)) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
+        if (!validPeerId(binding.peerId) || !validPeerSession(binding.peerSession)) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
         inBandSend = binding.send
-        post({ action: 'authenticated', peerId: binding.peerId, polite: binding.polite })
+        post({ action: 'authenticated', peerId: binding.peerId, ...(binding.peerSession !== undefined ? { peerSession: binding.peerSession } : {}), polite: binding.polite })
         return {
           async receive(rtcMessage) {
             if (lifetime.signal.aborted) return

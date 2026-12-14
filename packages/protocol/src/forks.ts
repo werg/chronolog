@@ -10,7 +10,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { protocolInvariant } from './errors.js'
-import { domainSeparatedBytes, signDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
+import { signingDomainBytes, signDomain, verifyMLDSA65Sync, type ProtocolDomain } from './primitives.js'
 import type { ComputationResult } from './claims.js'
 
 /** Fork origins are signed separately from ordinary state-reducer operations. */
@@ -148,7 +148,7 @@ function signedOriginFields(raw: CborValue): SignedForkOrigin {
 export function verifyForkOrigin(origin: SignedForkOrigin): { readonly core: ForkOrigin; readonly originId: Uint8Array } {
   const signedBytes = encodeSignedForkOrigin(origin)
   const core = decodeForkOrigin(origin.coreBytes)
-  protocolInvariant(verifyMLDSA65Sync(core.author, domainSeparatedBytes(FORK_ORIGIN_DOMAIN, origin.coreBytes), origin.signature),
+  protocolInvariant(verifyMLDSA65Sync(core.author, signingDomainBytes(FORK_ORIGIN_DOMAIN, origin.coreBytes), origin.signature),
     'INVALID_SIGNATURE', 'Fork origin signature verification failed')
   return { core, originId: hashDomainSync('forkOrigin', signedBytes) }
 }

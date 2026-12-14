@@ -41,6 +41,61 @@ const notes: DomainProgram = {
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 
+/**
+ * A service over HTTP and its signal sockets, as a deployed host serves them: `requests` lists every
+ * request path, `sockets` every socket opened; `drop()` closes the open ones from the service's side,
+ * `refuse` closes new ones before they answer, and `hold` delays answering the signed request.
+ */
+function signalService(host: LogServiceHost) {
+  const handler = createLogServiceHandler(host)
+  const requests: string[] = []
+  const fetch = async (input: string, init: RequestInit): Promise<Response> => {
+    requests.push(new URL(input).pathname)
+    return (await handler(new Request(input, init)))!
+  }
+  const state = { refuse: false, hold: Promise.resolve(), dropRelays: false }
+  const sockets: ServedSocket[] = []
+  class ServedSocket extends EventTarget {
+    readyState = 0
+    readonly sent: unknown[] = []
+    readonly #watch = new AbortController()
+    constructor(readonly url: string, readonly protocol: string) {
+      super()
+      sockets.push(this)
+      queueMicrotask(() => {
+        if (state.refuse) { this.close(); return }
+        this.readyState = 1
+        this.dispatchEvent(new Event('open'))
+      })
+    }
+    reply(body: unknown) {
+      if (this.readyState !== 1) return
+      const event = new Event('message') as Event & { data?: string }
+      event.data = encodeLogWire(body)
+      this.dispatchEvent(event)
+    }
+    send(text: string) {
+      const message = decodeLogWire(text) as { relay?: number; args?: [string, Uint8Array, string | null] }
+      this.sent.push(message)
+      if (message.relay === undefined) {
+        void state.hold.then(() => host.watchSignals(message as Parameters<LogServiceHost['watchSignals']>[0], batch => this.reply(batch), this.#watch.signal))
+          .catch(err => { this.reply({ error: String(err.message) }); this.close() })
+        return
+      }
+      if (state.dropRelays) { this.close(); return }
+      void host.relaySignalFrame(...message.args!).then(result => this.reply({ relayed: message.relay, result }), err => this.reply({ relayed: message.relay, error: String(err.message) }))
+    }
+    close() {
+      if (this.readyState > 1) return
+      this.readyState = 3
+      this.#watch.abort()
+      queueMicrotask(() => this.dispatchEvent(new Event('close')))
+    }
+  }
+  const drop = () => { for (const socket of sockets) socket.close() }
+  return { fetch, requests, sockets, state, drop, Socket: ServedSocket as unknown as typeof WebSocket }
+}
+
 function overHttp(host: LogServiceHost, methods?: Parameters<typeof createLogServiceHandler>[1]) {
   const handler = createLogServiceHandler(host, methods)
   const fetch = async (input: string, init: RequestInit): Promise<Response> => (await handler(new Request(input, init)))!
@@ -62,6 +117,8 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
+    const early = Date.now()
+    await new Promise(resolve => setTimeout(resolve, 5))
     for (let i = 0; i < 6; i++) await admitPrincipal(host, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
     const checks = () => { const c = perfCounters(); return (c['mldsa65.verify:chronolog/fact/v1'] ?? 0) + (c['mldsa65.memo:chronolog/fact/v1'] ?? 0) }
     const authorityFacts = async () => Object.values((await host.boot({ logId })).deltaEntries).flat().filter(e => e.publicFact !== undefined).length
@@ -73,21 +130,27 @@ describe('hosted log service', () => {
     // The new admission is checked once; the seven facts already held are folded on their stored word
     expect(checks() - before).toBe(1)
     expect(await authorityFacts()).toBe(held + 1)
+    // A fact dated inside the history folds the held ones again, still on their stored word
+    const inside = createAuthorityFact({ logId, author: owner, authorTimeMs: early + 1, assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
+    const insideBefore = checks()
+    expect(await host.submitAuthorityFact(logId, inside)).toMatchObject({ ok: true })
+    expect(checks() - insideBefore).toBe(1)
+    expect(await authorityFacts()).toBe(held + 2)
     // A forged admission is still checked, and refused
     const genuine = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(), assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
     const signature = genuine.signature.slice(); signature[100]! ^= 1
     const sent = checks()
     expect(await host.submitAuthorityFact(logId, { ...genuine, signature })).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
     expect(checks() - sent).toBe(1)
-    expect(await authorityFacts()).toBe(held + 1)
+    expect(await authorityFacts()).toBe(held + 2)
   })
 
   it('folds a stored authority fact only under the id it is stored at: a corrupted record admits no one', async () => {
-    const store = new MemoryBytesStore()
-    const host = openLogServiceHost({ identity: createLogIdentity(), store })
+    const store = new MemoryBytesStore(), identity = createLogIdentity()
+    const first = openLogServiceHost({ identity, store })
     const owner = createLogIdentity(), corrupted = createLogIdentity(), intact = createLogIdentity()
-    const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    await admitPrincipal(host, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
+    const { logId } = await createLog(first, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    await admitPrincipal(first, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
     // The admission's record is altered in storage (one signature byte): it no longer hashes to its id
     const prefix = `${LogStoreKeys.domain(logId, 'authority')}/e/`
     const records: { key: string, value: Uint8Array }[] = []
@@ -96,7 +159,9 @@ describe('hosted log service', () => {
     const entry = decodeRecord<{ publicFact: { signature: Uint8Array } }>(last.value)
     entry.publicFact.signature[200]! ^= 1
     await store.put(last.key, encodeRecord(entry))
-    // The next authority fact folds the stored ones again
+    // A service opened over the store folds the stored facts (a running one extends the fold it
+    // holds for a fact at the tip, so it reads none of them back)
+    const host = openLogServiceHost({ identity, store })
     await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.publicKeyHex, role: 'writer' })
     const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [{ publicFact: signFact(
       { v: 1, author: author.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
@@ -377,6 +442,49 @@ describe('hosted log service', () => {
     expect(long.index).toBeLessThanOrEqual(short.index + 1)
   })
 
+  it('takes an authority fact at the tip without folding the authority again: the same registers, the same work at 5 and 45 members', async () => {
+    const store = new MemoryBytesStore()
+    // Authority records the service reads back from its store (a fold of the whole authority reads them all)
+    let authorityReads = 0
+    const iterate = store.iteratePrefix.bind(store)
+    store.iteratePrefix = async function* (prefix: string) {
+      for await (const e of iterate(prefix)) { if (e.key.includes('/authority/')) authorityReads++; yield e }
+    }
+    const owner = createLogIdentity()
+    const service = openLogServiceHost({ identity: createLogIdentity(), store })
+    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    let t = Date.now()
+    const admission = (authorTimeMs: number) => createAuthorityFact({
+      logId: genesis.logId, author: owner, authorTimeMs,
+      assertions: admitAs(createLogIdentity().publicKeyHex, 'reader'),
+    })
+    // Signature checks (memo hits included), hashes and authority records read back for one admission
+    // at the tip: a fold of the whole authority reads every fact again, however it checks them
+    const checksFor = async (): Promise<{ checks: number; hashes: number; reads: number }> => {
+      const count = () => { const c = perfCounters(); return { checks: (c['mldsa65.verify'] ?? 0) + (c['mldsa65.memo'] ?? 0), hashes: c['sha256Sync'] ?? 0, reads: authorityReads } }
+      const before = count()
+      expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+      const after = count()
+      return { checks: after.checks - before.checks, hashes: after.hashes - before.hashes, reads: after.reads - before.reads }
+    }
+    for (let i = 0; i < 4; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+    const at5 = await checksFor()
+    for (let i = 0; i < 40; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+    const at45 = await checksFor()
+    expect(at45).toEqual(at5)
+    // The incrementally kept registers equal a fold from the store: a fresh service over a copy of
+    // the store takes the same facts (one at the tip, then one dated inside the history) to the same root
+    const copy = new MemoryBytesStore()
+    await copy.putMany(await store.entries())
+    const cold = openLogServiceHost({ identity: createLogIdentity(), store: copy })
+    for (const fact of [admission(++t), admission(t - 20)]) {
+      const warmRes = await service.submitAuthorityFact(genesis.logId, fact)
+      const coldRes = await cold.submitAuthorityFact(genesis.logId, fact)
+      expect(warmRes.ok && coldRes.ok).toBe(true)
+      expect(warmRes.ok && warmRes.authorityRoot).toBe(coldRes.ok && coldRes.authorityRoot)
+    }
+  })
+
   it('writes nothing for a call that fails', async () => {
     const store = new MemoryBytesStore()
     const host = openLogServiceHost({ identity: createLogIdentity(), store })
@@ -604,8 +712,127 @@ describe('hosted log service', () => {
   it('fails a call the service never answers with LOG_SERVICE_TIMEOUT, so the next sync can retry', async () => {
     const hung = (_input: string, init: RequestInit) =>
       new Promise<Response>((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
-    const client = connectLogService('http://service.test/log', { fetch: hung, timeoutMs: 50, webSocket: false })
+    const client = connectLogService('http://service.test/log', { fetch: hung, timeoutMs: 50, signals: false })
     await expect(client.info()).rejects.toThrow('LOG_SERVICE_TIMEOUT')
+  })
+
+  it('sends frames only on an answered signal stream: it waits for one opening, takes the refusal, and never sends one by request', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner })
+    let seq = 0
+    const frame = (signer = owner) => {
+      const issuedAtMs = Date.now()
+      return signLogSignalFrame(signer.signingSeed, {
+        logId, author: signer.publicKeyHex, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
+      }).bytes
+    }
+    const served = signalService(host)
+    // A frame waits for a stream at most `timeoutMs` (here 300 ms) before it fails
+    const client = connectLogService('http://service.test/log', { fetch: served.fetch, signals: served.Socket, timeoutMs: 300 })
+    const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: owner, issuedAtMs: Date.now(), body: {} })
+    // No stream: the frame fails, with no request
+    await expect(client.relaySignalFrame!(logId, frame(), null)).rejects.toThrow('SIGNAL_STREAM_UNAVAILABLE')
+    // A stream opening and not answered yet: the frame waits for it, then goes over it
+    let release = () => {}
+    served.state.hold = new Promise<void>(resolve => { release = resolve })
+    const stop = new AbortController()
+    const watching = client.watchSignals!(poll(), () => {}, stop.signal)
+    const early = client.relaySignalFrame!(logId, frame(), null)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    release()
+    await expect(early).resolves.toMatchObject({ seq: 1 })
+    await expect(client.relaySignalFrame!(logId, frame(), null)).resolves.toMatchObject({ seq: 2 })
+    expect(served.sockets[0]!.sent).toMatchObject([{ logId }, { relay: 1 }, { relay: 2 }])
+    // The service's refusal is the call's
+    await expect(client.relaySignalFrame!(logId, frame(createLogIdentity()), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    // A stream that closes before it answers a frame: the frame fails, and is not sent again by request
+    served.state.dropRelays = true
+    await expect(client.relaySignalFrame!(logId, frame(), null)).rejects.toThrow('SIGNAL_STREAM_CLOSED')
+    await watching
+    expect(served.requests).toEqual([])
+    // The service takes no signal request at all
+    for (const method of ['relaySignalFrame', 'readSignals']) {
+      const res = await served.fetch(`http://service.test/log/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: encodeLogWire([logId, frame(), null]) })
+      expect(res.status).toBe(404)
+    }
+    stop.abort()
+  })
+
+  it('opens another stream within the cap when the socket drops, and presence arrives on it with no request', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), member = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
+    const forA = signalService(host), forB = signalService(host)
+    const open = (identity: LogPrincipalIdentity, served: ReturnType<typeof signalService>) => LogApplicationSession.open({
+      genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      host: connectLogService('http://service.test/log', { fetch: served.fetch, signals: served.Socket }),
+    })
+    const a = await open(owner, forA), b = await open(member, forB)
+    try {
+      await a.sync()
+      await b.sync()
+      const signalRequests = () => [...forA.requests, ...forB.requests].filter(path => /Signal/u.test(path))
+      a.presence.start()
+      b.presence.start()
+      await vi.waitFor(() => expect(b.presence.get(owner.publicKeyHex)?.online).toBe(true), { timeout: 5_000 })
+      // b's socket drops: it opens another within the first retry (250 ms, a quarter more at most)
+      const before = forB.sockets.length
+      const droppedAt = Date.now()
+      forB.drop()
+      await vi.waitFor(() => expect(forB.sockets.length).toBe(before + 1), { timeout: 2_000, interval: 10 })
+      expect(Date.now() - droppedAt).toBeLessThan(1_000)
+      // a's presence reaches b on the new stream
+      await a.presence.set({ name: 'ada' })
+      await vi.waitFor(() => expect(b.presence.get(owner.publicKeyHex)?.state).toEqual({ name: 'ada' }), { timeout: 5_000 })
+      expect(signalRequests()).toEqual([])
+    } finally {
+      await a.close()
+      await b.close()
+    }
+  })
+
+  it('a session with signals: false syncs facts and makes no signal request or socket at all', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const served = signalService(host)
+    const opened: string[] = []
+    const realm = globalThis as { WebSocket?: unknown }
+    const before = realm.WebSocket
+    realm.WebSocket = class { constructor(url: string) { opened.push(url) } }
+    try {
+      const client = connectLogService('http://service.test/log', { fetch: served.fetch, signals: false })
+      expect(client.watchSignals).toBeUndefined()
+      expect(client.relaySignalFrame).toBeUndefined()
+      const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: client, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      try {
+        expect(reader.session.canWatchSignals).toBe(false)
+        const module = `cas:sha256-${await writer.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+        expect((await writer.session.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+        await writer.sync()
+        await (await writer.write('feed', 'add', 'one')).materialized()
+        await writer.sync()
+        await reader.sync()
+        expect(await reader.query('feed', null)).toEqual(['one'])
+        // Listening asks for nothing: there is no stream to hear on
+        const stop = new AbortController()
+        void (async () => { for await (const _ of reader.signals.subscribe({ signal: stop.signal })) { /* nothing comes */ } })()
+        await new Promise(resolve => setTimeout(resolve, 300))
+        stop.abort()
+        expect(opened).toEqual([])
+        expect(served.requests.filter(path => /Signal/u.test(path))).toEqual([])
+        expect(served.sockets).toEqual([])
+      } finally {
+        await reader.close()
+      }
+    } finally {
+      realm.WebSocket = before
+      await writer.close()
+    }
   })
 
   it('lets an anonymous guest send, read and watch signals when anyone can write', async () => {
@@ -630,7 +857,6 @@ describe('hosted log service', () => {
     await host.relaySignalFrame(logId, hello, null)
     await expect(host.relaySignalFrame(logId, send(guest, 'here'), null)).resolves.toMatchObject({ seq: 2 })
     const signals = [{ from: owner.publicKeyHex, payload: { f: hello } }]
-    await expect(host.readSignals(poll())).resolves.toMatchObject({ cursor: 2, signals })
     await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex, cursor: 2, signals })
     expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
   })
@@ -653,7 +879,7 @@ describe('hosted log service', () => {
     // Addressed to the member: relayed to it, as the frame itself
     const addressed = frame(owner, member.publicKeyHex)
     await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).resolves.toMatchObject({ seq: 1 })
-    await expect(host.readSignals(poll())).resolves.toMatchObject({ signals: [{ from: owner.publicKeyHex, to: member.publicKeyHex, topic: 'chat', payload: { f: addressed } }] })
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ from: owner.publicKeyHex, to: member.publicKeyHex, topic: 'chat', payload: { f: addressed } }] })
     // The same frame again is a replay
     await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
     // Handed to another recipient than the one it names
@@ -699,17 +925,16 @@ describe('hosted log service', () => {
     }).bytes
     await expect(host.relaySignalFrame(logId, frame, null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     if (!privateDefault && !suspended) {
-      await expect(host.readSignals(poll())).resolves.toMatchObject({ signals: [] })
-      await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.publicKeyHex })
+      await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.publicKeyHex, signals: [] })
       expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(true)
       return
     }
-    await expect(host.readSignals(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     await expect(host.service.authorizeSignalWatch(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(false)
   })
 
-  it.each(['watch', 'read'] as const)('backs off unauthorized signal %s requests and resumes on an authority grant', async mode => {
+  it('backs off unauthorized signal watches and resumes on an authority grant', async () => {
+    const mode = 'watch'
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const guest = createLogIdentity()
@@ -722,14 +947,7 @@ describe('hosted log service', () => {
       onSignals(await host.service.authorizeSignalWatch(request))
       await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
     }
-    const client: LogServiceApi = {
-      ...host,
-      ...(mode === 'watch' ? { watchSignals } : {}),
-      readSignals: request => {
-        attempts.push('read')
-        return host.readSignals(request)
-      },
-    }
+    const client: LogServiceApi = { ...host, watchSignals }
     const sender = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     sender.session.setGroupKey(group, 1, key)
     await sender.sync()
@@ -760,30 +978,37 @@ describe('hosted log service', () => {
     }
   })
 
-  it('retries a transient watch failure promptly, then reads if the socket closes before the first batch', async () => {
+  it('opens another signal stream soon after each failure, waiting at most 4 s (a quarter more at random), and never reads by request', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const genesis = await createLog(host, { creator: createLogIdentity() })
-    const attempts: string[] = []
+    const attempts: number[] = []
     const client: LogServiceApi = {
       ...host,
+      // Every stream fails: offline, then a socket that closes before its first batch, and so on
       watchSignals: async () => {
-        attempts.push('watch')
-        if (attempts.length === 1) throw new Error('offline')
-      },
-      readSignals: request => {
-        attempts.push('read')
-        return host.readSignals(request)
+        attempts.push(Date.now())
+        if (attempts.length % 2 === 1) throw new Error('offline')
       },
     }
     vi.useFakeTimers()
     const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: client, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
+    const stream = app.signals.subscribe()[Symbol.asyncIterator]()
+    const next = stream.next()
     try {
-      await app.sync()
-      await vi.waitFor(() => expect(attempts).toEqual(['watch']))
-      await vi.advanceTimersByTimeAsync(5_000)
-      expect(attempts).toEqual(['watch', 'watch', 'read'])
+      await vi.waitFor(() => expect(attempts).toHaveLength(1))
+      await vi.advanceTimersByTimeAsync(60_000)
+      const gaps = attempts.slice(1).map((at, i) => at - attempts[i]!)
+      // 250 ms, doubling, at most 4 s, each a quarter more at most (and the stream's own setup, here
+      // well under 250 ms more)
+      expect(gaps[0]).toBeGreaterThanOrEqual(250)
+      expect(gaps[0]).toBeLessThan(500)
+      expect(Math.max(...gaps)).toBeLessThan(5_250)
+      expect(gaps.slice(5).every(gap => gap >= 4_000)).toBe(true)
+      expect(attempts.length).toBeGreaterThanOrEqual(15)
     } finally {
       await app.close()
+      await stream.return?.()
+      await next.catch(() => undefined)
       vi.useRealTimers()
     }
   })

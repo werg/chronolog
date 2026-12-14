@@ -19,7 +19,6 @@ const root = resolve(import.meta.dirname, '..')
 
 const PACKAGE_BUILDERS = {
   'peer-session': { npmName: '@chronolog/peer-session', script: 'tools/package-peer-session.mjs', outDir: 'artifacts/peer-session', prefix: 'chronolog-peer-session-' },
-  authority: { npmName: '@chronolog/authority', script: 'tools/package-authority.mjs', outDir: 'artifacts/authority', prefix: 'chronolog-authority-' },
   pack: { npmName: '@chronolog/pack', script: 'tools/package-pack.mjs', outDir: 'artifacts/pack', prefix: 'chronolog-pack-' },
 }
 

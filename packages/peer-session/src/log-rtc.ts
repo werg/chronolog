@@ -28,6 +28,7 @@ const HELLO_MAX_INTERVAL_MS = 4_000
 /** Least time between two hellos sent in answer to the peer's. */
 const HELLO_REPLY_GAP_MS = 250
 const NONCE = /^[0-9a-f]{32}$/u
+const SESSION = /^[0-9a-f]{32}$/u
 
 type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly message: PeerSignalingMessage }
 /**
@@ -40,6 +41,12 @@ interface RtcWire {
   readonly nonce: string
   /** The nonce of the receiver's attempt this message answers; null in a first hello. */
   readonly peerNonce: string | null
+  /**
+   * The receiver's signal session, when the sender dials one: the frame is addressed to a device
+   * key, and the relay hands it to every session (tab, process) of that device, which each run
+   * their own links. Absent from an earlier release's messages (any session may take them).
+   */
+  readonly peerSession?: string
   readonly seq: number
   readonly body: RtcBody
 }
@@ -55,6 +62,8 @@ function randomNonce(): string {
  */
 export interface LogPeerConnection {
   readonly peer: string
+  /** The session of `peer` linked (`ConnectLogPeerOptions.peerSession`), or null when none was named. */
+  readonly peerSession: string | null
   readonly session: WebRtcSession
   /** The reliable ordered lane the peer fabric's fact protocol runs on (`chronolog.data`). */
   readonly facts: PeerFrameLane
@@ -66,16 +75,22 @@ export interface LogPeerConnection {
 export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuration' | 'createPeerConnection' | 'gatheringTimeoutMs' | 'trickle'> {
   /** The other device's public key: it calls `connectLogPeer` with this device's. */
   readonly peer: string
+  /**
+   * The session of `peer` to link (`app.signals.session` there, as presence lists it): a device's
+   * tabs and processes share its key. Without it, whichever session answers first.
+   */
+  readonly peerSession?: string
   readonly signal?: AbortSignal
   /** Rendezvous and negotiation, together (default 30 s). */
   readonly timeoutMs?: number
 }
 
 /**
- * Signalling between this device and `peer` over the log's signals: a hello exchange fixes both
- * sides' nonces, then WebRTC messages flow, each signed and in order. Exported for tests.
+ * Signalling between this session and `peer` (its session `peerSession`, or any when null) over the
+ * log's signals: a hello exchange fixes both sides' nonces, then WebRTC messages flow, each signed
+ * and in order. Exported for tests.
  */
-export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal): PeerSignaling {
+export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal, peerSession: string | null = null): PeerSignaling {
   if (peer === app.publicKeyHex) throw new Error('LOG_RTC_SELF')
   if (!app.isReader(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
   const nonce = randomNonce()
@@ -92,15 +107,18 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   let wake: (() => void) | null = null
   const notify = (): void => { const w = wake; wake = null; w?.() }
   const send = async (body: RtcBody): Promise<void> => {
-    const wire: RtcWire = { v: 3, nonce, peerNonce, seq: sent++, body }
+    const wire: RtcWire = { v: 3, nonce, peerNonce, ...(peerSession !== null ? { peerSession } : {}), seq: sent++, body }
     await app.signals.send(LOG_RTC_SIGNAL_TOPIC, wire, { to: peer, signal: done })
   }
   /** When the peer signed the latest message this attempt took from it. */
   let lastHeardAt = -Infinity
-  // `authorId` is the verified signer of the frame that carried the message, `sentAtMs` its signed time
-  const accept = (authorId: string, payload: unknown, sentAtMs: number): void => {
+  // `authorId` and `session` are the verified signer of the frame that carried the message and its
+  // session, `sentAtMs` its signed time
+  const accept = (authorId: string, session: string, payload: unknown, sentAtMs: number): void => {
     const w = payload as Partial<RtcWire> | null
-    if (authorId !== peer || w === null || typeof w !== 'object' || w.v !== 3 ||
+    if (authorId !== peer || (peerSession !== null && session !== peerSession) || w === null || typeof w !== 'object' || w.v !== 3 ||
+      // Another session of this device is dialed
+      (w.peerSession !== undefined && (typeof w.peerSession !== 'string' || !SESSION.test(w.peerSession) || w.peerSession !== app.signals.session)) ||
       typeof w.nonce !== 'string' || !NONCE.test(w.nonce) || !(w.peerNonce === null || (typeof w.peerNonce === 'string' && NONCE.test(w.peerNonce))) ||
       typeof w.seq !== 'number' || !Number.isSafeInteger(w.seq) || w.body === null || typeof w.body !== 'object') return
     if (fixed && w.nonce !== peerNonce) {
@@ -143,7 +161,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   void (async () => {
     try {
       for await (const s of app.signals.subscribe({ topics: [LOG_RTC_SIGNAL_TOPIC], signal: done })) {
-        accept(s.authorId, s.payload, s.sentAtMs)
+        accept(s.authorId, s.session, s.payload, s.sentAtMs)
         if (done.aborted) break
       }
     } catch { /* the session closed */ }
@@ -231,7 +249,7 @@ function negotiation(options: ConnectLogPeerOptions | ConnectWorkerLogPeerOption
 export async function connectLogPeer(app: LogApplicationSession, options: ConnectLogPeerOptions): Promise<LogPeerConnection> {
   // The connection's lifetime (the rendezvous and negotiation are bounded by `timeoutMs` alone)
   const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
-  const signaling = logPeerSignaling(app, options.peer, signal)
+  const signaling = logPeerSignaling(app, options.peer, signal, options.peerSession ?? null)
   const offerer = offers(app, options.peer)
   let connection: Awaited<ReturnType<typeof openWebRtcConnection>>
   try {
@@ -251,6 +269,7 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
   }))
   return {
     peer: options.peer,
+    peerSession: options.peerSession ?? null,
     session: connection.session,
     facts: connection.data,
     live: connection.live,
@@ -267,6 +286,8 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
  */
 export interface WorkerLogPeerConnection {
   readonly peer: string
+  /** The session of `peer` linked (`peerSession`), or null when none was named. */
+  readonly peerSession: string | null
   /** The reliable fact lane, relayed through the page. */
   readonly facts: PeerFrameLane
   /** Disposable frames over the connection, relayed through the page. */
@@ -288,7 +309,7 @@ export type ConnectWorkerLogPeerOptions = Omit<ConnectLogPeerOptions, 'createPee
  */
 export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint: ApplicationWorkerEndpoint, options: ConnectWorkerLogPeerOptions): Promise<WorkerLogPeerConnection> {
   const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
-  const signaling = logPeerSignaling(app, options.peer, signal)
+  const signaling = logPeerSignaling(app, options.peer, signal, options.peerSession ?? null)
   const offerer = offers(app, options.peer)
   let connection: WorkerWebRtcConnection
   try {
@@ -296,14 +317,16 @@ export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint:
   } finally {
     void signaling.close()
   }
-  // Names the peer to the page, which lists the connection from here on
+  // Names the peer (and its session) to the page, which lists the connection from here on
   serveInBand(connection, connection.attachInBandSignaling({
     peerId: options.peer,
+    ...(options.peerSession !== undefined ? { peerSession: options.peerSession } : {}),
     polite: !offerer,
     send: async message => { await connection.send(utf8(JSON.stringify(message))) },
   }))
   return {
     peer: options.peer,
+    peerSession: options.peerSession ?? null,
     facts: connection.data,
     live: connection.live,
     signal: connection.signal,

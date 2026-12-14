@@ -16,7 +16,7 @@ await writeFile(join(consumer, 'package.json'), JSON.stringify({ name: 'chronolo
 execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: consumer, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] });
 const probe = `
 import assert from 'node:assert/strict';
-import { decodeSignedFact, encodeSignedFact, signFact } from '@chronolog/authority';
+import { decodeSignedFact, encodeSignedFact, signFact } from '@chronolog/peer-session';
 import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session';
 const host = new LogService();
 const identity = createLogIdentity();

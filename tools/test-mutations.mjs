@@ -4,23 +4,30 @@ import console from 'node:console'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, theoremLines } from './lib/mutations.mjs'
+import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 const { values } = parseArgs({ options: { json: { type: 'string' }, group: { type: 'string' } } })
 const root = resolve(import.meta.dirname, '..')
 const dir = mkdtempSync(join(tmpdir(), 'chronolog-mutations-'))
 const output = values.json === undefined ? null : resolve(root, values.json)
-const summary = { ok: false, complete: false, total: 0, killed: 0, survived: 0, invalid: 0, cases: [] }
+const summary = { ok: false, complete: false, total: 0, killed: 0, survived: 0, invalid: 0, baselines: {}, cases: [] }
 const baselines = new Map()
+// The last spawn's cap and wall time, recorded with its verdict
+let last = { capMs: 0, ms: 0 }
 
-function run(command, args, options) {
+// Each spawn's cap scales from its key's baseline (`mutationCapMs`)
+function run(key, command, args, options) {
+  const capMs = mutationCapMs(summary.baselines[key]?.ms)
+  const started = performance.now()
   const result = spawnSync(command, args, {
-    encoding: 'utf8', timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, ...options,
+    encoding: 'utf8', timeout: capMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, ...options,
   })
-  if (result.error) throw result.error
-  if (result.signal || ![0, 1].includes(result.status)) throw new Error('Abnormal exit: ' + (result.signal ?? result.status))
+  last = { capMs, ms: Math.round(performance.now() - started) }
+  const failure = spawnFailure(result, capMs)
+  if (failure !== null) throw new Error(failure)
   return result
 }
 
@@ -28,7 +35,7 @@ function vitest(suite, mutation) {
   const report = join(dir, (mutation?.id ?? 'baseline-' + baselines.size) + '.json')
   const plan = join(dir, 'plan.json')
   writeFileSync(plan, JSON.stringify({ suite, mutation, report }))
-  const result = run(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'tools/vitest.mutation.config.mjs'], {
+  const result = run(suite, process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'tools/vitest.mutation.config.mjs'], {
     cwd: root, env: { ...process.env, CHRONOLOG_MUTATION_PLAN: plan },
   })
   try {
@@ -78,7 +85,7 @@ function lean(source, mutation) {
   const text = mutation ? applyMutation(original, mutation) : original
   const file = basename(source)
   writeFileSync(join(dir, file), text)
-  const result = run('lean', ['--json', '-Dlinter.deprecated=false', '-DwarningAsError=true', file], { cwd: dir })
+  const result = run(source, 'lean', ['--json', '-Dlinter.deprecated=false', '-DwarningAsError=true', file], { cwd: dir })
   const diagnostics = result.stdout.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line))
   return evaluateProof(result.status, diagnostics, mutation, range)
 }
@@ -93,10 +100,12 @@ try {
     if (!baselines.has(key)) {
       console.log('Checking original', key)
       baselines.set(key, proof ? lean(key) : isCargoCase(c) ? cargo(key) : vitest(key))
+      summary.baselines[key] = last
     }
   }
   for (const c of cases) {
     const row = { id: c.id, source: c.source, suite: c.suite, test: c.test }
+    last = { capMs: 0, ms: 0 }
     try {
       row.status = c.group === 'proofs' ? lean(c.source, c) : isCargoCase(c) ? cargo(c.suite, c) : vitest(c.suite, c)
     } catch (error) {
@@ -104,9 +113,11 @@ try {
       row.error = error.message
       console.error(row.error)
     }
+    row.capMs = last.capMs
+    row.ms = last.ms
     summary.cases.push(row)
     summary[row.status]++
-    console.log(row.status, c.id, '→', c.test)
+    console.log(row.status, c.id, '→', c.test, `(${Math.round(row.ms / 1000)} s, cap ${Math.round(row.capMs / 1000)} s)`)
   }
   summary.ok = summary.killed === summary.total
   summary.complete = summary.ok && values.group === undefined

@@ -45,7 +45,7 @@ export interface ProgramQueryOptions extends ProgramReadContext {
 
 export interface ModuleProgramOptions {
   /** The binding of a program hash, so a reducer's `ctx.query(topic)` runs that topic's program. */
-  readonly bindingOf?: (programHash: string, domain?: string) => BindRegister | undefined
+  readonly bindingOf?: (programHash: string, domain: string) => BindRegister | undefined
   readonly logId: string
   readonly cas: ContentAddressedStore
   readonly sandbox: ReducerSandbox
@@ -317,16 +317,9 @@ export class ModulePrograms {
     this.options = { ...options, bindingOf: (hash, domain) => this.get(hash, domain)?.binding }
   }
 
-  get(programHash: string, domain?: string): ModuleProgram | undefined {
-    if (domain !== undefined) return this.#programs.get(JSON.stringify([domain, programHash]))
-    // Legacy callers may omit the domain only when the program is unambiguous.
-    let found: ModuleProgram | undefined
-    for (const program of this.#programs.values()) {
-      if (program.hash !== programHash) continue
-      if (found !== undefined) return undefined
-      found = program
-    }
-    return found
+  /** A domain's program for `programHash` (a hash names code; derivation grants and claims belong to one domain). */
+  get(programHash: string, domain: string): ModuleProgram | undefined {
+    return this.#programs.get(JSON.stringify([domain, programHash]))
   }
 
   /** The program for `binding`, created on first use. */

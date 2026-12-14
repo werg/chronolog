@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
-import { generateSigningKeyPair, signDomain, domainSeparatedBytes, DOMAINS, hexToBytes, utf8, destroySigningPrivateKey } from '@chronolog/protocol'
+import { generateSigningKeyPair, signDomain, signingDomainBytes, DOMAINS, hexToBytes, utf8, destroySigningPrivateKey } from '@chronolog/protocol'
 import { mldsa65Representative, verifyMLDSA65Representative } from './signatures.js'
 
 describe('ML-DSA representative verification', () => {
@@ -16,9 +16,9 @@ describe('ML-DSA representative verification', () => {
     try {
       const payload = utf8('private operation contents'), domain = DOMAINS.transaction
       const signature = await signDomain(domain, payload, signer.privateKey)
-      const mu = mldsa65Representative(signer.publicKeyBytes, domainSeparatedBytes(domain, payload))
+      const mu = mldsa65Representative(signer.publicKeyBytes, signingDomainBytes(domain, payload))
       expect(verifyMLDSA65Representative(signer.publicKeyBytes, mu, signature)).toBe(true)
-      for (const message of [payload, domainSeparatedBytes(DOMAINS.materializedLog, payload), domainSeparatedBytes(domain, utf8('changed'))]) {
+      for (const message of [payload, signingDomainBytes(DOMAINS.materializedLog, payload), signingDomainBytes(domain, utf8('changed'))]) {
         expect(verifyMLDSA65Representative(signer.publicKeyBytes, mldsa65Representative(signer.publicKeyBytes, message), signature)).toBe(false)
       }
       expect(verifyMLDSA65Representative(other.publicKeyBytes, mu, signature)).toBe(false)

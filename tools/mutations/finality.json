@@ -130,9 +130,41 @@
   {
     "id": "finality-provisional-waits-for-final",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "materialized: options => this.#folded(record, options?.signal),",
-    "replace": "materialized: options => this.#settled(record, options?.signal),",
+    "find": "      materialized: () => this.#folded(operationId, first),",
+    "replace": "      materialized: () => this.#settled(operationId, first),",
     "suite": "packages/verify/src/proc-tree-http.test.ts",
     "test": "fences HTTP deliveries across a fork, preserves queued inputs and resumes with only the recorded bytes"
+  },
+  {
+    "id": "finality-before-genesis-stored",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (shown !== null && shown < log.genesis.createdAtMs) {",
+    "replace": "if (shown === -1) {",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis"
+  },
+  {
+    "id": "finality-shared-branch-submit-waits-final",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        const done = await op.materialized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "replace": "        const done = await op.finalized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "answers a shared-branch submit from the branch fold, on a log whose writes never become final"
+  },
+  {
+    "id": "finality-shared-branch-base-settled-only",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "  const rows = session.provisionalFacts(domain).map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)",
+    "replace": "  const rows = ([] as readonly SignedFact[]).map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base"
+  },
+  {
+    "id": "finality-shared-branch-join-unavailable-base",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "never joins a branch from a base it cannot replay: a forged tail, another log's child or a child bound at another state is refused"
   }
 ]

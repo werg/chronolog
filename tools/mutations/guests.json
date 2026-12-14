@@ -5,23 +5,23 @@
     "find": "if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {",
     "replace": "if (guest !== undefined && nodes.length < 0) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: facts then content, and content then facts, draw from one key's budget; the next window restores it"
+    "test": "direct: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it"
   },
   {
     "id": "guests-content-own-key-budget",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)",
-    "replace": "const refused = this.#countGuestRequest(log, `content:${checked.signerHex}`, guest, guestNowMs)",
+    "find": "const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)",
+    "replace": "const refused = await this.#countGuestUpload(log, `content:${checked.signerHex}`, guest, guestNowMs)",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: facts then content, and content then facts, draw from one key's budget; the next window restores it"
+    "test": "direct: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it"
   },
   {
     "id": "guests-content-skips-account",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)",
-    "replace": "const refused = this.#countGuestRequest(log, checked.signerHex, { account: null }, guestNowMs)",
+    "find": "const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)",
+    "replace": "const refused = await this.#countGuestUpload(log, checked.signerHex, { account: null }, guestNowMs)",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: one account's keys share its budget across facts and content; unsigned-in guests are refused, not counted, where only signed-in guests write"
+    "test": "direct: one account's keys share its budget, facts counted before content; unsigned-in guests are refused, not counted, where only signed-in guests write"
   },
   {
     "id": "guests-empty-batch-counted",
@@ -29,7 +29,7 @@
     "find": "nodes.length > 0 || rootHashes.length > 0",
     "replace": "nodes.length >= 0 || rootHashes.length > 0",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: all guests share the log's budget across facts and content; replays, empty batches and members do not count"
+    "test": "direct: all guests share the log's budget, facts counted before content; replays, empty batches and members do not count"
   },
   {
     "id": "guests-store-before-refusal",
@@ -37,7 +37,7 @@
     "find": "if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)",
     "replace": "if (refused !== null && !refused.ok) { await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const }))); throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`) }",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: facts then content, and content then facts, draw from one key's budget; the next window restores it"
+    "test": "direct: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it"
   },
   {
     "id": "guests-roots-only-uncounted",
@@ -45,7 +45,7 @@
     "find": "if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {",
     "replace": "if (guest !== undefined && nodes.length > 0) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: one account's keys share its budget across facts and content; unsigned-in guests are refused, not counted, where only signed-in guests write"
+    "test": "direct: one account's keys share its budget, facts counted before content; unsigned-in guests are refused, not counted, where only signed-in guests write"
   },
   {
     "id": "guests-window-never-recovers",
@@ -53,15 +53,15 @@
     "find": "if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {",
     "replace": "if (w === undefined || w.windowMs !== limits.windowMs) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: facts then content, and content then facts, draw from one key's budget; the next window restores it"
+    "test": "direct: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it"
   },
   {
     "id": "guests-limit-off-by-one",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "if ((w.counts.get(who) ?? 0) >= max) {",
-    "replace": "if ((w.counts.get(who) ?? 0) > max) {",
+    "find": "if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {",
+    "replace": "if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) > max) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
-    "test": "direct: all guests share the log's budget across facts and content; replays, empty batches and members do not count"
+    "test": "direct: facts use a key's budget for its uploads, uploads leave its facts theirs; the next window restores it"
   },
   {
     "id": "guests-decider-bypass-ban",
@@ -118,5 +118,109 @@
     "replace": "if (fact.target.kind === 'log' || fact.target.kind === 'family') {",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
     "test": "keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact"
+  },
+  {
+    "id": "guests-quota-fold-ignores-limits",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)",
+    "replace": "if (false && domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a guest's write the service refused, handed to an owner over a peer link, is refused there too: every replica folds and finalizes [a, b]"
+  },
+  {
+    "id": "guests-quota-arrival-order",
+    "source": "packages/peer-session/src/log-guest-quota.ts",
+    "find": "for (const item of [...items].sort(compare)) {",
+    "replace": "for (const item of [...items]) {",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
+  },
+  {
+    "id": "guests-quota-service-unchecked",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {",
+    "replace": "if (crowded) {",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "the service counts from the log it keeps, not from memory: reopened over its store, or restored from history, it still refuses the window's third write"
+  },
+  {
+    "id": "guests-quota-restore-unindexed",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id,",
+    "replace": "if (item !== null && false) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id,",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "the service counts from the log it keeps, not from memory: reopened over its store, or restored from history, it still refuses the window's third write"
+  },
+  {
+    "id": "guests-quota-signer-lists-refused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          if (this.#quotaRefused.has(id)) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a guest's write the service refused, handed to an owner over a peer link, is refused there too: every replica folds and finalizes [a, b]"
+  },
+  {
+    "id": "guests-quota-listing-blocks-cut",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (held.has(id) || input.decidedElsewhere?.has(id) === true) continue",
+    "replace": "if (held.has(id)) continue",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
+  },
+  {
+    "id": "guests-quota-checkpoint-uncarried",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (item !== null && reaches(t)) out.push({ id, t, key: item.key, account: item.account, bytes: item.bytes })",
+    "replace": "if (item !== null && reaches(t) && false) out.push({ id, t, key: item.key, account: item.account, bytes: item.bytes })",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a checkpoint carries the guest facts counted in a window it cuts through: a device booted from it refuses the window's third write over a link"
+  },
+  {
+    "id": "guests-quota-refusal-dropped",
+    "source": "packages/peer-session/src/log-session-sync.ts",
+    "find": "    if (code === 'quota') session.requeueQuota(domain, item.factId, item.fact)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "the third write in a window is refused as quota, shown provisionally, and lands in the next window as a new fact"
+  },
+  {
+    "id": "guests-quota-requeue-same-window",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to, this.#authorNow(domain))",
+    "replace": "const authorTime = this.#authorNow(domain)",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "the third write in a window is refused as quota, shown provisionally, and lands in the next window as a new fact"
+  },
+  {
+    "id": "guests-quota-refusal-not-durable",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#store?.putQuotaRefusal({ domain, factId, fact, requeued: false })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a write the service refused as quota survives a restart before it is written again: the reopened device writes it in the next window, once, under the same operation and command"
+  },
+  {
+    "id": "guests-quota-refusal-not-restored",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a write the service refused as quota survives a restart before it is written again: the reopened device writes it in the next window, once, under the same operation and command"
+  },
+  {
+    "id": "guests-quota-requeue-twice",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.revisedWrite(id) !== undefined) { settled(); continue }",
+    "replace": "      if (false && this.revisedWrite(id) !== undefined) { settled(); continue }",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "two devices of one guest account writing at once: the account's first two facts in authored order count, on the service and every replica; the rest land later"
+  },
+  {
+    "id": "guests-quota-tip-append-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
+    "replace": "if (false && this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
   }
 ]

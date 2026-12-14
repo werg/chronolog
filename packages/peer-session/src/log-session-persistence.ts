@@ -1,4 +1,4 @@
-import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase } from './log-session-checkpoint-format.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
@@ -7,11 +7,14 @@ import type { LogSessionStore } from './log-session-store.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
+import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
 export interface LogSessionPersistenceAccess {
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
+  /** This device's own folds as reopened, each tried once by the domain's first fold. */
+  readonly foldSnapshots: Map<string, LogFoldSnapshot>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
   takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
@@ -24,6 +27,8 @@ export interface LogSessionPersistenceAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
+  /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
+  restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
   rebuildDomainEngine(domain: string): Promise<void>
   readonly setGroupKey: LogSession['setGroupKey']
   changeSource: LogChangeSource
@@ -57,8 +62,10 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     byEpoch.set(k.epoch, k.key)
   }
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
+    // A base is the state the domain's cursor stands on: one this version cannot read, or whose
+    // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     for (const [d, b] of loaded.checkpointBases) {
-      if (b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
+      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
     session.takeStoredAnchors(loaded.anchors)
@@ -67,6 +74,11 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     const known = session.knownFacts.get(domain)
     if (!known) continue
     for (const [id,fact] of facts) if (!known.has(id) && storedFactIntact(id, fact)) { known.set(id,fact); session.ingestClaims(fact) }
+  }
+  // Taken after the facts, so only the fold of everything held tries them
+  for (const [domain, snapshot] of loaded.foldSnapshots) {
+    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)
+    else session.store?.dropFoldSnapshot(domain)
   }
   for (const item of loaded.outbox) {
     session.pendingOutbox.push({
@@ -77,6 +89,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
     })
   }
+  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
 
@@ -101,10 +114,14 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const anchored = session.takeStoredAnchors(loaded.anchors)
     const authority = await session.ingestEntries(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
-    // A sibling's cursors only page the service: take the further one's place (pulling again is harmless)
+    // A sibling's cursors only page the service: take the further one's place (pulling again is
+    // harmless). Not past a checkpoint this session does not stand on: that cursor skips the facts
+    // the sibling's base holds, so this session would fold the tail alone
     const advance = (domain:string) => {
       const next = loaded.serviceCursors.get(domain)
       if (!next || session.serviceCursors.has(domain)) return false
+      const stored = loaded.checkpointBases.get(domain)
+      if (domain !== AUTHORITY_DOMAIN && (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain)))) return false
       session.serviceCursors.set(domain, next.entries)
       session.anchorCursors.set(domain, next.anchors)
       return true

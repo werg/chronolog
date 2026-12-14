@@ -147,7 +147,6 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | --- | --- | --- |
 | `@chronolog/peer-session` | Yes (subpaths split Node vs Browser/Workers) | Full session runtime, key groups, HTTP/WebRTC sync, browser tab owners, blind-host kernel (`./kernel`), CAS mirror (`./mirror`), consumer test harness (`./testing`), reducer types (`./reducer-types`, `./reducer-env`). |
 | `@chronolog/pack` | Node >= 22.15 | `chronolog` CLI, deterministic `esbuild-wasm` reducer packer, determinism linter, npm/JSR tarball ingester, bundle emitters, ambient reducer TS types (`./reducer-env`). |
-| `@chronolog/authority` | Yes | Signed records, application descriptions, admission-evidence verification, Datalog authority, Prolly trees, and kernel codecs without QuickJS or SQLite. |
 | `@chronolog/protocol` | Yes | Deterministic CBOR, ML-DSA-65 signing/verification, wire codecs for genesis, operations, encrypted envelopes, and claims. |
 | `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, Key-Tagged TreeKEM, and Shamir secret sharing. |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |

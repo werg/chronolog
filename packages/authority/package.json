@@ -1,6 +1,7 @@
 {
   "name": "@chronolog/authority",
   "version": "0.2.1",
+  "private": true,
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -13,8 +14,6 @@
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
     "@chronolog/datalog": "workspace:*",
-    "@chronolog/kernel": "workspace:*",
-    "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*"
   }

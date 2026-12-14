@@ -58,10 +58,6 @@ export async function sha256(payload: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bufferSource(payload)))
 }
 
-export async function hashDomain(domain: HashDomainKey, payload: Uint8Array): Promise<Uint8Array> {
-  return sha256(domainSeparatedBytes(domain, payload))
-}
-
 export function hashDomainSync(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
   return sha256TwoSync(DOMAIN_PREFIXES[domain], payload)
 }

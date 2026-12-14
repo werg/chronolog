@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
-import type { DomainProgram } from '@chronolog/kernel'
+import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
-import { admitAs } from './datalog-authority.js'
+import { admitAs, createAuthorityFact } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
 
 /**
@@ -447,6 +447,78 @@ describe('the cut and equivocating signers', () => {
     expect(a.factStatus('notes', id)).toBe('provisional')
     expect(liveState(a)).toEqual(['p'])
     expect(a.finality('notes').finalThroughMs ?? Number.NEGATIVE_INFINITY).toBeLessThan(clock.t - SLACK - 10)
+  }, 120_000)
+})
+
+describe('facts dated before the genesis', () => {
+  it('are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen', async () => {
+    const clock = { t: 190_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const writer = createLogIdentity({ accountId: 'writer' })
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
+    })
+    const store = new MemoryBytesStore()
+    const a = open(genesis, owner, clock, { store })
+    const w = open(genesis, writer, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, w)
+    clock.t += 10
+    const ok = await write(w, 'ok')
+    // The writer's own session will not author one; a peer with a skewed clock (or a forger) signs it directly
+    const early = signFact({ v: 1, author: writer.publicKey, authorTime: genesis.createdAtMs - 5_000, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'list', command: 'add', input: 'early' }], nonce: new Uint8Array(12) }, writer.signingSeed)
+    const earlyId = computeFactId(early)
+    await expect(write(w, 'refused here', genesis.createdAtMs - 1)).rejects.toThrow(/AUTHOR_TIME_BEFORE_GENESIS/u)
+    await a.ingestPeerFacts('notes', [early])
+    await gossip(a, w)
+    // Decided with no signer's vote: refused, out of the live fold, on both replicas
+    for (const s of [a, w]) {
+      expect(s.factStatus('notes', earlyId)).toBe('refused')
+      expect(s.refusalOf(earlyId)?.code).toBe('before_genesis')
+      expect(liveState(s)).toEqual(['ok'])
+    }
+    // An authority fact dated before the genesis likewise
+    const auth = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: genesis.createdAtMs - 1, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
+    await a.ingestPeerFacts('authority', [auth])
+    expect(a.factStatus('authority', computeFactId(auth))).toBe('refused')
+    expect(a.refusalOf(computeFactId(auth))?.code).toBe('before_genesis')
+    // The cut passes it: the later write becomes final
+    await settle(clock, 0, a, w)
+    await settle(clock, SLACK + 10, a, w)
+    for (const s of [a, w]) {
+      expect(s.factStatus('notes', ok)).toBe('final')
+      expect(s.factStatus('notes', earlyId)).toBe('refused')
+      expect(finalTexts(s)).toEqual(['ok'])
+    }
+    const cut = a.finality('notes').finalThroughMs
+    expect(cut).toBeGreaterThan(genesis.createdAtMs)
+    // Cold: read back from the device store, the same decisions and cut
+    await a.flush()
+    const again = await LogSession.open(options(genesis, owner, clock, { store }))
+    expect(again.factStatus('notes', earlyId)).toBe('refused')
+    expect(again.refusalOf(earlyId)?.code).toBe('before_genesis')
+    expect(again.factStatus('authority', computeFactId(auth))).toBe('refused')
+    expect(finalTexts(again)).toEqual(['ok'])
+    expect(liveState(again)).toEqual(['ok'])
+    expect(again.finality('notes').finalThroughMs).toBe(cut)
+  }, 120_000)
+
+  it('a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis', async () => {
+    const clock = { t: 1_700_000_000_000 }
+    const notary = createLogIdentity()
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
+    const fact = (authorTime: number) => signFact({ v: 1, author: owner.publicKey, authorTime, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'list', command: 'add', input: authorTime }] }, owner.signingSeed)
+    const before = await service.submitEntry(genesis.logId, { domain: 'notes', publicFact: fact(genesis.createdAtMs - 1) })
+    expect(before).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    expect(await service.submitEntry(genesis.logId, { domain: 'notes', publicFact: fact(genesis.createdAtMs) })).toMatchObject({ ok: true })
+    const auth = (t: number) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
+    expect(await service.submitAuthorityFact(genesis.logId, auth(genesis.createdAtMs - 1))).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    expect(await service.submitAuthorityFact(genesis.logId, auth(genesis.createdAtMs + 1))).toMatchObject({ ok: true })
   }, 120_000)
 })
 

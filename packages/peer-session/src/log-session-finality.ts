@@ -46,6 +46,8 @@ export interface DecideFinalityInput {
   /** Every anchor statement and fork the domain's book linked so far. */
   readonly seed: () => readonly AnchorEvidence[]
   readonly commit?: boolean
+  /** Held facts refused before the verifier (as `quota`): never proposed, decided elsewhere. */
+  readonly excluded?: ReadonlySet<string>
 }
 
 export class SessionFinality {
@@ -119,7 +121,10 @@ export class SessionFinality {
       }
     })
     const held = input.held.map(f => ({ id: f.id, t: f.t, aliases: f.aliases }))
-    const evaluate = { held, bindings, ceiling, seed: () => input.seed().map(e => this.#evidence(e)), commit: input.commit !== false }
+    const evaluate = {
+      held, bindings, ceiling, seed: () => input.seed().map(e => this.#evidence(e)), commit: input.commit !== false,
+      ...(input.excluded !== undefined ? { excluded: input.excluded } : {}),
+    }
     const record = this.runtime.evaluate(domain, evaluate)
     return { decisions: record.decisions, finalThroughMs: record.finalThroughMs, waitingOn: record.waitingOn }
   }

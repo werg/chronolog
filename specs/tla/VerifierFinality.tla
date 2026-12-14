@@ -275,7 +275,7 @@ DecidedHeld == \A s \in Segs : acc[s] \cup ref[s] \subseteq aheld
 BehindAuthority == \A s \in Segs : cut[s] <= acut
 \* abs: the rotation applies only behind the authority cut, and every decision stands in the
 \* segment whose binding governs its fact's time (none was made by the old binding past the rotation)
-RotationBehindCut == applied => acut >= R
+RotationBehindCut == applied => acut >= Rot
 DecidedInGoverningSegment == \A s \in Segs : acc[s] \cup ref[s] \subseteq Range(s)
 
 \* aq: what AnchorFinality.tla checks of the replica's view. No fact is accepted on one replica and

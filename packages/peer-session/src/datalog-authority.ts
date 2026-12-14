@@ -182,16 +182,22 @@ export interface JoinAttestationBody {
   readonly groups?: readonly string[]
 }
 
-/** How much guests may write per `windowMs` (counted by the sequencer, `INGRESS_RATE_LIMITED`). */
+/**
+ * How much guests may write per window of `windowMs` of author time. Every replica and the service
+ * count a guest's facts in authored order and refuse one past a limit as `quota` (log-guest-quota.ts,
+ * docs/FINALITY.md#guest-limits). The service also counts a guest's `putContent` batches, each as
+ * one write, with the guest facts of its current window (`INGRESS_RATE_LIMITED`); uploads never
+ * count against facts.
+ */
 export interface GuestLimits {
   readonly windowMs?: number
-  /** Facts per guest key. A guest's `putContent` batch counts as one fact. */
+  /** Facts per guest key. */
   readonly perKey?: number
-  /** Facts per signed-in account, over all its keys (content batches included). */
+  /** Facts per signed-in account, over all its keys. */
   readonly perAccount?: number
-  /** Facts by all guests of the log together (content batches included). */
+  /** Facts by all guests of the log together. */
   readonly perLog?: number
-  /** Largest guest fact, in encoded bytes. */
+  /** Largest guest fact, in encoded bytes (a larger one is refused as `quota`). */
   readonly maxFactBytes?: number
 }
 

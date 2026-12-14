@@ -17,7 +17,7 @@ import {
   type ContentAddressedStore,
   type MerklePageSize,
 } from '@chronolog/records'
-import type { WasiDerivationRunner } from './derivation.js'
+import type { DerivationRunner } from './derivation.js'
 import { WasiProcessRejectedError } from './wasi-process-errors.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { visitWasmFunctionImports } from './wasm-instrumentation.js'
@@ -105,7 +105,7 @@ export async function compileInstrumentedWasiModule(
  * - Supports static precompiled `WebAssembly.Module` injection (`precompiledModules`) for Cloudflare Workers
  *   and checks `drv.limits.maxMemoryBytes` against the module's exported memory.
  */
-export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDerivationRunner {
+export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): DerivationRunner {
   const compiledCache = new Map<string, WebAssembly.Module>()
   const precompiledByHash = new Set<string>()
   if (options.precompiledModules !== undefined) {

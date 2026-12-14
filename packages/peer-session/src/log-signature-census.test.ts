@@ -42,10 +42,11 @@ function pushHub(service: LogService): Watchers {
 }
 /** The service with its pushed stream, as a deployed host serves it; counts the bytes of relayed frames. */
 function host(service: LogService, watchers: Watchers, bytes: { relayed: number }): LogServiceApi {
-  const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
-    if (m === 'relaySignalFrame' && args[1] instanceof Uint8Array) bytes.relayed += args[1].byteLength
-    return (service[m] as (...a: unknown[]) => unknown)(...args)
-  }]))
+  const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)]))
+  methods.relaySignalFrame = (logId: string, frame: Uint8Array, to: string | null = null) => {
+    bytes.relayed += frame.byteLength
+    return service.relaySignalFrame(logId, frame, to)
+  }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     const first = await service.authorizeSignalWatch(request)
     onSignals(first)

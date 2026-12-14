@@ -25,9 +25,9 @@
   },
   {
     "id": "operations-authored-write-folded-on-top",
-    "source": "packages/peer-session/src/log-session-authoring.ts",
-    "find": "    if (last !== undefined && compareAuthored(",
-    "replace": "    if (false && compareAuthored(",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const after = held !== undefined && (last === undefined || compareAuthored({ t, id: factId }, last) > 0)",
+    "replace": "    const after = held !== undefined",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "writes at the author time asked for, and history lists provisional commands before they are final"
   },

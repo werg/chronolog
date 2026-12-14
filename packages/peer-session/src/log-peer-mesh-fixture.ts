@@ -14,7 +14,7 @@ import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
-import { serveWorkerWebRtcConnections } from './worker-transport.js'
+import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-transport.js'
 
 export type Identity = ReturnType<typeof createLogIdentity>
 
@@ -28,6 +28,12 @@ export interface Gate {
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
   /** Fail this device's relay sends (it dropped off the network). */
   muted?: boolean
+  /**
+   * The device's signal stream is down: open streams end, new ones fail, and frames have nowhere
+   * to go (`streams` counts the streams it opened).
+   */
+  socketDown?: boolean
+  streams?: number
   /** Hold each relay send this long before the service takes it (a slow connection). */
   relayDelayMs?: number
   /** This device's relay sends: frames, their bytes, and the most in flight at once. */
@@ -49,22 +55,26 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    if (m === 'relaySignalFrame') {
-      if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
-      const r = gate.relayed
-      r.frames += 1
-      r.bytes += (args[1] as Uint8Array).byteLength
-      r.inFlight += 1
-      r.maxInFlight = Math.max(r.maxInFlight, r.inFlight)
-      const delay = gate.relayDelayMs ?? 0
-      return (delay > 0 ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve())
-        .then(() => (service[m] as (...a: unknown[]) => unknown)(...args))
-        .finally(() => { r.inFlight -= 1 })
-    }
     return (service[m] as (...a: unknown[]) => unknown)(...args)
   }]))
+  // Frames go on the device's signal stream
+  methods.relaySignalFrame = (logId: string, frame: Uint8Array, to: string | null = null) => {
+    if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    if (gate.socketDown === true) return Promise.reject(new Error('SIGNAL_STREAM_UNAVAILABLE'))
+    const r = gate.relayed
+    r.frames += 1
+    r.bytes += frame.byteLength
+    r.inFlight += 1
+    r.maxInFlight = Math.max(r.maxInFlight, r.inFlight)
+    const delay = gate.relayDelayMs ?? 0
+    return (delay > 0 ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve())
+      .then(() => service.relaySignalFrame(logId, frame, to))
+      .finally(() => { r.inFlight -= 1 })
+  }
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+    gate.streams = (gate.streams ?? 0) + 1
+    if (gate.socketDown === true) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
     const first = await service.authorizeSignalWatch(request)
     onSignals({ ...first, signals: relayed(first.signals) })
     let cursor = first.cursor
@@ -77,7 +87,12 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       },
     }
     watchers.add(w)
-    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    // Open until the session stops it or the device's stream goes down
+    await new Promise<void>(resolve => {
+      const done = () => { clearInterval(down); resolve() }
+      const down = setInterval(() => { if (gate.socketDown === true) done() }, 20)
+      signal.addEventListener('abort', done, { once: true })
+    })
     watchers.delete(w)
   }
   return methods as unknown as LogServiceApi
@@ -96,7 +111,14 @@ export interface Page {
   readonly secretKey: Uint8Array
   /** Times each device's ICE provider was asked (`iceProvider`). */
   readonly iceCalls: readonly number[]
+  /** For a device in a Worker (`workers`): the page's end, which holds its connections. */
+  readonly served: (WorkerWebRtcServer | undefined)[]
   open(i: number, peers?: boolean): Promise<LogApplicationSession>
+  /**
+   * Another session of device `i` (a second tab or process: the device's key, its own store, gate
+   * and connections), named `name` on the network. Closed with the page.
+   */
+  openSession(i: number, name: string): Promise<LogApplicationSession>
   close(): Promise<void>
 }
 
@@ -112,7 +134,7 @@ export function closePagesAfterEach(): void {
  * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
  * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
  */
-export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number } = {}): Promise<Page> {
+export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number; readonly unlinkable?: readonly number[] } = {}): Promise<Page> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
@@ -150,26 +172,33 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   const stores = identities.map(() => new MemoryBytesStore())
   const apps: LogApplicationSession[] = []
   const iceCalls = identities.map(() => 0)
+  const served: (WorkerWebRtcServer | undefined)[] = identities.map(() => undefined)
   /** The page's ICE input: a fixed configuration, or (`iceProvider`) one fetched per dial with a fresh TURN credential. */
   const iceFor = (i: number) => options.iceProvider !== true
     ? { iceServers: [{ urls: 'stun:stun.example.test' }] }
     : () => Promise.resolve({ iceServers: [{ urls: 'turn:turn.example.test', username: `device-${i}`, credential: `call-${++iceCalls[i]!}` }], iceTransportPolicy: 'relay' as const })
   const cleanups: (() => Promise<void> | void)[] = []
+  const sessions: LogApplicationSession[] = []
   /** How device `i` opens links: natively, or (`workers`) from a Worker through the page that holds the connections. */
   const connector = (i: number) => {
     if (options.workers?.includes(i) !== true) return { createPeerConnection: network.createPeerConnection(String(i)) }
     const channel = new MessageChannel()
     channel.port1.start()
     channel.port2.start()
-    const served = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection: network.createPeerConnection(String(i)) })
-    cleanups.push(async () => { await served.close(); channel.port1.close(); channel.port2.close() })
+    // `unlinkable`: a page with no WebRTC (disabled by policy or an extension): every connection it is asked for fails at once
+    const createPeerConnection = options.unlinkable?.includes(i) === true
+      ? () => { throw Object.assign(new Error('RTCPeerConnection is not defined'), { name: 'ReferenceError' }) }
+      : network.createPeerConnection(String(i))
+    const server = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection })
+    served[i] = server
+    cleanups.push(async () => { await server.close(); channel.port1.close(); channel.port2.close() })
     return { endpoint: channel.port1 }
   }
   // Dials retry and time out as a deployed page's do (on the order of seconds): every member runs in
   // this one process, so a rendezvous signal can take seconds under load, and retrying within
   // milliseconds restarts the peer's attempt (LOG_RTC_PEER_RESTARTED) before any can finish
   const page: Page = {
-    service, identities, apps, gates, stores, network, secretKey, iceCalls,
+    service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
     async open(i, peers = options.mesh !== false) {
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
@@ -181,8 +210,20 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
       apps[i] = app
       return app
     },
+    async openSession(i, name) {
+      const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 } }
+      const app = await LogApplicationSession.open({
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: 0,
+        ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
+        peers: { createPeerConnection: network.createPeerConnection(name), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 },
+      })
+      if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
+      await app.sync()
+      sessions.push(app)
+      return app
+    },
     async close() {
-      await Promise.all(apps.map(app => app?.close().catch(() => undefined)))
+      await Promise.all([...apps, ...sessions.splice(0)].map(app => app?.close().catch(() => undefined)))
       for (const cleanup of cleanups.splice(0)) await cleanup()
     },
   }

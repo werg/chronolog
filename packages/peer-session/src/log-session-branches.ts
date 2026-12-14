@@ -1,5 +1,6 @@
-import { domainLabel, domainOptionsOf, foldEngineOptionsOf } from './domain-records.js'
-import type { ForeignImportCut } from './log-session-types.js'
+import { domainLabel, domainOptionsOf } from './domain-records.js'
+import type { ForeignImportCut, ForkBase } from './log-session-types.js'
+import { compareAuthored } from './log-entries.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   computeCleanForkDerivationHash,
@@ -11,7 +12,7 @@ import {
   computeFactId,
   computeIntentId,
   decodeSignedFact,
-  DomainFoldEngine,
+  encodeKernelCbor,
   encodeSignedFact,
   signFact,
   type ApplyBatchParams,
@@ -19,6 +20,7 @@ import {
   type AuthorityOracle,
   type CommandOutcomeRecord,
   type DerivationRecord,
+  type DomainFoldEngine,
   type DomainProgram,
   type FactAssumption,
   type DomainFoldHeads,
@@ -91,6 +93,10 @@ export interface LogSessionBranchesAccess {
   finalThroughMs(domain: string): number | null
   readonly settledHistory: Map<string, SettledCommandRecord[]>
   readonly replaySettledPrefix: LogSession['replaySettledPrefix']
+  /** The facts the live fold holds beyond the final prefix, in authored order. */
+  provisionalFacts(domain: string): readonly SignedFact[]
+  /** Every fact of the domain this device holds, by id. */
+  heldFacts(domain: string): ReadonlyMap<string, SignedFact>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
@@ -453,7 +459,83 @@ export async function replaySettledPrefix(session: LogSessionBranchesAccess,
   }
 }
 
-// --- Unified Fork Primitive (§8.4): `local` provisional cut AND `settled` full-history / clean-fork ---
+/** sha256 over a fork base's tail fact ids, in authored order (`ForkBase.tailDigest`). */
+export function forkBaseTailDigest(factIds: readonly string[]): string {
+  return bytesToHex(sha256Sync(utf8(`chronolog/fork-base-tail/v1\n${factIds.join('\n')}`)))
+}
+
+/** This device's current view of a domain, named as a fork base: its final prefix, then the tail its live fold holds. */
+export function currentForkBase(session: LogSessionBranchesAccess, domain: string): { readonly base: ForkBase; readonly tail: readonly SignedFact[] } {
+  const rows = session.provisionalFacts(domain).map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)
+  const last = rows.at(-1)
+  return {
+    base: {
+      domain,
+      finalThroughMs: session.finalThroughMs(domain),
+      tailThrough: last === undefined ? null : { authorTimeMs: last.t, factId: last.id },
+      tailCount: rows.length,
+      tailDigest: forkBaseTailDigest(rows.map(r => r.id)),
+    },
+    tail: rows.map(r => r.fact),
+  }
+}
+
+/**
+ * The tail `base` names, from the facts this device holds: every fact after its final cut through
+ * `tailThrough`, in authored order. Null unless it is exactly that tail (count and digest): a fact
+ * is missing here, or one its creator did not hold sorts inside it.
+ */
+export function heldForkBaseTail(session: LogSessionBranchesAccess, base: ForkBase): readonly SignedFact[] | null {
+  const rows: { readonly t: number; readonly id: string; readonly fact: SignedFact }[] = []
+  if (base.tailThrough !== null) {
+    const through = { t: base.tailThrough.authorTimeMs, id: base.tailThrough.factId }
+    for (const [id, fact] of session.heldFacts(base.domain)) {
+      const t = fact.authorTime ?? 0
+      if (base.finalThroughMs !== null && t <= base.finalThroughMs) continue
+      if (compareAuthored({ t, id }, through) > 0) continue
+      rows.push({ t, id, fact })
+    }
+    rows.sort(compareAuthored)
+  }
+  if (rows.length !== base.tailCount || forkBaseTailDigest(rows.map(r => r.id)) !== base.tailDigest) return null
+  return rows.map(r => r.fact)
+}
+
+/**
+ * Fold a fork base from the facts this device holds, as the live fold folds them: the final prefix
+ * through the base's cut, then its tail, then the bindings in force after it. A device whose final
+ * cut is behind the base's, or whose checkpoint is past it, cannot (`FORK_BASE_NOT_FINAL_HERE`,
+ * `FORK_BASE_NOT_HELD`).
+ */
+export async function foldForkBase(session: LogSessionBranchesAccess, base: ForkBase, tail: readonly SignedFact[]): Promise<DomainFoldEngine> {
+  const domain = base.domain
+  if (base.finalThroughMs !== null) {
+    const final = session.finalThroughMs(domain)
+    if (final === null || final < base.finalThroughMs) throw new Error('FORK_BASE_NOT_FINAL_HERE')
+    const checkpoint = session.checkpointBaseOf(domain)
+    if (checkpoint && base.finalThroughMs < checkpoint.throughMs) throw new Error('FORK_BASE_NOT_HELD')
+  }
+  const engine = await session.baseEngine(domain)
+  const fold = async (fact: SignedFact, settled: boolean): Promise<void> => {
+    const at = fact.authorTime ?? 0
+    await session.syncBindings(engine, domain, at)
+    const imports = session.authorityView?.atTime(at).registers.imports
+    await session.fold(engine, { facts: [fact], authorityPosition: at, authority: session.makeAuthorityOracle(imports ? Object.fromEntries(imports) : undefined), statementTimeMs: at, isSettled: settled })
+  }
+  if (base.finalThroughMs !== null) {
+    for (const rec of session.settledHistory.get(domain) ?? []) if ((rec.fact.authorTime ?? 0) <= base.finalThroughMs) await fold(rec.fact, true)
+  }
+  for (const fact of tail) await fold(fact, false)
+  await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+  return engine
+}
+
+/** A topic state's digest, as fork participants compare the base they replayed with the child's bindings. */
+export function forkStateDigest(state: unknown): string {
+  return bytesToHex(sha256Sync(encodeKernelCbor(state ?? null)))
+}
+
+// --- Unified Fork Primitive (§8.4): `local` in-memory cut AND `current` child logs (full-history / clean-fork) ---
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
   const domainName = options.domain ?? [...session.domainSpecs.keys()][0]!
   const spec = session.domainSpecs.get(domainName)
@@ -473,32 +555,20 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
     return {engine,descriptor:{...rest,parentThroughMs:session.finalThroughMs(domainName) ?? 0}}
   }
 
-  // 2. Settled cut fork (`full-history` O(1) inherited-epoch OR `clean-fork` disclosure-scoped reconstruction)
+  // 2. A child log from this device's current view (`full-history` O(1) inherited-epoch OR
+  // `clean-fork` disclosure-scoped reconstruction). Its base is named (`ForkBase`): the final prefix
+  // and the tail this fold holds beyond it, so every participant replays the same base. Never the
+  // final cut alone, which trails what the creator sees by the settlement window (or forever).
   const forkMode = options.forkMode ?? 'full-history'
-  const settledPrefix = await session.replaySettledPrefix(domainName)
-  const parentThroughMs = session.finalThroughMs(domainName) ?? 0
-
-  // Rebuild an isolated settled engine for the fork
-  const settledEngine = new DomainFoldEngine(foldEngineOptionsOf(spec))
-  for (const prog of session.programs.values()) settledEngine.registerProgram(prog)
-  for (const b of session.initialBindings) {
-    if (b.domain === domainName) settledEngine.bindInitial(b.topic, b.programHash, settledPrefix.topicStates[b.topic])
-  }
-  if (session.authorityView !== null && session.modulePrograms !== null) {
-    for (const b of session.authorityView.latest().registers.bindings.values()) {
-      if (b.domain !== domainName) continue
-      const program = await session.programFor(b)
-      settledEngine.registerProgram(program)
-      settledEngine.bindInitial(b.topic, program.hash, settledPrefix.topicStates[b.topic] ?? b.initialState)
-    }
-  }
+  const { base, tail } = currentForkBase(session, domainName)
+  const baseEngine = await foldForkBase(session, base, tail)
+  const parentThroughMs = base.finalThroughMs ?? 0
 
   let cleanForkResult: CleanForkReconstructionResult | undefined
   let bootstrapDerivationHash: string
-  // The fork goes on from the state this session replayed from the settled history (never a root
-  // the service names: a checkpoint can be stale, of another height, or wrong). The parent's
-  // checkpoint shares the same CAS root when it is of this state, so nothing is copied.
-  let sharedStateRoot = settledPrefix.stateRoot
+  // The fork goes on from the state this session folded from the base (never a root the service
+  // names: a checkpoint can be stale, of another height, or wrong)
+  let sharedStateRoot = baseEngine.computeStateRoot()
 
   if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {
     cleanForkResult = reconstructCleanForkDb({
@@ -524,7 +594,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
       kind: 'fork-bootstrap',
       fnHash: bytesToHex(sha256Sync(utf8('chronolog/fork-bootstrap/v3'))),
       inputs: { parentLogId: session.logId, parentStateRoot: sharedStateRoot },
-      params: { parentThroughMs, forkMode },
+      params: { parentThroughMs, forkMode, tail: base.tailDigest, tailCount: base.tailCount },
       limits: { maxFuel: 5_000_000 },
     }
     bootstrapDerivationHash = computeDerivationHash(drv)
@@ -567,6 +637,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         bootstrapDerivationHash,
         forkMode,
         ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
+        base,
       },
       ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
       // Retention follows references, not logs (§8.4): the child retains the shared root too
@@ -577,17 +648,17 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const descriptor: SessionForkResult['descriptor'] = {
     scope: options.scope,
     lifetime: options.lifetime,
-    baseCut: 'settled',
+    baseCut: 'current',
     parentLogId: session.logId,
     parentThroughMs,
-    provisional: false,
+    provisional: base.tailCount > 0,
     following: options.following,
     stateRoot: sharedStateRoot,
   }
 
   return {
     descriptor,
-    engine: settledEngine,
+    engine: baseEngine,
     ...(childGenesis !== undefined ? { childLogId: childGenesis.logId, childGenesis } : {}),
     ...(forkMode === 'full-history' ? { inheritedGroupKeys, inheritedPseudonymSeeds } : {}),
     ...(cleanForkResult !== undefined ? { cleanForkResult } : {}),

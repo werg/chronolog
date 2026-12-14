@@ -120,7 +120,8 @@ describe('log sync over long logs and wrong clocks', () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner,
+    // Created two hours ago: the slow device's hour-old time is still after it
+    const genesis = await createLog(host, { creator: owner, createdAtMs: clock.ms - 7_200_000,
       domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['notes'] }],
     })
     for (const offMs of [-3_600_000, 2 * 86_400_000]) {

@@ -159,6 +159,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an answered request lapsing', 'LapseGuard == shares = {}', 'LapseGuard == TRUE', 'NoAnsweredRequestDropped'],
     ['requests from devices not signed in as the account', 'ForeignAllowed == ~accountBound', 'ForeignAllowed == TRUE', 'NoForeignRequestsForAccount'],
   ],
+  GuestQuota: [
+    // A replica folding every fact it holds: the owner's device folds the write the service refused
+    ['a fold that ignores the guest limits', 'Folded(r) == Counted(Considered(r))', 'Folded(r) == Considered(r)', 'LimitHolds'],
+    // A fact the service refused as late, counted over a link, displaces one the service stored
+    ['a refused fact counted over a link', 'Vetoed(r) == {f \\in held[r] : AT[f] <= sealed /\\ f \\notin svc}', 'Vetoed(r) == {}', 'FinalIsServiceLog'],
+    // The service storing a fact past the limit (an in-memory meter that restarted)
+    ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
+  ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
     ['spurious callback return', "stack' = stack\n", "stack' = <<>>\n", 'RealReturnsOnly'],
@@ -303,6 +311,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
+  GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
@@ -379,7 +388,7 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
         drvRefOrHash: drv.ref,
         cas,
         sandbox,
-        wasiRunners: { [desc.ref]: createTlaTsDerivationRunner() },
+        runners: { 'wasi-cas-v1': { [desc.ref]: createTlaTsDerivationRunner() } },
       })
       const resultNode = decodeVerifyResultNode((await cas.get(evaluated.outputHash, 'public'))!.bytes)
       expect(resultNode.verdict).toBe('inconclusive')

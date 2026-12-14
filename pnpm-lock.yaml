@@ -98,12 +98,6 @@ importers:
       '@chronolog/datalog':
         specifier: workspace:*
         version: link:../datalog
-      '@chronolog/kernel':
-        specifier: workspace:*
-        version: link:../kernel
-      '@chronolog/prolly':
-        specifier: workspace:*
-        version: link:../prolly
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:../protocol

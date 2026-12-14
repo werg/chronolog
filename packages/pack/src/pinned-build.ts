@@ -19,7 +19,7 @@ import {
   type ChronologDerivationNode,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import type { WasiDerivationRunner } from '@chronolog/materializer'
+import type { DerivationRunner } from '@chronolog/materializer'
 import { detectRequiredBuiltins } from './linter.js'
 
 /**
@@ -260,10 +260,10 @@ export async function collectBuildInputs(options: {
 
 /**
  * The verifier side: a derivation runner for `fn = ESBUILD_BUILDER_REF` (register it as
- * `evaluateDerivation({ wasiRunners: { [ESBUILD_BUILDER_REF]: runner } })`). It re-runs the
+ * `evaluateDerivation({ runners: { 'wasi-cas-v1': { [ESBUILD_BUILDER_REF]: runner } } })`). It re-runs the
  * pinned build from the CAS inputs alone and returns the package ref.
  */
-export function createPinnedBuildRunner(): WasiDerivationRunner {
+export function createPinnedBuildRunner(): DerivationRunner {
   return async (drv: ChronologDerivationNode, inputs: Readonly<Record<string, string>>, cas: ContentAddressedStore, partition: CasPartition): Promise<string> => {
     if (drv.fn !== ESBUILD_BUILDER_REF) throw new Error(`PACK_BUILDER_UNSUPPORTED:${drv.fn}`)
     const read = async (ref: string): Promise<Uint8Array> => {

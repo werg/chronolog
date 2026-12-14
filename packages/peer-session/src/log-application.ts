@@ -15,7 +15,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
+import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
@@ -75,7 +75,9 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality } from './log-session-types.js'
+import type { DomainFinality, FactStatus } from './log-session-types.js'
+import { backoffMs } from './backoff.js'
+import { forkStateDigest } from './log-session-branches.js'
 
 export interface LogMember {
   readonly principalHex: string
@@ -333,6 +335,12 @@ export interface LogOperationInspection {
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
   readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
   readonly excluded: boolean
+  /**
+   * The facts this write was signed as before, oldest first, each refused for good with its code
+   * (`quota`: past the log's guest limits; the session wrote it again in a later window, as `opId`).
+   * Empty for a write never written again.
+   */
+  readonly revisions: readonly { readonly factId: string; readonly code: string }[]
 }
 
 /** A submitted write: durable here, folded provisionally, final once its domain's signers decide it (docs/FINALITY.md). */
@@ -424,7 +432,7 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
-export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry } from './log-signals.js'
+export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry, LogPresenceMember } from './log-signals.js'
 export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
 
 /**
@@ -439,6 +447,14 @@ export interface LogSignalsApi {
   readonly available: true
   /** `peers` while the session runs the peer mesh (`peers` option), else `relay`. */
   readonly delivery: 'peers' | 'relay'
+  /** This session's id among the device's sessions (each tab or process has its own): signed into its frames. */
+  readonly session: string
+  /**
+   * Whether this device may send (a reader, or a guest where anyone may write). A visitor on a page
+   * it only reads hears signals and sends none: `send` fails with `SIGNAL_UNAUTHORIZED` at once,
+   * and its presence and mesh stay silent.
+   */
+  readonly canSend: boolean
   /** Sign and send; resolves once handed to links and the relay (no receipt). */
   send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
   /** Signals of `topics` (every application topic when omitted) until `signal` aborts; joins their groups meanwhile. */
@@ -466,6 +482,8 @@ export interface LogPresenceApi {
   /** Other devices online now. */
   online(): readonly LogPresenceEntry[]
   get(device: string): LogPresenceEntry | undefined
+  /** Each session's presence (a device's tabs and processes each publish their own; `list` merges them per device). */
+  members(): readonly LogPresenceMember[]
   onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void
   readonly ttlMs: number
 }
@@ -476,10 +494,18 @@ export interface LogPeersApi {
   /** Linked peers now. */
   list(): readonly LogPeerInfo[]
   onChange(listener: (peers: readonly LogPeerInfo[]) => void): () => void
-  /** The open link to `peer`: a `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection`. */
-  connection(peer: string): LogPeerLinkConnection | undefined
-  /** Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have room); resolves once open. */
-  connect(peer: string, options?: { readonly signal?: AbortSignal }): Promise<LogPeerLinkConnection>
+  /**
+   * The open link to `peer` (to its `session`, else to the one of its sessions linked longest): a
+   * `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a
+   * `WorkerLogPeerConnection`.
+   */
+  connection(peer: string, session?: string): LogPeerLinkConnection | undefined
+  /**
+   * Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have
+   * room); resolves once open. `session`: that session of `peer` alone (as its presence member
+   * names it), else each of its online sessions.
+   */
+  connect(peer: string, options?: { readonly signal?: AbortSignal; readonly session?: string }): Promise<LogPeerLinkConnection>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
@@ -495,20 +521,17 @@ export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions }
 export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 
 /**
- * While the pushed stream will not open, the session reads the relay by plain request (no call held
- * open): every 10 s while it listens with no peer link (signals and rendezvous reach it only through
- * the relay), every 30 s otherwise, at least a minute in a hidden tab; every second for a while
- * after it relays a frame or a read brings signals.
+ * The signal stream is a session's only channel to the relay. When it drops, or will not open, the
+ * session opens another after `SIGNAL_STREAM_RETRY_MS`, doubling with each failure in a row up to
+ * `SIGNAL_STREAM_RETRY_MAX_MS` (a quarter more at random, so members part from a shared outage at
+ * different times). Its links carry signals among members meanwhile.
  */
-const SIGNAL_READ_RELAY_MS = 10_000
-const SIGNAL_READ_MS = 30_000
-const SIGNAL_READ_HIDDEN_MS = 60_000
-/**
- * For this long after the session relays a frame or a read brings signals (a rendezvous takes
- * several round trips through the relay), it reads every `SIGNAL_READ_ACTIVE_MS`.
- */
-const SIGNAL_READ_ACTIVE_WINDOW_MS = 30_000
-const SIGNAL_READ_ACTIVE_MS = 1_000
+export const SIGNAL_STREAM_RETRY_MS = 250
+export const SIGNAL_STREAM_RETRY_MAX_MS = 4_000
+/** A stream open at least this long ended normally; one that closed sooner counts as a failed attempt (a server that keeps closing them). */
+export const SIGNAL_STREAM_STABLE_MS = 30_000
+/** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
+const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
  * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
@@ -524,6 +547,8 @@ interface StoredOperation {
   readonly parts: number
   readonly authorTimeMs: number
   readonly visibility: 'public' | 'encrypted'
+  /** Facts it was signed as before (`LogOperationInspection.revisions`). */
+  readonly revisions?: readonly { readonly factId: string; readonly code: string }[]
 }
 
 /** A command `LogApplicationSession.history()` lists: final, or provisional in the current fold. */
@@ -577,8 +602,10 @@ export interface LogApplicationStatus {
   readonly syncError: string | null
   readonly canAuthor: boolean
   /**
-   * This device stopped reading at a fact it holds no key for yet (`LogSession.awaitingKeys`): a
-   * member that holds the key seals it to this device. Until then the state shows what came before.
+   * This device stopped reading at a fact it holds no key for yet (`LogSession.awaitingKeys`), or
+   * holds nothing yet of a domain it may read but has no key for (the domain waits for the key to
+   * start from its checkpoint): a member that holds the key seals it to this device. Until then the
+   * state shows what came before.
    */
   readonly awaitingKeys: boolean
   /**
@@ -831,6 +858,8 @@ export class LogApplicationSession {
   #revision = 0
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
   readonly #settleWaiters = new Set<() => void>()
+  /** Callers awaiting a write's local outcome (`materialized`): woken by every change, never a sync. */
+  readonly #foldWaiters = new Set<() => void>()
   #timer: ReturnType<typeof setTimeout> | null = null
   #syncing: Promise<void> | null = null
   #syncAgain = false
@@ -956,6 +985,7 @@ export class LogApplicationSession {
         }
       }
       for (const w of [...this.#settleWaiters]) w()
+      for (const w of [...this.#foldWaiters]) w()
     })
   }
 
@@ -1001,6 +1031,8 @@ export class LogApplicationSession {
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
+    // Before any pull or link: an empty domain starts from its checkpoint
+    app.#holdEmptyDomains()
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
@@ -1043,15 +1075,12 @@ export class LogApplicationSession {
         if (spec === undefined || !app.isReader(device)) return false
         return domainLabel(spec) === 'public' || app.holdsGroup(domainLabel(spec), device)
       },
-      selfReads: domain => {
-        const spec = app.session.peerDomain(domain)
-        return spec !== undefined && (domainLabel(spec) === 'public' || app.session.getGroupKey(domainLabel(spec)) !== null)
-      },
-      connect: async (peer, signal) => {
+      selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
+      connect: async (peer, peerSession, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
         const common = {
-          peer, signal,
+          peer, peerSession, signal,
           ...(configuration !== undefined ? { configuration } : {}),
           ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         }
@@ -1101,7 +1130,7 @@ export class LogApplicationSession {
       get enabled() { return app.#mesh !== null },
       list: () => app.#mesh?.list() ?? [],
       onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
-      connection: peer => app.#mesh?.connection(peer),
+      connection: (peer, session) => app.#mesh?.connection(peer, session),
       connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
       settled: () => app.#mesh?.settled() ?? Promise.resolve(),
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
@@ -1489,6 +1518,21 @@ export class LogApplicationSession {
     return this.session.finality(domain ?? this.#defaultDomain())
   }
 
+  /**
+   * Ask a topic's program against its domain's final state (`LogSession.queryFinal`): every replica
+   * holding that prefix answers alike and no later fact changes the answer; `pending` until then.
+   */
+  queryFinal(topic: string, input: unknown = null): ReturnType<LogSession['queryFinal']> {
+    const domain = this.session.domainOfTopic(topic)
+    if (domain === undefined) return Promise.resolve({ kind: 'pending', reason: 'topic-not-bound' })
+    return this.session.queryFinal(domain, topic, input)
+  }
+
+  /** A fact's standing here: final, accepted (inclusion certain), provisional, refused or unknown; by default in the default domain. */
+  factStatus(factId: string, domain?: string): FactStatus {
+    return this.session.factStatus(domain ?? this.#defaultDomain(), factId)
+  }
+
   #defaultDomain(): string {
     return (this.genesis.domains.find(d => d.isDefaultDomain) ?? this.genesis.domains[0]!).domain
   }
@@ -1565,8 +1609,9 @@ export class LogApplicationSession {
     return outcomeOf(record.factId, this.revision, outcomes)
   }
 
-  #operation(operationId: string, record: StoredOperation): LogOperation {
+  #operation(operationId: string, first: StoredOperation): LogOperation {
     const inspect = (): LogOperationInspection => {
+      const { record, revisions } = this.#current(operationId, first)
       const materialized = this.#outcomes(record)
       return {
         applicationId: this.applicationId,
@@ -1582,17 +1627,42 @@ export class LogApplicationSession {
         finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
         status: this.#status(record),
         excluded: false,
+        revisions,
       }
     }
     return {
-      id: record.factId,
+      // The fact it was first signed as, across revisions and reopens
+      id: first.revisions?.[0]?.factId ?? first.factId,
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
-      materialized: options => this.#folded(record, options?.signal),
+      materialized: () => this.#folded(operationId, first),
       retained: () => Promise.resolve([]),
-      finalized: options => this.#settled(record, options?.signal),
+      finalized: options => this.#settled(operationId, first, options?.signal),
     }
+  }
+
+  /**
+   * Where write `first` stands now: a write the guest limits refused (`quota`) is written again as a
+   * new fact by the session (`LogSession.revisedWrite`); the record follows it (and is kept so), and
+   * the facts it replaced are its revisions.
+   */
+  #current(operationId: string, first: StoredOperation): { readonly record: StoredOperation; readonly revisions: readonly { readonly factId: string; readonly code: string }[] } {
+    const known = this.#operations.get(operationId) ?? first
+    const revisions = [...(known.revisions ?? [])]
+    let record = known
+    for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
+      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? 'quota' })
+      const fact = this.session.knownFact(record.domain, next)
+      record = { ...record, factId: next, authorTimeMs: fact?.authorTime ?? record.authorTimeMs, revisions }
+    }
+    if (record !== known) {
+      this.#operations.set(operationId, record)
+      const bytes = utf8(JSON.stringify(record))
+      void this.#store.put(this.#operationKey(operationId), bytes).catch(() => undefined)
+      void this.#store.put(this.#factOperationKey(record.factId), bytes).catch(() => undefined)
+    }
+    return { record, revisions }
   }
 
   /** Where a write of this device stands (`refused`: the service refused it for good, or its signers refused it as late). */
@@ -1602,23 +1672,37 @@ export class LogApplicationSession {
     return status === 'unknown' ? 'provisional' : status
   }
 
-  /** Its outcome as folded here, once this device has folded it (never waits for finality). */
-  #folded(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
-    return this.#whenOutcome(record, () => this.#outcomes(record), signal)
+  /**
+   * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
+   * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
+   * way, a fold interrupted before it) answers on the change that brings it. A write refused past
+   * the guest limits and written again in a later window (`quota`) answers for its current revision.
+   */
+  #folded(operationId: string, first: StoredOperation): Promise<LogMaterialized> {
+    return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record))
   }
 
-  #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+  #settled(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     // Final, not merely settled: an earlier peer write still to be pulled could change the outcome
-    return this.#whenOutcome(record, () =>
+    return this.#whenOutcome(operationId, first, this.#settleWaiters, record =>
       this.session.factStatus(record.domain, record.factId) === 'final' ? this.#outcomes(record) : null, signal)
   }
 
-  #whenOutcome(record: StoredOperation, outcome: () => LogMaterialized | null, signal?: AbortSignal): Promise<LogMaterialized> {
-    // A write the service refused for good is final too: it never reaches the log
+  #whenOutcome(
+    operationId: string,
+    first: StoredOperation,
+    waiters: Set<() => void>,
+    outcome: (record: StoredOperation) => LogMaterialized | null,
+    signal?: AbortSignal,
+  ): Promise<LogMaterialized> {
+    // A write the service refused for good is final too: it never reaches the log (unless it was
+    // written again in a later window: past the guest limits, `quota`)
     const read = (): LogMaterialized | null => {
+      const { record } = this.#current(operationId, first)
       const refused = this.session.refusalOf(record.factId)
+      if (refused?.code === 'quota' && this.session.requeuePending(record.factId)) return null
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
-      return outcome()
+      return outcome(record)
     }
     const now = read()
     if (now !== null) return Promise.resolve(now)
@@ -1627,16 +1711,16 @@ export class LogApplicationSession {
         // A closed log session answers no read: a waiter its abort wakes after `close` ends here
         const got = this.session.closed ? null : read()
         if (got !== null) {
-          this.#settleWaiters.delete(check)
+          waiters.delete(check)
           resolve(got)
         } else if (this.#closed || this.session.closed || signal?.aborted === true) {
-          this.#settleWaiters.delete(check)
+          waiters.delete(check)
           reject(new Error(this.#closed || this.session.closed ? 'SESSION_CLOSED' : 'ABORTED'))
         }
       }
-      this.#settleWaiters.add(check)
+      waiters.add(check)
       signal?.addEventListener('abort', check, { once: true })
-      this.#kick(0)
+      if (waiters === this.#settleWaiters) this.#kick(0)
     })
   }
 
@@ -2486,8 +2570,46 @@ export class LogApplicationSession {
   /** Boot from the host once, for a device that is not a member yet. */
   async #boot(): Promise<void> {
     if (!this.#needsBoot) return
-    await this.session.bootFromHost()
+    await this.#bootFromHost()
     this.#needsBoot = false
+  }
+
+  /**
+   * Boot from the host, starting each empty domain it can read from the answer's checkpoint
+   * (every boot of the application does: a joining device's first one included).
+   */
+  #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
+    return this.session.bootFromHost(this.#checkpointTrust === 'none'
+      ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
+      : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+  }
+
+  /** Whether this device reads `domain` now: a public domain, or one whose group key it holds. */
+  #readable(domain: string): boolean {
+    const spec = this.session.peerDomain(domain)
+    return spec !== undefined && (domainLabel(spec) === 'public' || this.session.getGroupKey(domainLabel(spec)) !== null)
+  }
+
+  /**
+   * Hold every empty domain for its checkpoint (`LogSession.holdForCheckpoint`): a device that
+   * holds nothing of a domain starts it from the newest trusted checkpoint, never from what a peer
+   * or a pull hands it first. Released once a boot tried the checkpoint with the domain readable.
+   */
+  #holdEmptyDomains(): void {
+    if (this.#checkpointTrust === 'none') return
+    for (const spec of this.session.peerDomains()) {
+      if (!this.session.holdsFacts(spec.domain) && this.session.checkpointBaseOf(spec.domain) === undefined) this.session.holdForCheckpoint(spec.domain, true)
+    }
+  }
+
+  /** A domain held for its checkpoint that this device reads now (its key arrived): boot again to try it. */
+  #checkpointDue(): boolean {
+    for (const spec of this.session.peerDomains()) {
+      if (!this.session.heldForCheckpoint(spec.domain)) continue
+      if (this.session.holdsFacts(spec.domain)) { this.session.holdForCheckpoint(spec.domain, false); continue }
+      if (this.#readable(spec.domain)) return true
+    }
+    return false
   }
 
   /**
@@ -2610,7 +2732,7 @@ export class LogApplicationSession {
    */
   async unlockWith(keyring: LogPrincipalIdentity): Promise<number> {
     if (this.#needsBoot) {
-      await this.session.bootFromHost()
+      await this.#bootFromHost()
       this.#needsBoot = false
     }
     const gained = await this.session.adoptGroupKeys(keyring)
@@ -2697,7 +2819,7 @@ export class LogApplicationSession {
    */
   async join(how: LogJoin): Promise<void> {
     if (this.#needsBoot) {
-      await this.session.bootFromHost()
+      await this.#bootFromHost()
       this.#needsBoot = false
     }
     if (how.displayName !== undefined && !validDisplayName(how.displayName)) {
@@ -2989,7 +3111,7 @@ export class LogApplicationSession {
       clearTimeout(this.#timer)
       this.#timer = null
     }
-    const boot = this.#needsBoot
+    const boot = this.#needsBoot || this.#checkpointDue()
     this.#syncing = this.#runSync(boot).finally(() => {
       this.#syncing = null
       if (this.#closed) return
@@ -3010,11 +3132,11 @@ export class LogApplicationSession {
         // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
         // what unblocks it need not come with a notice; it backs off while nothing changes.
-        this.#kick(Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#waitStreak++, 5)))
+        this.#kick(backoffMs(Math.min(this.#waitStreak++, 5), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 }))
       } else if (this.#intervalMs === 0 && this.#settleWaiters.size > 0 && this.session.online) {
         // Without a timer, someone awaiting a final outcome would otherwise wait for an unrelated
         // write or sync after a failed pass: keep syncing, backing off, until it lands.
-        this.#kick(Math.min(5_000, 50 * 2 ** Math.min(this.#waitStreak++, 7)))
+        this.#kick(backoffMs(Math.min(this.#waitStreak++, 7), { baseMs: 50, maxMs: 5_000, jitter: 0 }))
       } else {
         this.#waitStreak = 0
       }
@@ -3045,7 +3167,7 @@ export class LogApplicationSession {
     const wait = due - this.session.nowMs()
     const delay = wait > 0
       ? (this.#anchorOverdue = 0, wait + 50)
-      : Math.min(60_000, 1_000 * 2 ** Math.min(this.#anchorOverdue++, 6))
+      : backoffMs(Math.min(this.#anchorOverdue++, 6), { baseMs: 1_000, maxMs: 60_000, jitter: 0 })
     const at = Date.now() + delay
     if (this.#anchorTimer !== null && this.#anchorTimerAt <= at) return
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
@@ -3076,6 +3198,10 @@ export class LogApplicationSession {
   /** Whether this device stopped at a fact of a group it is entitled to and has no key for yet. */
   #awaitingKeys(): boolean {
     for (const { group } of this.session.awaitingKeys.values()) if (this.session.authority === null || this.holdsGroup(group)) return true
+    // An empty domain held for its checkpoint is not read until its key comes
+    for (const spec of this.session.peerDomains()) {
+      if (domainLabel(spec) !== 'public' && this.session.heldForCheckpoint(spec.domain) && this.session.getGroupKey(domainLabel(spec)) === null && this.holdsGroup(domainLabel(spec))) return true
+    }
     return false
   }
 
@@ -3085,7 +3211,7 @@ export class LogApplicationSession {
   #fallbackDelay(): number {
     if (this.#waiting()) { this.#idleStreak = 0; return this.#intervalMs }
     if (this.#visibilityDocument?.visibilityState === 'hidden') return 300_000
-    return Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#idleStreak++, 30))
+    return backoffMs(Math.min(this.#idleStreak++, 30), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 })
   }
 
   readonly #visibilityChanged = (): void => {
@@ -3136,9 +3262,7 @@ export class LogApplicationSession {
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
       if (boot) {
-        const { response } = await this.session.bootFromHost(this.#checkpointTrust === 'none'
-          ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
-          : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+        const { response } = await this.#bootFromHost()
         afterBoot = response
         this.#needsBoot = false
       }
@@ -3155,9 +3279,12 @@ export class LogApplicationSession {
       await this.#migrateKeyrings()
       await this.#rotateStale()
       await this.#deliverKeys()
-      for (const root of [...this.#unpublished]) {
-        await this.session.publishContent([root])
-        this.#unpublished.delete(root)
+      // What waited (put offline, or refused) goes in few requests, not one per root
+      const waiting = [...this.#unpublished]
+      for (let i = 0; i < waiting.length; i += PUBLISH_ROOTS_PER_REQUEST) {
+        const roots = waiting.slice(i, i + PUBLISH_ROOTS_PER_REQUEST)
+        await this.session.publishContent(roots)
+        for (const root of roots) this.#unpublished.delete(root)
       }
       // Keys that arrived let the next pass read and send what waited for them
       if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
@@ -3186,6 +3313,9 @@ export class LogApplicationSession {
       await this.#startFromCheckpointsNow(response, rebase)
     } finally {
       this.#readingCheckpoints = false
+      // Tried with the domain readable (installed, refused or none offered): the domain reads on
+      // from here. One this device cannot read yet stays held until its key arrives.
+      for (const spec of this.session.peerDomains()) if (this.#readable(spec.domain)) this.session.holdForCheckpoint(spec.domain, false)
     }
   }
 
@@ -3352,14 +3482,10 @@ export class LogApplicationSession {
       isReader: device => app.isReader(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
-      // One relay send at a time: a burst (rendezvous, presence) never takes the connections a
-      // sync needs (a browser opens about six per host over HTTP/1.1)
+      // One relay send at a time, in order, on the signal stream
       relay: (_topic, frame, to) => {
-        app.#relayActiveUntil = Date.now() + SIGNAL_READ_ACTIVE_WINDOW_MS
         const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to))
         app.#relayChain = sent.then(() => undefined, () => undefined)
-        // Reading by plain request: read soon for the answer rather than at the idle pace
-        void sent.then(() => app.#signalReadWait?.abort(), () => undefined)
         return sent.then(() => undefined)
       },
       wakeRelay: () => app.#startSignalLoop(),
@@ -3368,10 +3494,6 @@ export class LogApplicationSession {
   }
 
   #relayChain: Promise<void> = Promise.resolve()
-  /** Until when plain relay reads run fast (a rendezvous or a conversation under way). */
-  #relayActiveUntil = 0
-  /** The wait between two plain relay reads, while one is pending. */
-  #signalReadWait: AbortController | null = null
 
   /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
   #mayUseSignals(author: string): boolean {
@@ -3413,9 +3535,9 @@ export class LogApplicationSession {
     }
   }
 
-  /** Whether the relay loop has something to deliver to: signals, presence or change notices. */
+  /** Whether the relay loop has something to deliver to (signals, presence or change notices) over a connection that carries signals. */
   #relayWanted(): boolean {
-    return (this.#signalEngine?.listening ?? false) || (this.session.canWatchSignals && this.#changeWatch)
+    return this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
   }
 
   /**
@@ -3464,20 +3586,16 @@ export class LogApplicationSession {
     ;(check as { unref?: () => void }).unref?.()
   }
 
-  /** The next plain read of the relay while no pushed stream is open (`SIGNAL_READ_*`). */
-  #signalReadDelay(): number {
-    if (Date.now() < this.#relayActiveUntil) return SIGNAL_READ_ACTIVE_MS
-    const alone = (this.#signalEngine?.listening ?? false) && (this.#mesh?.list().length ?? 0) === 0
-    const base = alone ? SIGNAL_READ_RELAY_MS : SIGNAL_READ_MS
-    return this.#visibilityDocument?.visibilityState === 'hidden' ? Math.max(base, SIGNAL_READ_HIDDEN_MS) : base
+  /** The wait before the next signal stream after `failures` failed or dropped ones in a row (`SIGNAL_STREAM_RETRY_*`). */
+  static signalStreamRetryMs(failures: number, random = Math.random): number {
+    return Math.min(SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16)) * (1 + random() / 4)
   }
 
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
-  async #waitForSignalRetry(delayMs: number, deniedAt?: number, read = false): Promise<void> {
+  async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
     if (this.#closed || !this.#relayWanted()) return
     const stop = new AbortController()
     this.#signalWatchStop = stop
-    if (read) this.#signalReadWait = stop
     await new Promise<void>(resolve => {
       const done = () => {
         clearTimeout(timer)
@@ -3493,19 +3611,16 @@ export class LogApplicationSession {
       if (unsubscribe !== null) check() // Authority may have advanced during the failed request.
     })
     this.#signalWatchStop = null
-    if (this.#signalReadWait === stop) this.#signalReadWait = null
   }
 
   async #runSignalLoop(): Promise<void> {
     let ring: string | null = null
     let after = 0
-    const watch = this.session.canWatchSignals
-    // A stream that would not open (offline, a proxy refusing upgrades) is retried after a while;
-    // the loop reads by plain request meanwhile, so neither signals nor change notices stop
-    let pollUntil = 0
+    // Streams that failed or dropped in a row (the next one waits `signalStreamRetryMs`), and
+    // refusals in a row (a listener the relay refused waits longer, or for an authority change)
     let streamFailures = 0
-    let failures = 0
-    /** Whether the relay answered this loop yet (a stream opened or a read returned). */
+    let refusals = 0
+    /** Whether a stream of this loop opened yet. */
     let reached = false
     let delivering: Promise<void> = Promise.resolve()
     const deliver = (signals: readonly RelayedSignal[]) => {
@@ -3528,56 +3643,38 @@ export class LogApplicationSession {
       }
       const authorityCount = this.session.authority?.size ?? 0
       const requestedAt = Date.now()
+      // Pushed by the service until the stream ends; then another, from the cursor
+      const stop = new AbortController()
+      this.#signalWatchStop = stop
+      let refused = false
+      let openedAt = 0
       try {
-        if (watch && Date.now() >= pollUntil) {
-          // Pushed by the service until the stream ends; then reconnect from the cursor
-          const stop = new AbortController()
-          this.#signalWatchStop = stop
-          try {
-            await this.session.watchSignals({ ring, after }, batch => {
-              ring = batch.ring
-              after = batch.cursor
-              // The first batch answers the stream's signed request: it is open. Back after a drop,
-              // this device announces itself again (the others may have let its presence lapse)
-              if (!this.#pushed && (reached || failures > 0)) this.#signalEngine?.presence.announce()
-              reached = true
-              failures = 0
-              streamFailures = 0
-              this.#setPushed(true)
-              deliver(batch.signals)
-            }, stop.signal)
-            // A socket that closed before the first batch never confirmed access. Try the read path.
-            if (!stop.signal.aborted && !this.#pushed) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
-          } finally {
-            this.#signalWatchStop = null
-            this.#setPushed(false)
-          }
-          await this.#waitForSignalRetry(1_000)
-          continue
-        }
-        const res = await this.session.readSignals({ ring, after })
-        if (res.signals.some(s => s.topic !== LOG_CHANGED_SIGNAL)) this.#relayActiveUntil = Date.now() + SIGNAL_READ_ACTIVE_WINDOW_MS
-        if (failures > 0) this.#signalEngine?.presence.announce()
-        reached = true
-        failures = 0
-        ring = res.ring
-        after = res.cursor
-        deliver(res.signals)
-        await this.#waitForSignalRetry(this.#signalReadDelay(), undefined, true)
+        await this.session.watchSignals({ ring, after }, batch => {
+          if (openedAt === 0) openedAt = Date.now()
+          ring = batch.ring
+          after = batch.cursor
+          // The first batch answers the stream's signed request: it is open. Back after a drop,
+          // this device announces itself again (the others may have let its presence lapse)
+          if (!this.#pushed && reached) this.#signalEngine?.presence.announce()
+          reached = true
+          refusals = 0
+          this.#setPushed(true)
+          deliver(batch.signals)
+        }, stop.signal)
       } catch (err) {
-        this.#signalWatchStop = null
-        if (this.#closed) break
         this.#noteRetryAfter(err, requestedAt)
-        const message = (err as Error | null)?.message
-        if (message === 'SIGNAL_WATCH_UNAVAILABLE') {
-          // No pushed stream now: read now and then, and try the stream again later.
-          pollUntil = Date.now() + Math.min(5 * 60_000, 5_000 * 2 ** Math.min(streamFailures++, 6))
-        } else {
-          const denied = message === 'SIGNAL_UNAUTHORIZED'
-          const delay = Math.min(60_000, (denied ? 10_000 : 2_000) * 2 ** Math.min(failures++, 5))
-          await this.#waitForSignalRetry(delay, denied ? authorityCount : undefined)
-        }
+        refused = (err as Error | null)?.message === 'SIGNAL_UNAUTHORIZED'
+      } finally {
+        this.#signalWatchStop = null
+        this.#setPushed(false)
       }
+      if (this.#closed) break
+      // Only a stream that lived counts as healthy: one closed right after it opened backs off like a failure
+      if (openedAt !== 0 && Date.now() - openedAt >= SIGNAL_STREAM_STABLE_MS) streamFailures = 0
+      // Refused: later, or when the authority changes. Ended, dropped or never opened (offline, a
+      // proxy refusing upgrades): soon again, never a slower path
+      if (refused) await this.#waitForSignalRetry(Math.min(60_000, 10_000 * 2 ** Math.min(refusals++, 5)), authorityCount)
+      else await this.#waitForSignalRetry(LogApplicationSession.signalStreamRetryMs(streamFailures++))
     }
     await delivering
     this.#signalLoopRunning = false
@@ -3600,6 +3697,8 @@ export class LogApplicationSession {
     return this.#signalsApi = {
       available: true,
       get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
+      get session() { return app.#signalsEngine.session },
+      get canSend() { return app.#signalsEngine.canSend },
       send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
       subscribe: (options = {}) => app.#signalsEngine.subscribe(options),
       join: topic => {
@@ -3629,6 +3728,7 @@ export class LogApplicationSession {
       list: () => app.#signalsEngine.presence.entries(),
       online: () => app.#signalsEngine.presence.online(),
       get: device => app.#signalsEngine.presence.get(device),
+      members: () => app.#signalsEngine.presence.members(),
       onChange: listener => app.#signalsEngine.presence.onChange(listener),
       get ttlMs() { return app.#signalsEngine.presence.ttlMs },
     }
@@ -3688,11 +3788,14 @@ export class LogApplicationSession {
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
     if (options.shared === true) {
       if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+      // The branch starts from what this device shows now, its base named in the child's genesis;
+      // send this device's writes first, so every participant can fetch the facts it names
+      await this.sync()
       const forked = await this.session.fork({
         domain,
         scope: { domain },
         lifetime: 'ephemeral',
-        baseCut: 'settled',
+        baseCut: 'current',
         following: options.follow === true ? { domain } : 'none',
       })
       if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
@@ -3892,8 +3995,52 @@ export class LogApplicationSession {
       builtins: this.builtins,
       syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
     })
-    await child.sync()
+    try {
+      await child.sync()
+      await this.#checkBranchBase(domain, genesis, child)
+    } catch (err) {
+      await child.close()
+      throw err
+    }
     return this.#wrapSharedBranch(domain, child, genesis)
+  }
+
+  /**
+   * A participant forks from the base the child's genesis names (`ForkBase`), never another: fold
+   * it from this log (syncing once if a fact of it is missing here), and require the child to bind
+   * every topic the base binds, at the state the base folds to. Refuses with
+   * `BRANCH_BASE_MISSING` (no base named, or not a child of this log), `BRANCH_BASE_UNAVAILABLE`
+   * (its facts are not all here after a sync), `BRANCH_BASE_INCOMPLETE` (a topic unbound in the
+   * child) or `BRANCH_BASE_MISMATCH:<topic>`.
+   */
+  async #checkBranchBase(domain: string, genesis: DomainLogGenesis, child: LogApplicationSession): Promise<void> {
+    const base = genesis.origin?.base
+    if (base === undefined || genesis.origin?.parentLogId !== this.logId || base.domain !== domain) throw new Error('BRANCH_BASE_MISSING')
+    const foldBase = async () => {
+      try { return await this.session.foldForkBase(base) } catch (err) {
+        if (err instanceof Error && err.message.startsWith('FORK_BASE_')) return { kind: 'missing' as const }
+        throw err
+      }
+    }
+    let folded = await foldBase()
+    if (folded.kind === 'missing') {
+      await this.sync()
+      folded = await foldBase()
+    }
+    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')
+    const expected = new Map<string, string>()
+    for (const b of this.session.authority?.latest().registers.bindings.values() ?? []) {
+      if (b.domain !== domain) continue
+      const state = folded.engine.getTopicState(b.topic)
+      expected.set(b.topic, forkStateDigest(state === undefined ? b.initialState : state))
+    }
+    const bound = new Map<string, string>()
+    for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) bound.set(b.topic, forkStateDigest(b.initialState))
+    for (const [topic, digest] of expected) {
+      const got = bound.get(topic)
+      if (got === undefined) throw new Error(`BRANCH_BASE_INCOMPLETE:${topic}`)
+      if (got !== digest) throw new Error(`BRANCH_BASE_MISMATCH:${topic}`)
+    }
   }
 
   #wrapSharedBranch(domain: string, child: LogApplicationSession, genesis: DomainLogGenesis): LogBranch {
@@ -3919,22 +4066,24 @@ export class LogApplicationSession {
       get pending() { return [...pending] },
       submit: async (submission): Promise<LogBranchSubmitResult> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        // The branch's fold answers, as for any write (submit pushes it on its own); finality on
+        // the child log stays the caller's opt-in
         const op = await child.submit(submission)
-        await child.sync()
-        const fin = await op.finalized()
+        const done = await op.materialized()
         const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))
-        const settled = child.session.finalCommand(domain, op.id)
+        const final = child.session.factStatus(domain, op.id) === 'final'
+        const engine = child.session.getEngine(domain)
         const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
-          const sp = settled?.parts[i]
+          const o = final ? child.session.settledOutcome(domain, op.id, i) : engine.getOutcome(op.id, i)
           return {
             topic: p.topic,
             command: p.command,
-            outcome: sp?.outcome === 'accepted' || (sp === undefined && fin.outcome === 'accepted') ? 'accepted' : 'rejected',
-            reason: sp?.reason ?? fin.rejectionCode,
+            outcome: o?.status === 'accepted' || (o === undefined && done.outcome === 'accepted') ? 'accepted' : 'rejected',
+            reason: o?.reason ?? done.rejectionCode,
             fuel: 0,
           }
         })
-        const accepted = fin.outcome === 'accepted'
+        const accepted = done.outcome === 'accepted'
         if (accepted) {
           pending.push({
             factId: op.id,
@@ -4016,6 +4165,7 @@ export class LogApplicationSession {
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()
+    for (const w of [...this.#foldWaiters]) w()
     // The log session ends with the page: its writes made durable, its foreign subscriptions ended
     // at their services, and every later call on it refused (`LogSession.close`)
     await this.session.close()
