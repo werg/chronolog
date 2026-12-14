@@ -18,6 +18,7 @@ import {
   SIGNED_IN,
   accountSubject,
   isUnboundedSubject,
+  keyringSubject,
   orgSubject,
   subjectKind,
   targetKind,
@@ -48,6 +49,10 @@ export interface AuthorityFacts {
   accountOf(device: string): string | undefined
   /** The device subjects acting for an account. */
   devicesOf(accountId: string): readonly string[]
+  /** The scope a device subject is a keyring for (`admit` with `keyringScope`), if it is one. */
+  keyringScopeOf(device: string): string | undefined
+  /** The device subjects that are keyrings for `scope`. */
+  keyringsOf(scope: string): readonly string[]
   /** `[org subject, until]` of the organization groups a device's join attestation named. */
   attestedGroupsOf(device: string): readonly Until[]
   /** `[member, until]` of a group's direct members. */
@@ -80,8 +85,8 @@ const live = (at: number) => ([, until]: Until): boolean => at <= until
 
 /**
  * Everything `principal` acts as at `at`: itself, its account, the organization groups its join
- * named, `@signed-in` once it acts for an account, `@anyone`, and every group any of those is in
- * (closed over nesting). A revoked device, or a banned device or account, acts as nothing.
+ * named, `@signed-in` once it acts for an account, `keyring:<scope>` when it is a keyring,
+ * `@anyone`, and every group any of those is in (closed over nesting). A revoked device, or a banned device or account, acts as nothing.
  */
 export function subjectsOf(state: AuthorityState, principal: string, at: number): readonly string[] {
   const kind = subjectKind(principal)
@@ -96,6 +101,9 @@ export function subjectsOf(state: AuthorityState, principal: string, at: number)
       base.push(acct, SIGNED_IN)
       for (const [org] of state.attestedGroupsOf(principal).filter(live(at))) base.push(org)
     }
+    // A keyring acts for no account, only as the page's keyrings of its scope
+    const scope = state.keyringScopeOf(principal)
+    if (scope !== undefined) base.push(keyringSubject(scope))
   } else if (kind === 'account') {
     if (state.isBanned(principal)) return []
     base.push(SIGNED_IN)
@@ -215,7 +223,7 @@ export function explain(state: AuthorityState, principal: string, cap: string, t
 }
 
 export interface PrincipalInfo {
-  readonly kind: 'device' | 'agent' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org'
+  readonly kind: 'device' | 'agent' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org' | 'keyring'
   readonly account?: string
 }
 
@@ -251,6 +259,7 @@ export function holders(state: AuthorityState, cap: string, target: string, at: 
     const kind = subjectKind(subject)
     if (kind === 'device') candidates.add(subject)
     else if (kind === 'account') for (const d of state.devicesOf(subject.slice(5))) candidates.add(d)
+    else if (kind === 'keyring') for (const d of state.keyringsOf(subject.slice(8))) candidates.add(d)
     else if (kind === 'group' && depth <= 8) for (const [m, until] of state.membersOf(subject)) { if (at <= until) expand(m, depth + 1) }
     else if (subject !== '' && isUnboundedSubject(subject)) unbounded.add(subject)
   }
@@ -361,6 +370,8 @@ export function governable(state: AuthorityState): boolean {
     const kind = subjectKind(subject)
     if (kind === 'device') return !state.isRevoked(subject) && !state.isBanned(subject)
     if (kind === 'account') return !state.isBanned(subject)
+    // Only an admitter adds keyrings: a scope none is left in governs nothing
+    if (kind === 'keyring') return state.keyringsOf(subject.slice(8)).some(d => !state.isRevoked(d) && !state.isBanned(d))
     if (kind === 'group') return depth < MAX_GROUP_DEPTH && state.membersOf(subject).some(([m, until]) => until === NEVER && alive(m, depth + 1))
     return kind !== null && isUnboundedSubject(subject)
   }

@@ -1746,8 +1746,9 @@ export class LogApplicationSession {
 
   /**
    * Grant `role` on `target` (the page by default; `domain:`, `keys:`, `branch:`, `topic:`) to
-   * `subject`: a key (`pid:`, or a device key in hex), `acct:<id>`, a group (`grp:`), `@anyone`,
-   * `@signed-in` or an attested organization group (`org:<kind>:<id>`). Needs `admit` on the target
+   * `subject`: a key (`pid:`, or a device key in hex), `acct:<id>`, a group (`grp:`), the keyrings
+   * of a scope (`keyring:<scope>`, `enrollKeyring`), `@anyone`, `@signed-in` or an attested
+   * organization group (`org:<kind>:<id>`). Needs `admit` on the target
    * and every capability of the role there; `untilMs` lapses it at that authority time. A grant that
    * narrows who reads a key group rotates its key.
    */
@@ -2726,6 +2727,31 @@ export class LogApplicationSession {
    * One delivery runs at a time (a sync and an admission both deliver): the next one starts from
    * what the last one delivered, so this device seals each lockbox once.
    */
+  /** Keyring scopes whose migration this session tried and the log refused (moved first by another device, a quorum page): not tried again. */
+  readonly #keyringMigrationRefused = new Set<string>()
+
+  /**
+   * Move keyrings admitted before keyrings had scopes (bound to account `keyring:<scope>`) to their
+   * scope, in one fact, when this device holds `admit` (`keyring_migrate`). A device that migrated
+   * them first wins: this fact is then refused, and nothing is lost. A keyring not yet migrated
+   * still opens what it opened (its grants and lockboxes are its key's).
+   * TODO(keyring-migrate): delete with the `keyring_migrate` relation (see its note in datalog-authority.ts).
+   */
+  async #migrateKeyrings(): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined || !this.session.online || !this.can('admit')) return
+    const scopes = new Set<string>()
+    for (const [hex, account] of at.registers.accounts) {
+      const scope = account.startsWith('keyring:') ? account.slice('keyring:'.length) : undefined
+      if (scope !== undefined && isKeyringScope(scope) && !at.registers.revoked.has(hex) && !this.#keyringMigrationRefused.has(scope)) scopes.add(scope)
+    }
+    if (scopes.size === 0) return
+    const list = [...scopes].sort()
+    await this.#authority(list.map(scope => ({ relation: 'keyring_migrate' as const, scope }))).catch(() => {
+      for (const scope of list) this.#keyringMigrationRefused.add(scope)
+    })
+  }
+
   #deliverKeys(recheck: string | null = null): Promise<void> {
     const run = this.#delivering.catch(() => {}).then(() => {
       // Ask the host again about `recheck`'s lockboxes, whatever this device delivered before
@@ -3109,6 +3135,7 @@ export class LogApplicationSession {
       }
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
+      await this.#migrateKeyrings()
       await this.#rotateStale()
       await this.#deliverKeys()
       for (const root of [...this.#unpublished]) {

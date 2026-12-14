@@ -16,6 +16,7 @@ interface Page {
   grants?: [string, string, string, number?][]
   members?: [string, string, number?][]
   accounts?: [string, string][]
+  keyrings?: [string, string][]
   orgs?: [string, string, number?][]
   revoked?: string[]
   banned?: string[]
@@ -49,6 +50,8 @@ function stateOf(page: Page): AuthorityState {
     ...derivedFromResult(result),
     accountOf: d => accounts.get(d),
     devicesOf: a => [...accounts].filter(([, acct]) => acct === a).map(([d]) => d).sort(),
+    keyringScopeOf: d => page.keyrings?.find(([k]) => k === d)?.[1],
+    keyringsOf: scope => (page.keyrings ?? []).filter(([, s]) => s === scope).map(([d]) => d).sort(),
     attestedGroupsOf: d => pick(page.orgs ?? [], r => r[0] === d, r => [`org:${r[1]}`, r[2] ?? NEVER]),
     membersOf: g => pick(groupMembers, r => r[0] === g, r => [r[1], r[2]]),
     isRevoked: d => page.revoked?.includes(d) ?? false,
@@ -83,6 +86,7 @@ describe('vocabulary', () => {
     expect([owner, 'acct:alice', `pn:${'a'.repeat(64)}`, 'grp:team', ANYONE, SIGNED_IN, 'org:github-org:acme'].map(subjectKind))
       .toEqual(['device', 'account', 'pseudonym', 'group', 'anyone', 'signed-in', 'org'])
     expect(['pid:12', 'alice', 'grp:', 'org:acme', 'acct:'].map(subjectKind)).toEqual([null, null, null, null, null])
+    expect(['keyring:recovery', 'keyring:invite:x1', 'keyring:', 'keyring:Recovery'].map(subjectKind)).toEqual(['keyring', 'keyring', null, null])
     expect([PAGE, 'domain:social', 'topic:vm/box', `keys:${'b'.repeat(64)}`, 'branch:main'].map(targetKind))
       .toEqual(['page', 'domain', 'topic', 'keys', 'branch'])
     expect(['pages', 'topic:', 'keys:nothex', 'machine:x'].map(targetKind)).toEqual([null, null, null, null])
@@ -180,6 +184,31 @@ describe('can', () => {
     // A grant's own expiry
     expect(can(s, dave, 'write', 'topic:chat', 400)).toBe(true)
     expect(can(s, dave, 'write', 'topic:chat', 401)).toBe(false)
+  })
+
+  it('reaches keyrings through their scope, never through an account or a sign-in, and lists them as holders', () => {
+    const [kept, other, removed, alice] = [pid(60), pid(61), pid(62), pid(63)]
+    const s = stateOf({
+      ...basePage,
+      grants: [['keyring:recovery', 'reader', `keys:${'c'.repeat(64)}`], ['keyring:recovery', 'owner', PAGE], [SIGNED_IN, 'writer', PAGE]],
+      accounts: [[alice, 'alice']],
+      keyrings: [[kept, 'recovery'], [other, 'central'], [removed, 'recovery']],
+      revoked: [removed],
+    })
+    expect(subjectsOf(s, kept, 0)).toEqual([kept, 'keyring:recovery', ANYONE])
+    expect(can(s, kept, 'read', `keys:${'c'.repeat(64)}`, 0)).toBe(true)
+    expect(can(s, kept, 'govern', PAGE, 0)).toBe(true)
+    // Another scope's keyring, a removed one and an account's device hold none of it
+    expect(can(s, other, 'read', `keys:${'c'.repeat(64)}`, 0)).toBe(false)
+    expect(can(s, other, 'write', PAGE, 0)).toBe(false)
+    expect(can(s, removed, 'read', PAGE, 0)).toBe(false)
+    expect(can(s, alice, 'govern', PAGE, 0)).toBe(false)
+    expect(holders(s, 'govern', PAGE, 0).principals).toEqual([kept])
+    expect(principal(s, 'keyring:recovery')).toEqual({ kind: 'keyring' })
+    // The scope governs while one of its keyrings is left
+    expect(governable(stateOf({ grants: [['keyring:recovery', 'owner', PAGE]], keyrings: [[kept, 'recovery']] }))).toBe(true)
+    expect(governable(stateOf({ grants: [['keyring:recovery', 'owner', PAGE]], keyrings: [[kept, 'recovery']], revoked: [kept] }))).toBe(false)
+    expect(governable(stateOf({ grants: [['keyring:recovery', 'owner', PAGE]] }))).toBe(false)
   })
 
   it('a revoked device, and a banned device or account, holds nothing', () => {

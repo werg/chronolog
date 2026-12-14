@@ -14,6 +14,7 @@ import {
   governable,
   isRuntimeCapability,
   isUnboundedSubject,
+  keyringSubject,
   MAX_GROUP_DEPTH,
   NEVER,
   PAGE,
@@ -485,6 +486,16 @@ export type AuthorityAssertion =
   | { readonly relation: 'admit'; readonly principalHex: string; readonly accountId?: string; readonly keyringScope?: string }
   /** Remove a device (itself, or with `admit` on the page and dominance over everything it holds). */
   | { readonly relation: 'revoke_device'; readonly principalHex: string }
+  /**
+   * Move the keyrings admitted before keyrings had scopes (bound to account `keyring:<scope>`) to
+   * `keyringScope` `scope` (needs `admit`): each such key loses the account binding and becomes a
+   * keyring of the scope, and grants and group memberships naming `acct:keyring:<scope>` name
+   * `keyring:<scope>` instead, so the same keys hold them. Refused when no key acts for the account.
+   * TODO(keyring-migrate): delete this relation, its rule and `LogApplicationSession`'s
+   * `#migrateKeyrings` once no supported client admits keyrings under `keyring:<scope>` accounts
+   * (Tendriller re-pinned past 4be1842e everywhere) and the next protocol break retires logs written before.
+   */
+  | { readonly relation: 'keyring_migrate'; readonly scope: string }
   /**
    * Grant `role` on `target` to `subject` until `untilMs` (authority time; none: no expiry). There is
    * one grant per (subject, role, target): granting again replaces its expiry. Needs `admit` on the
@@ -1187,6 +1198,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'admit', tuple: a.keyringScope !== undefined ? [a.principalHex, a.accountId ?? null, a.keyringScope] : [a.principalHex, a.accountId ?? null] }
     case 'revoke_device':
       return { kind: 'assertion', relation: 'revoke_device', tuple: [a.principalHex] }
+    case 'keyring_migrate':
+      return { kind: 'assertion', relation: 'keyring_migrate', tuple: [a.scope] }
     case 'grant':
       return { kind: 'assertion', relation: 'grant', tuple: [a.subject, a.role, a.target, ...(a.untilMs !== undefined ? [a.untilMs] : [])] }
     case 'revoke_grant':
@@ -1424,6 +1437,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       }
       if (t.length !== 2 || !isStr(t[0]) || !(t[1] === null || isStr(t[1]))) return null
       return { relation: 'admit', principalHex: t[0], ...(isStr(t[1]) ? { accountId: t[1] } : {}) }
+    case 'keyring_migrate':
+      if (t.length !== 1 || !isKeyringScope(t[0])) return null
+      return { relation: 'keyring_migrate', scope: t[0] }
     case 'revoke_device':
       if (t.length !== 1 || !isStr(t[0])) return null
       return { relation: 'revoke_device', principalHex: t[0] }
@@ -2334,6 +2350,7 @@ const AGENT_ACCOUNT = /^(?:agent|mcp):/u
 /** Indexes over the registers a few lookups need, built once per register snapshot. */
 interface RegisterIndexes {
   readonly devicesByAccount: ReadonlyMap<string, readonly string[]>
+  readonly devicesByKeyring: ReadonlyMap<string, readonly string[]>
   readonly membersByGroup: ReadonlyMap<string, readonly Until[]>
   readonly grantsBySubjectTarget: ReadonlyMap<string, readonly Until[]>
   /** Device keys the page knows other than joined ones, by subject: delegation-listed and banned keys. */
@@ -2348,6 +2365,8 @@ function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
       const account = regs.accounts.get(hex) ?? regs.settledJoins.get(hex)
       if (account !== undefined) devicesByAccount.set(account, [...(devicesByAccount.get(account) ?? []), subject])
     }
+    const devicesByKeyring = new Map<string, string[]>()
+    for (const [hex, scope] of regs.keyringScopes) devicesByKeyring.set(scope, [...(devicesByKeyring.get(scope) ?? []), deviceSubjectOf(hex)])
     const membersByGroup = new Map<string, Until[]>()
     for (const m of regs.groupMembers.values()) membersByGroup.set(m.group, [...(membersByGroup.get(m.group) ?? []), [m.member, m.untilMs ?? NEVER]])
     const grantsBySubjectTarget = new Map<string, Until[]>()
@@ -2359,7 +2378,7 @@ function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
     const otherKeys = new Map<string, string>()
     for (const hex of delegatedDevices(regs)) otherKeys.set(deviceSubjectOf(hex), hex)
     for (const b of regs.banned) if (!b.startsWith('account:')) otherKeys.set(deviceSubjectOf(b), b)
-    ix = { devicesByAccount, membersByGroup, grantsBySubjectTarget, otherKeys }
+    ix = { devicesByAccount, devicesByKeyring, membersByGroup, grantsBySubjectTarget, otherKeys }
     INDEXES.set(regs, ix)
   }
   return ix
@@ -2404,6 +2423,11 @@ export function authorityStateOf(genesis: AuthorityGenesis, regs: AuthorityRegis
       return hex === undefined ? undefined : regs.accounts.get(hex) ?? regs.settledJoins.get(hex)
     },
     devicesOf: account => indexesOf(regs).devicesByAccount.get(account) ?? [],
+    keyringScopeOf: device => {
+      const hex = hexOf(device)
+      return hex === undefined ? undefined : regs.keyringScopes.get(hex)
+    },
+    keyringsOf: scope => indexesOf(regs).devicesByKeyring.get(scope) ?? [],
     attestedGroupsOf: device => {
       const hex = hexOf(device)
       return hex === undefined ? [] : (regs.joinGroups.get(hex) ?? []).map(g => [`org:${g}`, NEVER] as const)
@@ -2974,7 +2998,7 @@ export function authorityEvaluationInput(
     groupMembers: [...regs.groupMembers.values()].map(m => [m.group, m.member, m.untilMs ?? NEVER] as const),
     actsAs: [...regs.devices].flatMap(([subject, hex]) => {
       const account = regs.accounts.get(hex) ?? regs.settledJoins.get(hex)
-      return account === undefined ? [] : [[subject, `acct:${account}`] as const]
+      return account === undefined ? [] : [[subject, account] as const]
     }),
     revoked: [...regs.devices].filter(([, hex]) => regs.revoked.has(hex)).map(([subject]) => subject),
     banned: [...regs.banned].map(b => (b.startsWith('account:') ? `acct:${b.slice(8)}` : deviceSubjectOf(b))),
@@ -3116,7 +3140,7 @@ function namesAccount(state: AuthorityState, device: string, at: number): boolea
 
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
-  'admit', 'revoke_device', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban', 'delegate', 'import',
+  'admit', 'revoke_device', 'keyring_migrate', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban', 'delegate', 'import',
   'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'endorse',
 ])
 
@@ -3272,6 +3296,11 @@ export function applyAuthorityFact(
           if (a.keyringScope !== undefined && scope !== undefined && scope !== a.keyringScope) {
             return reject('AUTHORITY_KEYRING_SCOPE', `this keyring serves ${scope}: remove it before giving it another scope`)
           }
+          // A new keyring holds what the scope's keyrings hold (`keyring:<scope>` grants): the admitter must dominate them
+          if (a.keyringScope !== undefined && scope === undefined) {
+            const undom = dominate(keyringSubject(a.keyringScope), `admitting a keyring for ${a.keyringScope}`)
+            if (undom !== null) return undom
+          }
           if (a.accountId !== undefined && a.accountId !== verified) {
             const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`)
             if (undom !== null) return undom
@@ -3295,6 +3324,34 @@ export function applyAuthorityFact(
             if (refused !== null) return refused
           }
           removeDevice(a.principalHex)
+          break
+        }
+        case 'keyring_migrate': {
+          const refused = need('admit', PAGE, 'moving keyrings off their accounts')
+          if (refused !== null) return refused
+          const account = `keyring:${a.scope}`
+          const from = `acct:${account}`
+          const to = keyringSubject(a.scope)
+          const keys = [...next.devices.values()].filter(hex => (next.accounts.get(hex) ?? next.settledJoins.get(hex)) === account)
+          if (keys.length === 0) return reject('AUTHORITY_KEYRING_SCOPE', `no key acts for ${account}`)
+          for (const hex of keys) {
+            next.accounts.delete(hex)
+            next.settledJoins.delete(hex)
+            // A removed key keeps no scope, as `revoke_device` leaves it
+            if (!next.revoked.has(hex)) next.keyringScopes.set(hex, a.scope)
+          }
+          next.displayNames.delete(displayNameKey('', account))
+          // What the account held, its keys now hold as the scope's keyrings
+          for (const [k, g] of [...next.grants]) {
+            if (g.subject !== from) continue
+            next.grants.delete(k)
+            next.grants.set(grantKey(to, g.role, g.target), { ...g, subject: to })
+          }
+          for (const [k, m] of [...next.groupMembers]) {
+            if (m.member !== from) continue
+            next.groupMembers.delete(k)
+            next.groupMembers.set(groupMemberKey(m.group, to), { ...m, member: to })
+          }
           break
         }
         case 'grant':

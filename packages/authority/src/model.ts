@@ -39,12 +39,13 @@ export const ANYONE = '@anyone'
 /** Any device signed in as an attested account. */
 export const SIGNED_IN = '@signed-in'
 
-export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org'
+export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org' | 'keyring'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 const ACCOUNT = /^acct:[^\s\0]{1,256}$/u
 const GROUP = /^grp:[a-z0-9][a-z0-9._-]{0,63}$/u
 const ORG = /^org:[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
+const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
 
 /** The subject a device key acts as: `pid:<principal id>` (SHA-256 of `chronolog/principal/v1` ‖ key). */
 export const deviceSubject = (principalIdHex: string): string => `pid:${principalIdHex}`
@@ -52,6 +53,8 @@ export const accountSubject = (accountId: string): string => `acct:${accountId}`
 export const groupSubject = (name: string): string => `grp:${name}`
 /** An organization group an issuer attested at join (`github-org:acme`). */
 export const orgSubject = (group: string): string => `org:${group}`
+/** The page's keyrings kept for `scope` (`keyring:recovery`): every key admitted with that `keyringScope`. */
+export const keyringSubject = (scope: string): string => `keyring:${scope}`
 
 /** The kind of a subject, or null when it is not one. */
 export function subjectKind(subject: unknown): SubjectKind | null {
@@ -63,6 +66,7 @@ export function subjectKind(subject: unknown): SubjectKind | null {
   if (ACCOUNT.test(subject)) return 'account'
   if (GROUP.test(subject)) return 'group'
   if (ORG.test(subject)) return 'org'
+  if (KEYRING.test(subject)) return 'keyring'
   return null
 }
 
