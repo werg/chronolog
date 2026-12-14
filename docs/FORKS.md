@@ -77,17 +77,47 @@ log a copy descends from (the log itself when it is no copy). A command fact aut
 `LogApplicationSession`) is valid in every log of the family; private domains never take family
 writes (`FAMILY_WRITE_PRIVATE`), and authority facts are always targeted at their own log.
 
-Family facts move between logs with their original signatures:
+A family command has a home: the log it was written in. A copy names itself in the target
+(`{ kind: 'family', rootLogId, logId }`, `familyTarget(genesis)`); a root write names only the root.
+The command enters its home as itself. Every other log of the family takes it only as an
+**import**, never as itself (`FAMILY_NOT_HOME`):
 
-- `familyFacts(after)` lists the family-targeted command facts this device holds final, per public
-  domain; `fetchFamilyFacts(after)` also reaches before a domain's checkpoint by asking the service.
-- `importFamilyFacts(facts, { admitAuthors })` admits them in the receiving log, each under that
-  log's own rules: an author it does not let write is refused. `admitAuthors` (an admin's choice,
-  for example a copy keeping its parent's writers) admits each refused author as that role from just
-  before its earliest refused fact and submits those facts again.
+- An import is a fact a device of the receiving log signs now, `log`-targeted and public, whose one
+  part (`{ kind: 'import', fact }`) carries the family command with its original signature. It is
+  an ordinary fact of that log: it folds at the import's place, is listed, anchored and made final
+  like any other, and a checkpoint covers it.
+- A family command is final in its home before another log sees it, so it is at least a window
+  old. Judged at its original author time it would be refused as late wherever the receiving log's
+  signer had already passed that window. Judged at the import's place, it never is: a write final
+  in one log of the family is never lost to another.
+- The importer must write the command's topics as a member (`UNAUTHORIZED_IMPORT`). The command's
+  author is judged as if it wrote here at the import's place: a member's write, a guest's counted
+  toward the guest limits in the import's window, or refused (`UNAUTHORIZED_WRITE`).
+- A command folds once per log, however many imports carry it: the fold keeps the ids of the
+  commands it took as imports (`DomainFoldState.imported`, carried by checkpoints and committed in
+  the state root once non-empty) and refuses any other import of one of them
+  (`FAMILY_IMPORT_DUPLICATE`). A log never imports its own command (`FAMILY_IMPORT_OWN`) or one dated
+  before its genesis (`BEFORE_GENESIS`).
+- A copy made before imports (its `origin` without `imports: 'redated'`, which `createLog` now sets)
+  still takes untagged family commands as itself; the importer skips those it already holds.
+
+Family facts move between logs this way:
+
+- `familyFacts(after)` lists the family commands this device holds final, per public domain: its
+  own, and those it imported, under the original fact id at the import's time.
+  `fetchFamilyFacts(after)` also reaches before a domain's checkpoint by asking the service.
+- `importFamilyFacts(facts, { admitAuthors })` signs one import per command and submits them, then
+  syncs. Each result says what the receiving log decided: `ok` with the `importId` when it holds
+  (or is still provisional), `known` when it held the command already, otherwise the refusal
+  (`UNAUTHORIZED`, `quota`, `late` for a log's own command, `BEFORE_GENESIS`, ...). `admitAuthors`
+  (an admin's choice, for example a copy keeping its parent's writers) first admits each author that
+  does not write here as a member, as that role, authored now. Its imports are signed after it, so
+  no window the receiving log's signer closes in between can separate them.
+- `finalCommands` and `provisionalCommands` show an imported command at the import's place, by its
+  author, with `imported: { factId, authorTimeMs, importerHex }` naming the original.
 
 Following a parent and merging from a copy are both this: fetch the other log's family facts, then
-import them.
+import them. Importing syncs with the service; nothing waits for finality.
 
 ## What a fork does not do
 

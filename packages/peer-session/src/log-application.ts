@@ -20,7 +20,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65 } from '@chronolog/protocol'
@@ -30,7 +30,7 @@ import type { casMirrorContentSource as casMirrorContentSourceFn } from './conte
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, opensWrites, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
-import { authorityGenesisOf } from './log-session-genesis.js'
+import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
@@ -1368,14 +1368,14 @@ export class LogApplicationSession {
     const commandOf = commandOfUpdate
     // This device's clock, kept above the newest anchor statement (no service clock is trusted)
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
-    let target: { readonly kind: 'family'; readonly rootLogId: string } | undefined
+    let target: Extract<FactTarget, { kind: 'family' }> | undefined
     const publicDomain = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
     if (submission.target === 'family' && !publicDomain) {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
     }
     // A session that writes to its family by default keeps private domains to this log
     if ((submission.target ?? this.#writeTarget) === 'family' && publicDomain) {
-      target = { kind: 'family', rootLogId: familyRootOf(this.genesis) }
+      target = familyTarget(this.genesis)
     }
     const authored = await this.session.authorCommand({
       domain,
@@ -1437,7 +1437,7 @@ export class LogApplicationSession {
       domain, parts,
       ...(submission.operationId !== undefined ? { commandId: submission.operationId } : {}),
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
-        ? { target: { kind: 'family', rootLogId: familyRootOf(this.genesis) } } : {}),
+        ? { target: familyTarget(this.genesis) } : {}),
       ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
     })
@@ -3093,15 +3093,17 @@ export class LogApplicationSession {
 
   /**
    * Admit another family log's command facts with their original signatures (following a parent,
-   * merging from a copy): each under this log's own rules, so an author it does not let write is
-   * refused. Facts are grouped by the domain of their topic here. `admitAuthors` (an admin's
-   * choice, a copy keeping its parent's writers) admits each refused author as that role from
-   * just before its earliest refused fact, then submits those facts again (`LogSession.importFamilyFacts`).
+   * merging from a copy): each enters as an import this device signs now, folded at the import's
+   * place under this log's own rules, so an author it does not let write is refused, and a command
+   * final in its own log is never refused here as late. Facts are grouped by the domain of their
+   * topic here. `admitAuthors` (an admin's choice, a copy keeping its parent's writers) first admits,
+   * as that role, each author that does not write here as a member (`LogSession.importFamilyFacts`).
+   * A result is `ok` only when this log keeps the fact.
    */
-  async importFamilyFacts(facts: readonly SignedFact[], options?: { readonly admitAuthors?: string }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly code?: string; readonly reason?: string }[]> {
+  async importFamilyFacts(facts: readonly SignedFact[], options?: { readonly admitAuthors?: string }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly importId?: string; readonly code?: string; readonly reason?: string }[]> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const byDomain = new Map<string, { index: number; fact: SignedFact }[]>()
-    const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; code?: string; reason?: string }>(facts, () => ({ factId: '', ok: false }))
+    const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; importId?: string; code?: string; reason?: string }>(facts, () => ({ factId: '', ok: false }))
     facts.forEach((fact, index) => {
       const part = fact.parts[0]
       const domain = part?.kind === 'command' ? this.session.domainOfTopic(part.topic) : undefined

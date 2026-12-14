@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { FoldInterruptedError, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
+import { FoldInterruptedError, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
@@ -141,6 +141,8 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
   const named: unknown[] = []
   for (const part of parts) {
     if (part.kind === 'command') named.push(part.input)
+    // An import names what the command it carries names
+    else if (part.kind === 'import') named.push(...namedValues(part.fact.parts))
     // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context]
     else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[7])
     else if (part.kind === 'assertion' && part.relation === 'bind') {
@@ -165,6 +167,9 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
  */
 export function declaredContent(fact: { readonly label: string; readonly parts: readonly FactPart[]; readonly content?: readonly string[] | undefined }): readonly string[] {
   if (fact.label !== 'public') return fact.content ?? []
+  // An import declares what the command it carries declares
+  const imported = importedFactOf(fact)
+  if (imported !== null) return declaredContent(imported)
   const parts = partContent(fact.parts)
   return fact.content === undefined || fact.content.length === 0 ? parts : [...new Set([...parts, ...fact.content])].sort()
 }

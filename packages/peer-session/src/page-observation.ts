@@ -19,7 +19,7 @@ import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, prepa
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, ModulePrograms } from './log-programs.js'
-import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
+import { admitsFact, authorityGenesisOf, authorityRecordOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
 import type { RegistrySegment } from './program-registry.js'
 import { proofVerifierAt } from './page-observation-registry.js'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
@@ -368,7 +368,7 @@ function domainSpecOf(genesis: DomainLogGenesis, domain: string): DomainRecord {
 
 function checkFacts(genesis: DomainLogGenesis, spec: DomainRecord, facts: readonly SignedFact[]): void {
   for (const fact of facts) {
-    if (fact.label !== domainLabel(spec) || !targetMatchesLog(fact.target, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
+    if (fact.label !== domainLabel(spec) || !admitsFact(fact, genesis)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
     if (!verifySignedFact(fact)) throw new Error('PAGE_OBSERVATION_FACT_SIGNATURE')
   }
 }

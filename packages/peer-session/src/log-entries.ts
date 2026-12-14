@@ -2,7 +2,7 @@ import { domainLabel } from './domain-records.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, verifyEnvelopeOuter, type SignedFact } from '@chronolog/kernel'
 import { AuthorityRegisters, AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority } from './datalog-authority.js'
-import { authorityGenesisOf, targetMatchesLog } from './log-session-genesis.js'
+import { admitsFact, authorityGenesisOf, targetMatchesLog } from './log-session-genesis.js'
 import type { DomainLogGenesis, DomainRecord, StoredLogEntry } from './log-session-types.js'
 
 export * from './log-signatures.js'
@@ -65,7 +65,7 @@ export function wellFormedLogEntry(genesis: DomainLogGenesis, spec: DomainRecord
   const body = e.publicFact ?? e.encryptedEnvelope
   // Withdrawn or pruned: the caller checks which (the withdrawn register, a checkpoint)
   if (!body) return spec.domain !== AUTHORITY_DOMAIN
-  return (e.publicFact !== undefined) === (domainLabel(spec) === 'public') && !!e.publicFact !== !!e.encryptedEnvelope && targetMatchesLog(body.target, genesis) &&
+  return (e.publicFact !== undefined) === (domainLabel(spec) === 'public') && !!e.publicFact !== !!e.encryptedEnvelope && (e.publicFact !== undefined ? admitsFact(e.publicFact, genesis) : targetMatchesLog(body.target, genesis)) &&
     body.label === domainLabel(spec) && e.authorTime === (body.authorTime ?? 0) && entryFactId(e) === e.factId
 }
 

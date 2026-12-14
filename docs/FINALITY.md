@@ -162,8 +162,9 @@ refuses it the moment it holds it, and a listing of it holds nothing back. The a
 verifier applies this rule from its context's `genesisMs`, which a session passes from its genesis.
 A session will not author one (`AUTHOR_TIME_BEFORE_GENESIS`, and its own clock is clamped up to the
 genesis), and a service refuses to store one (`BEFORE_GENESIS`). A family import of a parent's
-fact dated before a copy was created is refused the same way: the copy's signers could only have
-vetoed it as late.
+fact dated before a copy was created is refused the same way: the copy's base holds it already.
+An import itself is dated when the copy's device signs it, so it is never late, however old the
+command it carries ([forks](FORKS.md#fork-families-following-and-merging)).
 
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
@@ -432,7 +433,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Checkpoints | `NotaryCheckpoint` at a receipt cut, plus `lastAuthorKey` to detect reinsertion | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen and `lastAuthorKey` is gone |
 | Persistence | Receipted entries, notary cursors and bases | Facts, anchor statements, service cursors and checkpoint bases |
 | Recovery (`restoreHost`) | Notary identity required, receipts replayed | An owner or admin pushes the facts and statements it holds to an empty service, each signer's latest statement with the opening (`completeRestore`), so a service that signs for the log resumes its own chain after it and never signs a position twice. A device that boots hands the service each signer's latest statement it lacks, which a restored service also resumes after. A device with a service signs nothing before it has read the service's statements once (a boot or a pull), so the same key on an emptied store resumes its chain too |
-| Family imports (`importFamilyFacts`) | Folded at receipt time, so an author admitted before the import could write | Folded at the fact's own author time, under the copy's authority at that time. `admitAuthors: role` admits each refused author from just before its earliest refused fact. A fact behind the copy's closed window is refused as late, so a copy follows its parent within the window |
+| Family imports (`importFamilyFacts`) | Folded at receipt time, so an author admitted before the import could write | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`) |
 | Peer fact protocol | Two Negentropy sets (receipted, unreceipted) | One set of facts per domain, items `(authorTime, id)`, plus anchor statements |
 | Guest attestation clock | Authority fold at receipt time, data fold at author time | Author time in both. Expiry is bounded by the open window |
 | Exported views and foreign imports | Cut signed by the source's notary at service time | Cut `(logId, domain, viewName, cutTimeMs, viewRoot)` signed by the source log's creator (the key its genesis names, so an importer checks it without the source's authority). The service computes the root (`draftExportedView`), the creator signs it, and the service stores the signed cut |

@@ -81,10 +81,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   BranchingAndInclusion: [
     ['a second delivery of a fact making a second entry', '  /\\ entries[f] = 0\n', '  /\\ TRUE\n', 'InvOneEntryPerFact'],
-    ['a fact dated before the child\'s genesis admitted, re-applying its base', '  /\\ time[f] >= G\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
+    ['a fact dated before the child\'s genesis imported, re-applying its base', '  /\\ G <= time[f]\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
     ['a copy dated at or before a base fact, which then arrives again', '  /\\ DatedAfterBase(authored, g)\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
-    ['a fact whose target does not cover the child admitted', '  /\\ Covers(target[f])\n', '  /\\ TRUE\n', 'InvTargetCovers'],
-    ['an admitted entry the fold does not apply', "  /\\ count' = count + 1\n", "  /\\ count' = count\n", 'InvEntriesCounted'],
+    ['a fact whose target does not cover the child admitted as itself', '  /\\ AsItself(target[f])\n', '  /\\ TRUE\n', 'InvTargetCovers'],
+    ['a family command of another log taken as itself, then imported too', 'AsItself(k) == k = "lineage"', 'AsItself(k) == k \\in {"lineage", "family"}', 'InvAppliedOnce'],
+    ['a second import of a command applied again', "  /\\ applied' = IF f \\in folded THEN applied ELSE", "  /\\ applied' = IF FALSE THEN applied ELSE", 'InvAppliedOnce'],
+    ['a checkpoint that does not carry the imports its fold took', 'Carried(s) == s', 'Carried(s) == {}', 'InvAppliedOnce'],
+    ['an import the fold does not apply', "ELSE [applied EXCEPT ![f] = @ + 1]\n  /\\ folded'", "ELSE applied\n  /\\ folded'", 'InvTakenApplied'],
+    ['an import judged at the command\'s original author time (a closed window loses a final parent write)', 'ImportPlace(f) == now', 'ImportPlace(f) == time[f]', 'InvFamilyNeverLate'],
   ],
   ContinuationConsent: [
     ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],
@@ -319,7 +323,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
   AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
-  BranchingAndInclusion: { maxStates: 100_000, maxDepth: 48, minStates: 40_000 },
+  BranchingAndInclusion: { maxStates: 200_000, maxDepth: 48, minStates: 150_000 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },

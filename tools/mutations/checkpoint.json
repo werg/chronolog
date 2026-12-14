@@ -46,5 +46,13 @@
     "replace": "    await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
+  },
+  {
+    "id": "checkpoint-imports-not-restored",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "      this.#imported.add(id)\n",
+    "replace": "      void id\n",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
   }
 ]

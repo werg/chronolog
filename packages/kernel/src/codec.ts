@@ -16,7 +16,12 @@ export const HASH_HEX_RE = /^[0-9a-f]{64}$/u
 export type FactTarget =
   | { readonly kind: 'log'; readonly logId: string }
   | { readonly kind: 'lineage'; readonly logId: string }
-  | { readonly kind: 'family'; readonly rootLogId: string }
+  /**
+   * Valid in every log of the fork family rooted at `rootLogId`. `logId` names the copy the command
+   * was written in (its home); absent, its home is the root. A family command enters its home as
+   * itself; any other log of the family takes it as an import (`FactPart` `import`), re-dated there.
+   */
+  | { readonly kind: 'family'; readonly rootLogId: string; readonly logId?: string }
 
 export type FactLabel = string
 
@@ -39,6 +44,15 @@ export type FactPart =
       readonly kind: 'assertion'
       readonly relation: string
       readonly tuple: readonly unknown[]
+    }
+  | {
+      /**
+       * A family command written in another log of the fork family, as its author signed it: the
+       * importing log folds its commands at the import's own place (its author time), under the
+       * importing log's rules for the command's author (`importedFactOf`). The only part of its fact.
+       */
+      readonly kind: 'import'
+      readonly fact: SignedFact
     }
 
 export interface CrossLogLink {
@@ -232,6 +246,11 @@ function assertTarget(target: FactTarget): void {
     assertHashHex(target.logId, 'target.logId')
   } else if (target.kind === 'family') {
     assertHashHex(target.rootLogId, 'target.rootLogId')
+    if (target.logId !== undefined) {
+      assertHashHex(target.logId, 'target.logId')
+      // One form per home: the root's own commands name no `logId`
+      if (target.logId === target.rootLogId) throw new KernelCodecError('CODEC_INVALID_TARGET', 'a family target names its home only when it is not the root')
+    }
   } else {
     throw new KernelCodecError('CODEC_INVALID_TARGET', 'Unknown target kind')
   }
@@ -299,6 +318,8 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
         throw new KernelCodecError('CODEC_INVALID_UPGRADE', 'upgrade.newProgramHash must be a string')
       }
       assertHashHex(rec['newProgramHash'], 'upgrade.newProgramHash')
+    } else if (rec['kind'] === 'import') {
+      validateImportPart(fact, rec['fact'])
     } else {
       throw new KernelCodecError('CODEC_INVALID_PART', 'Unknown fact part kind')
     }
@@ -323,6 +344,32 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
       }
     }
   }
+}
+
+/**
+ * An `import` part: the only part of a public, log-targeted fact that declares and assumes nothing
+ * itself, carrying a signed public family fact of command parts only (never another import).
+ */
+function validateImportPart(outer: UnsignedFact, inner: unknown): void {
+  const invalid = (why: string) => new KernelCodecError('CODEC_INVALID_IMPORT', why)
+  if (outer.parts.length !== 1) throw invalid('an import is the only part of its fact')
+  if (outer.target.kind !== 'log' || outer.label !== 'public') throw invalid('an import is a public fact of its log')
+  if (outer.assumes !== undefined || outer.content !== undefined || outer.commandId !== undefined || outer.crossLinks !== undefined || outer.epoch !== undefined) {
+    throw invalid('an import names nothing but the imported fact')
+  }
+  if (inner === null || typeof inner !== 'object') throw invalid('an import carries a signed fact')
+  const fact = inner as SignedFact
+  validateUnsignedFact(fact)
+  assertSignature(fact.signature, 'import.fact.signature')
+  if (fact.outerNoticeHeader !== undefined) throw invalid('an imported fact carries no notice header')
+  if (fact.target.kind !== 'family' || fact.label !== 'public') throw invalid('only public family facts are imported')
+  if (fact.parts.some(part => part.kind !== 'command')) throw invalid('only command facts are imported')
+}
+
+/** The family fact an `import` fact carries, or null for any other fact. */
+export function importedFactOf(fact: Pick<UnsignedFact, 'parts'>): SignedFact | null {
+  const part = fact.parts.length === 1 ? fact.parts[0]! : undefined
+  return part?.kind === 'import' ? part.fact : null
 }
 
 /** A declared content list (`UnsignedFact.content`, `EncryptedFactEnvelope.content`): 1 to `MAX_FACT_CONTENT` ascending 64-hex ids. */
@@ -411,6 +458,9 @@ export function verifySignedFact(fact: SignedFact): boolean {
     if (!verifyMLDSA65Sync(fact.author, concatBytes(FACT_SIGN_DOMAIN, bodyBytes), fact.signature)) {
       return false
     }
+    // An import vouches for no one: the imported fact holds by its own author's signature
+    const imported = importedFactOf(fact)
+    if (imported !== null && !verifySignedFact(imported)) return false
     if (fact.outerNoticeHeader !== undefined) {
       const factHash = computeFactId(fact)
       if (fact.outerNoticeHeader.factHash !== factHash) return false
