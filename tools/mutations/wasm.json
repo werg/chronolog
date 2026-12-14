@@ -58,8 +58,8 @@
   {
     "id": "wasm-process-proof-fuel-off-by-one",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)",
-    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint) + 1",
+    "find": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)",
+    "replace": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor) + 1",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "charges the exact fuel the runtime meter consumed, across query restarts"
   },
@@ -106,8 +106,8 @@
   {
     "id": "wasm-process-proof-adopt-unbound-executables",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
-    "replace": "    if (casRef(exec.wasmHash) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
+    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||",
+    "replace": "    if (casRef(exec.wasmHash) !== e.module ||",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "runs instead when a proof does not bind or verify, and a claims-only replica waits"
   },
@@ -840,20 +840,36 @@
     "test": "bounds the program a one-shot run starts by its package's fuel budget"
   },
   {
-    "id": "wasm-limits-proof-allowed",
+    "id": "wasm-limits-proof-executable-unbound",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "  if ([...programs.values()].some(p => p.limits !== undefined)) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_limits')\n",
-    "replace": "",
-    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
-    "test": "refuses to prove or adopt a proof of a run whose programs have limits"
+    "find": "      return { bin: e.bin, env: { ...e.env }, ...(limits === undefined ? {} : { limits: { ...limits } }), module: e.module, package: e.package }\n",
+    "replace": "      return { bin: e.bin, env: { ...e.env }, module: e.module, package: e.package }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-child-budget"
   },
   {
-    "id": "wasm-limits-proof-adopted",
+    "id": "wasm-limits-proof-root-unbound",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "    if (exec.limits !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_limits')\n",
+    "find": "    ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),\n",
     "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal and witness for limits-root-budget"
+  },
+  {
+    "id": "wasm-limits-proof-root-floor-dropped",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)\n",
+    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)\n",
     "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
-    "test": "refuses to prove or adopt a proof of a run whose programs have limits"
+    "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
+  },
+  {
+    "id": "wasm-limits-proof-adopt-unchecked",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": " ||\n        stableJson((limitsDoc(exec.limits) ?? null) as JsonValue) !== stableJson((limitsDoc(e.limits) ?? null) as JsonValue)) {\n",
+    "replace": ") {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-program-limits.test.ts",
+    "test": "proves a run under its programs' limits, which the pre-state binds, and adopts no other limits"
   },
   {
     "id": "wasm-limits-grow-refusal-outcome",

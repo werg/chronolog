@@ -16,6 +16,13 @@
 \* public or private alike: a sealed fact declares its content in clear on its envelope (the
 \* content ids the service stores, encrypted manifest roots), signed and equal to the sealed fact's
 \* own list, so the service decides settlement and replicas decide reads from the same declaration.
+\*
+\* Declared content is a tree (root, mid, leaf) that a fact's program reads whole, as a WASI run
+\* reads its package. B's interruption names the node it lacks and the tree it belongs to, and B
+\* fetches either one node per restart or the whole named tree in one closure answer. A closure
+\* answer carries the requested root and whatever else the host chooses; B admits the answer only
+\* when each node it carries is the root or linked by a node before it, so a host cannot make B
+\* store content nothing B asked for links (`other`, a node someone else published).
 EXTENDS Naturals
 
 CONSTANTS N
@@ -24,6 +31,18 @@ Facts == 1..N
 Kinds == {"plain", "declared", "undeclared"}
 Statuses == {"pending", "settled", "refused"}
 Outcomes == {"none", "accepted", "rejected", "refused"}
+Tree == {"root", "mid", "leaf"}
+Nodes == Tree \cup {"other"}
+\* What B's interruption names: nothing (no fold stopped), a host fault, only the missing node,
+\* or that node and the tree it belongs to
+Waits == {"nothing", "fault", "node", "tree"}
+\* The tree's links, root to leaf
+Links(n) == CASE n = "root" -> {"mid"} [] n = "mid" -> {"leaf"} [] OTHER -> {}
+\* The nodes of answer S that B admits: the requested root, then what admitted nodes link
+Linked(S) ==
+  LET r == S \cap {"root"}
+      m == S \cap UNION {Links(n) : n \in r}
+  IN r \cup m \cup (S \cap UNION {Links(n) : n \in m})
 
 VARIABLES
   kind,     \* What each fact's program reads: nothing, content it declares, content it does not
@@ -34,12 +53,13 @@ VARIABLES
   outA,     \* A's committed outcome per fact
   cursorB,  \* Facts B folded
   outB,     \* B's committed outcome per fact
-  heldB,    \* B holds the content
+  heldB,    \* The content nodes B holds
   fault,    \* A host fault affects B now
   waiting,  \* The fact B's fold stopped before (0: none)
+  named,    \* What B's interruption names
   cp        \* Facts B's last published checkpoint covers (0: none)
 
-vars == <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, waiting, cp>>
+vars == <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, waiting, named, cp>>
 
 \* The fold opens the fact's content only when the fact declares it
 Reads(i) == kind[i] = "declared"
@@ -59,23 +79,24 @@ Init ==
   /\ outA = [i \in Facts |-> "none"]
   /\ cursorB = 0
   /\ outB = [i \in Facts |-> "none"]
-  /\ heldB \in BOOLEAN
+  /\ heldB \in {{}, Tree}
   /\ fault \in BOOLEAN
   /\ waiting = 0
+  /\ named = "nothing"
   /\ cp = 0
 
 \* A writer puts the content on the log
 Publish ==
   /\ ~pub
   /\ pub' = TRUE
-  /\ UNCHANGED <<kind, status, sub, cursorA, outA, cursorB, outB, heldB, fault, waiting, cp>>
+  /\ UNCHANGED <<kind, status, sub, cursorA, outA, cursorB, outB, heldB, fault, waiting, named, cp>>
 
 \* The service settles the next fact only holding the content it declares
 Submit ==
   /\ sub < N
   /\ status' = [status EXCEPT ![sub + 1] = IF Reads(sub + 1) /\ ~pub THEN "refused" ELSE "settled"]
   /\ sub' = sub + 1
-  /\ UNCHANGED <<kind, pub, cursorA, outA, cursorB, outB, heldB, fault, waiting, cp>>
+  /\ UNCHANGED <<kind, pub, cursorA, outA, cursorB, outB, heldB, fault, waiting, named, cp>>
 
 \* A fetches what a fact reads from the service
 FoldA ==
@@ -83,10 +104,10 @@ FoldA ==
   /\ (status[cursorA + 1] = "refused" \/ ~Reads(cursorA + 1) \/ pub)
   /\ outA' = [outA EXCEPT ![cursorA + 1] = Verdict(cursorA + 1)]
   /\ cursorA' = cursorA + 1
-  /\ UNCHANGED <<kind, pub, status, sub, cursorB, outB, heldB, fault, waiting, cp>>
+  /\ UNCHANGED <<kind, pub, status, sub, cursorB, outB, heldB, fault, waiting, named, cp>>
 
 \* B decides the next fact only with the content it reads and no host fault
-CanFoldB(i) == ~fault /\ (status[i] = "refused" \/ ~Reads(i) \/ heldB)
+CanFoldB(i) == ~fault /\ (status[i] = "refused" \/ ~Reads(i) \/ Tree \subseteq heldB)
 
 FoldB ==
   /\ cursorB < sub
@@ -94,31 +115,44 @@ FoldB ==
   /\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]
   /\ cursorB' = cursorB + 1
   /\ waiting' = 0
+  /\ named' = "nothing"
   /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>
 
-\* Otherwise the fold stops before it: no outcome, the cursor stays, B reports what it waits for
+\* Otherwise the fold stops before it: no outcome, the cursor stays, B reports what it waits for:
+\* the fault, or the node it lacks and the tree that node belongs to
 InterruptB ==
   /\ cursorB < sub
   /\ ~CanFoldB(cursorB + 1)
   /\ waiting' = cursorB + 1
+  /\ named' = IF fault THEN "fault" ELSE "tree"
   /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>
 
-\* B fetches content from the service, which must hold it
-FetchB ==
-  /\ ~heldB
+\* B fetches one node it lacks from the service, which must hold it
+FetchB(n) ==
+  /\ n \in Tree \ heldB
   /\ pub
   /\ ~fault
-  /\ heldB' = TRUE
-  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, fault, waiting, cp>>
+  /\ heldB' = heldB \cup {n}
+  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, fault, waiting, named, cp>>
+
+\* B asks for the tree its interruption named; the host answers with any nodes it holds (it
+\* cannot forge one: a node is its hash). B admits a whole answer whose nodes the root links,
+\* and refuses any other answer, admitting none of it.
+FetchTreeB(S) ==
+  /\ named = "tree"
+  /\ ~fault
+  /\ S \subseteq (IF pub THEN Tree ELSE {}) \cup {"other"}
+  /\ heldB' = IF S \subseteq Linked(S) THEN heldB \cup S ELSE heldB
+  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, fault, waiting, named, cp>>
 
 FaultB(f) ==
   /\ fault' = f
-  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, waiting, cp>>
+  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, waiting, named, cp>>
 
 \* A checkpoint is taken of the folded prefix, never past where the fold stands
 PublishCheckpointB ==
   /\ cp' = cursorB
-  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, waiting>>
+  /\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, waiting, named>>
 
 Next ==
   \/ Publish
@@ -126,7 +160,8 @@ Next ==
   \/ FoldA
   \/ FoldB
   \/ InterruptB
-  \/ FetchB
+  \/ \E n \in Tree : FetchB(n)
+  \/ \E S \in SUBSET Nodes : FetchTreeB(S)
   \/ \E f \in BOOLEAN : FaultB(f)
   \/ PublishCheckpointB
 
@@ -139,9 +174,10 @@ TypeOK ==
   /\ cursorB \in 0..N
   /\ outA \in [Facts -> Outcomes]
   /\ outB \in [Facts -> Outcomes]
-  /\ heldB \in BOOLEAN
+  /\ heldB \subseteq Nodes
   /\ fault \in BOOLEAN
   /\ waiting \in 0..N
+  /\ named \in Waits
   /\ cp \in 0..N
 
 \* No fault of B, and nothing B happens to hold, decides a fact: what B committed is what every replica decides
@@ -161,4 +197,11 @@ SettledContentHeld == \A i \in Facts : (status[i] = "settled" /\ Reads(i)) => pu
 NoWaitOnUnpublished == (cursorB < sub /\ ~fault /\ ~CanFoldB(cursorB + 1)) => pub
 \* The fault-free replica is never blocked on a settled fact
 FaultFreeNeverBlocks == cursorA < sub => (status[cursorA + 1] = "refused" \/ ~Reads(cursorA + 1) \/ pub)
+\* B holds only content it asked for or that content links: no answer stores anything else
+HeldOnlyLinked == heldB \subseteq Tree
+\* A fold stopped for content names the tree it reads, so one closure answer can bring all of it
+WaitNamesTree == (waiting # 0 /\ named # "fault") => named = "tree"
+\* When B waits on a named tree, the honest answer (the whole tree) is one B admits, so one
+\* answer brings everything the fact reads
+HonestAnswerAdmitted == named = "tree" => Linked(Tree) = Tree
 ====

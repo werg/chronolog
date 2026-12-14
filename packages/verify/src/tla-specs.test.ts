@@ -197,13 +197,18 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   PageLogFold: [
     // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
-    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
-    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
+    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ named' = \"nothing\"\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
+    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
     ['a checkpoint past where the fold stands', "/\\ cp' = cursorB\n", "/\\ cp' = N\n", 'CheckpointDecided'],
     // The stall: one writer names content nobody publishes, and every fold waits on it forever
     ['settling a fact whose declared content the service lacks', 'IF Reads(sub + 1) /\\ ~pub THEN "refused" ELSE "settled"', '"settled"', 'SettledContentHeld'],
-    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
-    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
+    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ Tree \\subseteq heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ Tree \\subseteq heldB)', 'NoWaitOnUnpublished'],
+    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ Tree \\subseteq heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
+    // Closure answers: a host stuffing a reader with content nothing it asked for links
+    ['a closure answer admitted with nodes nothing in it links', "/\\ heldB' = IF S \\subseteq Linked(S) THEN heldB \\cup S ELSE heldB", "/\\ heldB' = heldB \\cup S", 'HeldOnlyLinked'],
+    ['a reader admitting only the requested root of a closure answer', 'm == S \\cap UNION {Links(n) : n \\in r}', 'm == {}', 'HonestAnswerAdmitted'],
+    // A fold interruption that names only the missing node: one restart per node of the tree
+    ['an interruption that does not name the tree its missing node belongs to', 'named\' = IF fault THEN "fault" ELSE "tree"', 'named\' = IF fault THEN "fault" ELSE "node"', 'WaitNamesTree'],
   ],
   PeerFactDelivery: [
     // Peers carrying finality: a member final past the statements it holds, through the facts it holds
