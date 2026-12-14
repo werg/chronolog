@@ -5,12 +5,13 @@
   "target": "wasm32-unknown-unknown",
   "maxMemoryBytes": 67108864,
   "sources": [
+    "proofs/common/scripts/rustc-reproducible.sh",
     "rust-toolchain.toml",
     "rust/proof-verifiers/Cargo.lock",
     "rust/proof-verifiers/Cargo.toml",
     "rust/proof-verifiers/src/lib.rs"
   ],
-  "sourceSha256": "6f3b5d3f246cbc2de21220437f3f32b4eacfbf99fb8f4c3007ee7c3dc99adb82",
-  "wasmSha256": "1ac05ea6f764d7c98bdc7dab487cdb73d75c614728b8364b0497cd392c6e0b79",
-  "casRef": "cas:sha256-10a0b42476fd695974b1b4eb1c20ddd66d94b948771497687d33a2543d7dbe4c"
+  "sourceSha256": "0b1ff5f77971b3fb8870549656805cf84f5ab8d9df2e2dcfb8cd6ae67c8d69ef",
+  "wasmSha256": "d768f756ab8f11e6f8ba21ac469241e31d356e46c0dda8ebf5cf9da15d9581a6",
+  "casRef": "cas:sha256-0bf3b13e16dca6883c6d7c7b9d4e6e51fe1781028e202486894fae671f4d2b26"
 }

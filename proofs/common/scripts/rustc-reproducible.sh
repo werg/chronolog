@@ -22,7 +22,7 @@ if [[ "${CARGO_PKG_NAME:-}:${CARGO_PKG_VERSION:-}" == shake:0.1.0 || "${CARGO_PK
     if [[ "$proof_arg" == riscv32im-risc0-zkvm-elf ]]; then proof_keccak_dependent=true; fi
   done
 fi
-if [[ "${CARGO_PKG_NAME:-}" == chronolog-proof-* || "${CARGO_PKG_NAME:-}" == chronolog-sequence-* || "$proof_local_keccak" == true || "$proof_keccak_dependent" == true ]]; then
+if [[ "${CARGO_PKG_NAME:-}" == chronolog-proof-* || "${CARGO_PKG_NAME:-}" == chronolog-sequence-* || "${CARGO_PKG_NAME:-}" == chronolog-page-replay || "${CARGO_PKG_NAME:-}" == chronolog-mldsa-plan || "$proof_local_keccak" == true || "$proof_keccak_dependent" == true ]]; then
   # Unlike many rustc flags, metadata values accumulate rather than override.
   proof_args=()
   while (( $# )); do

@@ -5,6 +5,7 @@
   "target": "wasm32-unknown-unknown",
   "maxMemoryBytes": 536870912,
   "sources": [
+    "proofs/common/scripts/rustc-reproducible.sh",
     "proofs/mldsa-air/plan/Cargo.toml",
     "proofs/mldsa-air/plan/src/lib.rs",
     "proofs/sequence/page/core/Cargo.toml",
@@ -16,7 +17,7 @@
     "rust/page-replay/Cargo.toml",
     "rust/page-replay/src/lib.rs"
   ],
-  "sourceSha256": "3c9f703c02e493479e245a39081b7e3e750ace87b994121ae018035217ab305b",
-  "wasmSha256": "13f903d08d491e76a36ce3b8ecb625b398c180a59370bac0839b63cf39ae928d",
-  "casRef": "cas:sha256-a28355e8d5918e68dc08eb1ad990ecc5a0418e991388c324e80abda4073cdd9c"
+  "sourceSha256": "5a52fd5984c23d9c93fd3c7795e0095c9672e5ef1952e90b890e43fe1715ac6e",
+  "wasmSha256": "f72a93adcd1654c81e0ed1080b5da62fdf863195751b7a39bd73417702c0ceb8",
+  "casRef": "cas:sha256-33d1317d536a4e2cf5305ac807031f6c1a69840ff6649695db3fe6c1593556a1"
 }

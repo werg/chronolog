@@ -58,7 +58,10 @@ export async function buildPinnedProgram(p) {
   const result = spawnSync(process.execPath, [
     'tools/protocol-cargo.mjs', 'build', '--locked', '--release',
     '--manifest-path', `${p.crate}/Cargo.toml`, '--target', 'wasm32-unknown-unknown',
-  ], { cwd: root, stdio: 'inherit', env: { ...process.env, RUSTFLAGS: flags, SOURCE_DATE_EPOCH: '0' } })
+  ], { cwd: root, stdio: 'inherit', env: { ...process.env, RUSTFLAGS: flags, SOURCE_DATE_EPOCH: '0',
+    // Cargo hashes a path dependency's absolute location into -C metadata, so symbol order (and the
+    // module's bytes) would depend on where the repository is checked out. The wrapper pins it.
+    RUSTC_WRAPPER: join(root, 'proofs/common/scripts/rustc-reproducible.sh') } })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error(`${code}_WASM_BUILD_FAILED`)
   const builtPath = join(root, p.crate, 'target/wasm32-unknown-unknown/release', p.artifact)
@@ -73,7 +76,7 @@ export async function buildPinnedProgram(p) {
   const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { cwd: root, encoding: 'utf8' })
   if (r.status !== 0 || !/^cas:sha256-[0-9a-f]{64}$/u.test(r.stdout)) throw new Error(`${code}_CAS_REF_FAILED: ${r.stderr}`)
   const ref = r.stdout
-  const files = [...(await Promise.all(p.sources.map(filesOf))).flat(), 'rust-toolchain.toml'].sort()
+  const files = [...(await Promise.all(p.sources.map(filesOf))).flat(), 'rust-toolchain.toml', 'proofs/common/scripts/rustc-reproducible.sh'].sort()
   const h = createHash('sha256')
   for (const f of files) h.update(`${f}\0${sha256(await readFile(join(root, f)))}\n`)
   const toolchain = /^channel\s*=\s*"([^"]+)"/mu.exec(await readFile(join(root, 'rust-toolchain.toml'), 'utf8'))?.[1]
