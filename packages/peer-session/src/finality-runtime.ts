@@ -25,7 +25,8 @@
  *
  * ## The guard
  * A decision is applied only if the cut is monotone and within the ceiling, no decided fact
- * changes, it names only held facts, and the call stayed within its fuel and evidence caps.
+ * changes, it names only held facts at or before the ceiling (the authority domain's final cut
+ * and the segment's end), and the call stayed within its fuel and evidence caps.
  * Otherwise the call is dropped (state and record unchanged) and reported as
  * `FINALITY_VERIFIER_VIOLATION`. A program out of fuel, trapping or answering malformed bytes
  * decides nothing for that item.
@@ -101,7 +102,7 @@ export function verifierJet<S, E, C>(program: VerifierProgram<S, E, C>, jetId: s
   }
 }
 
-export type FinalityViolationRule = 'cut-monotone' | 'cut-ceiling' | 'decided-changed' | 'not-held' | 'fuel' | 'evidence-size' | 'malformed'
+export type FinalityViolationRule = 'cut-monotone' | 'cut-ceiling' | 'past-ceiling' | 'decided-changed' | 'not-held' | 'fuel' | 'evidence-size' | 'malformed'
 
 export interface FinalityVerifierReport {
   readonly code: 'FINALITY_VERIFIER_VIOLATION' | 'FINALITY_VERIFIER_NO_DECISION'
@@ -451,6 +452,11 @@ export class FinalityRuntime {
     for (const id of d.refused) {
       if (!heldIds.has(id)) return fail('not-held', `refused ${id} is not held`)
       if (inst.accepted.has(id) || accepted.has(id)) return fail('decided-changed', `${id} was accepted`)
+    }
+    // A decision past the ceiling could belong to a segment a rotation not final yet starts
+    const timeOf = new Map(call.held.map(f => [f.id, f.t]))
+    for (const id of [...d.accepted, ...d.refused]) {
+      if (timeOf.get(id)! > call.ceiling) return fail('past-ceiling', `${id} at ${timeOf.get(id)} is past the ceiling ${call.ceiling}`)
     }
     if (!call.commit && result.undo !== null) {
       // A trial must not leave its cut in the state a later round starts from: keep its bytes, undo the jet's change

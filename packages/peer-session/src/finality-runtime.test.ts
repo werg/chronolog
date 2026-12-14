@@ -146,6 +146,22 @@ describe('the finality guard drops a violating decision, reports it and keeps th
     expect(h.runtime.record('d').decisions.get(id(2))).toBe('accepted')
   })
 
+  it('past-ceiling: deciding a fact dated past the ceiling is dropped; deciding one at it applies', () => {
+    const h = harness()
+    // fact 2 (t 20) is past the authority ceiling: a rotation not final yet could govern it
+    h.set(() => ({ decision: { accepted: [id(2)] } }))
+    h.evaluate({ ceiling: 15 })
+    h.set(() => ({ decision: { refused: [id(2)] } }))
+    h.evidence('e')
+    h.evaluate({ ceiling: 19 })
+    expect(h.violations()).toEqual(['past-ceiling', 'past-ceiling'])
+    expect(h.snapshot().record.decisions.size).toBe(0)
+    h.set(() => ({ decision: { accepted: [id(2)] } }))
+    h.evaluate({ ceiling: 20 })
+    expect(h.violations()).toHaveLength(2)
+    expect(h.runtime.record('d').decisions.get(id(2))).toBe('accepted')
+  })
+
   it('fuel: a call over its instruction budget is dropped; one at the budget applies', () => {
     const h = harness({ fuelBudget: () => 1_000 })
     h.set(() => ({ decision: { finalThroughMs: 5 }, instructions: 1_001 }))

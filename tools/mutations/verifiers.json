@@ -32,6 +32,14 @@
     "test": "not-held: deciding a fact not held is dropped; deciding a held one applies"
   },
   {
+    "id": "verifiers-decides-past-ceiling",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "      if (timeOf.get(id)! > call.ceiling) return fail('past-ceiling'",
+    "replace": "      if (timeOf.get(id)! > call.ceiling + Number.MAX_SAFE_INTEGER) return fail('past-ceiling'",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "past-ceiling: deciding a fact dated past the ceiling is dropped; deciding one at it applies"
+  },
+  {
     "id": "verifiers-jet-over-budget",
     "source": "packages/peer-session/src/finality-runtime.ts",
     "find": "if (result.instructions > this.#budget(inputLength(call, evidence))) return fail('fuel'",
