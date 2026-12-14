@@ -14,8 +14,9 @@
  * receiver resolves an id against the authority it folded, and checks that the key it found hashes
  * to the id; an id it cannot resolve is held until its authority changes, never trusted.
  * with `body` = [0, text] (clear, `encodeLogWire` of the payload) or
- * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). The signature
- * covers every field before it.
+ * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). A presence frame
+ * may add `[head, steps, stepMs]` before the signature: the presence hash chain it anchors, whose
+ * unsigned ticks (`encodePresenceTick`) refresh it. The signature covers every field before it.
  *
  * A device sending straight to a linked member (no forwarder, no relay on the way) sends a *link
  * frame* instead: the same fields without the log, the author and the signature,
@@ -24,7 +25,7 @@
  * is the linked device, its session must be the linked session, and the link transcript binds the
  * log. A link frame is not transferable: a receiver never forwards or re-shares one.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, principalIdHexSync, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, principalIdHexSync, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
@@ -59,12 +60,32 @@ export interface LogSignalFrame {
   readonly bytes: Uint8Array
   /** `author-digest:session:seq`, the replay key. */
   readonly id: string
-  /** Signed by its author (transferable); false for a link frame, which only its link authenticates. */
+  /**
+   * Any member can check it (transferable): signed by its author, or a presence tick of a chain a
+   * signed frame anchored. False for a link frame, which only its link authenticates.
+   */
   readonly signed: boolean
+  /** The presence hash chain a signed presence frame anchors (`encodePresenceTick`), if any. */
+  readonly chain?: PresenceChain
+  /** For a presence tick: the chain step it reveals (`bytes` are the tick's). */
+  readonly tick?: number
+}
+
+/**
+ * A presence hash chain: `head = H^steps(seed)` with `H(x) = SHA-256(tag ‖ x)`. Step `i` reveals
+ * `H^(steps-i)(seed)` no earlier than `stepMs · i` after the anchoring frame was issued, and
+ * authenticates "still here" until `liveMs` after that. A step is checked by hashing it back to the
+ * newest step held (to the head at first), so lost and reordered ticks cost nothing.
+ */
+export interface PresenceChain {
+  /** `H^steps(seed)`, hex. */
+  readonly head: string
+  readonly steps: number
+  readonly stepMs: number
 }
 
 /** A frame's fields before it is signed or sent over a link. */
-export type LogSignalFrameFields = Omit<LogSignalFrame, 'bytes' | 'id' | 'signed'>
+export type LogSignalFrameFields = Omit<LogSignalFrame, 'bytes' | 'id' | 'signed' | 'tick'>
 
 export class LogSignalFrameError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'LogSignalFrameError' }
@@ -115,12 +136,105 @@ export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFra
   const author = options.byKeyId === true ? hexToBytes(signalKeyId(fields.author)) : hexToBytes(fields.author)
   const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, author, hexToBytes(fields.session), BigInt(fields.seq),
     BigInt(fields.issuedAtMs), BigInt(fields.expiresAtMs), fields.topic, fields.to === null ? null : hexToBytes(fields.to), bodyCbor(fields.body)]
+  if (fields.chain !== undefined) {
+    assertChain(fields.chain, fields.issuedAtMs, fields.expiresAtMs)
+    unsigned.push([hexToBytes(fields.chain.head), BigInt(fields.chain.steps), BigInt(fields.chain.stepMs)])
+  }
   const signature = signMLDSA65Sync(signingSeed, encodeCanonicalCbor(unsigned))
   const bytes = encodeCanonicalCbor([...unsigned, signature])
   if (bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_TOO_LARGE')
   perfCount(`signal.sign:${fields.topic}`)
   perfCount(`signal.bytes:${fields.topic}`, bytes.byteLength)
   return { ...fields, bytes, id: frameId(fields.author, fields.session, fields.seq), signed: true }
+}
+
+// ── Presence hash chains ──
+
+export const LOG_PRESENCE_TICK_DOMAIN = 'chronolog/log-presence-tick/v1'
+/** Steps one chain has at most; its life is bounded by its frame's (`LOG_SIGNAL_MAX_TTL_MS`). */
+export const MAX_PRESENCE_CHAIN_STEPS = 64
+const CHAIN_TAG = utf8('chronolog/presence-chain/v1')
+
+function assertChain(chain: PresenceChain, issuedAtMs: number, expiresAtMs: number): void {
+  if (!/^[0-9a-f]{64}$/u.test(chain.head) || !Number.isSafeInteger(chain.steps) || chain.steps < 1 || chain.steps > MAX_PRESENCE_CHAIN_STEPS ||
+    !Number.isSafeInteger(chain.stepMs) || chain.stepMs < 500 || chain.steps * chain.stepMs >= expiresAtMs - issuedAtMs) {
+    throw new LogSignalFrameError('SIGNAL_CHAIN_INVALID')
+  }
+}
+
+/** One step back along a chain: `H(x) = SHA-256(tag ‖ x)`. */
+export function presenceChainStep(value: Uint8Array): Uint8Array {
+  const input = new Uint8Array(CHAIN_TAG.length + value.length)
+  input.set(CHAIN_TAG)
+  input.set(value, CHAIN_TAG.length)
+  return sha256Sync(input)
+}
+
+/** A fresh chain: `values[i]` is what step `i` reveals, `values[0]` the head. */
+export function createPresenceChain(steps: number): Uint8Array[] {
+  const values: Uint8Array[] = new Array<Uint8Array>(steps + 1)
+  values[steps] = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  for (let i = steps - 1; i >= 0; i--) values[i] = presenceChainStep(values[i + 1]!)
+  return values
+}
+
+/** Whether `value` at `step` hashes back to `known` at `knownStep` (`knownStep < step`). */
+export function checkPresenceChain(known: Uint8Array, knownStep: number, value: Uint8Array, step: number): boolean {
+  if (!Number.isSafeInteger(step) || step <= knownStep || step - knownStep > MAX_PRESENCE_CHAIN_STEPS) return false
+  let x = value
+  for (let i = step; i > knownStep; i--) x = presenceChainStep(x)
+  return bytesEqual(x, known)
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!
+  return diff === 0
+}
+
+/** A presence tick as decoded (its chain is the receiver's to check). */
+export interface PresenceTick {
+  readonly logId: string
+  /** The author's key id (`signalKeyId`). */
+  readonly authorKeyId: string
+  readonly session: string
+  readonly step: number
+  readonly value: Uint8Array
+  readonly bytes: Uint8Array
+}
+
+/**
+ * A tick: `[3, 'chronolog/log-presence-tick/v1', logId, author key id, session, step, value]`,
+ * unsigned. It proves only what the chain's anchoring frame said, still true at step `step`.
+ */
+export function encodePresenceTick(logId: string, author: string, session: string, step: number, value: Uint8Array): Uint8Array {
+  const bytes = encodeCanonicalCbor([3n, LOG_PRESENCE_TICK_DOMAIN, logId, hexToBytes(signalKeyId(author)), hexToBytes(session), BigInt(step), value])
+  perfCount('signal.tick')
+  perfCount('signal.tickBytes', bytes.byteLength)
+  return bytes
+}
+
+/** Whether `bytes` are a presence tick (`encodePresenceTick`): a 7-item array whose first item is 3. */
+export function isPresenceTick(bytes: Uint8Array): boolean {
+  return bytes instanceof Uint8Array && bytes.length > 2 && bytes[0] === 0x87 && bytes[1] === 0x03
+}
+
+/** Decode a tick bound to `logId`; throws `LogSignalFrameError` for a malformed or foreign one. */
+export function decodePresenceTick(bytes: Uint8Array, logId: string): PresenceTick {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > 512) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  let value: CborValue
+  try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }
+  if (!Array.isArray(value) || value.length !== 7) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const f = value as readonly CborValue[]
+  if (f[0] !== 3n || f[1] !== LOG_PRESENCE_TICK_DOMAIN) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  if (f[2] !== logId) throw new LogSignalFrameError('SIGNAL_FRAME_FOREIGN')
+  const author = f[3], session = f[4], v = f[6]
+  if (!(author instanceof Uint8Array) || author.length !== KEY_ID_BYTES || !(session instanceof Uint8Array) || session.length !== 16 ||
+    !(v instanceof Uint8Array) || v.length !== 32) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const step = safe(f[5])
+  if (step < 1 || step > MAX_PRESENCE_CHAIN_STEPS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  return { logId, authorKeyId: bytesToHex(author), session: bytesToHex(session), step, value: v.slice(), bytes: bytes.slice() }
 }
 
 /** A frame for one link (unsigned: the link's key authenticates it). */
@@ -138,7 +252,7 @@ function frameId(author: string, session: string, seq: number): string {
   return `${signalRecipientDigest(author).slice(0, 32)}:${session}:${seq}`
 }
 
-const LIMITS = { maxBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxDepth: 3, maxArrayItems: 12, maxMapItems: 0, maxTextBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxBlobBytes: LOG_SIGNAL_MAX_FRAME_BYTES }
+const LIMITS = { maxBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxDepth: 3, maxArrayItems: 13, maxMapItems: 0, maxTextBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxBlobBytes: LOG_SIGNAL_MAX_FRAME_BYTES }
 
 const safe = (value: CborValue | undefined): number => {
   if (typeof value !== 'bigint' || value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
@@ -167,17 +281,27 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: 
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   let value: CborValue
   try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }
-  if (!Array.isArray(value) || value.length !== 12) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  if (!Array.isArray(value) || (value.length !== 12 && value.length !== 13)) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const f = value as readonly CborValue[]
   if (f[0] !== 1n || f[1] !== LOG_SIGNAL_FRAME_DOMAIN) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   if (f[2] !== logId) throw new LogSignalFrameError('SIGNAL_FRAME_FOREIGN')
-  const author = f[3], session = f[4], to = f[9], body = f[10], signature = f[11]
+  const last = f.length - 1
+  const author = f[3], session = f[4], to = f[9], body = f[10], signature = f[last]
   if (!(author instanceof Uint8Array) || (author.length !== MLDSA65_PUBLIC_KEY_BYTES && author.length !== KEY_ID_BYTES) || !(session instanceof Uint8Array) || session.length !== 16 ||
     typeof f[8] !== 'string' || !TOPIC.test(f[8]) || !(to === null || (to instanceof Uint8Array && to.length === 32)) ||
     !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const seq = safe(f[5]), issuedAtMs = safe(f[6]), expiresAtMs = safe(f[7])
   if (expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const decoded = decodeBody(body)
+  let chain: PresenceChain | undefined
+  if (f.length === 13) {
+    const c = f[11]
+    if (!Array.isArray(c) || c.length !== 3) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+    const [head, steps, stepMs] = c as readonly CborValue[]
+    if (!(head instanceof Uint8Array) || head.length !== 32) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+    chain = { head: bytesToHex(head), steps: safe(steps), stepMs: safe(stepMs) }
+    assertChain(chain, issuedAtMs, expiresAtMs)
+  }
   const byKeyId = author.length === KEY_ID_BYTES
   let authorKey = author
   if (byKeyId) {
@@ -192,9 +316,9 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: 
   const authorHex = bytesToHex(authorKey), sessionHex = bytesToHex(session)
   const frame: LogSignalFrame = {
     logId, author: authorHex, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
-    body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq), signed: true,
+    body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq), signed: true, ...(chain !== undefined ? { chain } : {}),
   }
-  return { frame, signed: encodeCanonicalCbor(f.slice(0, 11)), signature, authorKey, byKeyId }
+  return { frame, signed: encodeCanonicalCbor(f.slice(0, last)), signature, authorKey, byKeyId }
 }
 
 function decodeBody(body: CborValue | undefined): LogSignalBody {

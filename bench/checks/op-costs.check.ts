@@ -51,7 +51,7 @@ interface Costs {
   readonly byMethod: Record<string, number>
 }
 
-async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
+async function makePage(n: number, options: { readonly mesh?: boolean; readonly presenceTtlMs?: number } = {}) {
   const serviceStore = new CountingBytesStore()
   const service = new LogService({ identity: createLogIdentity(), store: serviceStore })
   const identities = Array.from({ length: n }, () => createLogIdentity())
@@ -89,6 +89,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
   for (let i = 0; i < n; i++) {
     const app = await LogApplicationSession.open({
       genesis, identity: identities[i]!, host: meteredHost(service, watchers, meters[i]!, { gate: gates[i]! }), store: stores[i]!, syncIntervalMs: 0,
+      ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
       ...(options.mesh === true ? { peers: { createPeerConnection: rtc.network.createPeerConnection(String(i)), ice: { iceServers: [{ urls: 'stun:stun.example.test' }] }, retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: 500, timeoutMs: 30_000 } } : {}),
     })
     if (i <= 1) app.session.setGroupKey(SECRET, 1, secretKey)
@@ -210,6 +211,26 @@ describe('signatures and bytes per page-log operation', () => {
         await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
       }))
       for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'admitMember']) gate(name)
+    } finally {
+      await page.close()
+    }
+  })
+
+  it('presence refreshes through the relay: hash-chain ticks, not signatures', async () => {
+    // A short time to live so refreshes come every 500 ms; nothing changes between them
+    const page = await makePage(3, { presenceTtlMs: 1_500 })
+    const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    try {
+      for (const app of page.apps) app.presence.start()
+      await waitFor(() => [owner, reader].every(app => app.presence.get(writer.publicKeyHex)?.online === true) && writer.presence.online().length === 2)
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+      // Per refresh of the writer's (the others refresh alongside: three members' worth per operation)
+      record('presenceRefresh', await page.measure(REPS, async () => {
+        const ticks = writer.signals.diagnostics().ticks + writer.signals.diagnostics().signed
+        await waitFor(() => writer.signals.diagnostics().ticks + writer.signals.diagnostics().signed > ticks, 5_000)
+      }))
+      expect([owner, reader].every(app => app.presence.get(writer.publicKeyHex)?.online === true)).toBe(true)
+      gate('presenceRefresh')
     } finally {
       await page.close()
     }

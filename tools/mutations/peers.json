@@ -854,5 +854,69 @@
     "replace": "new LinkKeyIds([options.session.identity.publicKeyHex, ...(options.peerKey === undefined ? [] : [options.peerKey])])",
     "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
     "test": "serves a checkpoint only to a peer that may read its domain, with every node its bundle reaches"
+  },
+  {
+    "id": "peers-chain-refresh-signs",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (this.#announced && own !== null && own.content === content && own.anchor.chain !== undefined) {",
+    "replace": "if (false as boolean) {",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "unchanged refreshes through the relay are ticks: one signature keeps a member present far past its time to live"
+  },
+  {
+    "id": "peers-chain-tick-unchecked",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) return 'forged'\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "lost and reordered ticks, made-up ones and steps revealed before their time change nothing"
+  },
+  {
+    "id": "peers-chain-early-step-taken",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (tick.step > anchor.chain.steps || at > now + LOG_SIGNAL_MAX_SKEW_MS) return 'forged'",
+    "replace": "if (tick.step > anchor.chain.steps) return 'forged'",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "lost and reordered ticks, made-up ones and steps revealed before their time change nothing"
+  },
+  {
+    "id": "peers-chain-stale-not-dropped",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (tick.step <= chain.step) return 'stale'\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "lost and reordered ticks, made-up ones and steps revealed before their time change nothing"
+  },
+  {
+    "id": "peers-chain-newcomer-gets-tick",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "{ this.#own = null; this.changed() }",
+    "replace": "{ this.changed() }",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a member answers a newcomer with a new anchor, not a tick of a chain the newcomer never saw"
+  },
+  {
+    "id": "peers-chain-snapshot-without-anchor",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (chain !== undefined && chain.anchor.expiresAtMs > now) {\n        out.push(chain.anchor.bytes)\n",
+    "replace": "      if (chain !== undefined && chain.anchor.expiresAtMs > now) {\n",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a tick of a chain the receiver never saw is dropped; the presence snapshot carries the anchor with its newest tick"
+  },
+  {
+    "id": "peers-chain-relay-unchecked",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "the service relay takes a tick only for a chain it carried, once, at its time, hashing back"
+  },
+  {
+    "id": "peers-chain-relay-replayed",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (tick.step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "the service relay takes a tick only for a chain it carried, once, at its time, hashing back"
   }
 ]

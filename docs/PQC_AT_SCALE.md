@@ -203,8 +203,8 @@ The 30-member census reproduced what looked like track R's failure: 44 of the 10
 ## Implementation status
 
 Phase 2 implemented items 1 and 2 on `pqc-scale`. The owner approved items 3–6 on 2026-12-14
-(link keys and MACs, key ids, presence hash chains, batch-signed facts); items 3 and 5 (key ids)
-are implemented below, and the rest follow them in that order.
+(link keys and MACs, key ids, presence hash chains, batch-signed facts). Items 3, 5 (key ids) and
+4's presence hash chain are implemented below, and item 6 follows.
 
 ### Item 1: one wasm ML-DSA-65 implementation (done)
 
@@ -332,6 +332,44 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
 
   `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
 - Mutations: 8 in `tools/mutations/peers.json` (`peers-keyid-*`).
+
+### Item 4: presence hash chains (done; MAC vectors not needed)
+
+- A signed presence frame anchors a hash chain: `[head, steps, stepMs]` before its signature,
+  `head = H^steps(seed)`, `H(x) = SHA-256('chronolog/presence-chain/v1' ‖ x)`. The step is the
+  refresh interval (a third of the TTL). The chain has as many steps as fit between the TTL and a
+  frame's 120 s limit, at most 64: 9 at the default 30 s. The frame lives for its steps, and its
+  presence alone lasts the TTL.
+- A refresh that changes nothing reveals the next step as an unsigned tick (about 180 bytes) on the
+  routes a signed presence frame takes. A receiver hashes it back to the newest step it holds: a lost
+  tick costs nothing, an older one is stale. It then extends the session's presence to a TTL after
+  the step's time. A tick is forged when it is due more than the 30 s clock skew ahead, lies past
+  the chain, or does not hash back. A tick of an unknown chain is dropped.
+- A tick proves liveness only. A change (state, topics, links) is signed and starts a new chain. So
+  is the answer to a newcomer, who needs an anchor it can check. A link's snapshot carries each
+  chain's anchor with its newest tick.
+- The service relay keeps the chains whose anchors it relayed, in memory like its ring. It takes a
+  tick only at a later step, due within the freshness window, that hashes back. A relay that lost
+  the chain answers `SIGNAL_CHAIN_UNKNOWN`, and the sender anchors anew.
+- Threat model: a tick's value is unpredictable before its owner reveals it (SHA-256 preimage
+  resistance, post-quantum at 128 bits). A relay or neighbour can delay, drop or replay one, but
+  cannot extend presence past what its owner revealed, plus the skew. Anyone who saw the tick can
+  replay it, as with any signed frame.
+- MAC vectors for group frames on relay paths were not built. Links already carry signals unsigned
+  (item 3), and the remaining relayed signals are one signature per frame, not per receiver.
+- `op-costs` `presenceRefresh` (three members, TTL 1.5 s, per refresh): 2.5 signs, 608 signed
+  bytes, 4.75 verifications and 44,030 pushed bytes before, against 0, 0, 0 and 23,727 after. Most
+  of the pushed bytes left are the relay's `from` field (the whole sender key), not the tick.
+- Tests: `log-presence-chain.test.ts` covers:
+  - chain checks;
+  - ticks keeping presence for four TTLs on one signature;
+  - loss and reorder;
+  - made-up and early steps;
+  - the newcomer's anchor;
+  - the snapshot;
+  - the relay's checks.
+
+  Mutations: 8 in `tools/mutations/peers.json` (`peers-chain-*`).
 
 ### Census after items 1 and 2
 

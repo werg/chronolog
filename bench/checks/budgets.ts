@@ -20,6 +20,10 @@ export const BUDGET = {
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
     admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
     admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
+    // An unchanged presence refresh through the relay, three members refreshing (2026-12-14, hash
+    // chains): unsigned ticks, 0 signs and 0 verifications measured; the slack allows one re-anchor.
+    // Before, each refresh was a signed frame: 2.5 signs, 608 signed bytes, 4.75 verifications.
+    presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0 },
     // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before
     receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 14900 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.

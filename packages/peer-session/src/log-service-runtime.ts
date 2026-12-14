@@ -1,7 +1,8 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCut, type ExportedViewCut } from './log-entries.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
-import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { LOG_PRESENCE_TOPIC } from './log-signals.js'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
@@ -35,7 +36,10 @@ import {
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
-import { LogSignalAuthorUnknownError, signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
+import {
+  LogSignalAuthorUnknownError, checkPresenceChain, decodePresenceTick, isPresenceTick, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
+  type LogSignalFrame, type PresenceTick,
+} from './log-signal-frame.js'
 interface HostLogState {
   readonly genesis: DomainLogGenesis
   /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
@@ -2934,12 +2938,13 @@ export class LogService {
   #ring(logId: string): SignalRing {
     let ring = this.#signalRings.get(logId)
     if (ring === undefined) {
-      ring = { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8))), seq: 0, items: [], nonces: new Map() }
+      ring = { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8))), seq: 0, items: [], nonces: new Map(), chains: new Map() }
       this.#signalRings.set(logId, ring)
     }
     const cutoff = this.#now() - SIGNAL_TTL_MS
     while (ring.items.length > 0 && (ring.items.length > SIGNAL_RING_SIZE || ring.items[0]!.sentAtMs < cutoff)) ring.items.shift()
     for (const [nonce, at] of ring.nonces) if (at < this.#now() - REQUEST_FRESHNESS_MS) ring.nonces.delete(nonce)
+    for (const [key, chain] of ring.chains) if (chain.expiresAtMs <= this.#now()) ring.chains.delete(key)
     return ring
   }
 
@@ -2974,6 +2979,7 @@ export class LogService {
   async relaySignalFrame(logId: string, frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
     const { author, topic, ring } = await this.#run(async () => {
       const log = await this.#getLog(logId)
+      if (isPresenceTick(frame)) return this.#checkPresenceTick(log, frame, to)
       let f: LogSignalFrame
       // An author named by key id is resolved against this log's authority; an id it does not list is refused
       try { f = verifyLogSignalFrame(frame, log.genesis.logId, keyId => log.authority.devices.get(`pid:${keyId}`) ?? null) } catch (error) {
@@ -2989,6 +2995,13 @@ export class LogService {
       const replayKey = `frame:${f.id}`
       if (ring.nonces.has(replayKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
       ring.nonces.set(replayKey, f.issuedAtMs)
+      // A presence frame that anchors a hash chain: its ticks are checked against it from now on
+      if (f.chain !== undefined) {
+        if (ring.chains.size >= SIGNAL_CHAINS_MAX) ring.chains.delete(ring.chains.keys().next().value!)
+        const key = `${signalKeyId(f.author)}:${f.session}`
+        ring.chains.delete(key)
+        ring.chains.set(key, { author: f.author, issuedAtMs: f.issuedAtMs, expiresAtMs: f.expiresAtMs, steps: f.chain.steps, stepMs: f.chain.stepMs, step: 0, value: hexToBytes(f.chain.head) })
+      }
       return { author: f.author, topic: f.topic, ring }
     })
     ring.seq += 1
@@ -2996,6 +3009,31 @@ export class LogService {
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
     this.#emitSignal(logId, ring.items[ring.items.length - 1]!)
     return { ring: ring.id, seq: ring.seq }
+  }
+
+  /**
+   * A presence tick (`encodePresenceTick`) relayed like a frame: unsigned, it is taken only for a
+   * chain whose signed anchor this relay carried, at a step after the last it took, due within the
+   * request freshness window, that hashes back to that step. A relay that lost the chain (it
+   * restarted, or the anchor aged out) answers `SIGNAL_CHAIN_UNKNOWN` and the sender anchors anew.
+   */
+  #checkPresenceTick(log: HostLogState, bytes: Uint8Array, to: string | null): { readonly author: string; readonly topic: string; readonly ring: SignalRing } {
+    let tick: PresenceTick
+    try { tick = decodePresenceTick(bytes, log.genesis.logId) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
+    if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
+    const ring = this.#ring(log.genesis.logId)
+    const key = `${tick.authorKeyId}:${tick.session}`
+    const chain = ring.chains.get(key)
+    const now = this.#now()
+    if (chain === undefined || chain.expiresAtMs <= now) throw new Error('SIGNAL_CHAIN_UNKNOWN')
+    if (tick.step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')
+    const at = chain.issuedAtMs + tick.step * chain.stepMs
+    if (tick.step > chain.steps || Math.abs(now - at) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
+    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')
+    if (!this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
+    chain.step = tick.step
+    chain.value = tick.value
+    return { author: chain.author, topic: LOG_PRESENCE_TOPIC, ring }
   }
 
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
@@ -3075,7 +3113,22 @@ interface SignalRing {
   seq: number
   readonly items: RelayedSignal[]
   readonly nonces: Map<string, number>
+  /** Presence chains anchored through this relay, by `keyId:session` (in memory, like the ring). */
+  readonly chains: Map<string, RelayedChain>
 }
+
+interface RelayedChain {
+  readonly author: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+  readonly steps: number
+  readonly stepMs: number
+  step: number
+  value: Uint8Array
+}
+
+/** Presence chains a log's relay follows at once (the oldest gives way). */
+const SIGNAL_CHAINS_MAX = 4096
 
 /** Signals a log's relay holds at most, and for how long. */
 export const SIGNAL_RING_SIZE = 512
