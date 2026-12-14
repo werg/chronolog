@@ -10,7 +10,7 @@
   {
     "id": "finality-refusal-without-quorum",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "else if (n > 0 && vetoes >= n - q + 1) decision = 'refused'",
+    "find": "else if (n > 0 && vetoes >= refuseQuorumOf(policy, n)) decision = 'refused'",
     "replace": "else if (n > 0 && vetoes >= 1) decision = 'refused'",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
@@ -86,5 +86,45 @@
     "replace": "[{ relation: 'admit', principalHex, role }], {})",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
+  },
+  {
+    "id": "finality-refused-listing-holds-cut",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was"
+  },
+  {
+    "id": "finality-hidden-listing-holds-everything",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "cut = Math.min(cut, refusedThrough(id))",
+    "replace": "cut = Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time"
+  },
+  {
+    "id": "finality-refusal-ignores-equivocators",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)",
+    "replace": "return n - quorumOf(policy.quorum, n) + 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided"
+  },
+  {
+    "id": "finality-before-genesis-voted",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (beforeGenesis(f.t)) { decisions.set(f.id, 'refused'); continue }",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen"
+  },
+  {
+    "id": "finality-before-genesis-stored",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (shown !== null && shown < log.genesis.createdAtMs) {",
+    "replace": "if (shown === -1) {",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis"
   }
 ]

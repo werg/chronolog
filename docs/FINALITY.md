@@ -152,11 +152,46 @@ position.
 
 Let `S(t)` be the signers for time `t` (see [Policies](#policies)), `n = |S(t)|` and `q` the quorum.
 `f` is **accepted** when at least `q` signers of `S(t)` accept it, and **refused** (`late`) when at least
-`v = n - q + 1` vetoes it. Since `q + v > n`, no fact can be both. Each decision is a function of the
-signed statements, so it is the same on every replica that holds them, and it never changes.
+`v = n - q + 1 + e` veto it, where `e` is the number of equivocating signers the policy tolerates
+(see [Equivocating signers](#equivocating-signers)). Since `q + v > n + e`, an accepting and a refusing
+quorum share at least `e + 1` signers, so no fact can be both, even on two replicas that `e` signers
+showed different chains. Each decision is a function of the signed statements, so it is the same on
+every replica that holds them, and it never changes.
+
+A fact authored before the genesis (`authorTime < genesis.createdAtMs`, a missing time counting as 0)
+is **refused** (`before_genesis`) with no vote at all: it is no fact of this log, every replica
+refuses it the moment it holds it, and a listing of it holds nothing back. A session will not author
+one (`AUTHOR_TIME_BEFORE_GENESIS`, and its own clock is clamped up to the genesis), and a service
+refuses to store one (`BEFORE_GENESIS`). A family import of a parent's fact dated before a copy was
+created is refused the same way: the copy's signers could only have vetoed it as late.
 
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
+
+### Equivocating signers
+
+A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains
+meet and ignore that signer from the fork on, but until then each replica decides from the chain it
+holds. With `v = n - q + 1`, an accepting and a refusing quorum overlap in one signer, so a single
+equivocator could have one replica accept a fact (it listed it in time there) and another refuse it
+(it passed the window without it there). TLC found this (`specs/tla/AnchorFinality.tla`,
+`DecisionAgreement`); each tolerated equivocator therefore adds one veto to the refusal quorum.
+
+| Policy | Tolerated `e` (default) |
+| --- | --- |
+| `notaryPolicy(key)` | 0. One signer: equivocating would only fork its own chain |
+| default (owners and admins) | 0. The signers are the log's own admin devices, which can already change its authority |
+| `committeePolicy(keys, q)` | `floor((n - 1) / 3)`, as for a consensus engine's validators |
+| any policy | `equivocators: e`, capped at `q - 1` so that a fact no signer listed can still be refused |
+
+**The liveness cost.** Refusal takes `e` more vetoes, and the cut takes `e` more signers past each
+window (condition 1 below). So once every signer has voted, a fact with fewer than `q` accepts and fewer
+than `v` vetoes stays undecided for good: with four committee members (`q = 3`, `e = 1`, `v = 3`), a
+fact two list in time and two pass without it. Votes never change, so the cut stays before it until
+the signer set changes after it (a new segment decides later facts). With `e = 0` such a fact would
+be refused, at the price of the unsafety above. Apps never wait for it: the fact folds provisionally
+(`factStatus` is `provisional`), writes, reads and replication go on, and `finality(domain)` shows the
+cut and the signers it waits on. Only `whenFinal` waits, as it always may for a cut.
 
 ### The final cut
 
@@ -165,14 +200,19 @@ Domain `d` is **final through `F`** when:
 1. for every `t <= F`, at least `v(t)` signers of `S(t)` have a statement dated `>= t + slackMs`, so any
    fact dated `<= F` that those signers didn't list is refused;
 2. every fact dated `<= F` that any statement lists, or that this replica holds, is decided, and the
-   replica holds every accepted one (it fetches a listed id it lacks from peers or the service; a
-   listing with time `null` blocks `F` until fetched);
+   replica holds every accepted one. It fetches a listed id it lacks from peers or the service, and the
+   listing blocks `F` at its time until then, unless the fact is refused already: a late minority
+   listing of a refused fact (one signer's, after the others passed its window) blocks nothing. A
+   listing with time `null` blocks `F` only past the times at which the fact is refused whatever its
+   time (`v` signers passed them without listing it, `AnchorBook.vetoesThrough`);
 3. for an application domain, `F <=` the authority domain's final cut, so that permissions, bindings
    and signer sets are final at every `t <= F`.
 
 The final prefix is the accepted facts with `t <= F`, in authored order. Its state is the same on
-every replica, and no later fact or statement can change it unless a signer whose vote decided it
-equivocates. A fact can be accepted before it is final: its inclusion is then certain, but an
+every replica, and no later fact or statement can change it unless more signers equivocate than the
+policy tolerates. `F` never moves back: decided facts never change, and the rules above only ever
+add to what blocks nothing (`CutMonotone` in the model). A session also keeps the highest cut it
+reached per domain and never reports a lower one. A fact can be accepted before it is final: its inclusion is then certain, but an
 earlier fact can still be decided before it.
 
 `v` signers must have moved `slackMs` past `t`, so finality lags the signers' clocks by at least
@@ -184,13 +224,14 @@ fast finality. A domain that needs fast finality, for example process timers, se
 | A signer can | It cannot |
 | --- | --- |
 | Stall finality by going silent, if it is needed for `v` or `q` | Change the order: that is authored |
-| Help refuse a fact by not listing it (one veto of `v`) | Make two replicas decide a fact differently |
+| Help refuse a fact by not listing it (one veto of `v`) | Make two replicas decide a fact differently, while at most `e` equivocate |
 | Help accept any validly signed fact (one vote of `q`) | Make a fact final that a quorum didn't accept |
 | Stall finality by listing an id nobody can produce | Change a fact or its author time: the listing must match |
 | Equivocate. This is detected, and that signer's later votes are ignored | Speed up finality past `slackMs` behind the quorum's clocks |
 
 With `q` of `n` signers, finality stays live while at least `max(q, v)` of them are online and
-honest. It stays safe unless enough of them equivocate to swing a decision. A single notary
+honest. It stays safe while at most `e` of them equivocate; a fact whose votes split short of both
+quorums stays pending (see [Equivocating signers](#equivocating-signers)). A single notary
 (`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
 time. This is the trust the old notary had over inclusion, minus order and authority positions. A
 log that doesn't want that names its admins, or its admins and the notary.
@@ -251,6 +292,7 @@ type SettlementPolicy =
       readonly slackMs?: number                               // default 600_000
       readonly intervalMs?: number                            // default 60_000
       readonly maxFutureSkewMs?: number                       // default 60_000
+      readonly equivocators?: number                          // default 0 (committeePolicy: floor((n - 1) / 3))
     }
 ```
 
@@ -522,11 +564,15 @@ Chronolog OS and Tendriller migrate as follows.
 - **Model.** [`AnchorFinality.tla`](../specs/tla/AnchorFinality.tla) is a bounded model of signers'
   chains, facts with author times, delivery in any order to two replicas, and late injection. Its
   invariants: decisions agree across replicas and never change, final prefixes agree, a fact injected
-  after `v` signers passed its window is never accepted, and no fact is both accepted and refused. Its
-  named mutations cover coverage counted after the deadline, refusal with fewer than `v` vetoes, a
-  final cut past an undecided fact, and a cut sealed by fewer than `v` signers. The model checks one
-  replica against the signers' global chains (2 facts would exceed the checker's state bound, so the
-  registered bound uses 1 fact, 3 signers, quorum 2). `PeerFactDelivery.tla` has no notary or watermark:
+  after `v` signers passed its window is never accepted, no fact is both accepted and refused, and the
+  cut never moves back (`CutMonotone`). One signer equivocates (`Byz`, tolerated with `E = 1`): the
+  replica sees one chain of it, and any other replica may see that signer vote either way. Its named
+  mutations cover coverage counted after the deadline, refusal with fewer than `v` vetoes, a refusal
+  quorum without the tolerated equivocators (`DecisionAgreement`), a final cut past an undecided
+  fact, a cut sealed by fewer than `v` signers, and a refused fact's late listing holding the cut
+  (`CutMonotone`). The model checks one replica against what the chains allow elsewhere (2 facts
+  would exceed the checker's state bound, so the registered bound uses 1 fact, 3 signers, quorum 2).
+  `before_genesis` is a function of the fact alone and adds no transition. `PeerFactDelivery.tla` has no notary or watermark:
   peers carry facts and statements, and a member's final cut comes from the statements it holds.
   [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer: three
   facts of one account in one window, two of them in one millisecond, submitted to the service in any
@@ -538,9 +584,13 @@ Chronolog OS and Tendriller migrate as follows.
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
   batch in program order, finality kept across a reopen from the device store, and a committee
-  policy. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  policy. A late minority listing of a refused fact keeps the cut, warm and after a reopen; with four
+  committee members (one equivocator tolerated), a fact whose votes split two and two stays
+  provisional and the cut waits before it; facts dated before the genesis are refused
+  (`before_genesis`) at once on every replica and after a reopen, and a service refuses to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
-  `log-anchors.test.ts` unit-tests chains, votes, quorums and cuts. `log-peer-facts.test.ts` rejects
+  `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
+  in more than `e` signers), one equivocator of four, and cuts, including late and hidden listings. `log-peer-facts.test.ts` rejects
   forged facts and statements from a peer. The `guest limits in the fold` tests in
   `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
@@ -550,8 +600,11 @@ Chronolog OS and Tendriller migrate as follows.
   writing offline at once converge on the account's earliest facts.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
-  refused fact being folded, a signer back from offline vetoing what reached it meanwhile, and a
-  write dated ahead of the service dropped instead of kept queued. The `guests` group covers the
+  refused fact being folded, a signer back from offline vetoing what reached it meanwhile, a write
+  dated ahead of the service dropped instead of kept queued, a refused fact's listing or a hidden
+  listing holding the cut, a refusal quorum without the tolerated equivocators, and a fact dated
+  before the genesis voted on or stored. The session's cut ratchet has no mutation: with the rules
+  above the cut is already monotone (`CutMonotone`), so removing it changes no outcome. The `guests` group covers the
   fold ignoring the limits, counting in arrival order, the service not checking or not rebuilding its
   index on restore, a signer listing a refused fact, a listing blocking the cut, a checkpoint not
   carrying counted facts, a dropped refusal, a service refusal not recorded or not read back after a

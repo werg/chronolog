@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
-import type { DomainProgram } from '@chronolog/kernel'
+import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
+import { createAuthorityFact } from './datalog-authority.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -321,6 +322,151 @@ describe('finality with no service', () => {
     await settle(clock, 0, s2)
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('final')
+  }, 120_000)
+})
+
+describe('the cut and equivocating signers', () => {
+  it('a late minority listing of a fact the others refused, which no replica here holds, leaves the cut where it was, warm and after a reopen', async () => {
+    const clock = { t: 150_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, createdAtMs: clock.t, domains: [DOMAIN],
+      settlement: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }),
+    })
+    const store = new MemoryBytesStore()
+    const a = open(genesis, owner, clock, { store })
+    const s1 = open(genesis, k[0]!, clock)
+    const s2 = open(genesis, k[1]!, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, s1, s2)
+    clock.t += 10
+    await write(a, 'x')
+    await gossip(a, s1, s2)
+    await settle(clock, 0, s1, s2)
+    await settle(clock, SLACK + 10, s1, s2)
+    await gossip(a, s1, s2)
+    expect(finalTexts(a)).toEqual(['x'])
+    const cut = a.finality('notes').finalThroughMs!
+    // The third member, silent so far, lists a fact dated inside the final prefix that never
+    // reached anyone here: its one accept against two vetoes, refused
+    const unseen = bytesToHex(sha256Sync(utf8('never delivered')))
+    const late = signAnchorStatement(k[2]!, { logId: genesis.logId, domain: 'notes', seq: 0, prev: null, atMs: clock.t, covers: [[unseen, cut - 5]] })
+    await a.ingestAnchors([late])
+    expect(a.finality('notes').finalThroughMs).toBe(cut)
+    expect(finalTexts(a)).toEqual(['x'])
+    // Cold: the same statements read back from the store give the same cut
+    await a.flush()
+    const again = await LogSession.open(options(genesis, owner, clock, { store }))
+    expect(again.finality('notes').finalThroughMs).toBe(cut)
+    expect(finalTexts(again)).toEqual(['x'])
+  }, 120_000)
+
+  it('with four members tolerating one equivocator, a fact whose votes split two and two stays pending for good, shown provisionally, and the cut waits before it', async () => {
+    const clock = { t: 170_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, createdAtMs: clock.t, domains: [DOMAIN],
+      // A committee of four tolerates floor(3 / 3) = 1 equivocator unless it says otherwise
+      settlement: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
+    })
+    const a = open(genesis, owner, clock)
+    const [s1, s2, s3, s4] = k.map(x => open(genesis, x, clock))
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, s1!, s2!, s3!, s4!)
+    clock.t += 10
+    const id = await write(a, 'p')
+    // Only the first member hears of it in its window; two more close the window without it
+    await gossip(a, s1!)
+    await settle(clock, 0, s1!)
+    await settle(clock, SLACK + 10, s2!, s3!)
+    await gossip(a, s1!, s2!, s3!)
+    // One accept, two vetoes of four: refusing takes three, accepting three. Pending, not refused
+    expect(a.factStatus('notes', id)).toBe('provisional')
+    expect(liveState(a)).toEqual(['p'])
+    expect(a.finality('notes').finalThroughMs ?? Number.NEGATIVE_INFINITY).toBeLessThan(clock.t - SLACK - 10)
+    expect(a.finality('notes').waitingOn).toContain(k[3]!.publicKeyHex)
+    // The fourth was offline and accepts what reached the log meanwhile: two accepts, two vetoes.
+    // Neither quorum (three) can be reached any more: pending for good, never a refusal and never a wait
+    await gossip(a, s4!)
+    await settle(clock, 0, s4!)
+    await gossip(a, s1!, s2!, s3!, s4!)
+    expect(a.factStatus('notes', id)).toBe('provisional')
+    expect(liveState(a)).toEqual(['p'])
+    expect(a.finality('notes').finalThroughMs ?? Number.NEGATIVE_INFINITY).toBeLessThan(clock.t - SLACK - 10)
+  }, 120_000)
+})
+
+describe('facts dated before the genesis', () => {
+  it('are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen', async () => {
+    const clock = { t: 190_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const writer = createLogIdentity({ accountId: 'writer' })
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
+      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+    })
+    const store = new MemoryBytesStore()
+    const a = open(genesis, owner, clock, { store })
+    const w = open(genesis, writer, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, w)
+    clock.t += 10
+    const ok = await write(w, 'ok')
+    // The writer's own session will not author one; a peer with a skewed clock (or a forger) signs it directly
+    const early = signFact({ v: 1, author: writer.publicKey, authorTime: genesis.createdAtMs - 5_000, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'list', command: 'add', input: 'early' }], nonce: new Uint8Array(12) }, writer.signingSeed)
+    const earlyId = computeFactId(early)
+    await expect(write(w, 'refused here', genesis.createdAtMs - 1)).rejects.toThrow(/AUTHOR_TIME_BEFORE_GENESIS/u)
+    await a.ingestPeerFacts('notes', [early])
+    await gossip(a, w)
+    // Decided with no signer's vote: refused, out of the live fold, on both replicas
+    for (const s of [a, w]) {
+      expect(s.factStatus('notes', earlyId)).toBe('refused')
+      expect(s.refusalOf(earlyId)?.code).toBe('before_genesis')
+      expect(liveState(s)).toEqual(['ok'])
+    }
+    // An authority fact dated before the genesis likewise
+    const auth = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: genesis.createdAtMs - 1, assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' }] })
+    await a.ingestPeerFacts('authority', [auth])
+    expect(a.factStatus('authority', computeFactId(auth))).toBe('refused')
+    expect(a.refusalOf(computeFactId(auth))?.code).toBe('before_genesis')
+    // The cut passes it: the later write becomes final
+    await settle(clock, 0, a, w)
+    await settle(clock, SLACK + 10, a, w)
+    for (const s of [a, w]) {
+      expect(s.factStatus('notes', ok)).toBe('final')
+      expect(s.factStatus('notes', earlyId)).toBe('refused')
+      expect(finalTexts(s)).toEqual(['ok'])
+    }
+    const cut = a.finality('notes').finalThroughMs
+    expect(cut).toBeGreaterThan(genesis.createdAtMs)
+    // Cold: read back from the device store, the same decisions and cut
+    await a.flush()
+    const again = await LogSession.open(options(genesis, owner, clock, { store }))
+    expect(again.factStatus('notes', earlyId)).toBe('refused')
+    expect(again.refusalOf(earlyId)?.code).toBe('before_genesis')
+    expect(again.factStatus('authority', computeFactId(auth))).toBe('refused')
+    expect(finalTexts(again)).toEqual(['ok'])
+    expect(liveState(again)).toEqual(['ok'])
+    expect(again.finality('notes').finalThroughMs).toBe(cut)
+  }, 120_000)
+
+  it('a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis', async () => {
+    const clock = { t: 1_700_000_000_000 }
+    const notary = createLogIdentity()
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, domains: [DOMAIN], settlement: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
+    const fact = (authorTime: number) => signFact({ v: 1, author: owner.publicKey, authorTime, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'list', command: 'add', input: authorTime }] }, owner.signingSeed)
+    const before = await service.submitEntry(genesis.logId, { domain: 'notes', publicFact: fact(genesis.createdAtMs - 1) })
+    expect(before).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    expect(await service.submitEntry(genesis.logId, { domain: 'notes', publicFact: fact(genesis.createdAtMs) })).toMatchObject({ ok: true })
+    const auth = (t: number) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' }] })
+    expect(await service.submitAuthorityFact(genesis.logId, auth(genesis.createdAtMs - 1))).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    expect(await service.submitAuthorityFact(genesis.logId, auth(genesis.createdAtMs + 1))).toMatchObject({ ok: true })
   }, 120_000)
 })
 
