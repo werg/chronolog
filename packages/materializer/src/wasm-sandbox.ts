@@ -294,7 +294,7 @@ export interface WasmCallHostContext extends WasmPolicy {
 
 export interface WasmReducerInvocationInput {
   readonly wasmHash: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict'
   /** Lowercase-hex log id (envelope `logId`). */
   readonly logId: string
   readonly state: JsonValue

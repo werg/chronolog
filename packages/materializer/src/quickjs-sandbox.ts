@@ -91,8 +91,8 @@ const verifyMemo = new Map<string, boolean>()
 
 /**
  * A signature check is a pure function of (algorithm, public key, signature, message), so its
- * result is remembered across calls, invocations and replays: one op's attestation verified in
- * authorize, verify and every nested query costs one verification. The caller charges fuel
+ * result is remembered across calls, invocations and replays: one signature verified in a
+ * reduce and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
 /** Forget remembered signature results, P-256 and ML-DSA-65 (benches measuring first verifications; tests). */
@@ -470,10 +470,10 @@ export interface ReducerInvocationInput {
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
   readonly exportName: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'orderKey' | 'orderBatch' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'derive' | 'orderKey' | 'orderBatch'
   /**
-   * Lowercase-hex log id exposed read-only as `ctx.logId` on every reducer/query/describe/authorize/
-   * verify/admit invocation. `null` only for log-independent derivations (`derive`).
+   * Lowercase-hex log id exposed read-only as `ctx.logId` on every reduce/query/describe/onConflict
+   * invocation. `null` only for log-independent derivations (`derive`).
    */
   readonly logId: string | null
   readonly state: JsonValue
@@ -565,8 +565,8 @@ export interface ReducerInvocationInput {
   readonly perfLabel?: string
   /**
    * True only for local, non-consensus reads (UI `query()`/`describe()`): enables the wall-clock
-   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce, authorize,
-   * verify, onConflict, admit, assumption queries) leave it unset: they are bounded by fuel alone
+   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce, onConflict,
+   * nested queries) leave it unset: they are bounded by fuel alone
    * and run in a fresh QuickJS runtime so GC/memory-limit behaviour is history-independent.
    */
   readonly local?: boolean
@@ -3217,25 +3217,19 @@ export class QuickJsSandbox {
           const fnRes = ctx.getProp(target, input.method)
           own(fnRes)
           if (ctx.typeof(fnRes) !== 'function') return { kind: 'missing' }
-          const argsJson = input.method === 'reduce' || input.method === 'authorize' || input.method === 'authorizeLogTarget' ? [input.state, txJson(input)]
-            : input.method === 'verify'
-              ? [
-                  (input.payload !== null && typeof input.payload === 'object' && !Array.isArray(input.payload) ? (input.payload as Record<string, JsonValue>).before ?? null : null),
-                  (input.payload !== null && typeof input.payload === 'object' && !Array.isArray(input.payload) ? (input.payload as Record<string, JsonValue>).after ?? null : null),
-                  txJson(input),
-                ]
-              : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
-                : input.method === 'query' || input.method === 'admit' ? [input.state, input.payload]
-                  : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' ? [input.payload]
-                    : [input.state]
+          const argsJson = input.method === 'reduce' ? [input.state, txJson(input)]
+            : input.method === 'onConflict' ? [input.state, txJson(input), (input.conflict ?? null) as JsonValue]
+              : input.method === 'query' ? [input.state, input.payload]
+                : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' ? [input.payload]
+                  : [input.state]
           const args: QuickJSHandle[] = []
           for (const value of argsJson) {
             const argRes = vmView(value)
             if (argRes.error) return { kind: 'error', error: argRes.error }
             args.push(own(argRes.value))
           }
-          // ctx position: 3 for verify(before, after, tx, ctx), 1 for derive/orderKey/orderBatch/describe, 2 for reduce/authorize/onConflict/query/admit.
-          const ctxIndex = input.method === 'verify' ? 3 : input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'describe' ? 1 : 2
+          // ctx position: 1 for derive/orderKey/orderBatch/describe, 2 for reduce/onConflict/query.
+          const ctxIndex = input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)
           if (callRes.error) return { kind: 'error', error: callRes.error }
@@ -3275,7 +3269,7 @@ export class QuickJsSandbox {
             const rej = dumped as { readonly code?: unknown; readonly detail?: unknown }
             const code = typeof rej.code === 'string' && rej.code.length > 0 ? rej.code : 'rejected'
             const detail = typeof rej.detail === 'string' && rej.detail.length > 0 ? rej.detail : undefined
-            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch' || input.method === 'admit') {
+            if (input.method === 'query' || input.method === 'describe' || input.method === 'derive' || input.method === 'orderKey' || input.method === 'orderBatch') {
               return { ok: false, code, ...(detail === undefined ? {} : { detail }) }
             }
             return {

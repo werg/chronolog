@@ -282,30 +282,6 @@ export interface DeriveInterpretation<TConfig extends ReducerJsonValue = Reducer
   }
 }
 
-export interface AdmissionModule<
-  TState extends ReducerJsonValue = ReducerJsonValue,
-  TConfig extends ReducerJsonValue = ReducerJsonValue,
-> extends ReducerModule<TState, ReducerJsonValue, ReducerJsonValue, ReducerJsonValue, TConfig> {
-  authorize?(state: TState | null, tx: ReducerTx, ctx: ReducerContext<TConfig>): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  authorizeLogTarget?(state: TState | null, tx: ReducerTx, ctx: ReducerContext<TConfig>): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  verify?(
-    before: Readonly<Record<string, ReducerJsonValue>>,
-    after: Readonly<Record<string, ReducerJsonValue>>,
-    tx: ReducerTx,
-    ctx: ReducerContext<TConfig>,
-  ): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  admit?(
-    state: TState | null,
-    input: {
-      readonly logId: string
-      readonly ops: readonly InterpretationFact[]
-      readonly evidence?: readonly ReducerJsonValue[]
-      readonly pinnedFrontier?: ReducerJsonValue
-    },
-    ctx: ReducerContext<TConfig>,
-  ): ReducerJsonValue
-}
-
 /**
  * Zero-overhead TypeScript helper for raw Chronolog reducer modules.
  * Compiles away to an identity return while giving full type inference for
