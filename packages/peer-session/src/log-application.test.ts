@@ -1593,6 +1593,7 @@ describe('a session served over a message port', () => {
     await remote.presence.set({ name: 'port' })
     expect(app.presence.state).toEqual({ name: 'port' })
     expect(remote.presence.list()).toEqual(app.presence.list())
+    expect(remote.presence.members()).toEqual(app.presence.members())
     leaveRoom()
     await vi.waitFor(() => expect(app.signals.joined()).not.toContain('room'))
     // Content calls take an AbortSignal (honored on this side; it cannot cross the port)

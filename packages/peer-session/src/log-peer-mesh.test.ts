@@ -243,6 +243,28 @@ describe('the peer mesh of a page log', () => {
     stop.abort()
   }, 120_000)
 
+  it('a page holding a Worker\'s connections lists each session of a device, and a link can be asked for one session', async () => {
+    const page = await meshPage(2, { workers: [0] })
+    const stop = new AbortController()
+    const { sessions, third } = await twoSessions(page, 'tunnel', stop.signal)
+    const device = sessions[0].publicKeyHex
+    const ids = sessions.map(app => app.signals.session)
+    const server = page.served[0]!
+    // The page lists both connections to the device, one per session, and finds each by session
+    await settle(() => server.peers().filter(p => p.peerId === device).map(p => p.peerSession).sort(), [...ids].sort(), 30_000)
+    for (const id of ids) expect(server.getPeer(device, id)?.peerSession).toBe(id)
+    expect(ids).toContain(server.getPeer(device)?.peerSession)
+    expect(new Set(server.peers().map(p => p.connectionId)).size).toBe(server.peers().length)
+    // A call asks for the session in it, and gets the link to that session
+    const held = new AbortController()
+    const link = await third.peers.connect(device, { session: ids[1]!, signal: held.signal })
+    expect(link.peerSession).toBe(ids[1])
+    expect(third.peers.connection(device, ids[1])).toBe(link)
+    await expect(third.peers.connect(device, { session: 'not a session' })).rejects.toMatchObject({ code: 'LOG_RTC_SESSION_INVALID' })
+    held.abort()
+    stop.abort()
+  }, 120_000)
+
   it('relays a third member\'s signal to a session no link reaches, though another session of its device is linked', async () => {
     const page = await meshPage(2)
     page.network.block('0', '1b')

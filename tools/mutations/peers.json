@@ -254,5 +254,13 @@
     "replace": "if (sent.size > 0) return",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "relays a third member's signal to a session no link reaches, though another session of its device is linked"
+  },
+  {
+    "id": "peers-page-connections-by-device",
+    "source": "packages/peer-session/src/worker-transport.ts",
+    "find": "const peerKey = (peerId: string, peerSession: string | null): string => `${peerId}:${peerSession ?? ''}`",
+    "replace": "const peerKey = (peerId: string, _peerSession: string | null): string => peerId",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a page holding a Worker's connections lists each session of a device, and a link can be asked for one session"
   }
 ]

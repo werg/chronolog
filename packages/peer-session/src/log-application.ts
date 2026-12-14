@@ -476,8 +476,12 @@ export interface LogPeersApi {
    * `WorkerLogPeerConnection`.
    */
   connection(peer: string, session?: string): LogPeerLinkConnection | undefined
-  /** Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have room); resolves once open. */
-  connect(peer: string, options?: { readonly signal?: AbortSignal }): Promise<LogPeerLinkConnection>
+  /**
+   * Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have
+   * room); resolves once open. `session`: that session of `peer` alone (as its presence member
+   * names it), else each of its online sessions.
+   */
+  connect(peer: string, options?: { readonly signal?: AbortSignal; readonly session?: string }): Promise<LogPeerLinkConnection>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */

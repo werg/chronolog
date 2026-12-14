@@ -62,6 +62,8 @@ function randomNonce(): string {
  */
 export interface LogPeerConnection {
   readonly peer: string
+  /** The session of `peer` linked (`ConnectLogPeerOptions.peerSession`), or null when none was named. */
+  readonly peerSession: string | null
   readonly session: WebRtcSession
   /** The reliable ordered lane the peer fabric's fact protocol runs on (`chronolog.data`). */
   readonly facts: PeerFrameLane
@@ -267,6 +269,7 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
   }))
   return {
     peer: options.peer,
+    peerSession: options.peerSession ?? null,
     session: connection.session,
     facts: connection.data,
     live: connection.live,
@@ -283,6 +286,8 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
  */
 export interface WorkerLogPeerConnection {
   readonly peer: string
+  /** The session of `peer` linked (`peerSession`), or null when none was named. */
+  readonly peerSession: string | null
   /** The reliable fact lane, relayed through the page. */
   readonly facts: PeerFrameLane
   /** Disposable frames over the connection, relayed through the page. */
@@ -312,14 +317,16 @@ export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint:
   } finally {
     void signaling.close()
   }
-  // Names the peer to the page, which lists the connection from here on
+  // Names the peer (and its session) to the page, which lists the connection from here on
   serveInBand(connection, connection.attachInBandSignaling({
     peerId: options.peer,
+    ...(options.peerSession !== undefined ? { peerSession: options.peerSession } : {}),
     polite: !offerer,
     send: async message => { await connection.send(utf8(JSON.stringify(message))) },
   }))
   return {
     peer: options.peer,
+    peerSession: options.peerSession ?? null,
     facts: connection.data,
     live: connection.live,
     signal: connection.signal,

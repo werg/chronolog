@@ -14,7 +14,7 @@ import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
-import { serveWorkerWebRtcConnections } from './worker-transport.js'
+import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-transport.js'
 
 export type Identity = ReturnType<typeof createLogIdentity>
 
@@ -96,6 +96,8 @@ export interface Page {
   readonly secretKey: Uint8Array
   /** Times each device's ICE provider was asked (`iceProvider`). */
   readonly iceCalls: readonly number[]
+  /** For a device in a Worker (`workers`): the page's end, which holds its connections. */
+  readonly served: (WorkerWebRtcServer | undefined)[]
   open(i: number, peers?: boolean): Promise<LogApplicationSession>
   /**
    * Another session of device `i` (a second tab or process: the device's key, its own store, gate
@@ -150,6 +152,7 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   const stores = identities.map(() => new MemoryBytesStore())
   const apps: LogApplicationSession[] = []
   const iceCalls = identities.map(() => 0)
+  const served: (WorkerWebRtcServer | undefined)[] = identities.map(() => undefined)
   /** The page's ICE input: a fixed configuration, or (`iceProvider`) one fetched per dial with a fresh TURN credential. */
   const iceFor = (i: number) => options.iceProvider !== true
     ? { iceServers: [{ urls: 'stun:stun.example.test' }] }
@@ -162,15 +165,16 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
     const channel = new MessageChannel()
     channel.port1.start()
     channel.port2.start()
-    const served = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection: network.createPeerConnection(String(i)) })
-    cleanups.push(async () => { await served.close(); channel.port1.close(); channel.port2.close() })
+    const server = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection: network.createPeerConnection(String(i)) })
+    served[i] = server
+    cleanups.push(async () => { await server.close(); channel.port1.close(); channel.port2.close() })
     return { endpoint: channel.port1 }
   }
   // Dials retry and time out as a deployed page's do (on the order of seconds): every member runs in
   // this one process, so a rendezvous signal can take seconds under load, and retrying within
   // milliseconds restarts the peer's attempt (LOG_RTC_PEER_RESTARTED) before any can finish
   const page: Page = {
-    service, identities, apps, gates, stores, network, secretKey, iceCalls,
+    service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
     async open(i, peers = options.mesh !== false) {
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
