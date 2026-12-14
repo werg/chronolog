@@ -1565,7 +1565,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       BigInt(ckpt.maxFuel!),
       BigInt(ckpt.quantumFuel!),
       BigInt(ckpt.index!),
-      BigInt(ckpt.cumulativeFuelUsed!),
+      BigInt(ckpt.cumulativeFuelUsed),
       prevMemoryBytes,
       stackNode.bytes,
       base64ToBytes(ckpt.globalsBase64!),

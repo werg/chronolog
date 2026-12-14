@@ -18,7 +18,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   let commands: JsonValue = []
   let fuel: { readonly cumulative: number; readonly quantum: number } | undefined
   let stdoutFn: ((stepTime: number) => string) | undefined
-  let request: { readonly inputs: Record<string, JsonValue> } | undefined
+  let request: { readonly inputs: JsonValue } | undefined
   const run = async (command: string, args: Record<string, JsonValue>, author = 'b'.repeat(64)) => {
     time++
     const opId = time.toString(16).padStart(64, '0')
@@ -30,7 +30,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
       authorityGrants: { ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
-        answer(asked: { readonly inputs: Record<string, JsonValue> }) {
+        answer(asked: { readonly inputs: JsonValue }) {
           invocations++
           request = asked
           return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
@@ -46,7 +46,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     return result
   }
   const proc = (pid: string) => (state as unknown as { procs: Record<string, { step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
-  return { run, proc, executions: () => invocations, request: () => request, commands(next: JsonValue) { commands = next },
+  return { run, proc, executions: () => invocations, request: () => request as { readonly inputs: Record<string, JsonValue> } | undefined, commands(next: JsonValue) { commands = next },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
     stdout(fn: (stepTime: number) => string) { stdoutFn = fn },
   }
@@ -93,7 +93,7 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     }
     expect(new Set(roots).size).toBe(3)
     for (const invalid of [{ 'no/slash': ROOT(7) }, { python3: 'python3' }, [ROOT(7)], 'python3']) {
-      expect(await run('spawn', { pid: 'bad', packages: invalid as JsonValue })).toMatchObject({ code: 'proc:invalid_packages' })
+      expect(await run('spawn', { pid: 'bad', packages: invalid })).toMatchObject({ code: 'proc:invalid_packages' })
     }
   })
 
