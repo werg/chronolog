@@ -25,14 +25,12 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 /** Bound on each flow (wall time on a loaded shared machine: generous, the failure mode is "never"). */
 const BOUND_MS = 20_000
 
-/** Flows that wait for finality on main 2207779f: each measured below, and expected to still wait. */
-const KNOWN_FINALITY_WAITS = new Set([
-  // Keys go out on the final authority only (log-application.ts #recipients): a newly admitted member
-  // cannot read a private domain until the admission is final
-  'admitted member reads the private domain',
-  // `history()` lists final commands only (log-application.ts history -> finalCommands)
-  'history lists the own write',
-])
+/**
+ * Flows that wait for finality: none since batch4. On main 2207779f two did, a newly admitted member
+ * reading a private domain (keys went out on the final authority only) and `history()` listing the
+ * own write (final commands only); batch3/4 made both finish without finality.
+ */
+const KNOWN_FINALITY_WAITS = new Set<string>([])
 
 let whenFinalCalls = 0
 const original = LogApplicationSession.prototype.whenFinal
