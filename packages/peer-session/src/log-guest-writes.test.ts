@@ -1,4 +1,5 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
+import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
@@ -693,6 +694,170 @@ describe('guest limits in the fold', () => {
     expect(await texts(fresh)).toEqual(['a', 'b'])
     await Promise.all([guest.close(), owned.close(), fresh.close()])
   }, 60_000)
+
+  // Every way a device reaches its fold (log-session.ts): onto the live fold at its tip, again from
+  // a kept engine at most 64 facts back, from the start, or from the fold kept across reopen. Each
+  // must decide the guest limits the same: the same fold, the same refusals.
+  describe('on every fold path', () => {
+    const counter = (name: string) => perfCounters()[`session.${name}`] ?? 0
+    /** A copy of a device store with no kept fold: opening it folds every fact again from the start. */
+    const refoldedCopy = async (store: MemoryBytesStore) => {
+      const copy = new MemoryBytesStore()
+      for (const key of await store.keys()) if (!/\/fs\//u.test(key)) await copy.put(key, (await store.get(key))!)
+      return copy
+    }
+    /**
+     * What a fold leaves that a reader sees, and which facts this device holds as refused as `quota`
+     * (by its fold, or by the service when a reopened device sent a write its fold had refused).
+     */
+    const foldOf = async (app: LogApplicationSession, ids: readonly string[]) => {
+      const engine = app.session.getEngine('app')
+      const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
+      return { root: engine.computeStateRoot(), outcomes, book: await texts(app), quota: ids.filter(id => app.session.refusalOf(id)?.code === 'quota') }
+    }
+    /** Facts folded again by a rebuild, from a kept engine or from the start. */
+    const refoldedFacts = () => counter('live-fold.refolded') + counter('live-fold.extended')
+    const factsOf = async (host: LogService, logId: string) => (await host.pullAfter(logId, 'app', '')).entries.map(e => e.factId)
+
+    it('a guest\'s third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen', async () => {
+      const { clock, host, owned, genesis, now } = await limitedPage('service')
+      // Enough facts that the device keeps its fold across reopen
+      for (let i = 0; i < 34; i++) { clock.t += 10; await owned.write('book', 'sign', `m${i}`) }
+      await owned.sync()
+      const visitor = createLogIdentity()
+      const disk = new MemoryBytesStore()
+      const openGuest = async (store: MemoryBytesStore) => {
+        const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store, now, syncIntervalMs: 0 })
+        await app.sync()
+        return app
+      }
+      const guest = await openGuest(disk)
+      guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t }) })
+      const appended = counter('live-fold.appended')
+      const ops = []
+      for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
+      expect(counter('live-fold.appended') - appended).toBeGreaterThanOrEqual(2)
+      const third = ops[2]!.id
+      // Its own device counts the third write past the key's limit at once, before any service
+      expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
+      await guest.session.requeueQuotaWrites()
+      const revised = (await ops[2]!.inspect()).opId
+      expect(revised).not.toBe(third)
+      const ids = [...await factsOf(host, genesis.logId), third, revised]
+      const incremental = await foldOf(guest, ids)
+      expect(incremental.book.slice(-3)).toEqual(['a', 'b', 'c'])
+      expect(incremental.quota).toEqual([third])
+      // Refolded from the start over the same store, and reopened from the fold it kept
+      const refolded = await openGuest(await refoldedCopy(disk))
+      expect(await foldOf(refolded, ids)).toEqual(incremental)
+      await refolded.close()
+      await guest.close()
+      const restoredBefore = counter('fold-snapshot.restored')
+      const restored = await openGuest(disk)
+      expect(counter('fold-snapshot.restored')).toBeGreaterThan(restoredBefore)
+      expect(await foldOf(restored, ids)).toEqual(incremental)
+      expect(await restored.session.requeueQuotaWrites()).toBe(0)
+      await Promise.all([restored.close(), owned.close()])
+    }, 120_000)
+
+    it('an earlier-authored guest fact arriving late, inside the kept 64, displaces the account\'s later one: refolded from the kept engine, from the start and on reopen alike', async () => {
+      const { clock, host, owned, genesis, now, open } = await limitedPage('service')
+      for (let i = 0; i < 70; i++) { clock.t += 10; await owned.write('book', 'sign', `m${i}`) }
+      await owned.sync()
+      const disk = new MemoryBytesStore()
+      const watcher = createLogIdentity()
+      const openWatcher = async (store: MemoryBytesStore) => {
+        const app = await LogApplicationSession.open({ genesis, identity: watcher, host, store, now, syncIntervalMs: 0 })
+        await app.sync()
+        return app
+      }
+      const replica = await openWatcher(disk)
+      const d1 = await open(createLogIdentity(), 'acct:visitor')
+      const d2 = await open(createLogIdentity(), 'acct:visitor')
+      // The second device writes first, offline; the first device's two land before it
+      d2.setOnline(false)
+      clock.t += 10
+      const early = await d2.write('book', 'sign', 'g0')
+      for (const text of ['g1', 'g2']) { clock.t += 10; await d1.write('book', 'sign', text) }
+      await d1.sync()
+      await replica.sync()
+      expect((await texts(replica)).slice(-2)).toEqual(['g1', 'g2'])
+      const g2 = (await factsOf(host, genesis.logId)).at(-1)!
+      // Late: authored first, it counts, and g2 is past the account's limit on the service and here
+      d2.setOnline(true)
+      await d2.sync()
+      const before = refoldedFacts()
+      await replica.sync()
+      const refoldedNow = refoldedFacts() - before
+      expect(refoldedNow).toBeGreaterThan(0)
+      // From the engine kept at 64 facts, not from the start
+      expect(refoldedNow).toBeLessThan(64)
+      const ids = [...await factsOf(host, genesis.logId)]
+      expect(ids).toContain(early.id)
+      const incremental = await foldOf(replica, ids)
+      expect(incremental.book.slice(-2)).toEqual(['g0', 'g1'])
+      expect(incremental.quota).toEqual([g2])
+      const refolded = await openWatcher(await refoldedCopy(disk))
+      expect(await foldOf(refolded, ids)).toEqual(incremental)
+      await refolded.close()
+      await replica.close()
+      const restoredBefore = counter('fold-snapshot.restored')
+      const restored = await openWatcher(disk)
+      expect(counter('fold-snapshot.restored')).toBeGreaterThan(restoredBefore)
+      expect(await foldOf(restored, ids)).toEqual(incremental)
+      await Promise.all([restored.close(), d1.close(), d2.close(), owned.close()])
+    }, 120_000)
+
+    it('a device booted from a checkpoint keeps counting the window it cut through after reopening from its kept fold: the link-delivered third write stays refused', async () => {
+      const { clock, host, owned, genesis, now } = await limitedPage('service')
+      for (let i = 0; i < 34; i++) { clock.t += 10; await owned.write('book', 'sign', `m${i}`) }
+      const visitor = createLogIdentity()
+      const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
+      await guest.sync()
+      guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t }) })
+      for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
+      await guest.sync()
+      await owned.sync()
+      await host.anchor()
+      clock.t += 1_500
+      await host.anchor()
+      await owned.sync()
+      await owned.publishCheckpoint('app')
+      // Booted from the checkpoint, more facts after it (so its fold is kept across reopen)
+      const disk = new MemoryBytesStore()
+      const openReader = async (store: MemoryBytesStore) => {
+        const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, now, syncIntervalMs: 0 })
+        await app.sync()
+        return app
+      }
+      const reader = await openReader(disk)
+      expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+      for (let i = 0; i < 34; i++) { clock.t += 10; await owned.write('book', 'sign', `n${i}`) }
+      await owned.sync()
+      await reader.sync()
+      expect(Math.floor(clock.t / WINDOW)).toBe(Math.floor(reader.session.checkpointBaseOf('app')!.throughMs / WINDOW))
+      await reader.close()
+      const restoredBefore = counter('fold-snapshot.restored')
+      const reopened = await openReader(disk)
+      expect(counter('fold-snapshot.restored')).toBeGreaterThan(restoredBefore)
+      const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t })
+      const third = signFact({ v: 1, author: visitor.publicKey, authorTime: (clock.t += 10), target: { kind: 'log', logId: genesis.logId }, label: 'public',
+        parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 'c' }, credentialPart('acct:visitor', attestation)],
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+      await reopened.session.ingestPeerFacts('app', [third])
+      expect(reopened.session.refusalOf(computeFactId(third))).toMatchObject({ code: 'quota' })
+      const ids = [...await factsOf(host, genesis.logId), computeFactId(third)]
+      const incremental = await foldOf(reopened, ids)
+      expect(incremental.book).not.toContain('c')
+      expect(incremental.quota).toEqual([computeFactId(third)])
+      // The same refusal from the start of the checkpoint (no kept fold)
+      await reopened.close()
+      const refolded = await openReader(await refoldedCopy(disk))
+      await refolded.session.ingestPeerFacts('app', [third])
+      expect(await foldOf(refolded, ids)).toEqual(incremental)
+      await Promise.all([refolded.close(), guest.close(), owned.close()])
+    }, 120_000)
+  })
 
   it('two devices of one guest account writing at once: the account\'s first two facts in authored order count, on the service and every replica; the rest land later', async () => {
     const { clock, host, owned, open } = await limitedPage('service')
