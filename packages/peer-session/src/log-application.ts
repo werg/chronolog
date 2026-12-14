@@ -2200,6 +2200,20 @@ export class LogApplicationSession {
     this.#emitStatus()
   }
 
+  /**
+   * Rebind a bound topic to another pinned program (`LogSession.rebindTopic`; needs `bind`): the
+   * topic keeps its state and runs the new program from the fact's position on. Resolves
+   * `{ submitted: false }` when the topic already runs it, so calling it on every open is safe;
+   * throws with the refusal's `code` (`AUTHORITY_REBIND_STALE`, `AUTHORITY_REBIND_UNBOUND`,
+   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`).
+   */
+  async rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> {
+    const res = await this.session.rebindTopic(params)
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    if (res.submitted) this.#emitStatus()
+    return { submitted: res.submitted, programHash: res.programHash }
+  }
+
   // --- delegations: roles another log (a Home) lists ---
 
   /** The log's delegations, by alias. */

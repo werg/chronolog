@@ -1,0 +1,121 @@
+import { utf8 } from '@chronolog/canonical'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { describe, expect, it } from 'vitest'
+import { bindingProgramHash } from './datalog-authority.js'
+import {
+  LogService,
+  LogSession,
+  admitPrincipal,
+  createLog,
+  createLogIdentity,
+  type DomainLogGenesis,
+  type LogPrincipalIdentity,
+} from './log-session.js'
+
+async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  await session.bootFromHost()
+  await session.syncWithHost()
+  return { session, cas }
+}
+
+/** A board program that tags each entry with its version, so a fold shows which program ran. */
+const version = (v: number) => `export default {
+  reduce(state, tx) { const s = Array.isArray(state) ? state : []; return { ok: true, state: [...s, { v: ${v}, text: String(tx.payload.text) }] }; },
+  query(state) { return { v: ${v}, size: Array.isArray(state) ? state.length : 0 }; },
+};`
+
+async function put(cas: ContentAddressedStore, v: number): Promise<string> {
+  return `cas:sha256-${await cas.put(utf8(version(v)), [], 'public')}`
+}
+
+async function post(session: LogSession, text: string) {
+  const res = await session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text } })
+  expect(res.provisionalOutcome?.status).toBe('accepted')
+}
+
+const boundHash = (session: LogSession) => session.bindings().find(b => b.topic === 'board')?.programHash
+
+describe('rebinding a topic to another pinned program through the authority', () => {
+  async function setup() {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const [owner, admin, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const a = await device(host, genesis, owner)
+    const v1 = await put(a.cas, 1)
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
+    await post(a.session, 'one')
+    await post(a.session, 'two')
+    await a.session.syncWithHost()
+    return { host, genesis, owner, admin, writer, a }
+  }
+
+  it('keeps the state and initial state, runs the new program from its position, and is a no-op the second time', async () => {
+    const { host, genesis, owner, a } = await setup()
+    const before = a.session.getEngine('board').getTopicState('board')
+    const initialState = a.session.bindings().find(b => b.topic === 'board')?.initialState
+    const v2 = await put(a.cas, 2)
+    const first = await a.session.rebindTopic({ topic: 'board', module: v2 })
+    expect(first).toMatchObject({ ok: true, submitted: true, programHash: bindingProgramHash({ module: v2, exportName: 'default', imports: {}, builtins: {} }) })
+    expect(boundHash(a.session)).toBe(first.ok ? first.programHash : null)
+    // Same state, same initial state: only the program changed
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual(before)
+    expect(a.session.bindings().find(b => b.topic === 'board')?.initialState).toEqual(initialState)
+    await post(a.session, 'three')
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }, { v: 1, text: 'two' }, { v: 2, text: 'three' }])
+    expect(await a.session.query('board', 'board', {})).toEqual({ v: 2, size: 3 })
+    // Idempotent: the topic already runs it, so nothing is submitted
+    expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: false })
+    await a.session.syncWithHost()
+    // A cold device folds the rebind at its position: the same entries, the same root
+    const cold = await device(host, genesis, owner)
+    expect(cold.session.getEngine('board').getTopicState('board')).toEqual(a.session.getEngine('board').getTopicState('board'))
+    expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(boundHash(cold.session)).toBe(boundHash(a.session))
+  }, 120_000)
+
+  it('converges when two admins race the same rebind, and refuses the loser of a race to different programs', async () => {
+    const { host, genesis, admin, a } = await setup()
+    const b = await device(host, genesis, admin)
+    const [v2, v3, v4] = [await put(a.cas, 2), await put(a.cas, 3), await put(b.cas, 4)]
+    await put(b.cas, 2)
+    const v1 = boundHash(a.session)!
+    // Both saw v1 and rebind to v2 without hearing of each other: the second is a no-op
+    expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
+    expect(await b.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
+    for (const s of [a, b, a, b]) await s.session.syncWithHost()
+    expect(boundHash(a.session)).toBe(boundHash(b.session))
+    expect(boundHash(a.session)).not.toBe(v1)
+    const atV2 = boundHash(a.session)
+    // Both saw v2 and rebind to different programs: the first wins, the second cannot flip it
+    expect(await a.session.rebindTopic({ topic: 'board', module: v3 })).toMatchObject({ ok: true, submitted: true })
+    expect(await b.session.rebindTopic({ topic: 'board', module: v4 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
+    for (const s of [a, b, a, b]) await s.session.syncWithHost()
+    expect(boundHash(b.session)).toBe(boundHash(a.session))
+    expect(boundHash(a.session)).not.toBe(atV2)
+    await post(b.session, 'after')
+    for (const s of [b, a]) await s.session.syncWithHost()
+    expect(a.session.getEngine('board').computeStateRoot()).toBe(b.session.getEngine('board').computeStateRoot())
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }, { v: 1, text: 'two' }, { v: 3, text: 'after' }])
+  }, 120_000)
+
+  it('refuses a writer, an unbound topic and a sealed binding', async () => {
+    const { host, genesis, writer, a } = await setup()
+    const w = await device(host, genesis, writer)
+    const v2 = await put(w.cas, 2)
+    await put(a.cas, 2)
+    const before = boundHash(a.session)
+    expect(await w.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(await a.session.rebindTopic({ topic: 'nowhere', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
+    // The authority refuses it too, whatever the client checked
+    const unbound = await a.session.submitAuthority([{ relation: 'rebind', topic: 'nowhere', module: v2, exportName: 'default', imports: {}, builtins: {}, from: before! }])
+    expect(unbound).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
+    expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
+    expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
+    expect(boundHash(a.session)).toBe(before)
+  }, 120_000)
+})

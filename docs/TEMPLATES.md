@@ -34,9 +34,23 @@ pattern, not something to batch.
 
 ## Upgrade logs when the template changes
 
-An upgrade is another `bind` fact for the same topic, with the new module and imports. It takes
-effect at its authority position: facts judged before it keep the earlier program, so replay
-unwinds and reapplies an upgrade at exactly the same point on every replica.
+An upgrade rebinds the topic to the new module and imports. It takes effect at its authority
+position: facts judged before it keep the earlier program, so replay unwinds and reapplies an
+upgrade at exactly the same point on every replica. The topic keeps its state, domain and initial
+state.
+
+```ts
+// Needs `bind` on the topic. Safe to call on every open: nothing is submitted when it already runs it
+const { submitted, programHash } = await app.rebindTopic({ topic: 'notes', module, imports })
+```
+
+`rebindTopic` (on `LogApplicationSession`, `LogSession` and the owner worker API) submits a
+`rebind` fact naming the program the topic runs now (`from`). A rebind to the program the topic
+already runs changes nothing, so two devices racing the same upgrade converge. A rebind whose
+`from` the topic no longer runs is refused (`AUTHORITY_REBIND_STALE`), so a stale device cannot
+flip a topic back. An unbound topic is refused (`AUTHORITY_REBIND_UNBOUND`; create it with
+`bindTopic`), as are a sealed binding (`AUTHORITY_SEALED`) and an author without `bind`
+(`AUTHORITY_UNAUTHORIZED`).
 
 `chronolog plan-upgrade --current bindings.json` compares a log's pins (an exported
 `session.bindings()` array, or one binding's import map) with the template's packed bundle or
@@ -47,7 +61,7 @@ standard modules. Bind the new version only after its tests pass against the log
 
 A `seal` fact freezes one action on one resource for good. Sealing `bind` on a topic
 (`{ relation: 'seal', action: 'bind', resource: 'session' }`, through `LogSession.submitAuthority`)
-makes its current binding permanent: later `bind` facts for that topic are refused
+makes its current binding permanent: later `bind` and `rebind` facts for that topic are refused
 (`AUTHORITY_SEALED`), and a sealed topic no longer follows template upgrades. Sealing needs `seal`
 on the target plus dominance; see [the CRDT contract](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals).
 

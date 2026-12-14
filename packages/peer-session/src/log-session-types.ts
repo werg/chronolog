@@ -367,6 +367,15 @@ export type AuthorityFactResult =
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
+/**
+ * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no
+ * fact), else the `rebind` fact it submitted. `programHash` is the program's `bindingProgramHash`.
+ */
+export type RebindTopicResult =
+  | { readonly ok: true; readonly submitted: false; readonly programHash: string }
+  | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
+  | Extract<AuthorityFactResult, { readonly ok: false }>
+
 export interface LogSessionSnapshot {
   readonly pinId: number
   readonly stateRoot: string

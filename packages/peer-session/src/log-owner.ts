@@ -328,6 +328,7 @@ export function serveLogApplication(
     removeMember: (principalHex: string) => session.removeMember(principalHex),
     setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
     bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
+    rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
     sync: () => session.sync(),
     setOnline: (online: boolean) => session.setOnline(online),
     'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
@@ -510,6 +511,8 @@ export interface RemoteLogApplication {
   setDisplayName(displayName: string | null): Promise<void>
   /** Bind a topic to a pinned module on-log (`LogApplicationSession.bindTopic`). */
   bindTopic(params: Parameters<LogApplicationSession['bindTopic']>[0]): Promise<void>
+  /** Rebind a bound topic to another pinned program, keeping its state (`LogApplicationSession.rebindTopic`). */
+  rebindTopic(params: Parameters<LogApplicationSession['rebindTopic']>[0]): ReturnType<LogApplicationSession['rebindTopic']>
   /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
   forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
   /** A live branch the owner holds (`LogApplicationSession.branch`): local in-memory or shared child log. */
@@ -886,6 +889,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     removeMember: principalHex => call('removeMember', principalHex),
     setDisplayName: displayName => call('setDisplayName', displayName),
     bindTopic: params => call('bindTopic', params),
+    rebindTopic: params => call('rebindTopic', params),
     async forkSql(topic) {
       const opened = await call<{ id: number; topic: string; baseRoot: string | null; baseLastOpId: string | null; root: string | null }>('sqlBranch.open', topic)
       let root = opened.root

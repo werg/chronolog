@@ -142,6 +142,10 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
     }
+    else if (part.kind === 'assertion' && part.relation === 'rebind') {
+      const a = partToAssertion(part)
+      if (a?.relation === 'rebind') named.push(a.module, a.imports, a.config ?? null)
+    }
   }
   return named
 }

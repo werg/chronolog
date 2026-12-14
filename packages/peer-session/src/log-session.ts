@@ -14,7 +14,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, opensWrites, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, opensWrites, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -95,6 +95,7 @@ import type {
   TransferredCasNode,
   RelayedSignal,
   AuthorityFactResult,
+  RebindTopicResult,
   LogSessionSnapshot,
   FoldedCut,
   CandidateProgram,
@@ -161,6 +162,7 @@ export {
   type LogServiceInfo,
   type OpenLogParams,
   type AuthorityFactResult,
+  type RebindTopicResult,
   type LogSessionSnapshot,
   type FoldedCut,
   type CandidateState,
@@ -1368,6 +1370,45 @@ export class LogSession {
       initialState: params.initialState ?? null,
       ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
     }])
+  }
+
+  /**
+   * Rebind a bound topic to another pinned program through the log's authority (a `rebind` fact,
+   * needs `bind` on the topic). The topic keeps its domain, `initialState` and state, and runs the
+   * new program from the fact's authority position on. Idempotent: when the topic already runs the
+   * program (same `bindingProgramHash`) nothing is submitted. Otherwise the fact names the program
+   * the topic runs now as `from`, so a concurrent rebind that settled first makes it a no-op (same
+   * program) or refuses it (`AUTHORITY_REBIND_STALE`) instead of flipping the topic back. Refusals:
+   * `AUTHORITY_REBIND_UNBOUND` (no such binding: use `bindTopic`), `AUTHORITY_SEALED`,
+   * `AUTHORITY_UNAUTHORIZED`.
+   */
+  async rebindTopic(params: {
+    readonly topic: string
+    readonly module: string
+    readonly exportName?: string
+    readonly imports?: Readonly<Record<string, string>>
+    readonly builtins?: Readonly<Record<string, string>>
+    /** The program's `ctx.config`; part of its program hash. */
+    readonly config?: unknown
+  }): Promise<RebindTopicResult> {
+    this.#assertOpen()
+    if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
+      throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
+    }
+    const program = {
+      module: params.module,
+      exportName: params.exportName ?? 'default',
+      imports: params.imports ?? {},
+      builtins: params.builtins ?? {},
+      ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
+    }
+    const programHash = bindingProgramHash(program)
+    const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
+    if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
+    if (bound.programHash === programHash) return { ok: true, submitted: false, programHash }
+    if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
+    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, from: bound.programHash }])
+    return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res as Extract<AuthorityFactResult, { readonly ok: false }>
   }
 
   /** Relay a signed signal frame through the log service (the frame authenticates it: no request signature). */

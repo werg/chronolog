@@ -310,5 +310,45 @@
     "replace": "",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "keeps a keyring admitted under a keyring:<scope> account opening the page, and moves it to its scope in one fact"
+  },
+  {
+    "id": "authority-rebind-ignores-stale-from",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (bound.programHash !== a.from) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)",
+    "replace": "          if (bound.programHash === undefined) return reject('AUTHORITY_REBIND_STALE', `${a.topic} no longer runs ${a.from}`)",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
+  },
+  {
+    "id": "authority-rebind-repeat-not-noop",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (bound.programHash === programHash) break\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "converges when two admins race the same rebind, and refuses the loser of a race to different programs"
+  },
+  {
+    "id": "authority-rebind-drops-initial-state",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            initialState: bound.initialState,\n",
+    "replace": "            initialState: null,\n",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "keeps the state and initial state, runs the new program from its position, and is a no-op the second time"
+  },
+  {
+    "id": "authority-rebind-past-seal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)\n          if (refused !== null) return refused\n          if (next.isSealed('bind', a.topic)) return reject",
+    "replace": "          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)\n          if (refused !== null) return refused\n          if (next.isSealed('bind', `${a.topic}/`)) return reject",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a writer, an unbound topic and a sealed binding"
+  },
+  {
+    "id": "authority-rebind-without-bind",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)",
+    "replace": "          const refused = need('read', `topic:${a.topic}`, `rebinding ${a.topic}`)",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "refuses a writer, an unbound topic and a sealed binding"
   }
 ]
