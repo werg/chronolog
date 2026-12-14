@@ -3,7 +3,7 @@ import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim,
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
@@ -131,6 +131,11 @@ interface SubmitWaiter {
  * the anchor statements of the log's settlement policy (docs/FINALITY.md). The service signs those
  * statements only when the policy names its key; its storage sequence is an unsigned paging cursor.
  */
+/** An `execution` claim part (`buildClaimPart`): only a holder of `decide` may submit one. */
+function isExecutionClaimPart(part: FactPart): boolean {
+  return part.kind === 'assertion' && part.relation === 'claim' && Array.isArray(part.tuple) && part.tuple[0] === 'execution'
+}
+
 export class LogService {
   /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
   readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
@@ -1386,7 +1391,7 @@ export class LogService {
     const claimIntentIds: (string | null)[] = []
     for (const part of fact.parts) {
       if (part.kind === 'assertion') {
-        const isExecutionClaim = part.relation === 'claim' && Array.isArray(part.tuple) && part.tuple[0] === 'execution'
+        const isExecutionClaim = isExecutionClaimPart(part)
         if (isExecutionClaim) {
           claimIntentIds.push(typeof part.tuple[5] === 'string' && /^[0-9a-f]{64}$/u.test(part.tuple[5]) ? part.tuple[5] : null)
         }
@@ -1638,6 +1643,11 @@ export class LogService {
         const standing = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
         if (standing === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
         if (standing.joins === undefined) guest = standing
+      } else if (params.publicFact !== undefined && params.publicFact.parts.some(isExecutionClaimPart)
+        && !canDecideDerivation(authorityGenesisOf(log.genesis), registers, senderHex, { fact: params.publicFact, timeMs: shown ?? this.#now() })) {
+        // A member's execution claims need `decide` as a guest's do (`#guestOf`): on an open page a
+        // visitor's first write joins it, under a role that may give write and no decide
+        return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks decide capability` }
       }
     }
 
