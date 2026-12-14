@@ -56,11 +56,11 @@
     "diagnostic": "unsolved goals"
   },
   {
-    "id": "proofs-stale-rebind-applied",
+    "id": "proofs-rebind-ignores-revision",
     "source": "specs/lean/ChronologCore.lean",
-    "find": "else if b.program = fromProgram then some",
-    "replace": "else if b.program = fromProgram ∨ True then some",
+    "find": "else if b.program = fromProgram ∧ b.rev = fromRev then some",
+    "replace": "else if b.program = fromProgram then some",
     "test": "ratchetStep_stale_rebind",
-    "diagnostic": "unsolved goals"
+    "diagnostic": "tactic 'rewrite' failed, did not find instance of the pattern in the target expression"
   }
 ]

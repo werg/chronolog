@@ -249,9 +249,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['reuse after a change of interpretation context', 'ReuseCachedPrefix == /\\ version = 0 /\\ context = 0', 'ReuseCachedPrefix == /\\ version = 0', 'NoStaleContextPermission'],
   ],
   SealRatchet: [
-    ['a stale rebind applied', '  /\\ binding[t].prog = f\n', '', 'FromFresh'],
+    ['the revision check dropped: a stale rebind applied once its program hash is current again', '  /\\ binding[t].rev = fr\n', '', 'FromFresh'],
     ['a changed bind replacing a bound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB\n  /\\ binding[t] = NoBind', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'FromFresh'],
-    ['a rebind past the seal', 'Rebind(t, f, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a rebind past the seal', 'Rebind(t, f, fr, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
     ['a bind past the seal of an unbound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'Bind(t, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
     ['a registry entry rotated past its seal', 'Entry(n, r) ==\n  /\\ n \\notin sealedR', 'Entry(n, r) ==\n  /\\ TRUE', 'SealedEntryFrozen'],
   ],
@@ -306,7 +306,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
-  SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 700 },
+  SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 1_800 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
   // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's
   VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },

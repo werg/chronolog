@@ -228,8 +228,9 @@ dominance over what it freezes.
 
 Seals only accumulate: nothing lifts one. A sealed binding never changes. A rebind is refused even
 when it would be a no-op, because the seal check comes first. A sealed registry entry never
-rotates. A rebind must name the topic's current program as its `from`, so a stale or replayed
-rebind cannot flip a binding back. `SealRatchet.tla` models these rules over bind, rebind,
+rotates. A binding has a revision: 0 when bound, and up by one on every accepted change. A
+rebind's `from` must name the current program hash and revision. A stale or replayed rebind is
+then refused, even after an A → B → A round trip has made its program hash current again. `SealRatchet.tla` models these rules over bind, rebind,
 registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.
 
