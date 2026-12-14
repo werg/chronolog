@@ -70,5 +70,13 @@
     "replace": "n",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay"
+  },
+  {
+    "id": "domains-binding-equivocators-malformed",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "'intervalMs', 'maxFutureSkewMs', 'equivocators']",
+    "replace": "'intervalMs', 'maxFutureSkewMs']",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_finality: an admin rotates the verifier binding; a writer, a seal and a malformed policy are refused"
   }
 ]

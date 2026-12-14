@@ -15,7 +15,7 @@ import {
   type AuthorityApplyResult,
 } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL } from './domain-records.js'
-import { notaryPolicy } from './log-anchors.js'
+import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, metadataHiddenAt } from './log-session.js'
@@ -211,10 +211,17 @@ describe('domain relations', () => {
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, quorum: 0 } },
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, extra: true } },
       { verifier: 'anchor-quorum', policy: 'none', extra: true },
+      // Tolerated equivocators are a non-negative integer (settlementPolicyProblem)
+      { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, equivocators: -1 } },
+      { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, equivocators: 1.5 } },
     ]) {
       expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'domain_finality', tuple: ['notes', hex(bad)] }]))).toBe('AUTHORITY_MALFORMED')
     }
     expect(genesis.domains[0]!.finality.verifier).toBe('anchor-quorum')
+    // A committee binding declares its tolerated equivocators (floor((4 - 1) / 3) = 1 of four) and is accepted
+    const committee = { verifier: 'anchor-quorum', policy: committeePolicy([owner, writer, createLogIdentity(), createLogIdentity()].map(k => k.publicKeyHex), 'majority') } as const
+    const bound = ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: committee }]))
+    expect((bound.domainFinality.get('notes')!.at(-1)!.verifier.policy as { equivocators?: number }).equivocators).toBe(1)
   })
 
   it('domain_lane: authored order is accepted, the settled-sequence lane is refused as unsupported and an unknown lane as malformed', () => {
