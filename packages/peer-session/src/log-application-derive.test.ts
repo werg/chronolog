@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, type TestContext } from 'vitest'
+import { isJoined } from './datalog-authority.js'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor, resetDerivationJobRunners,
@@ -472,12 +473,15 @@ describe('who decides derivations: the decide capability', () => {
     await reader.sync()
     expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
 
-    // Even if a malicious anonymous guest manually submits a signed fact with an execution claim, ingress rejects it!
+    // A key that has not joined, writing on the open page, is refused an execution claim at ingress.
+    // (The visitor above has joined: a member's fact is taken, and replicas ignore a claim it may not
+    // sign, as the next test shows.)
+    const forger = createLogIdentity()
     const { signFact } = await import('@chronolog/kernel')
     const { buildClaimPart } = await import('@chronolog/derivations')
     const forgedFact = signFact({
       v: 1,
-      author: anonId.publicKey,
+      author: forger.publicKey,
       authorTime: Date.now(),
       target: { kind: 'log', logId: genesis.logId },
       label: 'public',
@@ -493,7 +497,7 @@ describe('who decides derivations: the decide capability', () => {
         }),
       ],
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-    }, anonId.signingSeed)
+    }, forger.signingSeed)
     const ingress = await host.submitEntry(genesis.logId, { domain: 'os', publicFact: forgedFact })
     expect(ingress).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
@@ -505,6 +509,49 @@ describe('who decides derivations: the decide capability', () => {
     expect(reader.session.interruptedFolds.size).toBe(0)
     expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from anon' })
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
+
+  it('a visitor joined under a role with decide attests; once the role loses decide, replicas no longer take its claim, as ingress would not', async context => {
+    // The owner publishes no claims: only the visitor's can settle a claims-only replica
+    const { app, genesis, host, descriptor } = await setup(context)
+    await app.defineRole('poster-decider', { label: 'Can post and decide', caps: ['decide', 'read', 'write'] })
+    await app.grant({ subject: ANYONE, role: 'poster-decider' })
+    await app.sync()
+
+    // The visitor's first write joins the open page, and it attests its own command
+    const visitorApp = await LogApplicationSession.open({
+      genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => visitorApp.close())
+    await visitorApp.sync()
+    const op = await visitorApp.submit({ operationId: 'visitor-cmd', updates: updates('from visitor'), attest: true })
+    await visitorApp.sync()
+    expect((await op.finalized()).outcome).toBe('accepted')
+    await visitorApp.joining
+    await app.sync()
+    expect(isJoined(app.session.authority!.latest().registers, visitorApp.publicKeyHex)).toBe(true)
+
+    const claimsReader = async () => {
+      const reader = await LogApplicationSession.open({
+        genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false,
+        derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+      })
+      context.onTestFinished(() => reader.close())
+      await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+      await reader.sync()
+      return reader
+    }
+    // While its role decides, a claims-only replica settles on the visitor's claim
+    const before = await claimsReader()
+    expect(before.session.interruptedFolds.size).toBe(0)
+    expect(await before.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from visitor' })
+
+    // The role loses decide: the claim, held on the log, no longer counts on any replica
+    await app.defineRole('poster-decider', { label: 'Can post', caps: ['read', 'write'] })
+    await app.sync()
+    const after = await claimsReader()
+    expect(after.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
   }, 30_000)
 
   it('enforces tightening (decide for admins only) and explicit opt-in for free-for-all anonymous public demos', async context => {

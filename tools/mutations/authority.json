@@ -424,11 +424,11 @@
     "test": "an identical bindTopic is a no-op only where the fold would say so: refused without bind (AUTHORITY_UNAUTHORIZED) and once sealed (AUTHORITY_SEALED)"
   },
   {
-    "id": "authority-ingress-member-claim-undecided",
-    "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "      } else if (params.publicFact !== undefined && params.publicFact.parts.some(isExecutionClaimPart)\n",
-    "replace": "      } else if (false && params.publicFact !== undefined && params.publicFact.parts.some(isExecutionClaimPart)\n",
+    "id": "authority-replica-claim-judged-at-author-time",
+    "source": "packages/peer-session/src/log-session-derivations.ts",
+    "find": "    claim.signerHex,\n    Number.MAX_SAFE_INTEGER,\n",
+    "replace": "    claim.signerHex,\n    meta?.timeMs ?? Number.MAX_SAFE_INTEGER,\n",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
-    "test": "a role without decide lets anonymous guests write but not decide, even under trustedSigners: \"*\""
+    "test": "a visitor joined under a role with decide attests; once the role loses decide, replicas no longer take its claim, as ingress would not"
   }
 ]

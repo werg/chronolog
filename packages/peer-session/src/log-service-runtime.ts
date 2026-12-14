@@ -136,6 +136,17 @@ function isExecutionClaimPart(part: FactPart): boolean {
   return part.kind === 'assertion' && part.relation === 'claim' && Array.isArray(part.tuple) && part.tuple[0] === 'execution'
 }
 
+/**
+ * Whether the author of `fact` may sign its execution claims: `decide` on the page under the
+ * latest authority, judged at the fact's author time (by the credential it carries, for a key that
+ * has not joined). Replicas judge each claim exactly so (`claimAllowed`, log-session-derivations.ts).
+ * A member's fact is taken whatever its claims (replicas keep its command and ignore a claim it may
+ * not sign); a key that has not joined is refused a claim it may not sign (`#guestOf`).
+ */
+function claimsDecided(log: HostLogState, fact: SignedFact): boolean {
+  return canDecideDerivation(authorityGenesisOf(log.genesis), log.authority, bytesToHex(fact.author), { fact, timeMs: fact.authorTime ?? 0 })
+}
+
 export class LogService {
   /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
   readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
@@ -1404,7 +1415,7 @@ export class LogService {
       if (standing !== undefined && (standing.joins === undefined) !== (next.joins === undefined)) return undefined
       standing = next
     }
-    if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {
+    if (claimIntentIds.length > 0 && !claimsDecided(log, fact)) {
       return undefined
     }
     if (standing === undefined && claimIntentIds.length > 0 && claimIntentIds.every((id): id is string => id !== null)) {
@@ -1642,11 +1653,6 @@ export class LogService {
         const standing = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
         if (standing === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
         if (standing.joins === undefined) guest = standing
-      } else if (params.publicFact !== undefined && params.publicFact.parts.some(isExecutionClaimPart)
-        && !canDecideDerivation(authorityGenesisOf(log.genesis), registers, senderHex, { fact: params.publicFact, timeMs: shown ?? this.#now() })) {
-        // A member's execution claims need `decide` as a guest's do (`#guestOf`): on an open page a
-        // visitor's first write joins it, under a role that may give write and no decide
-        return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks decide capability` }
       }
     }
 

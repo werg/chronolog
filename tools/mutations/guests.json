@@ -82,8 +82,8 @@
   {
     "id": "guests-decider-ingress-unfiltered",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {",
-    "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {",
+    "find": "if (claimIntentIds.length > 0 && !claimsDecided(log, fact)) {",
+    "replace": "if (false && claimIntentIds.length > 0 && !claimsDecided(log, fact)) {",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans"
   },
