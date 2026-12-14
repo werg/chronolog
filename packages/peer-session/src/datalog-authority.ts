@@ -168,6 +168,14 @@ export interface GuestLimits {
   readonly perLog?: number
   /** Largest guest fact, in encoded bytes (a larger one is refused as `quota`). */
   readonly maxFactBytes?: number
+  /**
+   * Facts per window for a key new to the log: one with no counted guest fact dated between
+   * `2 * newKeyMs` and `newKeyMs` before the fact (at most `perKey`). A banned guest that comes
+   * back under a fresh key starts here. Off while `newKeyMs` is 0 (the default).
+   */
+  readonly perNewKey?: number
+  /** How long a key counts as new (at most ten windows; 0, the default: no newcomer limit). */
+  readonly newKeyMs?: number
 }
 
 export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
@@ -176,6 +184,8 @@ export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
   perAccount: 60,
   perLog: 600,
   maxFactBytes: 64 * 1024,
+  perNewKey: 5,
+  newKeyMs: 0,
 })
 
 /**
@@ -1128,6 +1138,8 @@ export function parseGuestWrites(raw: unknown): GuestWritesRegister | null {
       if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
       out[k] = value
     }
+    // A new key is judged by its facts of the last `2 * newKeyMs`: at most ten windows, so a checkpoint carries few
+    if ((out.newKeyMs ?? DEFAULT_GUEST_LIMITS.newKeyMs) > 10 * (out.windowMs ?? DEFAULT_GUEST_LIMITS.windowMs)) return null
     if (Object.keys(out).length > 0) limits = Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)))
   }
   return { who: v.who, topics, ...(limits !== undefined ? { limits } : {}) }

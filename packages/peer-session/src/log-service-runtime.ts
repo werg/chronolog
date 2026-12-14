@@ -13,7 +13,7 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
@@ -1403,15 +1403,18 @@ export class LogService {
     const withdrawn = log.authority.withdrawn
     const held: GuestQuotaItem[] = []
     const prefix = EntryKeys.guests(logId)
-    for (const row of await this.#scanRange(prefix, logTimeKey(from), logTimeKey(to))) {
+    // The window, and before it the look back that says whether a key is new (counted as they stand)
+    const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
+    for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
       if (c.id === factId || withdrawn.has(c.id)) continue
       const g = (await this.#registersBefore(log, c.t)).guestWrites
-      if (g !== null) held.push({ ...c, limits: guestLimitsOf(g) })
+      if (g !== null) held.push({ ...c, limits: guestLimitsOf(g), ...(c.t < from ? { decided: true as const } : {}) })
     }
     const l = item.limits
-    const crowded = held.length >= 2 * l.perLog || held.filter(h => h.key === item.key).length >= 2 * l.perKey ||
-      (item.account !== null && held.filter(h => h.account === item.account).length >= 2 * l.perAccount)
+    const inWindow = held.filter(h => h.t >= from)
+    const crowded = inWindow.length >= 2 * l.perLog || inWindow.filter(h => h.key === item.key).length >= 2 * l.perKey ||
+      (item.account !== null && inWindow.filter(h => h.account === item.account).length >= 2 * l.perAccount)
     if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
       return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
     }
@@ -1467,11 +1470,17 @@ export class LogService {
     }
     const facts = new Map<string, number>()
     const from = bucket * limits.windowMs
-    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(from), logTimeKey(from + limits.windowMs))) {
+    const own: number[] = []
+    const since = Math.max(0, Math.min(from, nowMs - guestQuotaLookBackMs(limits)))
+    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(since), logTimeKey(from + limits.windowMs))) {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
+      if (c.key === keyHex) own.push(c.t)
+      if (c.t < from) continue
       for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
     }
-    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, limits.perKey]]
+    // A new key uploads at its newcomer rate too
+    const perKey = guestQuotaNewKey(own, nowMs, limits) ? Math.min(limits.perKey, limits.perNewKey) : limits.perKey
+    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, perKey]]
     if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
     for (const [who, max] of counted) {
       if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
