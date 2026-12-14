@@ -124,12 +124,27 @@ checkpoint under `always` rests only on executed answers.
 Applications show how a value was obtained, and tests check budgets, through the session itself.
 
 ```ts
-app.attestation('procs')          // { executed, claimed, proven, verified, overturned, claimers }
-session.attestation({ domain })   // the same for a domain, or the whole log with no target
+app.attestation('procs')          // { executed, claimed, proven, verified, overturned, pending, claimers }
+app.attestation({ domain })       // the same for a domain, or the whole log with no target
+app.attestation({ factId })       // one result's badge (below), or null
 const mark = app.costs()          // counters since open
 app.costs().since(mark)           // what happened since the mark
-await session.verify({ topic })   // run every claimed answer behind the topic: { verified, overturned }
+await app.demand.verify({ topic })   // run every claimed answer behind it: { verified, overturned, fuel }
+await app.demand.verify({ factId })  // only the claimed answers that fact's fold used
+await app.demand.checkProof({ topic }) // adopt each proof behind it again: { checked, failed }
+app.derivationEvidence            // claims found contradicted: disputes, equivocations, overturns
 ```
+
+A result's badge (`FactAttestation`) lists the derivation steps its fact's fold used, each with
+its basis, claimers and (for a proof) the receipt, and sums them up in `basis`, the first that
+applies of `overturned`, `pending`, `claimed`, `proven`, `verified`, `executed`. A fact behind the
+step its domain's fold stops at is `pending` too. Badges are kept with the device's fold across a
+reopen; verifying a fact kept that way folds its domain again first. A fact under the checkpoint
+the replica started from is not held, so it has no badge (null): the checkpoint stands for it.
+
+The page client (`connectLogApplication`, the page session of its Worker) offers the same calls,
+each a round trip: `attestation`, `costs()`, `derivationEvidence()`, `previews`, and `demand`,
+whose leases the owner holds for the client and releases when it detaches.
 
 The counter names match the kit's lazy harness:
 
@@ -146,6 +161,7 @@ The counter names match the kit's lazy harness:
 | `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`) |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
+| `fuel` | Fuel the guest runs started here used (machines, WASI processes, verification runs), weighed by the default cost schedule |
 
 A page shows "Signed, not replayed" from `claimed > verified` and names the `claimers`.
 

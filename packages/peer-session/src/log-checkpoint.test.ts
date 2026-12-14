@@ -206,18 +206,22 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       return app
     }
     const app = await open(owner)
-    await app.write('counter', 'inc', {})
+    const written = await app.write('counter', 'inc', {})
     await settle(app)
     await app.publishCheckpoint('app')
     const boot = await host.boot({ logId: genesis.logId })
     const cp = boot.bestCheckpoints.app!
     const reader = await open()
     expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(cp.throughMs)
+    // A fact under the checkpoint is not held here: no badge (the checkpoint's attestation is the topic's)
+    expect(reader.attestation({ factId: written.id })).toBeNull()
     vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,claim:{...cp.claim,throughMs:cp.throughMs+1}}}})
     const refused = await open()
     expect(refused.checkpointNotes.get('app')).toBe('CHECKPOINT_CLAIM_INVALID')
     expect(refused.session.checkpointBaseOf('app')).toBeUndefined()
     expect(await refused.query('counter',null)).toMatchObject({n:1})
+    // Replayed instead: folded here, with no derivation step
+    expect(refused.attestation({ factId: written.id })).toMatchObject({ basis: 'executed', steps: [] })
   })
 
   it('skips only verified boot tips, pulls incomplete domains together and checks again on the next sync', async context => {

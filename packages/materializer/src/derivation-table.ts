@@ -1,6 +1,6 @@
 import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, type JetRegistry, type SignedFact } from '@chronolog/kernel'
+import { FoldInterruptedError, type JetRegistry, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -112,6 +112,20 @@ export interface DerivationAnswer {
   readonly basis: DerivationBasis
   /** For a claimed answer: the signers whose claim it took. */
   readonly claimers: readonly string[]
+  /** For a proven answer: the receipt of the proof it adopted (`cas:sha256-…`). */
+  readonly proofRef?: string
+}
+
+/** How one answer a table holds was obtained (`DerivationTable.step`). */
+export interface DerivationStep {
+  readonly drvHash: string
+  /**
+   * `pending`: folded unanswered; `overturned`: its claim was contradicted by running it here (the
+   * run's answer is used now); `verified`: claimed, then run here and matched.
+   */
+  readonly basis: 'executed' | 'claimed' | 'proven' | 'verified' | 'overturned' | 'pending'
+  readonly claimers: readonly string[]
+  readonly proofRef?: string
 }
 
 export interface DerivationTableOptions {
@@ -176,6 +190,8 @@ export interface DerivationTableOptions {
   readonly onPending?: (drvHash: string) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
   readonly onRun?: (profile: DerivationDescriptor['profile']) => void
+  /** What a guest run this table started used, as its meter counted it (a machine or WASI process). */
+  readonly onUsage?: (usage: UsageVector) => void
   /**
    * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
    * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
@@ -221,6 +237,8 @@ export interface DerivationAttestation {
   readonly verified: number
   /** Claimed answers run here that contradicted their claim. */
   readonly overturned: number
+  /** Steps folded unanswered: no claim yet, and nobody here needed them yet. */
+  readonly pending: number
   /** The signers of the claimed answers not run here. */
   readonly claimers: readonly string[]
 }
@@ -272,6 +290,8 @@ export class DerivationTable implements DeriveHost {
   /** Execution keys whose claimed answer this replica ran and confirmed. */
   readonly #verified = new Set<string>()
   #overturned = 0
+  /** Requests whose claimed answer running them here contradicted. */
+  readonly #overturnedKeys = new Set<string>()
   /** Requests left unexecuted for now, by execution key, and when this replica first asked each. */
   readonly #pending = new Map<string, PendingRequest>()
   /** Descriptors this table fetched alone, and those whose named nodes `fetchProgram` then fetched. */
@@ -611,7 +631,7 @@ export class DerivationTable implements DeriveHost {
           profile: d.profile, request, keys, output: adopted.output,
           outputRoot: `cas:sha256-${await store(adopted.output)}`,
           readsRoot: `cas:sha256-${await store(reads, true)}`,
-          basis: 'proven', claimers: [], reads,
+          basis: 'proven', claimers: [], reads, proofRef: proof.proof.receiptRef,
           ...(doesQueryLog(d) ? { view } : {}),
         }
       } catch (error) {
@@ -692,6 +712,7 @@ export class DerivationTable implements DeriveHost {
       return null
     }
     this.#overturned++
+    this.#overturnedKeys.add(a.keys.execKey)
     const disproof = claimKey(a.keys, a.readsRoot, a.outputRoot)
     this.#disproved.add(disproof)
     const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, disproof, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
@@ -711,7 +732,45 @@ export class DerivationTable implements DeriveHost {
       } else if (this.#verified.has(execKey)) verified++
       else executed++
     }
-    return { executed, claimed, proven, verified, overturned: this.#overturned, claimers: [...claimers].sort() }
+    return { executed, claimed, proven, verified, overturned: this.#overturned, pending: this.#pending.size, claimers: [...claimers].sort() }
+  }
+
+  /** How the answer to one request (`DerivationAnswer.keys.execKey`) was obtained, if this table holds it. */
+  step(execKey: string): DerivationStep | undefined {
+    const a = this.#answers.get(execKey)
+    if (a === undefined) {
+      const p = this.#pending.get(execKey)
+      return p === undefined ? undefined : { drvHash: p.keys.drvHash, basis: 'pending', claimers: [] }
+    }
+    const basis = a.basis === 'claimed' ? 'claimed' : a.basis === 'proven' ? 'proven'
+      : this.#overturnedKeys.has(execKey) ? 'overturned' : this.#verified.has(execKey) ? 'verified' : 'executed'
+    return { drvHash: a.keys.drvHash, basis, claimers: a.claimers, ...(a.proofRef === undefined ? {} : { proofRef: a.proofRef }) }
+  }
+
+  /** The requests pending for the fold of `factId` (`step` names them `pending`). */
+  pendingFor(factId: string): readonly string[] {
+    return [...this.#pending].filter(([, p]) => p.factId === factId).map(([k]) => k)
+  }
+
+  /**
+   * Check again every proven answer `select` picks (the user's "check the proof"): adopt its proof
+   * anew with this replica's verifier. One that no longer verifies is dropped, so the step is
+   * answered another way when it is needed again. Returns how many it checked and how many failed.
+   */
+  async recheckProofs(select?: (execKey: string) => boolean): Promise<{ readonly checked: number; readonly failed: number }> {
+    let checked = 0, failed = 0
+    for (const [execKey, a] of [...this.#answers]) {
+      if (a.basis !== 'proven' || (select !== undefined && !select(execKey))) continue
+      const d = await this.#descriptor(a.request.fn)
+      checked++
+      const again = d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined
+        ? await this.#fromProofs(d, a.request, a.keys, a.view)
+        : null
+      if (again !== null && again.outputRoot === a.outputRoot && again.proofRef === a.proofRef) continue
+      failed++
+      if (this.#answers.get(execKey) === a) { this.#answers.delete(execKey); this.#validIn.delete(execKey) }
+    }
+    return { checked, failed }
   }
 
   /**
@@ -989,6 +1048,8 @@ export class DerivationTable implements DeriveHost {
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
         ? { ...res.reads, mountedDrive: true }
         : res.reads
+      const usage = (res.output as { usage?: UsageVector } | null)?.usage
+      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
       return { output: res.output, reads: reads as unknown as JsonValue }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
@@ -997,9 +1058,12 @@ export class DerivationTable implements DeriveHost {
         this.#wasiProcessRunner = createWasiProcessDescriptorRunner()
       }
       const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')
+      const usage = (output as { usage?: UsageVector } | null)?.usage
+      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
       return { output, reads: { context: request.context } }
     }
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view)
+    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })

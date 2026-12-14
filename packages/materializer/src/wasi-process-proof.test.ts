@@ -199,11 +199,20 @@ describe('a proved drive, pipe and child-process run', () => {
     const proof = await provedCertificate(st)
     const request = { fn: st.fn, inputs: st.inputs, context: st.context }
     const claimsOnly = { policy: { mode: 'claims-only' as const, trustedSigners: new Set<string>(), threshold: 1 }, processProofs: { verifierWasm } }
-    const proven = table(st, [proof], claimsOnly)
+    const held = [proof]
+    const proven = table(st, held, claimsOnly)
     await proven.t.resolve(request)
     expect(proven.rejected).toEqual([])
     const answer = proven.t.known(request)!
     expect(answer.basis).toBe('proven')
+    // Its badge names the receipt, and checking it again on demand adopts it again
+    expect(proven.t.step(answer.keys.execKey)).toEqual({ drvHash: answer.keys.drvHash, basis: 'proven', claimers: [], proofRef: proof.proof.receiptRef })
+    expect(await proven.t.recheckProofs()).toEqual({ checked: 1, failed: 0 })
+    expect(proven.t.known(request)).toBe(answer)
+    // A proof no longer to be had fails the check: the answer is dropped, to be answered another way
+    held.length = 0
+    expect(await proven.t.recheckProofs()).toEqual({ checked: 1, failed: 1 })
+    expect(proven.t.known(request)).toBeUndefined()
     // The same answer, output and read-set roots as running it.
     const executed = table(st, [])
     await executed.t.resolve(request)

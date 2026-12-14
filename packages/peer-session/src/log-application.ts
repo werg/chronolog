@@ -25,6 +25,7 @@ import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
+import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, signedInGuestMaySignal, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
@@ -47,6 +48,7 @@ import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, typ
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
+  type FactAttestation,
   familyRootOf,
   createPseudonym,
   generateEpochKey,
@@ -1305,9 +1307,22 @@ export class LogApplicationSession {
     return this.session.costs()
   }
 
-  /** How the derivation answers behind a topic (or the whole log) were obtained (`LogSession.attestation`). */
-  attestation(topic?: string): ReturnType<LogSession['attestation']> {
-    return this.session.attestation(topic === undefined ? {} : { topic })
+  /**
+   * How the derivation answers behind a result were obtained: for one fact (`{ factId }`, a badge
+   * on what it folded to: `LogSession.factAttestation`, null when this session did not fold it), or
+   * counted over a topic, a domain or the whole log (`LogSession.attestation`).
+   */
+  attestation(target: { readonly factId: string }): FactAttestation | null
+  attestation(target?: string | { readonly topic?: string; readonly domain?: string }): DerivationAttestation
+  attestation(target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }): DerivationAttestation | FactAttestation | null {
+    if (typeof target === 'object' && target.factId !== undefined) return this.session.factAttestation(target.factId)
+    if (typeof target === 'string') return this.session.attestation({ topic: target })
+    return this.session.attestation(target === undefined ? {} : { ...(target.topic === undefined ? {} : { topic: target.topic }), ...(target.domain === undefined ? {} : { domain: target.domain }) })
+  }
+
+  /** Claims this session found contradicted (`LogSession.derivationEvidence`), oldest first. */
+  get derivationEvidence(): LogSession['derivationEvidence'] {
+    return this.session.derivationEvidence
   }
 
   /**

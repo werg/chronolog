@@ -39,7 +39,12 @@ import type {
   LogBranchRebaseResult,
   LogBranchSubmitResult,
 } from './log-branch.js'
-import type { DomainLogGenesis, LogHistoryExport, LogHistoryRequest } from './log-session.js'
+import type { DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest } from './log-session.js'
+import type { DerivationEvidence } from './log-session-types.js'
+import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
+import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
+import type { LogPreview, PreviewAttachment } from './log-previews.js'
+import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
@@ -120,6 +125,9 @@ const READ_METHODS = new Set([
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
   'jetDiagnostics',
+  // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
+  'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read',
+  'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
@@ -193,6 +201,19 @@ export function serveLogApplication(
     ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
     pending: opened.pending,
   })
+  /** Leases this attachment holds (released when it detaches). */
+  const leases = new Map<number, DemandLease>()
+  let nextLeaseId = 1
+  const lease = (id: number) => {
+    const found = leases.get(id)
+    if (found === undefined) throw Object.assign(new Error('DEMAND_LEASE_RELEASED'), { code: 'DEMAND_LEASE_RELEASED' })
+    return found
+  }
+  const holdLease = (held: DemandLease): WireLease => {
+    const id = nextLeaseId++
+    leases.set(id, held)
+    return { id, domain: held.domain, topic: held.topic ?? null, acting: held.acting }
+  }
   const op = async (operationId: string) => {
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
@@ -387,6 +408,22 @@ export function serveLogApplication(
     'presence.list': () => session.presence.list(),
     'presence.members': () => session.presence.members(),
     'peers.list': () => ({ enabled: session.peers.enabled, peers: session.peers.list() }),
+    attestation: (target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }) =>
+      typeof target === 'object' && target.factId !== undefined ? session.attestation({ factId: target.factId }) : session.attestation(target),
+    costs: (): SessionCosts => plainCosts(session.costs()),
+    derivationEvidence: () => session.derivationEvidence,
+    'previews.list': (topic: string, previewOptions?: { readonly author?: string }) => session.previews.list(topic, previewOptions),
+    'previews.read': (preview: PreviewAttachment) => session.previews.read(preview),
+    'demand.observe': (target: DemandTarget) => holdLease(session.demand.observe(target)),
+    'demand.act': async (target: DemandTarget) => holdLease(await session.demand.act(target)),
+    'demand.verify': (target?: DemandTarget) => session.demand.verify(target),
+    'demand.checkProof': (target?: DemandTarget) => session.demand.checkProof(target),
+    'lease.act': (id: number) => lease(id).act(),
+    'lease.observe': (id: number) => { lease(id).observe() },
+    'lease.release': (id: number) => {
+      leases.get(id)?.release()
+      leases.delete(id)
+    },
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -433,7 +470,23 @@ export function serveLogApplication(
     branches.clear()
     for (const b of logBranches.values()) void b.close()
     logBranches.clear()
+    for (const l of leases.values()) l.release()
+    leases.clear()
   }
+}
+
+/** A lease as it crosses the port: the owner holds it under `id`. */
+interface WireLease { readonly id: number; readonly domain: string; readonly topic: string | null; readonly acting: boolean }
+
+/** A lease the owner holds for this client (`LogDemand`): the same calls, each a round trip. */
+export interface RemoteDemandLease {
+  readonly domain: string
+  readonly topic: string | undefined
+  readonly acting: boolean
+  readonly released: boolean
+  act(): Promise<void>
+  observe(): Promise<void>
+  release(): Promise<void>
 }
 
 /** A submitted write as a client sees it. */
@@ -559,6 +612,29 @@ export interface RemoteLogApplication {
   }
   /** Diagnostics for any `JetRegistry` attached to the owner's session. */
   jetDiagnostics(): Promise<ReturnType<LogApplicationSession['jetDiagnostics']>>
+  /** How a fact's result, or the answers behind a topic, domain or the log, were obtained (`LogApplicationSession.attestation`). */
+  attestation(target: { readonly factId: string }): Promise<FactAttestation | null>
+  attestation(target?: string | { readonly topic?: string; readonly domain?: string }): Promise<DerivationAttestation>
+  /** What the owner's session paid since it opened (`LogApplicationSession.costs`). */
+  costs(): Promise<SessionCostSnapshot>
+  /** Claims the owner's session found contradicted (`LogApplicationSession.derivationEvidence`). */
+  derivationEvidence(): Promise<readonly DerivationEvidence[]>
+  /** Previews writes carry (`LogApplicationSession.previews`); `read` only while one shows. */
+  readonly previews: {
+    list(topic: string, options?: { readonly author?: string }): Promise<readonly LogPreview[]>
+    latest(topic: string, options?: { readonly author?: string }): Promise<LogPreview | null>
+    read(preview: PreviewAttachment): Promise<Uint8Array | null>
+  }
+  /**
+   * What the user needs now, held by the owner's session (`LogApplicationSession.demand`): leases
+   * this client holds are released when it closes or detaches.
+   */
+  readonly demand: {
+    observe(target: DemandTarget): Promise<RemoteDemandLease>
+    act(target: DemandTarget): Promise<RemoteDemandLease>
+    verify(target?: DemandTarget): Promise<VerifyResult>
+    checkProof(target?: DemandTarget): Promise<{ readonly checked: number; readonly failed: number }>
+  }
   readonly status: LogApplicationStatus
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
   sync(): Promise<void>
@@ -764,6 +840,26 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     }
   }
 
+  const remoteLease = (w: WireLease): RemoteDemandLease => {
+    let acting = w.acting, released = false
+    return {
+      domain: w.domain,
+      topic: w.topic ?? undefined,
+      get acting() { return acting && !released },
+      get released() { return released },
+      act: async () => {
+        if (released) throw Object.assign(new Error('DEMAND_LEASE_RELEASED'), { code: 'DEMAND_LEASE_RELEASED' })
+        acting = true
+        await call('lease.act', w.id)
+      },
+      observe: async () => { acting = false; await call('lease.observe', w.id) },
+      release: async () => {
+        if (released) return
+        released = true
+        await call('lease.release', w.id)
+      },
+    }
+  }
   const client: RemoteLogApplication = {
     logId: first.logId,
     applicationId: first.logId,
@@ -1025,6 +1121,21 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       return () => {
         statusListeners.delete(listener)
       }
+    },
+    attestation: ((target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }) =>
+      call('attestation', target)) as RemoteLogApplication['attestation'],
+    costs: async () => costSnapshot(await call<SessionCosts>('costs')),
+    derivationEvidence: () => call('derivationEvidence'),
+    previews: {
+      list: (topic, previewOptions) => call('previews.list', topic, previewOptions),
+      latest: async (topic, previewOptions) => (await call<readonly LogPreview[]>('previews.list', topic, previewOptions)).at(-1) ?? null,
+      read: preview => call('previews.read', preview),
+    },
+    demand: {
+      observe: async target => remoteLease(await call<WireLease>('demand.observe', target)),
+      act: async target => remoteLease(await call<WireLease>('demand.act', target)),
+      verify: target => call('demand.verify', target),
+      checkProof: target => call('demand.checkProof', target),
     },
     sync: () => call('sync'),
     setOnline: online => call('setOnline', online),

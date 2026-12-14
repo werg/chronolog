@@ -7,10 +7,18 @@
  * replica does the work.
  */
 
-/** A domain, or a topic (its domain is the one it is bound in). */
+/** A domain, a topic (its domain is the one it is bound in), or one fact (its result's steps). */
 export interface DemandTarget {
   readonly domain?: string
   readonly topic?: string
+  readonly factId?: string
+}
+
+/** What a Verify ran: the claimed answers it checked, those it overturned, and the fuel it used. */
+export interface VerifyResult {
+  readonly verified: number
+  readonly overturned: number
+  readonly fuel: number
 }
 
 export interface DemandLease {
@@ -38,7 +46,9 @@ export interface DemandHooks {
   /** A lease began to act: answer the steps pending behind it now. */
   acted(domain: string, topic: string | undefined): Promise<void>
   /** Run every claimed answer behind a target now (`LogSession.verify`). */
-  verify(target: DemandTarget): Promise<{ readonly verified: number; readonly overturned: number }>
+  verify(target: DemandTarget): Promise<VerifyResult>
+  /** Check again every proof behind a target now (`LogSession.checkProofs`). */
+  checkProof(target: DemandTarget): Promise<{ readonly checked: number; readonly failed: number }>
 }
 
 class Lease implements DemandLease {
@@ -69,7 +79,7 @@ export class LogDemand {
 
   /** Observe a domain or topic until the lease is released. */
   observe(target: DemandTarget): DemandLease {
-    if (target.topic === undefined && target.domain === undefined) throw new Error('DEMAND_TARGET_REQUIRED')
+    if (target.topic === undefined && target.domain === undefined && target.factId === undefined) throw new Error('DEMAND_TARGET_REQUIRED')
     const lease = new Lease(this.hooks.domainOf(target), target.topic, this)
     this.leases.add(lease)
     return lease
@@ -82,9 +92,17 @@ export class LogDemand {
     return lease
   }
 
-  /** The user's Verify: run every claimed answer behind the target now, whatever the policy. */
-  verify(target: DemandTarget = {}): Promise<{ readonly verified: number; readonly overturned: number }> {
+  /**
+   * The user's Verify: run every claimed answer behind the target now, whatever the policy. For a
+   * fact, the claimed answers its fold used and only those.
+   */
+  verify(target: DemandTarget = {}): Promise<VerifyResult> {
     return this.hooks.verify(target)
+  }
+
+  /** The user's "check the proof": adopt every proof behind the target again with this replica's verifier. */
+  checkProof(target: DemandTarget = {}): Promise<{ readonly checked: number; readonly failed: number }> {
+    return this.hooks.checkProof(target)
   }
 
   /** Whether a held lease acts on `domain` as a whole or on one of `topics`. */

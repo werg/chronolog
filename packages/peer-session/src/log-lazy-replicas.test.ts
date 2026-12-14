@@ -430,4 +430,66 @@ describe('lazy replicas', () => {
     expect(await states(b.session)).toEqual(await states(a.session))
     domainLease.release()
   }, 60_000)
+
+  it('badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps', async context => {
+    const { a, device, writer, write, settle, states } = await page(context)
+    const carol = await writer('carol')
+    const attester = await device(carol, { policy: { mode: 'execute' }, attest: true })
+    const first = await write(attester.session, 'plain', 'k1', 1, true)
+    const second = await write(attester.session, 'plain', 'k2', 2, true)
+    await settle(a.session, attester.session)
+    const unclaimed = await write(a.session, 'plain', 'k3', 3)
+    // (Written by a device that claims nothing; the attester does not sync again, so claims none of them)
+    const after = await write(a.session, 'calc', 'k4', 4)
+    const b = await device(createLogIdentity(), { policy: TRUST, deferUnclaimedMs: Infinity })
+    expect(b.runs).toEqual([])
+    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
+    expect(b.session.factAttestation(second)?.basis).toBe('claimed')
+    expect(b.session.factAttestation(unclaimed)).toMatchObject({ basis: 'pending', claimers: [], steps: [{ basis: 'pending' }] })
+    // A fact behind the step the fold stops at waits with it
+    expect(b.session.factAttestation(after)).toMatchObject({ basis: 'pending', steps: [] })
+    expect(b.session.attestation({ topic: 'plain' })).toMatchObject({ claimed: 2, pending: 1, executed: 0 })
+    // One fact's Verify runs the claimed step its fold used, and no other, for the fuel it reports
+    const before = b.session.costs()
+    const verified = await b.session.demand.verify({ factId: first })
+    expect(verified).toMatchObject({ verified: 1, overturned: 0 })
+    expect(b.runs).toHaveLength(1)
+    expect(verified.fuel).toBeGreaterThan(0)
+    expect(b.session.costs().since(before).fuel).toBe(verified.fuel)
+    expect(b.session.factAttestation(first)?.basis).toBe('verified')
+    expect(b.session.factAttestation(second)?.basis).toBe('claimed')
+    // Acting answers the pending step here, and the fold goes on
+    const lease = await b.session.demand.act({ topic: 'plain' })
+    lease.release()
+    expect(b.session.factAttestation(unclaimed)?.basis).toBe('executed')
+    expect(b.session.factAttestation(after)?.basis).toBe('executed')
+    expect(b.session.attestation({ topic: 'plain' })).toMatchObject({ claimed: 1, verified: 1, executed: 1, pending: 0 })
+    expect(await states(b.session)).toEqual(await states(a.session))
+    // A fact this replica does not hold has no badge, and cannot be verified
+    expect(b.session.factAttestation('0'.repeat(64))).toBeNull()
+    await expect(b.session.demand.verify({ factId: '0'.repeat(64) })).rejects.toThrow('DEMAND_UNKNOWN_TARGET')
+  }, 60_000)
+
+  it('keeps each fact\'s badge with the fold across a reopen, and folds again to verify one of them', async context => {
+    const { device, writer, write } = await page(context)
+    const carol = await writer('carol')
+    const attester = await device(carol, { policy: { mode: 'execute' }, attest: true })
+    const facts: string[] = []
+    for (let n = 1; n <= 33; n++) facts.push(await write(attester.session, 'plain', `k${n}`, n, true))
+    const store = { bytes: new MemoryBytesStore(), cas: new ContentAddressedStore({ store: new MemoryBytesStore() }) }
+    const reader = createLogIdentity()
+    const b = await device(reader, { policy: TRUST }, store)
+    expect(b.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.publicKeyHex] })
+    await b.session.flush()
+    // Reopened, the kept fold is restored rather than folded again; its badges come with it
+    const again = await device(reader, { policy: TRUST }, store)
+    expect(again.reduced).toEqual([])
+    expect(again.session.factAttestation(facts[0]!)).toMatchObject({ basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
+    expect(again.session.factAttestation(facts[32]!)?.basis).toBe('claimed')
+    // Verifying one folds the domain again, so its answer is held here to run, and runs it alone
+    expect(await again.session.demand.verify({ factId: facts[5]! })).toMatchObject({ verified: 1, overturned: 0 })
+    expect(again.runs).toHaveLength(1)
+    expect(again.session.factAttestation(facts[5]!)?.basis).toBe('verified')
+    expect(again.session.factAttestation(facts[6]!)?.basis).toBe('claimed')
+  }, 120_000)
 })
