@@ -298,7 +298,7 @@
   {
     "id": "wasm-v3-large-module-compiled-sync",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod))\n",
+    "find": "  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "a large /pkg child stops the run to compile asynchronously, then runs; output, fuel and reads match the sync-only path"
@@ -306,7 +306,7 @@
   {
     "id": "wasm-process-proof-large-module-compiled-sync",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) })\n",
+    "find": "  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) }, () => { PROOF_MODULES.compileSync(wasmHash, () => own) })\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "a proof run of a large program compiles it asynchronously; the run and its witness match the sync-only path"
@@ -362,7 +362,7 @@
   {
     "id": "wasm-sandbox-compile-not-restarted",
     "source": "packages/materializer/src/quickjs-sandbox.ts",
-    "find": "          if (err instanceof PendingWasmCompileError && ++compiles <= MAX_COMPILES_PER_INVOCATION) {",
+    "find": "          if (err instanceof PendingWasmCompileError) {",
     "replace": "          if (false) {",
     "suite": "packages/materializer/src/packages-and-wasm.test.ts",
     "test": "a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path"
