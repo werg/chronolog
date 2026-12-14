@@ -34,6 +34,8 @@ export interface LogSessionPersistenceAccess {
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
   restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
   rebuildDomainEngine(domain: string): Promise<void>
+  /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
+  dropFolds(domain: string): void
   readonly setGroupKey: LogSession['setGroupKey']
   changeSource: LogChangeSource
   notifyChange(domains: readonly string[]): void
@@ -133,6 +135,13 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       return true
     }
     const authorityAdvanced = advance(AUTHORITY_DOMAIN) || anchored.has(AUTHORITY_DOMAIN)
+    // A claim a sibling disproved is not taken here either: its domain folds again without it
+    const disproved = new Set<string>()
+    for (const d of loaded.disproofs) {
+      if (typeof d.disproof !== 'string' || session.disproved.has(d.disproof)) continue
+      session.disproved.add(d.disproof)
+      disproved.add(d.domain)
+    }
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
       const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
@@ -143,7 +152,8 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
         session.ingestClaims(f)
         added++
       }
-      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain)) {
+      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain)) {
+        if (disproved.has(domain)) session.dropFolds(domain)
         await session.rebuildDomainEngine(domain)
         changed.push(domain)
       }

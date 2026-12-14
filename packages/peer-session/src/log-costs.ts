@@ -38,6 +38,11 @@ export interface SessionCosts {
   readonly pastReusedFacts: number
   /** Facts a read of the past folded again (they count in `foldedFacts` too). */
   readonly pastFoldedFacts: number
+  /**
+   * Fuel the guest runs this replica started used (machines and WASI processes, verification runs
+   * included), weighed by the default cost schedule.
+   */
+  readonly fuel: number
 }
 
 export type SessionCostName = keyof SessionCosts
@@ -46,6 +51,7 @@ const NAMES: readonly SessionCostName[] = Object.freeze([
   'fetches', 'nodes', 'bytes', 'checkpointBytes', 'instantiations', 'executedSteps', 'trustedSteps',
   'provenSteps', 'pendingSteps', 'verifiedSteps', 'overturnedSteps', 'reducerCalls', 'foldedFacts',
   'pastReads', 'pastReusedFacts', 'pastFoldedFacts',
+  'fuel',
 ])
 
 /** A snapshot of the costs, and the difference from an earlier snapshot. */
@@ -57,6 +63,16 @@ function snapshot(values: SessionCosts): SessionCostSnapshot {
   const since = (earlier: SessionCosts): SessionCosts =>
     Object.freeze(Object.fromEntries(NAMES.map(n => [n, values[n] - earlier[n]])) as unknown as SessionCosts)
   return Object.freeze({ ...values, since })
+}
+
+/** A snapshot of counters received as plain values (from another realm). */
+export function costSnapshot(values: SessionCosts): SessionCostSnapshot {
+  return snapshot(Object.fromEntries(NAMES.map(n => [n, typeof values[n] === 'number' ? values[n] : 0])) as unknown as SessionCosts)
+}
+
+/** The counters alone, without `since` (a function, which cannot cross a message port). */
+export function plainCosts(s: SessionCosts): SessionCosts {
+  return Object.fromEntries(NAMES.map(n => [n, s[n]])) as unknown as SessionCosts
 }
 
 /** The counters a session keeps. Only the session adds to them. */

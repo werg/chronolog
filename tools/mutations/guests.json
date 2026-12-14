@@ -106,8 +106,8 @@
   {
     "id": "guests-decider-reuse-revoked-quorum",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined",
-    "replace": "if (a === undefined) return undefined",
+    "find": "if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined",
+    "replace": "if (a === undefined || this.#disprovedSince(a)) return undefined",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "requires a current claim quorum on both warm reuse and cold continuation after an account ban"
   },

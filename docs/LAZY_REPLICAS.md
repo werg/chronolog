@@ -124,12 +124,27 @@ checkpoint under `always` rests only on executed answers.
 Applications show how a value was obtained, and tests check budgets, through the session itself.
 
 ```ts
-app.attestation('procs')          // { executed, claimed, proven, verified, overturned, claimers }
-session.attestation({ domain })   // the same for a domain, or the whole log with no target
+app.attestation('procs')          // { executed, claimed, proven, verified, overturned, pending, claimers }
+app.attestation({ domain })       // the same for a domain, or the whole log with no target
+app.attestation({ factId })       // one result's badge (below), or null
 const mark = app.costs()          // counters since open
 app.costs().since(mark)           // what happened since the mark
-await session.verify({ topic })   // run every claimed answer behind the topic: { verified, overturned }
+await app.demand.verify({ topic })   // run every claimed answer behind it: { verified, overturned, fuel }
+await app.demand.verify({ factId })  // only the claimed answers that fact's fold used
+await app.demand.checkProof({ topic }) // adopt each proof behind it again: { checked, failed }
+app.derivationEvidence            // claims found contradicted: disputes, equivocations, overturns
 ```
+
+A result's badge (`FactAttestation`) lists the derivation steps its fact's fold used, each with
+its basis, claimers and (for a proof) the receipt, and sums them up in `basis`, the first that
+applies of `overturned`, `pending`, `claimed`, `proven`, `verified`, `executed`. A fact behind the
+step its domain's fold stops at is `pending` too. Badges are kept with the device's fold across a
+reopen; verifying a fact kept that way folds its domain again first. A fact under the checkpoint
+the replica started from is not held, so it has no badge (null): the checkpoint stands for it.
+
+The page client (`connectLogApplication`, the page session of its Worker) offers the same calls,
+each a round trip: `attestation`, `costs()`, `derivationEvidence()`, `previews`, and `demand`,
+whose leases the owner holds for the client and releases when it detaches.
 
 The counter names match the kit's lazy harness:
 
@@ -147,6 +162,7 @@ The counter names match the kit's lazy harness:
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 | `pastReads` / `pastReusedFacts` / `pastFoldedFacts` | Reads of a past moment (`readViewAt`, `branch({ at })`), the facts they took already folded, and those they folded again (also in `foldedFacts`) |
+| `fuel` | Fuel the guest runs started here used (machines, WASI processes, verification runs), weighed by the default cost schedule |
 
 A page shows "Signed, not replayed" from `claimed > verified` and names the `claimers`.
 
@@ -276,8 +292,8 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `materializer/src/wasi-process-proof.ts:723-726` | Adopting a proof reads each package's whole entry Wasm, though the binding check needs only the package node | fixed: `resolveExecutableIdentity` reads the package node, and a raw module's first chunk at most |
 | `materializer/src/wasi-proc-v3.ts:1879-1892`, `wasi-process-runner.ts:205-215` | A run reads the whole program before looking up the compile cache, which is keyed by hash | kept: reading the program proves this log holds it. The compile cache is shared across logs, so a hit there must not skip the read. The bytes are local after the first run |
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 5 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
-| `materializer/src/wasi-proc-v3.ts:1894`, `zkDeriveOptions` in the OS | The zk verifier compiles before every run that may call `zk_verify`, and is read at open (U9) | fix now: compile on the first `zk_verify`, accept a loader |
-| `simulate` then `submit` (OS `os-browser.mjs`, `notebook-kernel.mjs`) | The step runs twice (U9) | fix now: `submit` reuses the simulation's executed answer when the request matches (the session already does for `attest`) |
+| `materializer/src/wasi-proc-v3.ts:1894`, `zkDeriveOptions` in the OS | The zk verifier compiled before every run that may call `zk_verify`, and was read at open (U9) | fixed: loaded and compiled on a run's first `zk_verify` (the attempt starts again with it, so the answer and fuel match an eager run); `processProofs.loadVerifier` reads the bytes only then, or for a proof to adopt. The OS passes a loader instead of reading `sequence-verifier.wasm` at open |
+| `simulate` then `submit` (OS `os-browser.mjs`, `notebook-kernel.mjs`) | The step ran twice (U9) | fixed: `app.simulate` without ids chooses an operation id and author time (returned on the simulation), and a `submit` of the same updates right after takes them, so its steps are the simulation's; not after anything was authored or held since, nor past 10 s or half the settlement slack |
 | `peer-session/src/log-session.ts:3409-3478`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
 | `peer-session/src/log-session.ts:2957-2967` `#refold` | Any authority change refolds every domain | later: mark stale, fold on observation |
 | `peer-session/src/log-observations.ts:459-500` `PageFollower` | Boots a full session of the source log and folds all its public domains to read one outbox topic | later: observe only the outbox domain |
@@ -293,7 +309,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `peer-session/src/log-session.ts:1616-1660` `#fold`, `materializer/src/quantum.ts:351-411` | Resuming a process loads its whole memory image, node by node (U2) | fetches fixed (DX14j); page-level hydration follows [lazy memory](LAZY_MEMORY.md): Wasm that polls fuel unwinds at poll sites (option B) with recent dirty pages prefetched, Wasm that polls I/O restarts (option A), behind a measured gate |
 | `materializer/src/derivation-table.ts` `#descriptor` | A trusting replica missing a step's descriptor faulted it in through the fold, which fetches all it links: the program too | fixed: the table fetches the descriptor node alone |
 | `peer-session/src/log-session-derivations.ts` `verifyForRelease` | Verifying a claimed answer outside a fold had no way to fetch the program or state the run reads; it worked only because the fold had fetched them already | fixed: verification faults content in as the fold does |
-| Disproved claims | A replica that overturned a claim trusted it again after a reopen, until it verified again | fixed: the session keeps each disproof in its store (`dc/`) and never takes that claim again; a sibling tab learns it at its next open |
+| Disproved claims | A replica that overturned a claim trusted it again after a reopen, until it verified again | fixed: the session keeps each disproof in its store (`dc/`) and never takes that claim again; a sibling tab takes it at its next `syncFromStore`, drops an answer it took from that claim and folds the domain again |
 | `peer-session/src/log-session.ts:1170-1241` | Concurrent folds fetch the same nodes twice (U2) | fixed (DX14j): one in-flight map (`requestContent`); every request is counted, and an answer joined from another request is cut to the nodes asked for |
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
 | `peer-session/src/log-application.ts:931` `content.has` | Fetches the target's whole linked closure to answer yes or no | fixed: the root node alone answers |
@@ -332,7 +348,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 3. Done: disproved claims are stored, so an overturn survives a reopen.
 4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.
-   Still open: the lazy zk verifier and simulation reuse (U9).
+   U9 (the lazy zk verifier and simulation reuse) is done too.
 5. Machine working sets (`hotPages`, option D in [lazy memory](LAZY_MEMORY.md)), then the Wasm
    options behind a measured gate: one notebook cell with and without, comparing run time, code
    size and nodes fetched.

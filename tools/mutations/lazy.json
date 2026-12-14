@@ -205,7 +205,7 @@
     "find": "if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue",
     "replace": "if (this.#disproved.has(key)) continue",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
-    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   },
   {
     "id": "lazy-disproof-unstored",
@@ -213,7 +213,7 @@
     "find": "            this.#store?.putDisproof({ disproof: o.disproof, domain: binding.domain, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, claimers: o.claimers })\n",
     "replace": "",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
-    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   },
   {
     "id": "lazy-disproof-unrestored",
@@ -221,7 +221,7 @@
     "find": "  for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)\n",
     "replace": "",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
-    "test": "a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again"
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
   },
   {
     "id": "lazy-preview-size-unchecked",
@@ -246,5 +246,141 @@
     "replace": "p.bytes < 1) return 'bytes'",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state"
+  },
+  {
+    "id": "lazy-disproof-sibling-unfolded",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "anchored.has(domain) || disproved.has(domain)) {",
+    "replace": "anchored.has(domain)) {",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-held-answer",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "(a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined",
+    "replace": "(a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-disproof-kept-fold",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "        if (disproved.has(domain)) session.dropFolds(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again"
+  },
+  {
+    "id": "lazy-zk-eager",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    let zkVerifier: WasiProcessReceiptVerifier | undefined\n",
+    "replace": "    let zkVerifier: WasiProcessReceiptVerifier | undefined = options.zkVerifier === undefined ? undefined : await wasiProcessReceiptVerifier(typeof options.zkVerifier === 'function' ? await options.zkVerifier() : options.zkVerifier)\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "loads the pinned verifier on a run's first zk_verify only, and answers as a run with it loaded up front"
+  },
+  {
+    "id": "lazy-zk-pending-faults",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        if (shared.zkLoadable) throw new ZkVerifierPendingError()\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "loads the pinned verifier on a run's first zk_verify only, and answers as a run with it loaded up front"
+  },
+  {
+    "id": "lazy-simulation-not-reused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }\n",
+    "replace": "    return submission\n",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between"
+  },
+  {
+    "id": "lazy-simulation-stale-reused",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission",
+    "replace": "if (simulationKey(submission) !== sim.key) return submission",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between"
+  },
+  {
+    "id": "lazy-fact-verify-all",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table)",
+    "replace": "table.verifyClaimed()",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-pending-uncounted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "overturned: this.#overturned, pending: this.#pending.size,",
+    "replace": "overturned: this.#overturned, pending: 0,",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-fact-behind-unbadged",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return this.#interrupted.has(found.domain) ? { factId, domain: found.domain, basis: 'pending', claimers: [], steps: [] } : null",
+    "replace": "return null",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-fuel-uncounted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
+  },
+  {
+    "id": "lazy-kept-steps-lost",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#restoreSteps(snapshot.steps)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps each fact's badge with the fold across a reopen, and folds again to verify one of them"
+  },
+  {
+    "id": "lazy-kept-verify-unfolded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (!this.#foldedHere.has(factId) && this.#keptSteps.has(factId)) {\n      await this.#withDomainLock(",
+    "replace": "    if (false) {\n      await this.#withDomainLock(",
+    "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
+    "test": "keeps each fact's badge with the fold across a reopen, and folds again to verify one of them"
+  },
+  {
+    "id": "lazy-overturn-unbadged",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": ": this.#overturnedKeys.has(execKey) ? 'overturned' : this.#verified.has(execKey)",
+    "replace": ": this.#verified.has(execKey)",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client"
+  },
+  {
+    "id": "lazy-client-leases-kept",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "    for (const l of leases.values()) l.release()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client"
+  },
+  {
+    "id": "lazy-proof-recheck-kept",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (this.#answers.get(execKey) === a) { this.#answers.delete(execKey); this.#validIn.delete(execKey) }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "is adopted as a derivation answer while its reads hold, and run again when they do not"
+  },
+  {
+    "id": "lazy-process-fuel-uncounted",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')\n      const usage = (output as { usage?: UsageVector } | null)?.usage\n      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)\n",
+    "replace": "      const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
   }
 ]

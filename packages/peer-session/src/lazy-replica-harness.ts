@@ -42,7 +42,7 @@ export interface LazyEagerRun {
   /** What the lazy replica held before it was forced: how many answers it took from claims. */
   readonly lazyAttestation: ReturnType<LogApplicationSession['attestation']>
   /** Forcing: how many claimed answers it ran, and how many it overturned. */
-  readonly forced: { readonly verified: number; readonly overturned: number }
+  readonly forced: { readonly verified: number; readonly overturned: number; readonly fuel: number }
   readonly eager: ReplicaDigest
   readonly lazy: ReplicaDigest
   /** The digests again after each replica reopened from its store and was forced again. */

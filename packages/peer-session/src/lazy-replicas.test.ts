@@ -112,7 +112,8 @@ describe('lazy against eager replicas', () => {
     // Folding the log cost the lazy replica the claims' small JSON nodes, never the program
     expect(heldProgram[0]).toBe(false)
     expect(run.lazyAttestation).toMatchObject({ claimed: 3, executed: 0, verified: 0, claimers: [owner.publicKeyHex] })
-    expect(run.forced).toEqual({ verified: 3, overturned: 0 })
+    expect(run.forced).toMatchObject({ verified: 3, overturned: 0 })
+    expect(run.forced.fuel).toBeGreaterThan(0)
     expect(run.mismatch).toBeNull()
     expect(run.reopened.lazyBackground.instantiations).toBe(0)
   }, 60_000)
@@ -155,12 +156,12 @@ describe('lazy against eager replicas', () => {
     expect(shown[0]).toEqual([99, 2])
     expect(run.lazyAttestation).toMatchObject({ claimed: 2, executed: 0 })
     expect(run.overBudget).toEqual({})
-    expect(run.forced).toEqual({ verified: 2, overturned: 1 })
+    expect(run.forced).toMatchObject({ verified: 2, overturned: 1 })
     expect(run.mismatch).toBeNull()
     expect(JSON.parse(run.lazy.domains['os']!)).toMatchObject({ topics: [['process', expect.any(String), [1, 2]]] })
   }, 60_000)
 
-  it('a lazy replica that overturned a claim keeps the disproof, and after reopening never shows the false answer again', async context => {
+  it('a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again', async context => {
     const lying = new QuickJsSandbox()
     context.onTestFinished(() => lying.dispose?.())
     const honest = lying.invoke.bind(lying)
@@ -184,10 +185,17 @@ describe('lazy against eager replicas', () => {
 
     const store = new MemoryBytesStore()
     const lazy = await open(TRUST)(store)
+    // A sibling tab over the same store, open while the first verifies
+    const sibling = await open(TRUST)(store)
+    context.onTestFinished(() => sibling.close())
     expect(await lazy.query('process', null)).toEqual([99, 2])
-    expect(await lazy.session.verify()).toEqual({ verified: 2, overturned: 1 })
+    expect(await sibling.query('process', null)).toEqual([99, 2])
+    expect(await lazy.session.verify()).toMatchObject({ verified: 2, overturned: 1 })
     expect(await lazy.query('process', null)).toEqual([1, 2])
     await lazy.close()
+    // The sibling takes the disproof from the store and stops showing the claim, without verifying
+    expect(await sibling.session.syncFromStore()).toContain('os')
+    expect(await sibling.query('process', null)).toEqual([1, 2])
     // Reopened from its store: the disproved claim is not taken again, so the step runs here
     const reopened = await open(TRUST)(store)
     context.onTestFinished(() => reopened.close())
@@ -372,5 +380,63 @@ describe('lazy against eager replicas', () => {
       part(['v1', 'windows', ref, 10, 'image/png']),
       part(['v1', 'windows', ref, 11, 'image/png']),
     ] } as unknown as SignedFact)).toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
+  }, 60_000)
+
+  it('serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client', async context => {
+    const lying = new QuickJsSandbox()
+    context.onTestFinished(() => lying.dispose?.())
+    const honest = lying.invoke.bind(lying)
+    let derives = 0
+    vi.spyOn(lying, 'invoke').mockImplementation(async input =>
+      input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
+    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
+      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
+      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+      host: { module: casRef(await a.cas.put(utf8(`export default {
+        derive({ inputs }) { return { output: inputs.n, reads: {} }; },
+        query() { return true; }
+      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+    }), lying)
+    const ids: string[] = []
+    for (const n of [1, 2]) {
+      const op = await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true, preview: { bytes: new Uint8Array([n, n, n]), mediaType: 'image/png' } })
+      expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
+      ids.push(op.id)
+    }
+    await app.sync()
+    const lazy = await open(TRUST)(new MemoryBytesStore())
+    const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')
+    const { port1, port2 } = new MessageChannel()
+    const stop = serveLogApplication(lazy, port1, { access: 'read' })
+    context.onTestFinished(() => { stop(); port1.close(); port2.close(); return lazy.close() })
+    const remote = await connectLogApplication(port2)
+    expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'claimed', claimers: [app.publicKeyHex] })
+    expect(await remote.attestation('process')).toMatchObject({ claimed: 2, pending: 0 })
+    // One fact's Verify, through the client: it overturns the false claim, and reports its fuel
+    const before = await remote.costs()
+    const run = await remote.demand.verify({ factId: ids[0]! })
+    expect(run).toMatchObject({ verified: 1, overturned: 1 })
+    expect(run.fuel).toBeGreaterThan(0)
+    expect((await remote.costs()).since(before)).toMatchObject({ fuel: run.fuel, overturnedSteps: 1 })
+    expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'overturned' })
+    expect(await remote.attestation({ factId: ids[1]! })).toMatchObject({ basis: 'claimed' })
+    expect(await remote.derivationEvidence()).toMatchObject([{ kind: 'overturn', topic: 'process', claimers: [app.publicKeyHex] }])
+    expect(await remote.query('process', null)).toEqual([1, 2])
+    expect(await remote.demand.checkProof({ topic: 'process' })).toEqual({ checked: 0, failed: 0 })
+    // Previews: listed for nothing, read while shown
+    const shown = await remote.previews.latest('process')
+    expect(shown).toMatchObject({ bytes: 3, mediaType: 'image/png', authorHex: app.publicKeyHex })
+    expect(await remote.previews.read(shown!)).toEqual(new Uint8Array([2, 2, 2]))
+    // Leases live in the owner while the client holds them, and go with it
+    const observing = await remote.demand.observe({ topic: 'process' })
+    const acting = await remote.demand.act({ domain: 'os' })
+    expect(acting.acting).toBe(true)
+    expect(lazy.demand.held()).toEqual([{ domain: 'os', topic: 'process', acting: false }, { domain: 'os', topic: undefined, acting: true }])
+    await observing.release()
+    expect(lazy.demand.held()).toEqual([{ domain: 'os', topic: undefined, acting: true }])
+    await expect(remote.demand.observe({ topic: 'nope' })).rejects.toThrow('DEMAND_UNKNOWN_TARGET')
+    stop()
+    expect(lazy.demand.held()).toEqual([])
+    remote.close()
   }, 60_000)
 })

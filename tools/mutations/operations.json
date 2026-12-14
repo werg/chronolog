@@ -34,8 +34,8 @@
   {
     "id": "operations-abort-preview-answers",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "    submission.signal?.throwIfAborted()\n    return {\n      outcomes: outcomes.map((o, i) => ({",
-    "replace": "    return {\n      outcomes: outcomes.map((o, i) => ({",
+    "find": "    submission.signal?.throwIfAborted()\n    const key = chosen ? simulationKey(submission) : null\n",
+    "replace": "    const key = chosen ? simulationKey(submission) : null\n",
     "suite": "packages/verify/src/proc-tree-interrupt.test.ts",
     "test": "aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged"
   },

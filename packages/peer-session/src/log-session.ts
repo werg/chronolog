@@ -10,7 +10,7 @@ import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
+import { computeFactId, computeTotalFuel, DEFAULT_COST_SCHEDULE, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, openBlobDagSync, plainCasTransferBody } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, guestLimitsOf, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type SignedInGuest, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
@@ -24,9 +24,31 @@ import type {
   DerivationAnswer,
   ProgramBuilds,
   WasmContinuationCompileOptions,
+  DerivationStep,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
-import { LogDemand } from './log-demand.js'
+import { LogDemand, type DemandTarget } from './log-demand.js'
+
+/** A fact's basis is the first of these its steps have (`factAttestation`). */
+const FACT_BASIS_ORDER = ['overturned', 'pending', 'claimed', 'proven', 'verified'] as const
+
+/** The step bases a kept fold may name. */
+const STEP_BASES: ReadonlySet<string> = new Set(['executed', 'claimed', 'proven', 'verified', 'overturned', 'pending'])
+
+/** How what one fact folded to was obtained (`LogSession.factAttestation`). */
+export interface FactAttestation {
+  readonly factId: string
+  readonly domain: string
+  readonly basis: DerivationStep['basis']
+  /** The signers of the claims its steps took or were contradicted in. */
+  readonly claimers: readonly string[]
+  /** The receipt of a proof one of its steps adopted. */
+  readonly proofRef?: string
+  readonly steps: readonly DerivationStep[]
+}
+
+/** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
+const SIMULATION_REUSE_MS = 10_000
 import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
@@ -83,7 +105,7 @@ import {
 import { type LogSessionNoticesAccess, subscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
 import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
-import { FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, stateDigest, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import { FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, stateDigest, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
   type GroupLockbox,
@@ -328,9 +350,10 @@ export class LogSession {
    */
   readonly demand: LogDemand = new LogDemand({
     domainOf: target => {
-      const domain = target.topic !== undefined ? this.domainOfTopic(target.topic) : target.domain
+      const domain = target.factId !== undefined ? this.#domainOfFact(target.factId)
+        : target.topic !== undefined ? this.domainOfTopic(target.topic) : target.domain
       if (domain === undefined || (target.domain !== undefined && target.domain !== domain) || !this.#domainSpecs.has(domain)) {
-        throw new Error(`DEMAND_UNKNOWN_TARGET:${target.topic ?? target.domain ?? ''}`)
+        throw new Error(`DEMAND_UNKNOWN_TARGET:${target.factId ?? target.topic ?? target.domain ?? ''}`)
       }
       return domain
     },
@@ -345,7 +368,45 @@ export class LogSession {
       await this.#actOnPending(domain)
     }),
     verify: target => this.verify(target),
+    checkProof: target => this.checkProofs(target),
   })
+
+  /** The domain holding a fact this device knows (`undefined`: none). */
+  #domainOfFact(factId: string): string | undefined {
+    for (const [domain, facts] of this.#knownFacts) if (facts.has(factId)) return domain
+    return undefined
+  }
+
+  /**
+   * The steps behind a fact to verify or check: a fact kept folded from before a reopen is folded
+   * again first (its domain from its base), so its answers are held here to run.
+   */
+  async #foldedStepsOf(factId: string): Promise<{ readonly domain: string; readonly steps: Map<string, DerivationTable> }> {
+    const domain = this.#domainOfFact(factId)
+    if (domain === undefined) throw new Error(`DEMAND_UNKNOWN_TARGET:${factId}`)
+    if (!this.#foldedHere.has(factId) && this.#keptSteps.has(factId)) {
+      await this.#withDomainLock(domain, async () => {
+        this.#settledEngines.delete(domain)
+        this.#liveFolds.delete(domain)
+        await this.#rebuildDomainEngineNow(domain)
+      })
+    }
+    return this.#stepsOf(factId)!
+  }
+
+  /** Per fact folded here, the requests its fold used, and the table answering each. */
+  readonly #factSteps = new Map<string, Map<string, DerivationTable>>()
+
+  /** The steps behind one fact: its recorded uses, and what is pending for it now. */
+  #stepsOf(factId: string): { readonly domain: string; readonly steps: Map<string, DerivationTable> } | undefined {
+    const domain = this.#domainOfFact(factId)
+    if (domain === undefined) return undefined
+    const steps = new Map(this.#factSteps.get(factId) ?? [])
+    for (const table of this.#derivationTables.get(domain) ?? []) {
+      if (table.hasPending) for (const k of table.pendingFor(factId)) steps.set(k, table)
+    }
+    return { domain, steps }
+  }
   readonly #now: () => number
   /**
    * The trust axes this session acts under: each is the stronger of what the log's genesis sets
@@ -600,7 +661,7 @@ export class LogSession {
    * whole log: run here, taken from claims (and whose), from proofs, and which claims it checked.
    */
   attestation(target: { readonly domain?: string; readonly topic?: string } = {}): DerivationAttestation {
-    let executed = 0, claimed = 0, proven = 0, verified = 0, overturned = 0
+    let executed = 0, claimed = 0, proven = 0, verified = 0, overturned = 0, pending = 0
     const claimers = new Set<string>()
     for (const [domain, tables] of this.#derivationTables) {
       if (target.domain !== undefined && domain !== target.domain) continue
@@ -612,10 +673,77 @@ export class LogSession {
         proven += a.proven
         verified += a.verified
         overturned += a.overturned
+        pending += a.pending
         for (const c of a.claimers) claimers.add(c)
       }
     }
-    return { executed, claimed, proven, verified, overturned, claimers: [...claimers].sort() }
+    return { executed, claimed, proven, verified, overturned, pending, claimers: [...claimers].sort() }
+  }
+
+  /**
+   * How what one fact folded to was obtained (a trust badge on a result): each derivation step its
+   * fold used, and the fact's `basis`, the first that applies of `overturned` (a claim it used was
+   * contradicted here; the run's answer is used now), `pending`, `claimed`, `proven`, `verified`,
+   * `executed` (also when its fold used no step). A fact kept folded from before a reopen shows the
+   * steps kept with that fold; one behind the step its domain's fold stops at is `pending`. Null for
+   * a fact this replica does not hold (one under the checkpoint it started from: that checkpoint
+   * stands for it), or holds unfolded.
+   */
+  factAttestation(factId: string): FactAttestation | null {
+    const found = this.#stepsOf(factId)
+    if (found === undefined) return null
+    const kept = this.#foldedHere.has(factId) ? undefined : this.#keptSteps.get(factId)
+    if (!this.#foldedHere.has(factId) && kept === undefined) {
+      // Behind the step its domain's fold stops at: it waits with it
+      return this.#interrupted.has(found.domain) ? { factId, domain: found.domain, basis: 'pending', claimers: [], steps: [] } : null
+    }
+    const steps: DerivationStep[] = kept !== undefined ? [...kept] : []
+    for (const [execKey, table] of kept !== undefined ? [] : found.steps) {
+      const step = table.step(execKey)
+      if (step !== undefined) steps.push(step)
+    }
+    steps.sort((a, b) => a.drvHash < b.drvHash ? -1 : a.drvHash > b.drvHash ? 1 : 0)
+    const basis = FACT_BASIS_ORDER.find(b => steps.some(s => s.basis === b)) ?? 'executed'
+    const claimers = [...new Set(steps.flatMap(s => s.claimers))].sort()
+    const proofRef = steps.find(s => s.proofRef !== undefined)?.proofRef
+    return { factId, domain: found.domain, basis, claimers, ...(proofRef === undefined ? {} : { proofRef }), steps }
+  }
+
+  /** Facts this session folded itself. */
+  readonly #foldedHere = new Set<string>()
+  /** Steps of facts kept folded from before a reopen (`LogFoldSnapshot.steps`), until folded again. */
+  readonly #keptSteps = new Map<string, readonly DerivationStep[]>()
+
+  /** The steps of `items` as a fold snapshot keeps them. */
+  #keepSteps(items: readonly FoldItem[]): KeptFactSteps {
+    const claimers: string[] = []
+    const index = new Map<string, number>()
+    const at = (c: string) => { let i = index.get(c); if (i === undefined) { index.set(c, i = claimers.length); claimers.push(c) } return i }
+    const facts: Record<string, KeptFactSteps['facts'][string]> = {}
+    for (const { id } of items) {
+      const a = this.#foldedHere.has(id) ? this.factAttestation(id) : null
+      const steps = a !== null ? a.steps : this.#keptSteps.get(id)
+      if (steps === undefined || steps.length === 0) continue
+      facts[id] = steps.map(s => ({ drvHash: s.drvHash, basis: s.basis, claimers: s.claimers.map(at), ...(s.proofRef === undefined ? {} : { proofRef: s.proofRef }) }))
+    }
+    return { claimers, facts }
+  }
+
+  /** Take the steps a restored fold snapshot kept (a malformed entry is skipped). */
+  #restoreSteps(kept: KeptFactSteps | undefined): void {
+    if (kept === undefined || typeof kept !== 'object' || !Array.isArray(kept.claimers)) return
+    const claimer = (i: unknown): string[] => typeof i === 'number' && typeof kept.claimers[i] === 'string' ? [kept.claimers[i]] : []
+    for (const [id, steps] of Object.entries(kept.facts ?? {}) as [string, unknown][]) {
+      if (!Array.isArray(steps)) continue
+      const out: DerivationStep[] = []
+      for (const raw of steps as unknown[]) {
+        const s = raw as { readonly drvHash?: unknown; readonly basis?: unknown; readonly claimers?: unknown; readonly proofRef?: unknown } | null
+        if (s === null || typeof s !== 'object' || typeof s.drvHash !== 'string' || typeof s.basis !== 'string' || !STEP_BASES.has(s.basis)) continue
+        out.push({ drvHash: s.drvHash, basis: s.basis as DerivationStep['basis'], claimers: Array.isArray(s.claimers) ? (s.claimers as unknown[]).flatMap(claimer) : [],
+          ...(typeof s.proofRef === 'string' ? { proofRef: s.proofRef } : {}) })
+      }
+      this.#keptSteps.set(id, out)
+    }
   }
 
   /**
@@ -624,15 +752,20 @@ export class LogSession {
    * (`derivationEvidence`) and its domain folds again. Returns how many answers it ran and how many
    * of them it overturned. A replica that never executes (`claims-only`) runs nothing.
    */
-  async verify(target: { readonly domain?: string; readonly topic?: string } = {}): Promise<{ readonly verified: number; readonly overturned: number }> {
+  async verify(target: DemandTarget = {}): Promise<{ readonly verified: number; readonly overturned: number; readonly fuel: number }> {
     let verified = 0, overturned = 0
+    const fuelBefore = this.#costs.snapshot().fuel
+    // A fact's Verify runs the claimed answers its fold used, and only those
+    const ofFact = target.factId === undefined ? null : await this.#foldedStepsOf(target.factId)
     for (const domain of [...this.#derivationTables.keys()].sort()) {
       if (target.domain !== undefined && domain !== target.domain) continue
+      if (ofFact != null && domain !== ofFact.domain) continue
       await this.#withDomainLock(domain, async () => {
         for (const table of this.#derivationTables.get(domain) ?? []) {
           if (!table.executes || !table.hasClaimed) continue
           if (target.topic !== undefined && !this.#tableTopics(table, domain).includes(target.topic)) continue
-          const run = await this.#withContent(() => table.verifyClaimed())
+          if (ofFact != null && ![...ofFact.steps.values()].includes(table)) continue
+          const run = await this.#withContent(() => table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table))
           verified += run.verified + run.overturned.length
           overturned += run.overturned.length
         }
@@ -642,7 +775,37 @@ export class LogSession {
         this.#notifyChange([domain])
       })
     }
-    return { verified, overturned }
+    return { verified, overturned, fuel: this.#costs.snapshot().fuel - fuelBefore }
+  }
+
+  /**
+   * Check again the proofs behind a fact, a topic, a domain or the whole log (the user's "check the
+   * proof"): each proven answer is adopted anew with this replica's verifier. One that no longer
+   * verifies is dropped, and its domain folds again (the step is answered another way).
+   */
+  async checkProofs(target: DemandTarget = {}): Promise<{ readonly checked: number; readonly failed: number }> {
+    let checked = 0, failed = 0
+    const ofFact = target.factId === undefined ? null : await this.#foldedStepsOf(target.factId)
+    for (const domain of [...this.#derivationTables.keys()].sort()) {
+      if (target.domain !== undefined && domain !== target.domain) continue
+      if (ofFact != null && domain !== ofFact.domain) continue
+      await this.#withDomainLock(domain, async () => {
+        let dropped = 0
+        for (const table of this.#derivationTables.get(domain) ?? []) {
+          if (target.topic !== undefined && !this.#tableTopics(table, domain).includes(target.topic)) continue
+          const run = await this.#withContent(() => table.recheckProofs(ofFact == null ? undefined : k => ofFact.steps.get(k) === table))
+          checked += run.checked
+          failed += run.failed
+          dropped += run.failed
+        }
+        if (dropped === 0) return
+        this.#settledEngines.delete(domain)
+        this.#liveFolds.delete(domain)
+        await this.#rebuildDomainEngineNow(domain)
+        this.#notifyChange([domain])
+      })
+    }
+    return { checked, failed }
   }
 
   /**
@@ -798,6 +961,7 @@ export class LogSession {
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onRun: () => this.#costs.add('instantiations'),
+          onUsage: usage => this.#costs.add('fuel', computeTotalFuel(usage, DEFAULT_COST_SCHEDULE)),
           onVerify: () => this.#costs.add('verifiedSteps'),
           onPending: () => this.#costs.add('pendingSteps'),
           onAnswer: a => {
@@ -810,6 +974,11 @@ export class LogSession {
             }
           },
           onUse: (a, factId) => {
+            if (factId !== undefined && this.#knownFacts.get(binding.domain)?.has(factId) === true) {
+              let steps = this.#factSteps.get(factId)
+              if (steps === undefined) this.#factSteps.set(factId, steps = new Map<string, DerivationTable>())
+              steps.set(a.keys.execKey, table)
+            }
             const collector = this.#derivationUses.get(binding.domain)
             if (collector !== undefined && collector.factId === factId) collector.answers.set(a.keys.execKey, a)
             if (a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
@@ -2268,6 +2437,19 @@ export class LogSession {
   /** The author time for a new fact of `domain`: this device's clock, kept above the newest anchor statement and its last write. */
   nextAuthorTime(domain: string): number {
     return this.#authorNow(domain)
+  }
+
+  /**
+   * Whether `t`, the last author time this device took (`nextAuthorTime`), would still be taken
+   * now: nothing was authored or held since that sorts at or after it, and it is well inside the
+   * domain's settlement slack (a write dated before a closed window is refused as late). A
+   * simulation's time is reused by the matching submit only then (`LogApplicationSession.simulate`).
+   */
+  authorTimeStillNext(domain: string, t: number): boolean {
+    const newest = this.#anchors.get(domain)?.newestAtMs() ?? Number.NEGATIVE_INFINITY
+    const slack = this.#settlement(domain)?.slackMs ?? Number.POSITIVE_INFINITY
+    return t === this.#lastAuthored && t > newest && t > this.#newestAuthorityTime() && t > this.#newestHeldTime(domain) &&
+      t >= (this.#genesis?.createdAtMs ?? 0) && this.#now() - t <= Math.min(SIMULATION_REUSE_MS, slack / 2)
   }
 
   /**
@@ -3734,6 +3916,7 @@ export class LogSession {
       if (foldDigest(this.logId, domain, base, items, final.length, authority) === l.digest) live = { engine: await engineAt(l, items), count: l.count }
     }
     perfCount('session.fold-snapshot.restored')
+    this.#restoreSteps(snapshot.steps)
     return { settled, applied: s.count, ...(live !== undefined ? { live } : {}) }
   }
 
@@ -3780,7 +3963,8 @@ export class LogSession {
       if (this.#foldSaved.get(domain) === key) continue
       this.#foldSaved.set(domain, key)
       try {
-        this.#store?.putFoldSnapshot(domain, { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, settled, ...(live !== undefined ? { live } : {}) })
+        this.#store?.putFoldSnapshot(domain, { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, settled, ...(live !== undefined ? { live } : {}),
+          steps: this.#keepSteps(standing ? held.items : settledItems) })
         perfCount('session.fold-snapshot.saved')
       } catch { /* A state the store cannot encode is folded again on reopen */ }
     }
@@ -3840,9 +4024,15 @@ export class LogSession {
   }
 
   /** One fact onto an engine as every fold applies it: bindings and authority as of its author time. */
-  async #foldRow(engine: DomainFoldEngine, domain: string, r: { readonly fact: SignedFact; readonly t: number }, settled: boolean, tried: Set<string>, programs = this.#modulePrograms): Promise<ApplyBatchResult> {
+  async #foldRow(engine: DomainFoldEngine, domain: string, r: { readonly id: string; readonly fact: SignedFact; readonly t: number }, settled: boolean, tried: Set<string>, programs = this.#modulePrograms, live = true): Promise<ApplyBatchResult> {
     const view = this.#authorityView
     const at = r.t
+    if (live) {
+      // What this fold of the fact uses replaces what an earlier fold of it used (a read of the past leaves it)
+      this.#factSteps.delete(r.id)
+      this.#keptSteps.delete(r.id)
+      this.#foldedHere.add(r.id)
+    }
     await this.#syncBindings(engine, domain, at, programs)
     return this.#fold(engine, { facts: [r.fact], authorityPosition: at, authority: this.#makeAuthorityOracle(view ? Object.fromEntries(view.atTime(at).registers.imports) : undefined), statementTimeMs: at, isSettled: settled }, tried)
   }
@@ -3897,7 +4087,7 @@ export class LogSession {
     const engine = held!.engine
     let result: ApplyBatchResult
     this.#folding.add(domain)
-    try { result = await this.#foldRow(engine, domain, { fact, t }, false, new Set()) }
+    try { result = await this.#foldRow(engine, domain, { id: factId, fact, t }, false, new Set()) }
     catch (err) {
       if (!(err instanceof FoldInterruptedError)) { this.#liveFolds.delete(domain); throw err }
       this.#setInterruption(domain, err)
@@ -4105,7 +4295,7 @@ export class LogSession {
     let count = from.count
     for (; count < rows.length; count++) {
       const r = rows[count]!
-      try { await this.#foldRow(engine, domain, r, count < finalCount, tried, past) } catch (err) {
+      try { await this.#foldRow(engine, domain, r, count < finalCount, tried, past, false) } catch (err) {
         if (!(err instanceof FoldInterruptedError)) throw err
         pending = { domain, factId: r.id, reason: err.detail ?? err.reason }
         break
@@ -5035,6 +5225,8 @@ export class LogSession {
       pendingOutbox: this.#pendingOutbox,
       disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
+      // As an overturn here does: the kept folds took the claim now disproved
+      dropFolds: domain => { this.#settledEngines.delete(domain); this.#liveFolds.delete(domain); this.#foldSnapshots.delete(domain) },
       setGroupKey: (...args) => this.setGroupKey(...args),
       get changeSource() { return session.#changeSource },
       set changeSource(value) { session.#changeSource = value },
