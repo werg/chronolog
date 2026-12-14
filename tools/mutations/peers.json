@@ -82,10 +82,26 @@
   {
     "id": "peers-linked-pulls-on-every-notice",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }",
+    "find": "    if (items === null || (this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }",
     "replace": "    this.#kick(0); return",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh"
+  },
+  {
+    "id": "peers-linked-skips-unheld-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (!this.session.holdsNoticed(noticed)) this.#kick(0)",
+    "replace": "      void noticed",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time"
+  },
+  {
+    "id": "peers-noticed-facts-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (!held) return false\n",
+    "replace": "      void held\n",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time"
   },
   {
     "id": "peers-rtc-unaddressed-accepted",

@@ -237,6 +237,9 @@ export {
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   LOG_CHANGED_SIGNAL,
+  LOG_NOTICE_ITEMS,
+  noticeItems,
+  type LogChangeNotice,
 } from './log-session-wire-limits.js'
 export {
   LOG_CHECKPOINT_FORMAT,
@@ -2985,7 +2988,6 @@ export class LogSession {
       else accepted.push(anchorStatementHash(s))
     })
     await this.#refold(changed)
-    if (changed.size > 0) this.#linkNewsAt = Date.now()
     return { accepted, rejected }
   }
 
@@ -3579,16 +3581,24 @@ export class LogSession {
 
   #emitPeerFacts(event: PeerFactEvent): void {
     if (event.factIds.length === 0) return
-    if (event.source === 'peer' || event.source === 'author') this.#linkNewsAt = Date.now()
     for (const l of this.#peerFactListeners) {
       try { l(event) } catch { /* A listener's failure is its own */ }
     }
   }
 
-  #linkNewsAt = -Infinity
-
-  /** When this device last wrote a fact or took new facts or anchor statements from a link (`Date.now()`). */
-  get linkNewsAt(): number { return this.#linkNewsAt }
+  /**
+   * Whether this device holds every fact and anchor statement a `$log` notice names (`noticeItems`):
+   * a member whose links brought them needs no sync for it.
+   */
+  holdsNoticed(items: { readonly facts: readonly (readonly [string, string])[]; readonly anchors: readonly (readonly [string, string])[] }): boolean {
+    for (const [domain, id] of items.facts) {
+      const held = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true
+        : this.#knownFacts.get(domain)?.has(id) === true || this.#settledFactIds.get(domain)?.has(id) === true
+      if (!held) return false
+    }
+    for (const [domain, hash] of items.anchors) if (this.#anchors.get(domain)?.holdsHash(hash) !== true) return false
+    return true
+  }
 
   readonly #heldForCheckpoint = new Set<string>()
 

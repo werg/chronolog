@@ -92,3 +92,41 @@ export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewC
 /** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
 export const LOG_CHANGED_SIGNAL = '$log'
+/**
+ * The most facts and anchor statements one `$log` notice names (`LogChangeNotice`); a notice of
+ * more says only that there is more, and every listener syncs on it.
+ */
+export const LOG_NOTICE_ITEMS = 32
+
+/**
+ * A `$log` notice's payload: a fresh `mark` (see `LogService.signalListener`), and what the service
+ * appended since its previous notice: facts (domain, fact id) and anchor statements (domain,
+ * statement hash). `more`: something it does not name (more items, key lockboxes, a restore). A
+ * member whose links bring facts skips the sync only once it holds everything named.
+ */
+export interface LogChangeNotice {
+  readonly mark: string
+  readonly facts?: readonly (readonly [string, string])[]
+  readonly anchors?: readonly (readonly [string, string])[]
+  readonly more?: true
+}
+
+/** What a notice names, or null when a listener cannot tell what it holds from it (sync then). */
+export function noticeItems(payload: unknown): { readonly facts: readonly (readonly [string, string])[]; readonly anchors: readonly (readonly [string, string])[] } | null {
+  if (payload === null || typeof payload !== 'object') return null
+  const p = payload as { readonly facts?: unknown; readonly anchors?: unknown; readonly more?: unknown }
+  if (p.more !== undefined) return null
+  const pairs = (v: unknown): (readonly [string, string])[] | null => {
+    if (v === undefined) return []
+    if (!Array.isArray(v) || v.length > LOG_NOTICE_ITEMS) return null
+    const out: (readonly [string, string])[] = []
+    for (const x of v as unknown[]) {
+      if (!Array.isArray(x) || x.length !== 2 || typeof x[0] !== 'string' || typeof x[1] !== 'string' || !/^[0-9a-f]{64}$/u.test(x[1])) return null
+      out.push([x[0], x[1]])
+    }
+    return out
+  }
+  const facts = pairs(p.facts), anchors = pairs(p.anchors)
+  if (facts === null || anchors === null || facts.length + anchors.length === 0) return null
+  return { facts, anchors }
+}

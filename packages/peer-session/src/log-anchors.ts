@@ -265,6 +265,12 @@ export class AnchorBook {
    * checking its signature again; anything that changes the book is verified first, unless
    * `signatureChecked` (this device's own store, which holds only statements it verified).
    */
+  /** Whether a chain here holds the statement whose hash is `hash` (`anchorStatementHash`). */
+  holdsHash(hash: string): boolean {
+    for (const c of this.#chains.values()) if (c.hashes.lastIndexOf(hash) >= 0) return true
+    return false
+  }
+
   add(s: AnchorStatement, signatureChecked = false): AnchorAddResult {
     if (s === null || typeof s !== 'object' || s.logId !== this.logId || s.domain !== this.domain || anchorStatementProblem(s) !== null) return 'invalid'
     const hash = anchorStatementHash(s)

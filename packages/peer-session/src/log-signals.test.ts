@@ -276,6 +276,21 @@ describe('signals on the mesh and the relay', () => {
     expect(syncs).toHaveBeenCalled()
   }, 120_000)
 
+  it('a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time', async () => {
+    // A notice names what the service appended; links bringing something else around it (another
+    // member's write, anchor statements) never stand in for it. Tendriller's commons E2E: the
+    // owner, linked to a guest, heard the guest's write and pulled nothing for a minute.
+    const page = await meshPage(4)
+    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(6)
+    const reader = page.apps[2]!
+    const feed = async () => (await reader.query<string[]>('feed', null)).length
+    await page.apps[3]!.close()
+    const outside = await page.open(3, false)
+    await Promise.all([page.apps[1]!.write('feed', 'add', 'over the links'), outside.write('feed', 'add', 'from outside the mesh')])
+    await outside.sync()
+    await expect.poll(feed, { timeout: 10_000 }).toBe(2)
+  }, 120_000)
+
   it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     let relayed = 0

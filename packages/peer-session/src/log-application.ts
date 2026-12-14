@@ -47,6 +47,7 @@ import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, typ
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
+  noticeItems,
   familyRootOf,
   createPseudonym,
   generateEpochKey,
@@ -524,13 +525,11 @@ export const SIGNAL_STREAM_STABLE_MS = 30_000
 /** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
- * A member with links (signing no anchor statements) that hears the log's change notice waits this
- * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
- * outside the mesh): otherwise the links carried the change, finality included, and it syncs at
- * most every `CHANGE_SYNC_LINKED_MS`.
+ * A member with links (signing no anchor statements) that hears the log's change notice and does
+ * not hold everything it names gives its links this long to bring it, then syncs if anything named
+ * is still missing (a writer outside the mesh).
  */
 const CHANGE_LINK_GRACE_MS = 2_000
-const CHANGE_SYNC_LINKED_MS = 10 * 60_000
 
 interface StoredOperation {
   readonly domain: string
@@ -3505,26 +3504,33 @@ export class LogApplicationSession {
     else if (this.#intervalMs > 0 && this.#syncing === null && this.#timer === null) this.#kick(this.#fallbackDelay())
   }
 
-  /** When the earliest change notice not yet acted on arrived (a member with links), and its check. */
-  #changeHeardAt: number | null = null
-  /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
-  #changeSyncAt = Date.now()
+  /** What change notices named that this device did not hold when they came (checked after `CHANGE_LINK_GRACE_MS`). */
+  #noticed: { facts: (readonly [string, string])[]; anchors: (readonly [string, string])[] } | null = null
 
   /**
-   * The log's change notice: sync, unless links already carried the change (`CHANGE_*`). A signer
-   * of the log's anchor statements always syncs: the sync signs and hands in what it owes.
+   * The log's change notice: sync, unless this device holds what it names. A member with links
+   * gives them `CHANGE_LINK_GRACE_MS` to bring what it does not hold yet, then syncs if anything
+   * is still missing. Nothing else stands in for that check: news a link brought around the notice
+   * (another member's write, anchor statements) may be other news, and a member that took it for
+   * this notice's pulled nothing more (a guest's write, outside the links, stayed unseen). A
+   * notice that names nothing it can check (more than it lists, key lockboxes, an older service)
+   * syncs at once, as does a signer of the log's anchor statements: its sync signs and hands in
+   * what it owes.
    */
-  #heardChange(): void {
-    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }
-    if (this.#changeHeardAt !== null) return
-    const heardAt = this.#changeHeardAt = Date.now()
+  #heardChange(payload: unknown): void {
+    const items = noticeItems(payload)
+    if (items === null || (this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }
+    if (this.session.holdsNoticed(items)) return
+    if (this.#noticed !== null) {
+      this.#noticed.facts.push(...items.facts)
+      this.#noticed.anchors.push(...items.anchors)
+      return
+    }
+    const noticed = this.#noticed = { facts: [...items.facts], anchors: [...items.anchors] }
     const check = setTimeout(() => {
-      this.#changeHeardAt = null
+      this.#noticed = null
       if (this.#closed) return
-      if (this.session.linkNewsAt < heardAt - CHANGE_LINK_GRACE_MS) { this.#kick(0); return }
-      const now = Date.now()
-      if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
-      this.#kick(this.#changeSyncAt - now)
+      if (!this.session.holdsNoticed(noticed)) this.#kick(0)
     }, CHANGE_LINK_GRACE_MS)
     ;(check as { unref?: () => void }).unref?.()
   }
@@ -3571,7 +3577,7 @@ export class LogApplicationSession {
         for (const relayed of signals) {
           // The service's notice that the log settled new facts (no participant can send a `$` topic)
           if (relayed.topic === LOG_CHANGED_SIGNAL) {
-            this.#heardChange()
+            this.#heardChange(relayed.payload)
             continue
           }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)

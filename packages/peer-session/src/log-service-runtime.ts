@@ -31,7 +31,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_NOTICE_ITEMS, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
 interface HostLogState {
@@ -401,7 +401,17 @@ export class LogService {
     return { registers: registersFromRows(rows), order: RegisterRowOrder.of(rows) }
   }
 
-  readonly #appended = new Set<string>()
+  /** Per log, what this service appended since its last notice (`LogChangeNotice`). */
+  readonly #appended = new Map<string, { facts: [string, string][]; anchors: [string, string][]; more: boolean }>()
+
+  /** Note that `logId` holds something new: a fact or an anchor statement it names, or (none) something else. */
+  #noteAppended(logId: string, item?: { readonly fact: readonly [string, string] } | { readonly anchor: readonly [string, string] }): void {
+    let a = this.#appended.get(logId)
+    if (a === undefined) this.#appended.set(logId, a = { facts: [], anchors: [], more: false })
+    if (item === undefined || a.facts.length + a.anchors.length >= LOG_NOTICE_ITEMS) { a.more = true; return }
+    if ('fact' in item) a.facts.push([item.fact[0], item.fact[1]])
+    else a.anchors.push([item.anchor[0], item.anchor[1]])
+  }
 
   /**
    * Tell a host's pushed listeners (`signalListener`) that these logs hold new facts, anchors or
@@ -416,12 +426,17 @@ export class LogService {
     if (this.#appended.size === 0) return
     const logs = [...this.#appended]
     this.#appended.clear()
-    for (const logId of logs) this.#scheduleAnchor(logId, 0)
+    for (const [logId] of logs) this.#scheduleAnchor(logId, 0)
     if (this.signalListener === null && this.#watchers.size === 0) return
-    for (const logId of logs) {
+    for (const [logId, appended] of logs) {
       const ring = this.#ring(logId)
       const log = this.#logs.get(logId)
-      const payload = log === undefined ? null : { mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))) }
+      const payload: LogChangeNotice | null = log === undefined ? null : {
+        mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
+        ...(appended.facts.length > 0 ? { facts: appended.facts } : {}),
+        ...(appended.anchors.length > 0 ? { anchors: appended.anchors } : {}),
+        ...(appended.more ? { more: true as const } : {}),
+      }
       this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
     }
   }
@@ -717,7 +732,7 @@ export class LogService {
       if (!boxes.ok) return boxes
       for (const lb of boxes.fresh) this.#putLockbox(log, lb)
       // A member waiting for its key hears of it as of a new fact (it has no timer while pushed)
-      if (boxes.fresh.length > 0) this.#appended.add(logId)
+      if (boxes.fresh.length > 0) this.#noteAppended(logId)
       return { ok: true as const, present: boxes.present }
     })
   }
@@ -866,7 +881,7 @@ export class LogService {
     // starting after a checkpoint's cut still gets it
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
     this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + entry.factId, key)
-    this.#appended.add(logId)
+    this.#noteAppended(logId, { fact: [entry.domain, entry.factId] })
     return entry
   }
 
@@ -1840,7 +1855,8 @@ export class LogService {
     if (policy === null) return 'ANCHOR_NO_POLICY'
     if (s.atMs > this.#now() + policy.maxFutureSkewMs) return 'ANCHOR_FROM_FUTURE'
     if (!own && !(await this.#maySign(log, policy, s.signer))) return 'ANCHOR_SIGNER_UNKNOWN'
-    const hashKey = EntryKeys.anchorHash(logId, s.domain, anchorStatementHash(s))
+    const statementHash = anchorStatementHash(s)
+    const hashKey = EntryKeys.anchorHash(logId, s.domain, statementHash)
     if ((await this.#getBytes(hashKey)) !== null) return null
     const slotKey = EntryKeys.anchorSlot(logId, s.domain, s.signer, s.seq)
     const held = (await this.#get<number>(slotKey)) ?? 0
@@ -1849,7 +1865,7 @@ export class LogService {
     this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq(logId)), v)
     this.#put(hashKey, 1)
     this.#put(slotKey, held + 1)
-    this.#appended.add(logId)
+    this.#noteAppended(logId, { anchor: [s.domain, statementHash] })
     // One of this service's own statements it does not remember signing (its store was lost and
     // restored): its chain goes on after it, never again at a position it used
     if (!own && s.signer === this.identity.publicKeyHex) await this.#adoptOwnStatement(logId, s)
@@ -2523,7 +2539,7 @@ export class LogService {
       this.#putRegisterRows(logId,null,state.registers)
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
-      this.#appended.add(logId)
+      this.#noteAppended(logId)
       const log = await this.#getLog(logId)
       // The guest facts the limits count, indexed again (log-guest-quota.ts)
       const evaluations = new Map<number, ReferenceResult>()
