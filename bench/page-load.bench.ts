@@ -27,7 +27,6 @@ import { seedStandardModules, QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogSession, connectLogService, createLog, createLogIdentity } from '@chronolog/peer-session/log-service'
 import { notaryPolicy } from '../packages/peer-session/src/log-anchors.js'
-import { AUTHORITY_DOMAIN } from '../packages/peer-session/src/datalog-authority.js'
 
 const arg = (name: string): string | undefined => {
   const i = process.argv.indexOf(`--${name}`)
@@ -81,7 +80,7 @@ function device(pagePath: string, storePath: string, phase: string, trust: 'admi
 async function main() {
   const host = await startHost()
   const control = async (what: string) => (await fetch(`${host.control}/${what}`, { method: what === 'counters' ? 'GET' : 'POST' })).text()
-  const wire = () => connectLogService(host.base, { webSocket: false })
+  const wire = () => connectLogService(host.base, { signals: false })
   const dir = mkdtempSync(join(process.env['TMPDIR'] ?? tmpdir(), 'page-load-'))
   try {
     const owner = createLogIdentity({ accountId: 'owner' })
@@ -89,11 +88,11 @@ async function main() {
     const member = writers[2]!
     const genesis = await createLog(wire(), {
       creator: owner,
-      settlement: notaryPolicy(host.anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+      finality: notaryPolicy(host.anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [
-        { domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] },
-        { domain: 'chat', label: 'public', isDefaultDomain: false, topics: ['chat'] },
-        { domain: 'team', label: 'default', isDefaultDomain: false, topics: ['team'] },
+        { domain: 'notes', isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'chat', isDefaultDomain: false, topics: ['chat'] },
+        { domain: 'team', privacy: { content: { group: 'default' } }, isDefaultDomain: false, topics: ['team'] },
       ],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -110,8 +109,7 @@ async function main() {
     await ownerApp.sync()
     for (const w of writers) await ownerApp.admitMember({ principalHex: w.publicKeyHex, role: 'writer', accountId: w.accountId!, wrapKeyHex: bytesToHex(w.wrapPublicKey) })
     await ownerApp.write('notes', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'CREATE TABLE notes (id TEXT PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL)', params: [] }] } })
-    await ownerApp.sync()
-    await ownerApp.whenFinal(AUTHORITY_DOMAIN)
+    // The writers' keys go out on the provisional admissions in this sync: no wait for finality
     await ownerApp.sync()
     const apps = [ownerApp, ...await Promise.all(writers.map(open))]
     for (const a of apps) await a.sync()
