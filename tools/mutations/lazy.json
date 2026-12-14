@@ -734,5 +734,13 @@
     "replace": "    const run = await this.#execute(",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "fetches the descriptor, its program, the image node and the one package it reads: never another package"
+  },
+  {
+    "id": "lazy-reopen-lists-nothing-reads-singly",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (options.cas === undefined) cas.markPartial()\n",
+    "replace": "    void 0\n",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a reopened device reads its stored content ahead: one fault brings the faulted node's neighbours"
   }
 ]

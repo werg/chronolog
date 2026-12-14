@@ -728,6 +728,28 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(reduces()).toBeLessThan(10)
     for (const s of [m, m2, app]) await s.close()
   }, 120_000)
+
+  it('a reopened device reads its stored content ahead: one fault brings the faulted node\'s neighbours', async () => {
+    const { host, now, settlement } = anchoringService()
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, finality: settlement, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const store = new MemoryBytesStore()
+    const first = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, now })
+    // A state's page tree, as a large query reads it: a root over many pages
+    const pages: string[] = []
+    for (let i = 0; i < 64; i++) pages.push(await first.cas.put(new TextEncoder().encode(`page ${i}`), [], 'private'))
+    const root = await first.cas.put(new TextEncoder().encode('root'), pages, 'private')
+    await first.close()
+    // Reopened: nothing is in memory until read, and opening lists nothing
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, now })
+    expect(app.cas.getSyncView(pages[0]!, 'private')).toBeNull()
+    // A read faults on the root: its pages come in with it, so the read runs again once, not once per page
+    resetPerfCounters()
+    expect(await app.cas.ensureLoaded(root, 'private')).toBe(true)
+    expect(pages.filter(h => app.cas.getSyncView(h, 'private') === null)).toEqual([])
+    expect(perfCounters()['cas.fault']).toBe(1)
+    await app.close()
+  })
 })
 
 describe('checkpoints with no service: peers only', () => {

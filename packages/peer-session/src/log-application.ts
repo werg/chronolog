@@ -1216,6 +1216,10 @@ export class LogApplicationSession {
     assertOpenLogApplicationOptions(options)
     const derive = captureLogDeriveOptions(options.derive)
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
+    // A reopened device's store holds the content of its earlier sessions, unlisted (opening does
+    // not scan it): a read that faults on one node then reads its neighbours ahead from the store
+    // too, so a query over a large state restarts per batch of nodes, not per node
+    if (options.cas === undefined) cas.markPartial()
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer'),

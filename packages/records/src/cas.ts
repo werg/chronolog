@@ -9,6 +9,7 @@ import {
   equalBytes,
   hashDomainSync,
   hexToBytes,
+  perfCount,
   type CborValue,
 } from '@chronolog/canonical'
 import { deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
@@ -991,6 +992,8 @@ export class ContentAddressedStore {
     if (!HEX32.test(hash)) return false
     const held = this.getSyncView(hash, allowedPartition)
     if (held !== null) { this.#retain(hash, held, this.#partitionOf(hash, allowedPartition)); return true }
+    // A synchronous read that missed memory: the reader waits for the store (and runs again)
+    perfCount('cas.fault')
     const loaded = await this.get(hash, allowedPartition)
     if (loaded === null) return false
     this.#retain(hash, loaded, this.#partitionOf(hash, allowedPartition))
@@ -1089,6 +1092,7 @@ export class ContentAddressedStore {
       }
       if (batch.length === 0) continue
       budget -= batch.length
+      perfCount('cas.prefetch.nodes', batch.length)
       const keys = batch.map(b => this.#key(b.partition, b.hash))
       const raws = this.#store.getMany !== undefined ? await this.#store.getMany(keys) : await Promise.all(keys.map(k => this.#store.get(k)))
       for (let i = 0; i < batch.length; i++) {
