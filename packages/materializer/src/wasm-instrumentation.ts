@@ -574,8 +574,9 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
     }
     r.pos = start
   }
-  // The legacy profile counts three scratch locals for depth without EH. Preserve
-  // both its bytecode and its depth budget. Strict frames count just the locals emitted.
+  // The default (float-allowing) profile counts three scratch locals for depth when a function has
+  // no try_table, as its pinned module hashes fix: preserve both its bytecode and its depth budget.
+  // Strict (float-free) frames count just the locals emitted.
   const scratchI32 = localCount
   const scratchF32 = localCount + 1
   const scratchF64 = localCount + 2
@@ -1007,7 +1008,7 @@ function rewriteWasm(
         if ((flags & 3) !== 0) {
           const elementType = reader.byte()
           // Explicit typed references can use a prefix plus a multi-byte heap type. This small
-          // isolation proof only understands legacy one-byte types; retain polls otherwise.
+          // isolation proof only understands the MVP one-byte types; retain polls otherwise.
           if ((flags & 4) === 0 ? elementType !== 0 : !REF_VALTYPES.has(elementType)) return null
         }
         const elements = reader.u32()
