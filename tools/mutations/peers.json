@@ -814,5 +814,29 @@
     "replace": "",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
+  },
+  {
+    "id": "peers-time-travel-reused-engine-runs-steps",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    this.#swapPrograms(engine, domain, this.#modulePrograms, past)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "folds a step after a kept copy of the live fold with the past programs, so it waits instead of running"
+  },
+  {
+    "id": "peers-time-travel-read-then-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        : !view.can(me, 'read', this.logId, cut.t) ? 'then' as const : null",
+    "replace": "        : null",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read"
+  },
+  {
+    "id": "peers-time-travel-read-now-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const access = !view.can(me, 'read', this.logId, Number.MAX_SAFE_INTEGER) ? 'now' as const",
+    "replace": "      const access = !view.can(me, 'read', this.logId, cut.t) ? 'now' as const",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read"
   }
 ]

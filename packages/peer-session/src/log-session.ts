@@ -4416,7 +4416,9 @@ export class LogSession {
       for (const [topic, value] of engine.topicStates()) {
         states.set(topic, value === undefined ? undefined : structuredClone(value))
         const hash = engine.getBinding(topic)
-        programs.set(topic, hash === undefined ? undefined : past?.get(hash, domain))
+        // The past program for the topic's binding (created by the fold, or now for a binding it reused)
+        const binding = hash === undefined ? undefined : (past?.get(hash, domain) ?? this.#modulePrograms?.get(hash, domain))?.binding
+        programs.set(topic, binding === undefined ? undefined : past?.forBinding(binding))
         topicToDomain.set(topic, domain)
         const lastOp = engine.getTopicLastOp(topic)
         if (lastOp !== null) lastOps.set(topic, lastOp)
