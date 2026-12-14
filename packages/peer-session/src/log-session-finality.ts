@@ -6,25 +6,25 @@
  */
 import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, type JetRegistry } from '@chronolog/kernel'
-import { ANCHOR_QUORUM_PROGRAM, decodeWaitingOn, STANDARD_FINALITY_JETS, type AnchorQuorumCallContext } from './finality-anchor-quorum.js'
+import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, decodeWaitingOn, STANDARD_FINALITY_JETS, type AnchorQuorumCallContext, type AnchorQuorumProgram } from './finality-anchor-quorum.js'
 import { FinalityRuntime, type BindingSegmentInput, type DomainDecisionRecord, type FinalityVerifierReport } from './finality-runtime.js'
 import { resolveSettlement, type AnchorEvidence, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import type { VerifierBinding } from './log-session-types.js'
+import { ANCHOR_QUORUM_PROFILE, type RegistrySegment } from './program-registry.js'
 
-/** The program a binding names. */
-export function programOfBinding(binding: VerifierBinding): typeof ANCHOR_QUORUM_PROGRAM | null {
-  return binding.policy === 'none' ? null : ANCHOR_QUORUM_PROGRAM
-}
+/** A registry entry as resolved at a position (`registryAt`), or undefined for a name it lacks. */
+export type ResolveRegistry = (name: string, position: number) => Omit<RegistrySegment, 'from'> | undefined
 
-const BINDING_REFS = new WeakMap<VerifierBinding, string>()
+const BINDING_REFS = new Map<string, string>()
 
-/** The ref of a canonical binding: its verifier, policy and the program it runs. */
-export function bindingRefOf(binding: VerifierBinding): string {
-  let ref = BINDING_REFS.get(binding)
+/** The ref of a canonical binding: its verifier name, policy and the program ref the name resolved to. */
+export function bindingRefOf(binding: VerifierBinding, program: string | null): string {
+  const key = `${program ?? ''}\u0000${JSON.stringify(binding)}`
+  let ref = BINDING_REFS.get(key)
   if (ref === undefined) {
-    const program = programOfBinding(binding)
-    ref = bytesToHex(sha256Sync(encodeKernelCbor({ verifier: binding.verifier, policy: binding.policy, program: program?.ref ?? null })))
-    BINDING_REFS.set(binding, ref)
+    ref = bytesToHex(sha256Sync(encodeKernelCbor({ verifier: binding.verifier, policy: binding.policy, program })))
+    if (BINDING_REFS.size > 4096) BINDING_REFS.clear()
+    BINDING_REFS.set(key, ref)
   }
   return ref
 }
@@ -45,6 +45,8 @@ export interface DecideFinalityInput {
   readonly genesisMs?: number
   /** Every anchor statement and fork the domain's book linked so far. */
   readonly seed: () => readonly AnchorEvidence[]
+  /** The registry, at a position: each binding's verifier name resolves where its segment starts. */
+  readonly resolve: ResolveRegistry
   readonly commit?: boolean
 }
 
@@ -53,13 +55,43 @@ export class SessionFinality {
   readonly #ids = new Map<string, string>()
   readonly #keys = new Map<string, string>()
 
-  constructor(options: { readonly jets?: JetRegistry | null; readonly onProgramReady?: (domain: string) => void; readonly onReport?: (r: FinalityVerifierReport) => void } = {}) {
+  /** Where a program body not embedded comes from (inline in its registry entry, or fetched). */
+  readonly #loadBody: (ref: string) => Promise<Uint8Array>
+  readonly #programs = new Map<string, AnchorQuorumProgram>()
+
+  constructor(options: {
+    readonly jets?: JetRegistry | null
+    readonly onProgramReady?: (domain: string) => void
+    readonly onReport?: (r: FinalityVerifierReport) => void
+    readonly loadBody?: (ref: string) => Promise<Uint8Array>
+  } = {}) {
+    this.#loadBody = options.loadBody ?? (async ref => { throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`) })
     this.runtime = new FinalityRuntime({
       standardJets: STANDARD_FINALITY_JETS,
       ...(options.jets !== undefined ? { jets: options.jets } : {}),
       ...(options.onProgramReady !== undefined ? { onProgramReady: options.onProgramReady } : {}),
       ...(options.onReport !== undefined ? { onReport: options.onReport } : {}),
     })
+  }
+
+  /**
+   * The program a binding's verifier name resolves to where its segment starts: the embedded
+   * standard build, another build with anchor-quorum's ABI (its bytes loaded and checked against
+   * the ref), or, for a name the registry lacks or a profile this session cannot run, a program
+   * that never loads (the segment decides nothing, `FINALITY_PROGRAM_UNAVAILABLE`).
+   */
+  #programFor(name: string, entry: Omit<RegistrySegment, 'from'> | undefined): AnchorQuorumProgram {
+    if (entry?.ref === ANCHOR_QUORUM_PROGRAM.ref && entry.profile === ANCHOR_QUORUM_PROFILE) return ANCHOR_QUORUM_PROGRAM
+    const ref = entry?.ref ?? `registry:${name}`
+    const key = `${name}\u0000${ref}\u0000${entry?.profile ?? ''}`
+    let program = this.#programs.get(key)
+    if (program === undefined) {
+      const refusal = entry === undefined ? `REGISTRY_NAME_UNKNOWN: ${name}`
+        : entry.registry !== 'finality' || entry.profile !== ANCHOR_QUORUM_PROFILE ? `FINALITY_PROFILE_UNSUPPORTED: ${name} (${entry.registry}, ${entry.profile})` : null
+      program = anchorQuorumProgram(name, ref, refusal === null ? () => this.#loadBody(ref) : async () => { throw new Error(refusal) })
+      this.#programs.set(key, program)
+    }
+    return program
   }
 
   /** The id a verifier program knows a signer by: the SHA-256 of its public key. */
@@ -97,7 +129,8 @@ export class SessionFinality {
     const known = input.bindings.filter((b, i) => i === 0 || input.isAuthority || b.from - 1 <= input.authorityFinal)
     const bindings: BindingSegmentInput[] = known.map(b => {
       const policy = resolveSettlement(b.verifier.policy)
-      const program = programOfBinding(b.verifier)
+      // The verifier name resolves where the segment starts: a later rotation of the entry never changes it
+      const program = policy === null ? null : this.#programFor(b.verifier.verifier, input.resolve(b.verifier.verifier, b.from))
       const context = (range: { readonly from: number }): AnchorQuorumCallContext => {
         const p = policy!
         const segments = input.segmentsOf(p).map(s => ({ from: s.from, signers: s.signers.map(k => this.signerId(k)) }))
@@ -114,7 +147,7 @@ export class SessionFinality {
         }
       }
       return {
-        from: b.from, bindingRef: bindingRefOf(b.verifier), program: policy === null ? null : program, context,
+        from: b.from, bindingRef: bindingRefOf(b.verifier, program?.ref ?? null), program, context,
         waitingOn: (extra: Uint8Array) => decodeWaitingOn(extra).map(id => this.#keys.get(id) ?? id),
       }
     })

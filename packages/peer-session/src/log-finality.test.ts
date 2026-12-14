@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
@@ -10,6 +12,10 @@ import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions, DomainRecord } from './log-session-types.js'
 import { admitAs } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
+import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
+import { verifierProgramsSettled } from './finality-runtime.js'
+import { programRef } from './program-bodies.js'
+import { ANCHOR_QUORUM_PROFILE } from './program-registry.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -374,6 +380,56 @@ describe('finality with no service', () => {
     await gossip(a, n)
     expect(a.factStatus('notes', after)).toBe('final')
     expect(record.segments[0]!.accepted.has(before)).toBe(true)
+  }, 120_000)
+})
+
+/** `wasm` with a custom section appended: the same program, another build (another ref). */
+function withCustomSection(wasm: Uint8Array, name: string, payload: string): Uint8Array {
+  const body = [name.length, ...utf8(name), ...utf8(payload)]
+  return new Uint8Array([...wasm, 0, body.length, ...body])
+}
+
+describe('finality verifiers named through the registry', () => {
+  it('a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write', async () => {
+    const clock = { t: 150_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, domains: [DOMAIN, { domain: 'other', topics: ['secret'] }], finality: POLICY })
+    const a = open(genesis, owner, clock)
+    await a.ingestPeerFacts('authority', facts)
+    const wasm = new Uint8Array(readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm')))
+    const variant = withCustomSection(wasm, 'build', 'variant 2')
+    const ref = programRef(variant)
+    const absent = programRef(withCustomSection(wasm, 'build', 'never published'))
+    clock.t += 10
+    // An inline body that does not hash to its ref is refused with the fact
+    expect(await a.submitAuthority([{ relation: 'registry_entry', registry: 'finality', name: 'aq-bad', ref: absent, profile: ANCHOR_QUORUM_PROFILE, body: variant }])).toMatchObject({ ok: false, code: 'PROGRAM_BODY_MISMATCH' })
+    expect(await a.submitAuthority([
+      { relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref, profile: ANCHOR_QUORUM_PROFILE, body: variant },
+      { relation: 'registry_entry', registry: 'finality', name: 'aq-absent', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
+    ])).toMatchObject({ ok: true })
+    clock.t += 10
+    expect(await a.submitAuthority([
+      { relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: POLICY } },
+      { relation: 'domain_finality', domain: 'other', verifier: { verifier: 'aq-absent', policy: POLICY } },
+    ])).toMatchObject({ ok: true })
+    clock.t += 10
+    // Rotating aq-2 later leaves the binding on the build it resolved to where it started
+    expect(await a.submitAuthority([{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: absent, profile: ANCHOR_QUORUM_PROFILE }])).toMatchObject({ ok: true })
+    clock.t += 10
+    const w = await write(a, 'x')
+    const o = await write(a, 'y', undefined, 'other')
+    for (let i = 0; i < 3; i++) {
+      await settle(clock, SLACK + 10, a)
+      await verifierProgramsSettled()
+    }
+    await settle(clock, SLACK + 10, a)
+    // notes: the genesis segment ran the standard build, the new one the variant (in the sandbox: no jet names it)
+    expect(a.finalityRecord('notes').segments.map(s => s.program)).toEqual([ANCHOR_QUORUM_PROGRAM_REF, ref])
+    expect(a.factStatus('notes', w)).toBe('final')
+    // other: its new segment cannot load its program; the write folds and stays provisional
+    expect(a.finalityRecord('other').segments.map(s => s.program)).toEqual([ANCHOR_QUORUM_PROGRAM_REF, absent])
+    expect(a.factStatus('other', o)).toBe('provisional')
+    expect(liveState(a, 'other', 'secret')).toEqual(['y'])
   }, 120_000)
 })
 

@@ -2642,8 +2642,9 @@ export class QuickJsSandbox {
                 log.calls.push({ name, key, result, charges: list })
                 return result
               } catch (error) {
-                // Only a clean stop installs a pending call. A legacy reactor unwinds
-                // through Wasm and may already have mutated RAM and advanced its clock.
+                // Only a clean stop installs a pending call. A non-resumable reactor (one without
+                // `cm_resume`, such as assets/machine/riscv-reactor.wasm) unwinds through Wasm on a
+                // missing page and may already have mutated RAM and advanced its clock: replay it all.
                 if (error instanceof MissingDependencyError && log.pending === null) log.reset()
                 throw error
               }

@@ -36,7 +36,8 @@ export type OrderingLane = 'authored-order' | 'settled-sequence'
 
 /** What makes a domain final (§3): a verifier and its policy. Only the anchor quorum for now. */
 export interface VerifierBinding {
-  readonly verifier: 'anchor-quorum'
+  /** A 'finality' registry name (`anchor-quorum`, the standard one), resolved where the binding starts. */
+  readonly verifier: string
   readonly policy: SettlementPolicy
 }
 
@@ -67,6 +68,11 @@ export interface DomainRecord {
   readonly privacy: DomainPrivacy
   /** Most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
   readonly factFuel?: number
+  /**
+   * The registry names the domain uses (§4; rotated by `domain_uses`): a replica loads only these
+   * programs and a binding names only these. Absent: what the domain's bindings name.
+   */
+  readonly uses?: readonly string[]
 }
 
 /** A domain as `createLog` takes it: everything but its name and topics has a default. */
@@ -82,6 +88,8 @@ export interface DomainOptions {
   readonly privacy?: Partial<DomainPrivacy>
   /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
   readonly factFuel?: number
+  /** The registry names the domain uses; default none declared (what its bindings name). */
+  readonly uses?: readonly string[]
 }
 
 export interface ForkOriginMetadata {

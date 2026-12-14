@@ -461,6 +461,11 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
 }
 
 function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
+  // JSON without `Accept: application/cbor` is kept for the bundles Personal Homes run from their own
+  // logs: Tendriller sends CBOR only since f6e8a50f, and the deployed Homes' bundles (Chronolog
+  // bdf636bb and earlier) send none. Remove it once the carry-over (docs/MIGRATION.md) has refreshed
+  // every Home's in-log bundle and R has confirmed the calls the oldest one makes, or at the next
+  // protocol break.
   const binary = request.headers.get('accept')?.includes('application/cbor')
   return new Response(binary ? encodeKernelCbor({ result }) as BodyInit : encodeLogWire({ result }), {
     headers: { 'content-type': binary ? 'application/cbor' : 'application/json', 'cache-control': cache, vary: 'Accept' },

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
@@ -10,7 +12,9 @@ import {
   AuthorityRegisters,
   admitAs,
   createAuthorityFact,
+  domainUsesAt,
   evaluationOf,
+  registryAt,
   type AuthorityAssertion,
   type AuthorityApplyResult,
 } from './datalog-authority.js'
@@ -22,6 +26,7 @@ import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, 
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
+import { ANCHOR_QUORUM_PROFILE, STANDARD_REGISTRY } from './program-registry.js'
 
 /**
  * Domain records and the authority relations that rotate them (docs/SOVEREIGN_DOMAINS.md §1, §5,
@@ -152,7 +157,11 @@ describe('genesis v2', () => {
     }
     await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('DOMAIN_LANE_UNSUPPORTED')
     await expect(service.openLog({ genesis: forge({ factFuel: MAX_FACT_FUEL + 1 }) })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
-    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('DOMAIN_FINALITY_INVALID')
+    // A verifier the standard registry does not name, or one the domain does not list
+    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
+    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'risc0-sequence', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
+    await expect(service.openLog({ genesis: forge({ uses: ['risc0-sequence'] }) })).rejects.toThrow('REGISTRY_NAME_UNLISTED')
+    await expect(service.openLog({ genesis: forge({ finality: { verifier: 'Bad Name', policy: 'none' } }) })).rejects.toThrow('DOMAIN_FINALITY_INVALID')
     const unknownRules = { ...genesis, authorityRules: programRef(utf8(RULES_SOURCE)) }
     await expect(service.openLog({ genesis: { ...unknownRules, logId: computeGenesisLogId(unknownRules) } })).rejects.toThrow('AUTHORITY_RULES_UNKNOWN')
     await expect(service.openLog({ genesis: forge({}) })).resolves.toMatchObject({ v: 2 })
@@ -204,8 +213,10 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: NOTARY }], sealed))).toBe('AUTHORITY_SEALED')
     expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: 'nope', verifier: NOTARY }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
     const hex = (v: unknown): string => bytesToHex(encodeKernelCbor(v))
+    // A name the registry lacks is refused when applied, a malformed binding when decoded
+    expect(refused(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'bft-qc', policy: 'none' } }]))).toBe('REGISTRY_NAME_UNKNOWN')
     for (const bad of [
-      { verifier: 'bft-qc', policy: 'none' },
+      { verifier: 'Bft QC', policy: 'none' },
       { verifier: 'anchor-quorum', policy: { signers: {} } },
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['writer'] } } },
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, quorum: 0 } },
@@ -222,6 +233,49 @@ describe('domain relations', () => {
     const committee = { verifier: 'anchor-quorum', policy: committeePolicy([owner, writer, createLogIdentity(), createLogIdentity()].map(k => k.publicKeyHex), 'majority') } as const
     const bound = ok(apply(owner, t, [{ relation: 'domain_finality', domain: 'notes', verifier: committee }]))
     expect((bound.domainFinality.get('notes')!.at(-1)!.verifier.policy as { equivocators?: number }).equivocators).toBe(1)
+  })
+
+  it('registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both', () => {
+    const { apply } = authority()
+    const t = T0 + 800
+    const other = programRef(utf8('another build of the anchor-quorum verifier'))
+    const rotated = programRef(utf8('a third build'))
+    // A new finality entry; a name of another kind, or none at all, is no verifier
+    const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: other, profile: ANCHOR_QUORUM_PROFILE }]))
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'risc0-sequence', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t + 1, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'no-such', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
+    // An entry keeps its kind
+    expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'aq-2', ref: other, profile: 'x' }], regs))).toBe('AUTHORITY_MALFORMED')
+    // Once the domain lists its names, a binding names only a listed one
+    const listed = ok(apply(owner, t + 1, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'risc0-sequence'] }], regs))
+    expect(domainUsesAt(listed, 'notes', t + 2)).toEqual(['anchor-quorum', 'risc0-sequence'])
+    expect(domainUsesAt(listed, 'notes', t + 1)).toBeUndefined()
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], listed))).toBe('REGISTRY_NAME_UNLISTED')
+    // A list must name entries that exist, and keep the verifier in force
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'no-such'] }], listed))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['aq-2'] }], listed))).toBe('REGISTRY_NAME_UNLISTED')
+    expect(refused(apply(writer, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2'] }], listed))).toBe('AUTHORITY_UNAUTHORIZED')
+    const both = ok(apply(owner, t + 2, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2'] }], listed))
+    const bound = ok(apply(owner, t + 3, [{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-2', policy: 'none' } }], both))
+    expect(bound.domainFinality.get('notes')!.at(-1)).toEqual({ from: t + 4, verifier: { verifier: 'aq-2', policy: 'none' } })
+    // Rotating the entry leaves the ref that held at every earlier position
+    const later = ok(apply(owner, t + 10, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: rotated, profile: ANCHOR_QUORUM_PROFILE }], bound))
+    expect(registryAt(later, 'aq-2', t + 4)?.ref).toBe(other)
+    expect(registryAt(later, 'aq-2', t + 11)?.ref).toBe(rotated)
+    // The standard entries hold from the genesis until a log rotates one
+    expect(registryAt(later, 'anchor-quorum', t)?.ref).toBe(STANDARD_REGISTRY.get('anchor-quorum')!.ref)
+    // Seals: a sealed entry never rotates, a sealed list never changes (and nothing lifts a seal)
+    const sealed = ok(apply(owner, t + 11, [{ relation: 'seal', action: 'registry:aq-2', resource: 'authority' }, { relation: 'seal', action: 'uses', resource: 'notes' }], later))
+    expect(refused(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: other, profile: ANCHOR_QUORUM_PROFILE }], sealed))).toBe('AUTHORITY_SEALED')
+    expect(refused(apply(owner, t + 12, [{ relation: 'domain_uses', domain: 'notes', uses: ['anchor-quorum', 'aq-2', 'risc0-sequence'] }], sealed))).toBe('AUTHORITY_SEALED')
+    // The nearest accepted change: an unsealed entry still rotates
+    ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'risc0-sequence', ref: other, profile: 'risc0/v1' }], sealed))
+  })
+
+  it('seals only accumulate: the fold adds them and nothing removes one', () => {
+    const source = readFileSync(resolve(import.meta.dirname, 'datalog-authority.ts'), 'utf8')
+    expect(source.match(/\.seals\.(delete|clear)\(/gu)).toBeNull()
+    expect(source).toContain('next.seals.add(')
   })
 
   it('domain_lane: authored order is accepted, the settled-sequence lane is refused as unsupported and an unknown lane as malformed', () => {

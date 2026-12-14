@@ -108,7 +108,7 @@ export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_S
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
 export * from './application-binding.js'
 
-// Unified LogService, LogSession, Datalog authority registers, and Derivations (Prolly/Datalog/Kernel re-exported via @chronolog/authority).
+// Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
 export * from './log-programs.js'
 export * from './log-authority-view.js'

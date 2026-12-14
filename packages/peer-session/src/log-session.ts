@@ -13,8 +13,8 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, opensWrites, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, readBlobDag } from '@chronolog/records'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -2314,7 +2314,36 @@ export class LogSession {
     return this.#verifierRuntime ??= new SessionFinality({
       // A program the sandbox needed has loaded: decide its domain again (nothing waited for it)
       onProgramReady: domain => { if (this.#closing === null) void this.#refold([domain]).catch(() => undefined) },
+      loadBody: ref => this.#loadProgramBody(ref),
     })
+  }
+
+  /** Most bytes a finality verifier program body may have (the pinned-wasm profile caps its memory anyway). */
+  static readonly #MAX_PROGRAM_BYTES = 16 << 20
+
+  /**
+   * A program body a registry entry names (§4): inline in its entry, else in this device's CAS, else
+   * fetched. The runtime checks the bytes against the ref before it runs them.
+   */
+  async #loadProgramBody(ref: string): Promise<Uint8Array> {
+    const held = this.#authorityView?.programs.held(ref)
+    if (held !== undefined) return held
+    const cas = this.#modulePrograms?.options.cas
+    if (cas !== undefined) {
+      const hash = parseCasRef(ref)
+      const read = () => readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })
+      const local = await read()
+      if (local !== null) return local
+      await this.#fetchContentInto(cas, [hash])
+      const fetched = await read()
+      if (fetched !== null) return fetched
+    }
+    throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`)
+  }
+
+  /** The registry entry `name` has at `position`, as this replica's authority view folds it. */
+  #resolveRegistry(name: string, position: number) {
+    return registryAt(this.#authorityView?.latest().registers ?? {}, name, position)
   }
 
   /** The binding segments of `domain` (`domain_finality`; the genesis seeds the first). */
@@ -2645,6 +2674,7 @@ export class LogSession {
     }
     const book = this.#anchorBook(domain)
     const result = this.#verifiers.decide(domain, {
+      resolve: (name, position) => this.#resolveRegistry(name, position),
       bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
       segmentsOf: policy => view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }],
       ...(this.#checkpointBases.get(domain) ? { floor: this.#checkpointBases.get(domain)!.throughMs } : {}),
@@ -2667,6 +2697,7 @@ export class LogSession {
     for (let round = 0; round < 8; round++) {
       facts = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
       const trial = this.#verifiers.decide(AUTHORITY_DOMAIN, {
+        resolve: (name, position) => this.#resolveRegistry(name, position),
         bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
         segmentsOf: policy => view.signerSegments(policy.roles, policy.keys), commit: false,
       })

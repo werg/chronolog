@@ -108,13 +108,17 @@ export function verifierJet<S, E, C>(program: VerifierProgram<S, E, C>, jetId: s
 export type FinalityViolationRule = 'cut-monotone' | 'cut-ceiling' | 'past-ceiling' | 'decided-changed' | 'not-held' | 'fuel' | 'evidence-size' | 'malformed'
 
 export interface FinalityVerifierReport {
-  readonly code: 'FINALITY_VERIFIER_VIOLATION' | 'FINALITY_VERIFIER_NO_DECISION'
+  /**
+   * `FINALITY_PROGRAM_UNAVAILABLE`: the program's bytes could not be had or do not hash to its ref
+   * (rule `load`); the segment decides nothing until they can, and nothing else waits on it.
+   */
+  readonly code: 'FINALITY_VERIFIER_VIOLATION' | 'FINALITY_VERIFIER_NO_DECISION' | 'FINALITY_PROGRAM_UNAVAILABLE'
   readonly domain: string
   /** The binding segment's start. */
   readonly from: number
   readonly program: string
-  /** For a violation: the guard rule it broke; for no decision: `fuel`, `trap`, `output`. */
-  readonly rule: FinalityViolationRule | 'trap' | 'output'
+  /** For a violation: the guard rule it broke; for no decision: `fuel`, `trap`, `output`; `load` for an unavailable program. */
+  readonly rule: FinalityViolationRule | 'trap' | 'output' | 'load'
   readonly detail: string
 }
 
@@ -503,7 +507,7 @@ export class FinalityRuntime {
   /** Run the pinned program on `input`; 'blocked' while its bytes load, 'dropped' when it decides nothing. */
   #sandbox(domain: string, inst: Instance, input: Uint8Array): { state: StateCell<unknown>; decision: VerifierDecision | null; instructions: number } | 'dropped' | 'blocked' {
     const program = inst.program!
-    const compiled = this.#compiledFor(domain, program)
+    const compiled = this.#compiledFor(domain, inst.from, program)
     if (compiled === null) return 'blocked'
     const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: this.#budget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
     perfCount('finality.fuel', out.instructions)
@@ -526,7 +530,7 @@ export class FinalityRuntime {
    * `WebAssembly.compile`, never a synchronous compile a browser's main thread refuses). When it is
    * ready, `onProgramReady(domain)` asks for the domain to be decided again.
    */
-  #compiledFor(domain: string, program: VerifierProgram): PinnedWasm | null {
+  #compiledFor(domain: string, from: number, program: VerifierProgram): PinnedWasm | null {
     const ready = cachedPinnedWasm(program.ref, PINNED_OPTIONS)
     if (ready !== undefined) return ready
     const waiting = `${domain}\u0000${program.ref}`
@@ -534,7 +538,10 @@ export class FinalityRuntime {
       this.#waiting.add(waiting)
       void prepareProgram(program, this.#options.programBytes?.get(program.ref)).then(
         () => { this.#waiting.delete(waiting); this.#options.onProgramReady?.(domain) },
-        () => { this.#waiting.delete(waiting) },
+        (err: unknown) => {
+          this.#waiting.delete(waiting)
+          this.#report({ code: 'FINALITY_PROGRAM_UNAVAILABLE', domain, from, program: program.ref, rule: 'load', detail: err instanceof Error ? err.message : String(err) })
+        },
       )
     }
     return null

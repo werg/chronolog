@@ -138,17 +138,28 @@ function fromBase64(text: string): Uint8Array {
   return out
 }
 
-/** `chronolog/finality/anchor-quorum`: the program the runtime binds for every anchor policy. */
-export const ANCHOR_QUORUM_PROGRAM: VerifierProgram<AnchorChains, AnchorEvidence, AnchorQuorumCallContext> = Object.freeze({
-  name: 'chronolog/finality/anchor-quorum',
-  ref: ANCHOR_QUORUM_PROGRAM_REF,
-  newState: () => new AnchorChains(),
-  encodeState: encodeAnchorQuorumState,
-  decodeState: decodeAnchorQuorumState,
-  encodeEvidence: encodeAnchorEvidence,
-  encodeContext: encodeAnchorContext,
-  load: async () => fromBase64((await import('./finality-verifiers-wasm.generated.js')).ANCHOR_QUORUM_WASM_BASE64),
-})
+export type AnchorQuorumProgram = VerifierProgram<AnchorChains, AnchorEvidence, AnchorQuorumCallContext>
+
+/**
+ * A program with anchor-quorum's byte ABI (registry profile `finality-verifier-v1/anchor-quorum`)
+ * at `ref`, its bytes from `load`: a registry entry rotated to another build of the verifier.
+ */
+export function anchorQuorumProgram(name: string, ref: string, load: () => Promise<Uint8Array>): AnchorQuorumProgram {
+  return Object.freeze({
+    name,
+    ref,
+    newState: () => new AnchorChains(),
+    encodeState: encodeAnchorQuorumState,
+    decodeState: decodeAnchorQuorumState,
+    encodeEvidence: encodeAnchorEvidence,
+    encodeContext: encodeAnchorContext,
+    load,
+  })
+}
+
+/** `chronolog/finality/anchor-quorum`: the standard registry's `anchor-quorum` entry, its wasm embedded. */
+export const ANCHOR_QUORUM_PROGRAM: AnchorQuorumProgram = anchorQuorumProgram('chronolog/finality/anchor-quorum', ANCHOR_QUORUM_PROGRAM_REF,
+  async () => fromBase64((await import('./finality-verifiers-wasm.generated.js')).ANCHOR_QUORUM_WASM_BASE64))
 
 /**
  * `decideDomain` as the anchor-quorum program's jet (abi `host-js`): absorbs the evidence into the

@@ -3,7 +3,8 @@ import { resolve } from 'node:path'
 import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { ANCHOR_QUORUM_PROGRAM, STANDARD_FINALITY_JETS } from './finality-anchor-quorum.js'
+import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS } from './finality-anchor-quorum.js'
+import { programRef } from './program-bodies.js'
 import type { VerifierDecision } from './finality-call.js'
 import { FinalityRuntime, MAX_EVIDENCE_BYTES, verifierJet, verifierProgramsSettled, type BindingSegmentInput, type VerifierJetCall, type VerifierProgram } from './finality-runtime.js'
 import type { AnchorEvidence } from './log-anchors.js'
@@ -267,5 +268,25 @@ describe('the sandbox: a program out of fuel decides nothing', () => {
     }
     // Compiled once per process, whatever the runtime
     expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(0)
+  })
+})
+
+describe('a program a registry entry names: its bytes must hash to its ref', () => {
+  it('a body that does not stand for the ref is reported and decides nothing; the body that does decides', async () => {
+    // Another build of the same verifier (a custom section appended), so another ref
+    const variant = new Uint8Array([...wasm, 0, 8, 5, ...utf8('build'), ...utf8('v2')])
+    const ref = programRef(variant)
+    for (const [bytes, cut] of [[new Uint8Array(wasm), null], [variant, 90]] as const) {
+      const runtime = new FinalityRuntime({ jets: null })
+      const program = anchorQuorumProgram('aq-2', ref, async () => bytes)
+      runtime.evaluate('d', { ...input(), bindings: [{ ...binding, program }] })
+      await verifierProgramsSettled()
+      runtime.evaluate('d', { ...input(() => []), bindings: [{ ...binding, program }] })
+      expect(runtime.record('d').finalThroughMs).toBe(cut)
+      expect(runtime.reports().map(r => [r.code, r.rule, r.program, r.detail.split(':')[0]])).toEqual(
+        cut === null ? [['FINALITY_PROGRAM_UNAVAILABLE', 'load', ref, 'FINALITY_PROGRAM_MISMATCH']] : [])
+      // The second evaluation tried the load again (a body may arrive later)
+      await verifierProgramsSettled()
+    }
   })
 })

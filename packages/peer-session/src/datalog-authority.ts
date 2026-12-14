@@ -46,9 +46,11 @@ import {
   laneProblem,
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
+  usesProblem,
   verifierBindingProblem,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
+import { registryEntryAt, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { compileAuthorityHook, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -60,11 +62,12 @@ export const AUTHORITY_DOMAIN = 'authority' as const
  * `lane`, `finality` and `privacy` a domain's declaration; `registry:<name>` a registry entry and
  * `authority_rules` the rule set, both on the resource `authority` (the authority domain they live
  * in); `role` a role definition (the resource is its name); `grants` every grant on a target (the
- * resource is the target); `govern` the whole authority (the resource is `page`).
+ * resource is the target); `govern` the whole authority (the resource is `page`); `uses` the
+ * registry names a domain lists. Seals only accumulate: nothing lifts one.
  */
 export type SealableAction =
-  | 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy'])
+  | 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy', 'uses'])
 /** A registry entry's name. */
 const REGISTRY_NAME = /^[a-z0-9][a-z0-9._/-]{0,127}$/u
 /** Whether `action` on `resource` is a seal a log may state. */
@@ -804,6 +807,12 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'domain_privacy'; readonly domain: string; readonly privacy: DomainPrivacy }
   /**
+   * Rotate the registry names a domain uses, for facts authored after it (needs `govern`; refused
+   * once `uses` on the domain is sealed). Every name must be in the registry there, and the
+   * domain's finality verifier among them.
+   */
+  | { readonly relation: 'domain_uses'; readonly domain: string; readonly uses: readonly string[] }
+  /**
    * Name a program in one of the log's registries (needs `govern`; refused once `registry:<name>` is
    * sealed on `authority`). A rule set or hook carries its body inline (`PROGRAM_BODY_NOT_INLINE`).
    */
@@ -826,8 +835,8 @@ export type AuthorityAssertion =
       readonly hooks?: { readonly authorize?: AuthorityHookBody; readonly post?: AuthorityHookBody }
     }
 
-/** The log's program registries (docs/SOVEREIGN_DOMAINS.md §4). */
-export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'rules' | 'hook'
+/** The log's program registries (docs/SOVEREIGN_DOMAINS.md §4; standard entries in program-registry.ts). */
+export type { RegistryKind, RegistrySegment }
 const REGISTRY_KINDS: ReadonlySet<string> = new Set(['interpreter', 'proof', 'finality', 'rules', 'hook'])
 /** A hook's program, inline in its `authority_rules` fact. */
 export interface AuthorityHookBody { readonly ref: string; readonly wasm: Uint8Array }
@@ -838,8 +847,8 @@ export interface LaneSegment { readonly from: number; readonly lane: OrderingLan
 export interface FinalitySegment { readonly from: number; readonly verifier: VerifierBinding }
 /** A domain's privacy from `from` on (`domain_privacy`). */
 export interface PrivacySegment { readonly from: number; readonly privacy: DomainPrivacy }
-/** A registry entry from `from` on (`registry_entry`). */
-export interface RegistrySegment { readonly from: number; readonly registry: RegistryKind; readonly ref: string; readonly profile: string }
+/** The registry names a domain uses from `from` on (`domain_uses`; a genesis record may seed the first). */
+export interface UsesSegment { readonly from: number; readonly uses: readonly string[] }
 /** The authority rule set (and its hooks) from `from` on (`authority_rules`). */
 export interface AuthorityRulesSegment {
   readonly from: number
@@ -860,6 +869,22 @@ export function domainFinalityAt(regs: Pick<AuthorityRegistersRecord, 'domainFin
 /** The privacy in force for `domain` at `position`. */
 export function domainPrivacyAt(regs: Pick<AuthorityRegistersRecord, 'domainPrivacy'>, domain: string, position: number): DomainPrivacy | undefined {
   return segmentAt(regs.domainPrivacy?.get(domain), position)?.privacy
+}
+/**
+ * The registry names `domain` uses at `position`, or undefined while it declares none (then it uses
+ * what its bindings name).
+ */
+export function domainUsesAt(regs: Pick<AuthorityRegistersRecord, 'domainUses'>, domain: string, position: number): readonly string[] | undefined {
+  let found: UsesSegment | undefined
+  for (const seg of regs.domainUses?.get(domain) ?? []) {
+    if (seg.from > position) break
+    found = seg
+  }
+  return found?.uses
+}
+/** The registry entry `name` has at `position` (the log's own, else the standard one). */
+export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry'>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
+  return registryEntryAt(regs.registry, name, position)
 }
 /** The lane in force for `domain` at `position`. */
 export function domainLaneAt(regs: Pick<AuthorityRegistersRecord, 'domainLane'>, domain: string, position: number): OrderingLane | undefined {
@@ -1371,6 +1396,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'domain_finality', tuple: [a.domain, bytesToHex(encodeKernelCbor(a.verifier))] }
     case 'domain_privacy':
       return { kind: 'assertion', relation: 'domain_privacy', tuple: [a.domain, bytesToHex(encodeKernelCbor(a.privacy))] }
+    case 'domain_uses':
+      return { kind: 'assertion', relation: 'domain_uses', tuple: [a.domain, ...a.uses] }
     case 'registry_entry':
       return { kind: 'assertion', relation: 'registry_entry', tuple: [a.registry, a.name, a.ref, a.profile, ...(a.body !== undefined ? [a.body] : [])] }
     case 'authority_rules': {
@@ -1771,6 +1798,12 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       const privacy = decodedHex(t[1])
       if (domainPrivacyProblem(privacy) !== null) return null
       return { relation: 'domain_privacy', domain: t[0], privacy: privacy as DomainPrivacy }
+    }
+    case 'domain_uses': {
+      if (t.length < 1 || !isStr(t[0])) return null
+      const uses = t.slice(1)
+      if (usesProblem(uses) !== null) return null
+      return { relation: 'domain_uses', domain: t[0], uses: uses as string[] }
     }
     case 'registry_entry': {
       if ((t.length !== 4 && t.length !== 5) || !isStr(t[0]) || !REGISTRY_KINDS.has(t[0]) || typeof t[1] !== 'string' || !REGISTRY_NAME.test(t[1])
@@ -2289,6 +2322,8 @@ export interface AuthorityRegistersRecord {
   readonly domainFinality?: ReadonlyMap<string, readonly FinalitySegment[]>
   /** Each domain's privacy segments (`domain_privacy`), seeded from the genesis. */
   readonly domainPrivacy?: ReadonlyMap<string, readonly PrivacySegment[]>
+  /** Each domain's declared registry names (`domain_uses`), for domains that declare them. */
+  readonly domainUses?: ReadonlyMap<string, readonly UsesSegment[]>
   /** Registry entries' segments by name (`registry_entry`). */
   readonly registry?: ReadonlyMap<string, readonly RegistrySegment[]>
   /** The authority rule set's segments (`authority_rules`), seeded from the genesis. */
@@ -2788,6 +2823,8 @@ export class AuthorityRegisters {
   readonly domainFinality = new Map<string, readonly FinalitySegment[]>()
   /** Each domain's privacy segments, oldest first (`domain_privacy`). */
   readonly domainPrivacy = new Map<string, readonly PrivacySegment[]>()
+  /** Each domain's declared registry names, oldest first (`domain_uses`). */
+  readonly domainUses = new Map<string, readonly UsesSegment[]>()
   /** Registry entries' segments by name, oldest first (`registry_entry`). */
   readonly registry = new Map<string, readonly RegistrySegment[]>()
   /** The authority rule set's segments, oldest first (`authority_rules`; the genesis seeds the first). */
@@ -2812,6 +2849,7 @@ export class AuthorityRegisters {
       r.domainLane.set(d.domain, [{ from: GENESIS_POSITION, lane: d.lane }])
       r.domainFinality.set(d.domain, [{ from: GENESIS_POSITION, verifier: d.finality }])
       r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
+      if (d.uses !== undefined) r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
     return r
@@ -2862,6 +2900,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.domainLane) r.domainLane.set(k, v)
     for (const [k, v] of this.domainFinality) r.domainFinality.set(k, v)
     for (const [k, v] of this.domainPrivacy) r.domainPrivacy.set(k, v)
+    for (const [k, v] of this.domainUses) r.domainUses.set(k, v)
     for (const [k, v] of this.registry) r.registry.set(k, v)
     r.authorityRules = this.authorityRules
     return r
@@ -2913,6 +2952,8 @@ export class AuthorityRegisters {
       domainLane: this.domainLane,
       domainFinality: this.domainFinality,
       domainPrivacy: this.domainPrivacy,
+      // Left out while no domain declares its names, so such a log commits the registers it always did
+      ...(this.domainUses.size > 0 ? { domainUses: this.domainUses } : {}),
       ...(this.registry.size > 0 ? { registry: this.registry } : {}),
       authorityRules: this.authorityRules,
     }
@@ -2961,6 +3002,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.domainLane ?? []) r.domainLane.set(k, v)
     for (const [k, v] of record.domainFinality ?? []) r.domainFinality.set(k, v)
     for (const [k, v] of record.domainPrivacy ?? []) r.domainPrivacy.set(k, v)
+    for (const [k, v] of record.domainUses ?? []) r.domainUses.set(k, v)
     for (const [k, v] of record.registry ?? []) r.registry.set(k, v)
     r.authorityRules = record.authorityRules ?? []
     return r
@@ -3087,6 +3129,8 @@ export type AuthorityRejection =
   /** A pinned hook of the rule set in force (`authorize` or `post`) answered anything but 1. */
   | 'AUTHORITY_HOOK_REFUSED'
   | 'AUTHORITY_SEALED'
+  | 'REGISTRY_NAME_UNKNOWN'
+  | 'REGISTRY_NAME_UNLISTED'
   /** A `rebind` of a topic no `bind` created. */
   | 'AUTHORITY_REBIND_UNBOUND'
   /** A `rebind` whose `from` is not the program the topic runs (another rebind came first). */
@@ -3138,6 +3182,19 @@ type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
 const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
 
 /** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
+/** Why `name` cannot be used as a `kind` program at `position` (`REGISTRY_NAME_UNKNOWN`), or null. */
+function registryNameRefusal(regs: AuthorityRegisters, name: string, kind: RegistryKind, position: number): AuthorityRejected | null {
+  const entry = registryAt(regs, name, position)
+  if (entry === undefined) return reject('REGISTRY_NAME_UNKNOWN', `no registry entry ${name}`)
+  if (entry.registry !== kind) return reject('REGISTRY_NAME_UNKNOWN', `${name} is a ${entry.registry} entry, not a ${kind} one`)
+  return null
+}
+
+/** Why a domain whose listed names are `uses` (undefined: none declared) cannot name `name` (`REGISTRY_NAME_UNLISTED`), or null. */
+function usesRefusal(uses: readonly string[] | undefined, name: string, domain: string): AuthorityRejected | null {
+  return uses === undefined || uses.includes(name) ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
+}
+
 function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
   return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
 }
@@ -4080,7 +4137,29 @@ export function applyAuthorityFact(
           if (next.isSealed('finality', a.domain)) return reject('AUTHORITY_SEALED', `the finality of ${a.domain} is sealed`)
           const segments = next.domainFinality.get(a.domain)
           if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
+          const named = registryNameRefusal(next, a.verifier.verifier, 'finality', nowMs + 1)
+            ?? usesRefusal(domainUsesAt(next, a.domain, nowMs + 1), a.verifier.verifier, a.domain)
+          if (named !== null) return named
           next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier }))
+          break
+        }
+        case 'domain_uses': {
+          const refused = governs('changing the registry names a domain uses')
+          if (refused !== null) return refused
+          if (next.isSealed('uses', a.domain)) return reject('AUTHORITY_SEALED', `the registry names of ${a.domain} are sealed`)
+          const finality = next.domainFinality.get(a.domain)
+          if (finality === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          for (const name of a.uses) {
+            if (registryAt(next, name, nowMs + 1) === undefined) return reject('REGISTRY_NAME_UNKNOWN', `no registry entry ${name}`)
+          }
+          // The finality verifier in force from then on stays listed
+          const verifier = segmentAt(finality, nowMs + 1)?.verifier.verifier
+          if (verifier !== undefined) {
+            const unlisted = usesRefusal(a.uses, verifier, a.domain)
+            if (unlisted !== null) return unlisted
+          }
+          next.domainUses.set(a.domain, withSegment(next.domainUses.get(a.domain) ?? [], { from: nowMs + 1, uses: [...a.uses] }))
           break
         }
         case 'domain_privacy': {
@@ -4103,6 +4182,9 @@ export function applyAuthorityFact(
             const bodyRefused = inlineBodyRefusal(a.ref, a.body, a.registry === 'rules' ? RULE_SOURCE_MAX_BYTES : PROGRAM_INLINE_MAX_BYTES)
             if (bodyRefused !== null) return bodyRefused
           }
+          // An entry keeps its registry: a name means one kind of program for the log's whole life
+          const before = registryAt(next, a.name, nowMs + 1)
+          if (before !== undefined && before.registry !== a.registry) return reject('AUTHORITY_MALFORMED', `registry entry ${a.name} is a ${before.registry} entry`)
           next.registry.set(a.name, withSegment(next.registry.get(a.name) ?? [], { from: nowMs + 1, registry: a.registry, ref: a.ref, profile: a.profile }))
           break
         }
