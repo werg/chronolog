@@ -3,7 +3,7 @@ import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { LogApplicationSession } from './log-application.js'
+import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { accountBanSubject, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
@@ -17,6 +17,22 @@ const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
 const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+
+/** A few settlement windows: a write here is final well within it, or the cut is held. */
+const FINAL_WITHIN_MS = 4 * SLACK_MS
+
+/**
+ * A write's final outcome, waited on for `FINAL_WITHIN_MS` at most: a held cut (a listing that
+ * should block nothing blocking it) fails the test by assertion here, never at its timeout.
+ */
+async function final(op: LogOperation): Promise<LogMaterialized> {
+  try {
+    return await op.finalized({ signal: AbortSignal.timeout(FINAL_WITHIN_MS) })
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== 'ABORTED') throw error
+    expect.fail(`not final within ${FINAL_WITHIN_MS} ms: the cut is held`)
+  }
+}
 
 // Counts writes and remembers who the last one was: a member, or a guest (and its account)
 const GUESTBOOK = `export default {
@@ -109,11 +125,11 @@ describe('guest names', () => {
     const last = async () => { await owned.sync(); return (await owned.query<{ last: string | null }>('book', null)).last }
     expect(() => guest.writeAsGuest(signIn('\u0007'))).toThrow('DISPLAY_NAME_INVALID')
     guest.writeAsGuest(signIn('Ada'))
-    await (await guest.write('book', 'sign', 1)).finalized()
+    await final(await guest.write('book', 'sign', 1))
     expect(await last()).toBe('Ada')
     // Posting anonymously: the same sign-in, no name
     guest.writeAsGuest(signIn())
-    await (await guest.write('book', 'sign', 2)).finalized()
+    await final(await guest.write('book', 'sign', 2))
     expect(await last()).toBeNull()
     // A name the guest carries without a sign-in names no one: anyone's write is anonymous
     await openGuests(owned, 'anyone', ['book'])
@@ -123,7 +139,7 @@ describe('guest names', () => {
     const forged = signFact({ v: 1, author: stranger.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public',
       parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 3 }, guestNamePart('Mallory')], nonce: new Uint8Array(12) }, stranger.signingSeed)
     expect(guestStanding(authorityGenesisOf(genesis), owned.session.authority!.latest().registers, forged, 'book', Date.now())).toEqual({ account: null })
-    await (await anyone.write('book', 'sign', 4)).finalized()
+    await final(await anyone.write('book', 'sign', 4))
     expect(await last()).toBeNull()
     await anyone.close()
     await owned.close()
@@ -148,7 +164,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     await openGuests(owned, 'signed-in', ['book'])
     await guest.sync()
     guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: Date.now() }) })
-    await (await guest.write('book', 'sign', { hi: 2 })).finalized()
+    await final(await guest.write('book', 'sign', { hi: 2 }))
     await guest.write('admin', 'sign', { sneaky: true })
     await guest.sync()
     await owned.sync()
@@ -168,12 +184,12 @@ describe('guest writes: writing to a public log without joining it', () => {
     // Anyone: the stranger's write lands, as anyone's
     await openGuests(owned, 'anyone', ['book'])
     await stranger.sync()
-    await (await stranger.write('book', 'sign', { hi: 4 })).finalized()
+    await final(await stranger.write('book', 'sign', { hi: 4 }))
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 2, last: 'anyone' })
 
     // A member's write is a member's
-    await (await owned.write('book', 'sign', { hi: 5 })).finalized()
+    await final(await owned.write('book', 'sign', { hi: 5 }))
     expect(await book(owned)).toEqual({ n: 3, last: 'member' })
     await Promise.all([guest.close(), stranger.close(), owned.close()])
   }, 120_000)
@@ -214,7 +230,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     g1.writeAsGuest(signIn(k1, 'acct:spam'))
     g2.writeAsGuest(signIn(k2, 'acct:spam'))
     const spam = await g1.write('book', 'sign', { spam: 1 })
-    await spam.finalized()
+    await final(spam)
     await owned.sync()
     expect((await book(owned)).n).toBe(1)
 
@@ -262,7 +278,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     // A service restored from that history keeps the withdrawn entry's place without its body; one
     // restored from a replica that still holds the body drops it; a body is never made up for a fact not withdrawn
-    await (await owned.write('book', 'sign', { member: true })).finalized()
+    await final(await owned.write('book', 'sign', { member: true }))
     const history = await historyOf(host, genesis)
     for (const withBody of [false, true]) {
       const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
@@ -301,7 +317,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     const published = await branch.publish()
     expect(published).toHaveLength(1)
-    expect((await published[0]!.finalized()).outcome).toBe('accepted')
+    expect((await final(published[0]!)).outcome).toBe('accepted')
     await owned.sync()
     expect((await book(owned)).n).toBe(1)
 
@@ -494,18 +510,18 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
   }
   const write = (app: LogApplicationSession, topic: string, command: string, args: Record<string, unknown>) =>
     app.write(topic, command, { command, arguments: args })
-  expect(await (await write(admin, 'db', 'migrate', { statements: ['CREATE TABLE entries (value TEXT)'] })).finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await final(await write(admin, 'db', 'migrate', { statements: ['CREATE TABLE entries (value TEXT)'] }))).toMatchObject({ outcome: 'accepted' })
   await openGuests(admin, 'anyone', ['vfs', 'db', 'proc'])
   const guest = await open(createLogIdentity())
   expect(guest.isWriter()).toBe(false)
-  expect(await (await write(guest, 'vfs', 'writeFile', { path: '/note', text: 'guest' })).finalized()).toMatchObject({ outcome: 'accepted' })
-  expect(await (await write(guest, 'db', 'exec', { sql: "INSERT INTO entries VALUES ('guest')" })).finalized()).toMatchObject({ outcome: 'accepted' })
-  expect(await (await write(guest, 'proc', 'spawn', { pid: 'guest', runFirstQuantum: false })).finalized()).toMatchObject({ outcome: 'accepted' })
-  expect(await (await write(guest, 'db', 'exec', { mode: 'admin', sql: 'DROP TABLE entries' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
+  expect(await final(await write(guest, 'vfs', 'writeFile', { path: '/note', text: 'guest' }))).toMatchObject({ outcome: 'accepted' })
+  expect(await final(await write(guest, 'db', 'exec', { sql: "INSERT INTO entries VALUES ('guest')" }))).toMatchObject({ outcome: 'accepted' })
+  expect(await final(await write(guest, 'proc', 'spawn', { pid: 'guest', runFirstQuantum: false }))).toMatchObject({ outcome: 'accepted' })
+  expect(await final(await write(guest, 'db', 'exec', { mode: 'admin', sql: 'DROP TABLE entries' }))).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
   // A guest may complete only its own process's HTTP wait; this one has none, so the fence refuses it.
-  expect(await (await write(admin, 'proc', 'spawn', { pid: 'admin', runFirstQuantum: false })).finalized()).toMatchObject({ outcome: 'accepted' })
-  expect(await (await write(guest, 'proc', 'deliver', { pid: 'admin', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
-  expect(await (await write(guest, 'proc', 'deliver', { pid: 'guest', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:continuation_fenced' })
+  expect(await final(await write(admin, 'proc', 'spawn', { pid: 'admin', runFirstQuantum: false }))).toMatchObject({ outcome: 'accepted' })
+  expect(await final(await write(guest, 'proc', 'deliver', { pid: 'admin', kind: 'http' }))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+  expect(await final(await write(guest, 'proc', 'deliver', { pid: 'guest', kind: 'http' }))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:continuation_fenced' })
 })
 
 /**
@@ -541,8 +557,8 @@ describe('a visitor\'s first write', () => {
     expect(await book(visitor)).toEqual({ n: 1, last: 'member' })
     // A second write in the same window: a member's write, under no guest budget
     const second = await visitor.write('book', 'sign', { hi: 2 })
-    expect((await first.finalized()).outcome).toBe('accepted')
-    expect((await second.finalized()).outcome).toBe('accepted')
+    expect((await final(first)).outcome).toBe('accepted')
+    expect((await final(second)).outcome).toBe('accepted')
     // Another member sees both, as a member's
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 2, last: 'member' })
@@ -569,7 +585,7 @@ describe('a visitor\'s first write', () => {
 
     const first = await visitor.write('book', 'sign', { hi: 1 })
     expect(await book(visitor)).toEqual({ n: 1, last: 'anyone' })
-    expect((await first.finalized()).outcome).toBe('accepted')
+    expect((await final(first)).outcome).toBe('accepted')
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 1, last: 'anyone' })
     // The guest budget holds: the key's second write in the window is refused at ingress (`quota`)
@@ -741,7 +757,7 @@ describe('guest limits in the fold', () => {
     await guest.sync()
     await owned.sync()
     expect(await texts(owned)).toEqual(['a', 'b', 'c'])
-    expect(await ops[2]!.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await final(ops[2]!)).toMatchObject({ outcome: 'accepted' })
     expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
@@ -807,7 +823,7 @@ describe('guest limits in the fold', () => {
     await host.anchor()
     await back.sync()
     await owned.sync()
-    expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await final(op)).toMatchObject({ outcome: 'accepted' })
     expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
     // A second reopen writes nothing again
     await back.close()
@@ -1025,6 +1041,16 @@ describe('guest limits in the fold', () => {
     await Promise.all([d1.sync(), owned.sync()])
     // Authored order decides: d2's first two, wherever they were folded
     expect(await texts(owned)).toEqual(['d2-1', 'd2-2'])
+    // The service took d1's first two before d2's earlier-authored ones reached it, and its anchors
+    // list them; the fold refuses them here (past the limits). Those listings hold no cut: two
+    // anchors past the window and the cut is past every write, with d2's first two final
+    const written = clock.t
+    await host.anchor()
+    clock.t += 1_500
+    await host.anchor()
+    await owned.sync()
+    expect(owned.session.finality('app').finalThroughMs, 'a listing of a fact the fold refused holds the cut').toBeGreaterThanOrEqual(written)
+    expect(await finalTexts(owned)).toEqual(['d2-1', 'd2-2'])
     // Every refused write is written again in a later window, until all have landed
     for (let round = 0; round < 6 && (await texts(owned)).length < 6; round++) {
       await Promise.all([d1.session.requeueQuotaWrites(), d2.session.requeueQuotaWrites()])
