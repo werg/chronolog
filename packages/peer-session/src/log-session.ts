@@ -8,7 +8,7 @@ import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, Verifie
 import { SessionFinality } from './log-session-finality.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
@@ -2520,7 +2520,7 @@ export class LogSession {
         if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       }
     }
-    engine.importState({ ...cp.state, settledHeight: -1 })
+    perfTime('checkpoint.import', () => engine.importState({ ...cp.state, settledHeight: -1 }))
     return engine
   }
 
@@ -2971,6 +2971,10 @@ export class LogSession {
   }
 
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
+    return perfTimeAsync(`fold.rebuild:${domain}`, () => this.#foldDomainEngineTimed(domain))
+  }
+
+  async #foldDomainEngineTimed(domain: string): Promise<void> {
     const view = this.#authorityView
     const decided = this.#decide(domain)
     const decisions = decided?.decisions

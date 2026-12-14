@@ -1,7 +1,7 @@
 import { sha256 as nobleSha256 } from '@noble/hashes/sha256'
 
 import { utf8 } from './bytes.js'
-import { perfCount } from './perf.js'
+import { perfCount, perfNow } from './perf.js'
 
 type NativeHash = { update(bytes: Uint8Array | string): NativeHash; digest(): Uint8Array }
 type NativeCrypto = { createHash(algorithm: 'sha256'): NativeHash }
@@ -31,20 +31,26 @@ function toPlainBytes(digest: Uint8Array): Uint8Array {
 export function sha256Sync(bytes: Uint8Array): Uint8Array {
   perfCount('sha256Sync')
   perfCount('sha256Sync.bytes', bytes.length)
-  if (nativeCrypto !== null && bytes.length >= NATIVE_MIN_BYTES) {
-    return toPlainBytes(nativeCrypto.createHash('sha256').update(bytes).digest())
-  }
-  return nobleSha256(bytes)
+  const start = perfNow()
+  try {
+    if (nativeCrypto !== null && bytes.length >= NATIVE_MIN_BYTES) {
+      return toPlainBytes(nativeCrypto.createHash('sha256').update(bytes).digest())
+    }
+    return nobleSha256(bytes)
+  } finally { perfCount('sha256Sync.ms', perfNow() - start) }
 }
 
 /** Synchronous two-chunk SHA-256 without concatenating/copying the payload. */
 export function sha256TwoSync(first: Uint8Array, second: Uint8Array): Uint8Array {
   perfCount('sha256Sync')
   perfCount('sha256Sync.bytes', first.length + second.length)
-  if (nativeCrypto !== null && first.length + second.length >= NATIVE_MIN_BYTES) {
-    return toPlainBytes(nativeCrypto.createHash('sha256').update(first).update(second).digest())
-  }
-  return nobleSha256.create().update(first).update(second).digest()
+  const start = perfNow()
+  try {
+    if (nativeCrypto !== null && first.length + second.length >= NATIVE_MIN_BYTES) {
+      return toPlainBytes(nativeCrypto.createHash('sha256').update(first).update(second).digest())
+    }
+    return nobleSha256.create().update(first).update(second).digest()
+  } finally { perfCount('sha256Sync.ms', perfNow() - start) }
 }
 
 export function createSha256(): { update(bytes: Uint8Array | string): ReturnType<typeof createSha256>; digest(): Uint8Array } {

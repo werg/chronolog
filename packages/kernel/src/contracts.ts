@@ -1,3 +1,4 @@
+import { perfCount } from '@chronolog/canonical'
 import type { FactLabel, FactPart, FactTarget } from './codec.js'
 import { USAGE_COUNTER_KINDS, type UsageVector } from './fuel.js'
 
@@ -358,6 +359,7 @@ export class JetRegistry {
   }
 
   quarantine(jetId: string, reason: string, nowMs = Date.now()): void {
+    perfCount('jet.quarantine')
     this.#quarantined.set(jetId, { jetId, reason, quarantinedAtMs: nowMs })
   }
 
@@ -400,19 +402,22 @@ export class JetRegistry {
     programHash: string,
     options?: { readonly profileId?: ExecutionProfileId; readonly disableJets?: boolean },
   ): ChronologJet | null {
+    perfCount('jet.resolve')
     if (options?.disableJets === true) return null
     const exact = options?.profileId !== undefined
       ? this.#byKey.get(JetRegistry.#key(programHash, options.profileId))
       : undefined
     const candidate = exact ?? this.#byKey.get(JetRegistry.#key(programHash))
     if (candidate === undefined) return null
-    if (this.#quarantined.has(candidate.jetId)) return null
+    if (this.#quarantined.has(candidate.jetId)) { perfCount('jet.quarantined-skip'); return null }
     this.#hits++
+    perfCount('jet.hit')
     return candidate
   }
 
   recordAudit(): void {
     this.#audits++
+    perfCount('jet.audit')
   }
 
   list(): readonly ChronologJet[] {

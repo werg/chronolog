@@ -12,6 +12,9 @@ const now: () => number = typeof globalThis.performance?.now === 'function'
   : () => Date.now()
 
 /** Increment `name` by `n` (default 1). */
+/** The clock the timers use (milliseconds, monotonic where available). */
+export function perfNow(): number { return now() }
+
 export function perfCount(name: string, n = 1): void {
   counts.set(name, (counts.get(name) ?? 0) + n)
 }
