@@ -1,0 +1,166 @@
+# Porting the ledger refactors (CR-1 to CR-8) onto main
+
+Status: plan, 2026-12-14. Source: branch `feat/ledger-cr1-cr8`, six commits on Chronolog `59b7c6a5`
+plus an uncommitted CR-1 deletion. Target: `origin/main` `a20f857a`, 85 commits later. The
+refactors are defined in `chronolog-ledger/docs/specs/00-CHRONOLOG-REFACTORS.md`.
+
+Main changed the ground under most of this work after the branch point:
+
+- Page logs fold in authored order `(authorTime, factId)` only. `order: 'arrival'` is gone.
+- There is no notary. Finality comes from anchor statements by signers the genesis names
+  (`log-anchors.ts`, `decideDomain`), with `notaryPolicy`, `committeePolicy`, owners and admins,
+  or `'none'`. The final cut never moves back, and late facts are refused as `late`.
+- `DomainSettlementTracker` (`kernel/consensus-state.ts`) is no longer used by any runtime path.
+  Only kernel tests and `verify/log-chaos.test.ts` import it.
+- ApplicationSpace was removed (`9151d96b`).
+- Proofs go through one pinned sequence verifier (`03e999cb`).
+- The checkpoint is `chronolog-log-checkpoint/v2`: a final fold through `throughMs`, with a header
+  encoded as log-wire JSON and hashed. Batch5's guest-quota branch adds `guestQuota` to it.
+
+Each upstream piece is classified as *port* (aligned, maps onto main), *redesign* (the goal is
+wanted, the upstream design conflicts with main), *refuse* (conflicts, or has no consumer), or
+*already on main*.
+
+## Commit by commit
+
+### 6b9014cb PR-A1: CR-2 and CR-3 core
+
+The kernel and prolly files it touches are unchanged on main, so it applies cleanly.
+
+| Piece | Verdict | Notes |
+| :-- | :-- | :-- |
+| `HASH_DOMAINS` `domainHeader`, `executionFrontier`, `inputFrontier` | port | Used by the checkpoint commitments below. |
+| `HASH_DOMAINS.ledgerTopic` (`chronolog-ledger/topic-state/v1`) | refuse here | A ledger-owned tag has no Chronolog user. Register it when a Chronolog program hashes `LedgerTopicState`. |
+| `principalIdSync` / `principalIdHexSync` | port | |
+| `ProllyMissingNodeError` (typed, `kind: node \| value`) | port | Replaces string throws. The fold maps it to `FoldInterruptedError` `missing-content`. |
+| Typed CBOR `['cas', bstr(32)]` links in `prollyValueLinks` | port | Needs a test that a non-canonical blob keeps its ASCII links and that a typed link reaches GC and export closure. |
+| `DomainHeader`, `computeDomainStateRoot` | port | It becomes the checkpoint's state commitment (see PR-A3). |
+| Principal-keyed author register | redesign | Upstream keeps two registers for one fact: the raw-key `authorLastOps` and a new principal-keyed map. Main keeps one. The register is keyed by `principalId`, and `ctx.authorLastOpId(key)` and SQL `chronolog_author_last_op(key)` hash the key they are asked about. Checkpoint `state.authorLastOps` rows shrink from 3904 to 64 hex characters. |
+| `ProllyHeadHydrator` and the hydrate-and-interrupt retry loop | defer | Nothing on main or on the branch opens a fold with persistent heads. Shipping it would add a second register mode with no caller. It lands with the first session that keeps heads in prolly. |
+
+### 7b8d3711 PR-A2: CR-4 and CR-5
+
+| Piece | Verdict | Notes |
+| :-- | :-- | :-- |
+| `VerifiedNotaryCut` | refuse | There is no notary. The input a fold receives on main is the final prefix up to an anchor cut. |
+| `VerifiedSettlementBatch`, batch-atomic `applyVerifiedInput`, `BatchInterruptionCursor`, `settlementInputCommitment` | refuse for now | No producer exists on main: arrival order is gone and the settlement tracker drives nothing. Needs an owner decision (question 2). |
+| `ProvisionalOverlay` | already on main | The live engine is a separate overlay over the final fold. |
+| `effectiveTimeMs = fact.authorTime ?? statementTimeMs` | already on main | Every v3 fact carries a signed author time. |
+| Retroactive withdrawal (`log-session.ts:1819`) | check on main | Main's checkpoint install refuses a cut older than the latest withdrawal (`CHECKPOINT_WITHDRAWN`), but its export records `latest()` withdrawals, not those at the cut. Port the at-cut count with a regression test. |
+| `InputFrontier` / `ExecutionFrontier` hashes | port, inside the checkpoint | Input frontier: `(logId, domain, final throughMs, fact count, rolling commitment over the final prefix's fact ids, authority cut)`. Execution frontier: `(inputFrontierHash, domainStateRoot, fuel)`. |
+| `ClaimBundle`, `VerifiedClaim`, `AcceptancePolicy`, preset policies (`evidence.ts`, 1074 lines) | redesign, reduced | Most of its variants describe sources main no longer has (notary cuts, tracker contracts, Tendermint QCs). Port the per-domain read evidence with a source on main: ordering (`provisional`, `final` through the anchor cut, `refused`), computation (`local-replay` or `checkpoint-trusted`), and availability (`history-complete` or `checkpoint`). Expose it as `view.evidenceForDomain(domain)`. It must not become a second finality API beside `factStatus`, `whenFinal`, `queryFinal` and `op.finalized()`, so it reports the same decisions. `basis.state` (pending count) goes. Owner decision (question 3). |
+| Live view re-renders on evidence change | port | |
+| `markIrreversibleEffectReleased` removed, `protectCertifiedPrefix` forbids timed takeovers | moot | The tracker goes with CR-1 (question 1). |
+
+### b64a09ce PR-A3: `chronolog-checkpoint/v3`, `HISTORY_UNAVAILABLE`
+
+The upstream v3 header carries notary fields (`notaryClaim`, `authorityThroughMs`, `receiptWatermark`,
+`orderingMode`, `lastAuthorKey`). The redesign keeps its sound parts on main's anchor model:
+
+- The header is canonical CBOR, not log-wire JSON. The claim signs `sha256(header bytes)`, and
+  decoding checks that re-encoding gives the same bytes.
+- `validateCheckpointHeader` runs strictly on decode and on reopen: sorted, duplicate-free
+  registers, digest shapes, and no unknown fields.
+- The header commits `domainStateRoot` (`DomainHeader`) and both frontier hashes, so a reader with
+  an empty tail can still name what it holds.
+- A stored base is verified again on reopen (claim, claimer's role at the cut, frontiers). Main
+  trusts the device store's copy.
+- `withdrawn` is the count at the cut.
+- Fail closed: if a domain's history was pruned (`prunedBehind`) and no acceptable checkpoint
+  exists, the read throws `HISTORY_UNAVAILABLE:<domain>`. It never silently folds a gap.
+- `lastAuthorKey` is dropped. Anchor finality already makes the final prefix immutable, which is
+  why main removed it.
+- `guestQuota` (batch5) is carried as an optional header field. Whichever branch lands second
+  rebases onto the other. The batch5 device fold checkpoint `fs/<domain>` is a separate local
+  store record. v3 is the published, signed format, and the two must not share a format string.
+- TLA+: `PageLogCheckpoint.tla` gains the fail-closed pruning transition and the
+  reverify-on-reopen guard, with named mutations. `tools/mutations` gets a checkpoint group
+  (strict decode, at-cut withdrawn, reopen reverify, `HISTORY_UNAVAILABLE`).
+
+### 16cce02a PR-B: CR-6 and CR-8
+
+| Piece | Verdict | Notes |
+| :-- | :-- | :-- |
+| `forbidFloats` WASM validation and instrumentation profile | port | Matches the Tier 1 WASM rules. It is part of the instrumentation cache key. Mutation: drop the float-opcode check. |
+| `InterpreterRegistry` in `DomainFoldEngine` | defer | No interpreter exists and nothing registers one. It lands with `crl-interpreter.wasm`, as a static import (workerd). |
+| Extended `nanoda-lean4.wasm` (proposition types, axiom allowlist, env hash, AST quotation) and `chronolog-proof-cert/v2` | port, cut over | The checker today checks only that a theorem name exists. That is a real soundness gap. Upstream keeps a "legacy lines" input next to the JSON policy. Main has one input: v2 replaces v1 entirely. Main has no reproducible build for this wasm, so the port adds `tools/build-lean-checker.mjs` (pinned toolchain, cargo from `~/.cargo/bin`, digest pinned in `verify/src/lean.ts`). CRL-specific AST quotation (`crl.rs`) stays only if question 4 says so. |
+| `ProofBackendRegistry`, `ProofBackendDescriptor` | refuse | This is a second, registry-based proof path beside main's one pinned verifier. If the ledger needs a descriptor, it describes main's verifier (`SEQUENCE_VERIFIER_CAS_REF` plus image ids). |
+
+### 40598809 PR-C: CR-7
+
+| Piece | Verdict | Notes |
+| :-- | :-- | :-- |
+| Weighted u64 committee | redesign as an anchor policy | `committeePolicy` takes `{ key, weight }` signers. `decideDomain` accepts a fact once the weight of its accepting signers reaches `q`, and refuses it once the vetoing weight exceeds `W - q`. The quorums still intersect, and every replica decides the same. Validation: positive u64 weights, `W < 2^64`, distinct keys. TLA+ `AnchorFinality` gets weights (the `[4,1,1,1]` case), with mutations for a non-intersecting quorum and for counting vetoes by members instead of weight. Native test: none, because no Rust engine is involved. |
+| Binary CBOR `SettlementQC` (bitmap plus signatures over one preimage) | refuse in this form | Committee anchor signers each sign their own hash-chained statement, so there is no single preimage to co-sign. A portable proof that a fact is final is the set of anchor statements that decide it. If wanted, it can be a CBOR "finality certificate" (`chronolog-anchor-cert/v1`: roster hash plus the deciding statements). Owner decision (question 5). |
+| `settlement-cbor-rpc.ts`, the `application/cbor` endpoint | refuse | A parallel server RPC. Anchors travel over the existing peer and fact paths. |
+| Weighted Malachite in `protocols/` (`bft.rs`, `bft_wire.rs`) and `consensus-driver.ts` | refuse | Their only consumer is the legacy `ApplicationSession` consensus driver, which CR-1 deletes (question 1). |
+| `DomainSettlementTracker` weights and `applyCertifiedStatement` | refuse | The tracker has no runtime caller. |
+
+### 74b51f4c PR-D1
+
+| Piece | Verdict | Notes |
+| :-- | :-- | :-- |
+| `records/src/cas-errors.ts` (`CasMissingNodeError`, `hydrateCasRead`) split out of `cas-map.ts` | port | Lands just before the CR-1 deletion. |
+| `LogApplicationSpace` | refuse | ApplicationSpace must go. Callers use the log session directly. |
+
+### Uncommitted CR-1 deletion (task-859 working tree)
+
+Main still has `TopicKernel` (96 files), `CasMap`, `SettlementAdmission`, `ApplicationSession`,
+`consensus-driver.ts` and the `protocols/` crate. The deletion is wanted and is redone on main. The
+working-tree diff is a guide only, because 85 commits changed those files. Its own new modules are
+reviewed on their merits:
+
+- `domain-settlement.ts` and the `consensus-driver.ts` rewrite port the driver onto a log domain.
+  That is a parallel settlement path beside anchors, and it is not ported.
+- `log-application-rpc.ts`, `log-service-http.ts`, `log-testing.ts`, `log-effects.ts`,
+  `control-cas-refs.ts` and `execution-view.ts` are kept where main still needs what they extract.
+- `packages/peer-session/sqlite-cas.wasm` is a build artifact and is not committed.
+
+The capability matrix in spec 00 §3 maps onto main as follows:
+
+- `application-space.ts`: already deleted.
+- `consensus-driver.ts` and `protocols/`: deleted (question 1).
+- `browser-consensus` and `native-consensus-chaos`: their qualification moves to anchor finality
+  (`log-chaos`, `AnchorFinality`). There is no BFT engine left to qualify.
+- `dst.ts` (`DstCluster`): ported onto `LogSession`.
+- `pack` registry client and scaffold: ported to emit `LogApplicationSession` apps.
+- `examples/`: ported onto `LogApplicationSession`.
+- `CasMap`: retired after `history.ts` moves off it.
+
+## Order of work on `feat/ledger-cr1-cr8`
+
+1. Commit the task-859 working tree as one reviewed WIP commit (typecheck on the old base). Back
+   up the branch as `feat/ledger-cr1-cr8-pre-rebase`.
+2. Rebuild the branch on `origin/main`. Commits that do not survive are dropped, and the rest are
+   rewritten in this order:
+   1. canonical and prolly: hash domains, `principalId`, `ProllyMissingNodeError`, typed CBOR links,
+      `DomainHeader`.
+   2. kernel: a principal-keyed author register (one register).
+   3. records: `cas-errors.ts`.
+   4. CR-1: delete `TopicKernel`, `SettlementAdmission`, `ApplicationSession`, `CasMap`, the
+      consensus driver, `protocols/` and the tracker, then port `dst`, `pack`, examples and tools.
+      This may take several commits, each of which builds.
+   5. `chronolog-checkpoint/v3` on anchors, with TLA+ and mutations.
+   6. Weighted committee anchor policy, with TLA+ and mutations.
+   7. Per-domain read evidence (CR-5 reduced).
+   8. `forbidFloats`.
+   9. `chronolog-proof-cert/v2` and the rebuilt nanoda checker with a reproducible build script.
+3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, the full mutation groups
+   touched (Node 24), `pnpm test`, `pnpm docs:check`, and `cargo` tests for the checker.
+
+## Questions for the owner
+
+1. Delete `DomainSettlementTracker`, `consensus-driver.ts`, the `protocols/` Malachite and Raft
+   crate, and their native integration tests with CR-1? They have no consumer once
+   `ApplicationSession` goes. Recommendation: yes.
+2. The ledger specs run the economic core on a `'settled-sequence'` lane. On main the nearest thing
+   is a domain that folds only its final (anchor-decided) prefix. Is that the lane, opted into per
+   domain, with apps still never waiting on it? Or is a sequencer-ordered lane wanted, and with it
+   batch-atomic folding? Recommendation: the final-prefix lane. Defer `VerifiedSettlementBatch`.
+3. CR-5: port only the evidence main can source (above), or the full `ClaimBundle` /
+   `AcceptancePolicy` framework that spec 01 owns? Recommendation: reduced, and grow it as the
+   ledger consumes it.
+4. Keep CRL AST quotation (`crl.rs`) in the Lean checker now, or only proposition, axiom and env
+   checks until the CRL interpreter exists? Recommendation: the latter.
+5. Add a CBOR anchor finality certificate for offline verifiers (Carol)? Recommendation: later,
+   when an offline verifier consumes it.
