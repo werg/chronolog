@@ -482,7 +482,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       assertions: [{ relation: 'role', name: 'moderator', label: 'Moderator', caps: ['read', 'write', 'decide', 'moderate'] }],
     })
     expect((await host.submitAuthorityFact(genesis.logId, moderator)).ok).toBe(true)
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'moderator' })
+    // Authored after the role it names: authority facts fold in authored order, and facts of one
+    // time in fact-id order, so an admit dated with the role could fold first and name no role
+    // (sessions author after the newest authority fact; this clock stands still)
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'moderator', authorTimeMs: clock.now() + 1 })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: spammer.publicKeyHex, role: 'writer' })
 
     const makeChatPeer = (id: ReturnType<typeof createLogIdentity>) => {
