@@ -3,10 +3,11 @@
 //! batch; a projection receipt recomputes the same fact ids from the same bytes (no signature
 //! checks), orders them as authored `(authorTime, factId)` and evaluates a public program.
 //! No state supplied by the prover is ever a starting point.
+pub mod mldsa65;
 mod shared;
 use chronolog_sequence_core::{hash, snapshot_commitment, Expr};
 use shared::{boolean as as_boolean, decode as decode_canonical, eval as evaluate, integer as as_integer, name as is_name, safe as checked, scalar as is_scalar, MAX_SAFE as MAX_SAFE_INTEGER};
-use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+use mldsa65::{StatementEntry, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_cbor::Value as Cbor;
 use serde_json::{json, Value};
@@ -34,8 +35,11 @@ struct Limits {
 }
 const PROOF: Limits = Limits { facts: MAX_FACTS, journal: 32768, work: 1_000_000 };
 const REPLAY: Limits = Limits { facts: REPLAY_MAX_FACTS, journal: 1 << 20, work: 32_000_000 };
-const SIGNATURE_BYTES: usize = 3309;
-const KEY_BYTES: usize = 1952;
+const SIGNATURE_BYTES: usize = mldsa65::SIGNATURE_BYTES;
+const KEY_BYTES: usize = mldsa65::PUBLIC_KEY_BYTES;
+/// Signature checks per committed digest (`SignatureStatement`): one ML-DSA circuit proof each, once
+/// the checks move behind that circuit (docs/VERIFIABLE_SHARING.md, Tier Z).
+pub const SIGNATURE_CHUNK: usize = 16;
 
 /// One signed page fact: the signed payload (`encodeUnsignedFactPayload`) and its signature.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -75,6 +79,17 @@ pub struct PageAuthentication {
     pub label: String,
     pub commitment: String,
     pub coverage: Vec<String>,
+    pub signatures: SignatureStatement,
+}
+/// What a batch's signature checks state, in witness order: `count` checks, one digest
+/// (`mldsa65::chunk_digests`, hex) per `chunk` of them. Both guests commit it, so the projection
+/// pins exactly the checks an authentication receipt (or, later, an ML-DSA circuit proof) made.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureStatement {
+    pub chunk: u32,
+    pub count: u32,
+    pub digests: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -210,14 +225,36 @@ pub struct SignatureCheck<'a> {
 /// of one verification, so an author's later facts in the run skip it.
 const MAX_CACHED_KEYS: usize = 64;
 
-/// Check every signature, in order; the first refused one fails the run.
-pub fn verify_signatures(checks: &[SignatureCheck]) -> Result<()> {
-    let mut keys: BTreeMap<&[u8], VerifyingKey<MlDsa65>> = BTreeMap::new();
-    let mut message = Vec::new();
-    for c in checks {
-        let decode = || -> Result<VerifyingKey<MlDsa65>> {
-            Ok(VerifyingKey::<MlDsa65>::decode(&EncodedVerifyingKey::<MlDsa65>::try_from(c.key.as_slice()).map_err(|_| "author_length")?))
-        };
+/// The statement entry of each check, in order: `tr ‖ µ ‖ SHAKE256(sig)`, µ over
+/// `FACT_DOMAIN ‖ payload` under `SIGNATURE_CONTEXT`. No signature is checked here.
+pub fn signature_entries(checks: &[SignatureCheck]) -> Result<Vec<StatementEntry>> {
+    let mut trs: BTreeMap<&[u8], [u8; 64]> = BTreeMap::new();
+    checks
+        .iter()
+        .map(|c| {
+            let tr = *trs.entry(c.key.as_slice()).or_insert_with(|| mldsa65::h64(&[&c.key]));
+            let mu = mldsa65::message_representative(&tr, SIGNATURE_CONTEXT, &[FACT_DOMAIN, c.payload]).ok_or("signature_context")?;
+            Ok(mldsa65::statement_entry(&tr, &mu, c.signature))
+        })
+        .collect()
+}
+
+/// The digests a batch commits for its entries (`SIGNATURE_CHUNK` checks each).
+pub fn signature_statement(entries: &[StatementEntry]) -> SignatureStatement {
+    SignatureStatement {
+        chunk: SIGNATURE_CHUNK as u32,
+        count: entries.len() as u32,
+        digests: mldsa65::chunk_digests(entries, SIGNATURE_CHUNK).iter().map(hex::encode).collect(),
+    }
+}
+
+/// Check every signature against its entry's µ, in order; the first refused one fails the run. The
+/// only place a signature is checked: an ML-DSA circuit over the committed entries replaces it.
+pub fn verify_signatures(checks: &[SignatureCheck], entries: &[StatementEntry]) -> Result<()> {
+    need(checks.len() == entries.len(), "signature_entries")?;
+    let mut keys: BTreeMap<&[u8], VerifyingKey> = BTreeMap::new();
+    for (c, e) in checks.iter().zip(entries) {
+        let decode = || VerifyingKey::decode(&c.key).ok_or_else(|| "author_length".to_string());
         let decoded;
         let public = match keys.get(c.key.as_slice()) {
             Some(k) => k,
@@ -227,11 +264,8 @@ pub fn verify_signatures(checks: &[SignatureCheck]) -> Result<()> {
                 &decoded
             }
         };
-        let sig = Signature::<MlDsa65>::try_from(c.signature).map_err(|_| "signature_encoding")?;
-        message.clear();
-        message.extend_from_slice(FACT_DOMAIN);
-        message.extend_from_slice(c.payload);
-        need(public.verify_with_context(&message, SIGNATURE_CONTEXT, &sig), "invalid_signature")?;
+        need(public.tr[..] == e[..64], "signature_entries")?;
+        need(public.verify_mu(e[64..128].try_into().unwrap(), c.signature), "invalid_signature")?;
     }
     Ok(())
 }
@@ -301,8 +335,9 @@ fn authored(facts: &mut [Fact]) {
 fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: Limits) -> Result<(PageAuthentication, Vec<Fact>)> {
     need(b.salt.len() == 32 && b.facts.len() <= limits.facts, "batch_limit")?;
     let (mut facts, checks): (Vec<_>, Vec<_>) = b.facts.iter().map(|f| parse_fact(f, source, label)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    let entries = signature_entries(&checks)?;
     if authenticate {
-        verify_signatures(&checks)?;
+        verify_signatures(&checks, &entries)?;
     }
     authored(&mut facts);
     let mut coverage = BTreeSet::new();
@@ -316,11 +351,12 @@ fn batch(b: &PageBatch, source: &str, label: &str, authenticate: bool, limits: L
     );
     Ok((
         PageAuthentication {
-            format: "chronolog-page-auth/v1".into(),
+            format: "chronolog-page-auth/v2".into(),
             source: source.into(),
             label: label.into(),
             commitment,
             coverage: coverage.into_iter().collect(),
+            signatures: signature_statement(&entries),
         },
         facts,
     ))
@@ -500,7 +536,7 @@ fn project(w: &PageWitness, authenticate: bool, limits: Limits) -> Result<PagePr
         output
     };
     Ok(PageProjection {
-        format: "chronolog-page-projection/v1".into(),
+        format: "chronolog-page-projection/v2".into(),
         source: w.source.clone(),
         label: w.label.clone(),
         authentication,

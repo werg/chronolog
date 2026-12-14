@@ -29,14 +29,20 @@ export interface PageSequenceProgram {
 }
 export type PageSequenceOutput = SequenceScalar | { readonly commitment: string } | Readonly<Record<string, number>>
 export interface PageSequenceAuthentication {
-  readonly format: 'chronolog-page-auth/v1'
+  readonly format: 'chronolog-page-auth/v2'
   readonly source: string
   readonly label: string
   readonly commitment: string
   readonly coverage: readonly string[]
+  /**
+   * What the batch's ML-DSA-65 checks state, in witness order: one digest (128 hex) per `chunk` of
+   * the `count` checks, `SHAKE256("chronolog/mldsa65-batch/v1" ‖ u32le(n) ‖ 0 0 ‖ (tr ‖ µ ‖
+   * SHAKE256(sig))…, 64)`: the input an ML-DSA circuit proof would answer for.
+   */
+  readonly signatures: { readonly chunk: number; readonly count: number; readonly digests: readonly string[] }
 }
 export interface PageSequenceProjection {
-  readonly format: 'chronolog-page-projection/v1'
+  readonly format: 'chronolog-page-projection/v2'
   readonly source: string
   readonly label: string
   readonly authentication: readonly PageSequenceAuthentication[]
@@ -106,6 +112,17 @@ export function normalizePageSequenceProgram(raw: unknown): PageSequenceProgram 
   return p as unknown as PageSequenceProgram
 }
 
+const DIGEST = /^[0-9a-f]{128}$/u
+/** A batch's signature statement: one digest per `chunk` of its `count` (= covered facts) checks. */
+function signatureStatement(value: unknown, count: number): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const s = value as Record<string, unknown>
+  if (Object.keys(s).sort().join() !== 'chunk,count,digests') return false
+  const { chunk, digests } = s
+  return Number.isSafeInteger(chunk) && (chunk as number) >= 1 && s.count === count && Array.isArray(digests) &&
+    digests.length === Math.ceil(count / (chunk as number)) && digests.every(d => typeof d === 'string' && DIGEST.test(d))
+}
+
 const ids = (values: unknown): values is string[] =>
   Array.isArray(values) && values.length <= 256 && values.every((v, i) => typeof v === 'string' && HEX.test(v) && (i === 0 || (values[i - 1] as string) < v))
 
@@ -119,7 +136,7 @@ function journal(bytes: Uint8Array): Record<string, unknown> {
 /** The statement a projection journal makes, parsed without verifying its receipt (for building a certificate). */
 export function readPageSequenceJournal(bytes: Uint8Array): PageSequenceProjection {
   const p = journal(bytes)
-  if (p.format !== 'chronolog-page-projection/v1' || typeof p.source !== 'string' || !HEX.test(p.source) || !LABEL(p.label) ||
+  if (p.format !== 'chronolog-page-projection/v2' || typeof p.source !== 'string' || !HEX.test(p.source) || !LABEL(p.label) ||
       !ids(p.coverage) || !Array.isArray(p.authentication)) throw new Error('PAGE_SEQUENCE_JOURNAL_INVALID')
   return { ...p, program: normalizePageSequenceProgram(p.program) } as unknown as PageSequenceProjection
 }
@@ -160,8 +177,9 @@ export async function verifyPageSequenceProof(bundle: PageSequenceProofBundle, r
     const a = owned(proof)
     verifier.verify(a, limits)
     const statement = journal(a.journal)
-    if (statement.format !== 'chronolog-page-auth/v1' || statement.source !== requirement.source || statement.label !== requirement.label ||
-        typeof statement.commitment !== 'string' || !HEX.test(statement.commitment) || !ids(statement.coverage)) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_INVALID')
+    if (statement.format !== 'chronolog-page-auth/v2' || statement.source !== requirement.source || statement.label !== requirement.label ||
+        typeof statement.commitment !== 'string' || !HEX.test(statement.commitment) || !ids(statement.coverage) ||
+        !signatureStatement(statement.signatures, statement.coverage.length)) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_INVALID')
     const encoded = canonicalJson(statement as JsonValue)
     if (supplied.has(encoded)) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_DUPLICATE')
     supplied.add(encoded)

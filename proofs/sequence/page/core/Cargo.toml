@@ -10,5 +10,9 @@ serde_cbor = "=0.11.2"
 serde_json = "1"
 serde_bytes = "=0.11.19"
 sha2 = "=0.10.9"
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 hex = "=0.4.3"
+shake = "=0.1.0"
+
+[dev-dependencies]
+# The reference the in-place verifier (src/mldsa65.rs) is checked against
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }

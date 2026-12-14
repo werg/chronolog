@@ -10,13 +10,14 @@
     "proofs/sequence/core/src/lib.rs",
     "proofs/sequence/page/core/Cargo.toml",
     "proofs/sequence/page/core/src/lib.rs",
+    "proofs/sequence/page/core/src/mldsa65.rs",
     "proofs/sequence/page/core/src/shared.rs",
     "rust-toolchain.toml",
     "rust/page-replay/Cargo.lock",
     "rust/page-replay/Cargo.toml",
     "rust/page-replay/src/lib.rs"
   ],
-  "sourceSha256": "051ef44906c13804a549d0c5572db5dc7ab065ced782cc112d01aedd2995e30d",
-  "wasmSha256": "9ce4b15557b42d663149929eb65a70cacdac846e4f3bc3da119e5056b6626527",
-  "casRef": "cas:sha256-539f0656629d6907e71a5fbec83d35aef670af9460efabe8a3fed90b0db712d2"
+  "sourceSha256": "9335cb3fef7a71f17eedf674c27a45256f868eaf21c53234b8db2b1717534388",
+  "wasmSha256": "bd982fa23ff168182aad930e8436802327f856dd844831d69053b65190f68936",
+  "casRef": "cas:sha256-2be8d25b40e578ecef4f772eb0c24859b18ea4ca24d22284803e3494ca45b99d"
 }

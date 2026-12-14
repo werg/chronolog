@@ -1,6 +1,7 @@
 # Verifiable sharing: replay first, attest at once, prove when it pays
 
-Status: proposal (2026-12-14), for review before implementation. It builds on
+Status: Tier R and Tier A implemented, Tier Z cheap wins in progress (2026-12-14); see "Where it
+stands" at the end. It builds on
 [verified sharing](VERIFIED_SHARING.md), [page observations](PAGE_OBSERVATIONS.md),
 [WASI process proofs](WASI_PROCESS_PROOFS.md) and the kernel `JetRegistry`
 (`packages/kernel/src/contracts.ts`).
@@ -114,6 +115,17 @@ lot where interpretation is the cost (from WASI_PROCESS_PROOFS.md):
 
    That suggests tens of thousands of rows in a Plonky3 AIR instead of 2.77 M RISC-V cycles. This
    estimate comes from operation counts, not a prototype.
+
+   **Research item: an ML-DSA-65 circuit (Plonky3).** Row estimate per verification:
+   - about 28 k multiplications mod q (the NTTs, the 6×5 matrix-vector product, the inverse
+     NTTs), one constrained multiplication each, plus range checks for the reductions;
+   - about 160 Keccak-f permutations (ExpandA, SampleInBall, µ, the final hash), 24 rows each in
+     a Keccak AIR: about 4 k rows;
+   - so roughly 30 to 60 k rows, against 1.0 to 1.4 M RISC-V cycles after the cheap wins.
+
+   The circuit is staffed separately (`proofs/mldsa-air`). Its statement is the one the page guests
+   already commit (Tier Z below), so its proofs replace `verify_signatures` and change nothing
+   else.
 4. **Post-quantum only already holds.** RISC Zero succinct receipts are STARKs (FRI over
    Poseidon2). We never use the Groth16/BN254 wrap, and the design keeps it that way.
 
@@ -132,18 +144,30 @@ ran. It checks:
   decided cut. This lets the receiver say "complete through cut H", not only "these facts fold to
   this".
 
-Work:
-- Add the finality certificate to `page-replay/v1`, as `page-replay/v2`.
-- Give `page-sequence` programs a replay form: the canonical program is
-  `proofs/sequence/page/core`, compiled to wasm from the same Rust source as the guest. The
-  canonical program hash is that wasm's CAS hash.
+Implemented:
+- **`page-sequence-replay/v1`** certificates. The canonical program is `rust/page-replay`: the page
+  core (`proofs/sequence/page/core`, the guests' own source) compiled to a zero-import wasm module,
+  pinned by its CAS ref (`PAGE_REPLAY_CAS_REF`, built reproducibly by
+  `tools/build-page-replay-wasm.mjs`). Its `replay_projection` checks every signature and states
+  exactly the journal the projection guest commits, over up to 8192 facts. The receiver runs its
+  own copy (`replayPageSequence`); a module with another hash is refused.
+- **Finality certificates** (`chronolog-finality-certificate/v1`,
+  `packages/peer-session/src/finality-certificate.ts`, agreed with the ledger track as the
+  reference format of SOVEREIGN_DOMAINS §8): genesis, domain, the nested authority certificate,
+  the cut, the segments with their bindings and authority facts, the evidence in feed order, the
+  held facts, and the decided sets as prolly sets. A replay certificate that names one is
+  "complete through the cut" only if the replayed facts are exactly its accepted set
+  (`PAGE_OBSERVATION_INCOMPLETE` otherwise). `share(name, { final: true })` certifies and replays
+  the accepted facts.
 
-Measured cost:
-- 10 to 16 ms per fact: 1.3 ms for the signature, the rest the interpreted fold;
-- seconds for hundreds of facts, about 2 minutes at 8 k;
-- packets of about 7.5 KB per fact.
+Measured (Node, this machine, under load from other jobs):
+- 20 ballots: 74 ms to verify, 2.35 ms per fact in the module;
+- 100 ballots: 80 ms to verify (0.8 ms per fact; 0.74 ms in the module), a 556 KB packet;
+- the interpreted fold replay of the same 100 ballots took 4.2 to 5.0 s, so the module is about
+  55 times faster. No reducer jet is needed for this path.
 
-Reducer jets in `JetRegistry` are the way to make it "instant" at scale.
+The module contains f64 instructions from serde's number paths. Page facts carry only integers,
+so they never decide an outcome, but a jet audit should still treat the module as the reference.
 
 The ceiling is `PAGE_OBSERVATION_MAX_FACTS` 8192 and a 64 MiB packet: about 8 k facts. Above that,
 or for a verifier without the data, succinctness is the reason to prove.
@@ -151,11 +175,28 @@ or for a verifier without the data, succinctness is the reason to prove.
 ### Tier A: member attestation (private data, instant)
 
 A key-group domain (secret ballots) is replayed by the devices that hold its key: the group's
-members, the owner and its agent among them. Each of those devices signs an attestation over
-`(source, domain, program hash, coverage digest, cut, result)` with ML-DSA, like an anchor
-statement. The certificate carries the attestations. The log declares, as an authority relation
-next to the settlement policy, how many attesters a receiver needs (for example 2 of the
-`ballots` members, or the anchor quorum).
+members, the owner and its agent among them. Each of those devices evaluates the export with the
+replay module and signs the resulting statement (`pageAttestationStatement`: source, domain,
+program, the covered fact ids, the finality certificate or none, and the result) with ML-DSA-65,
+behind the domain `chronolog/attest/v1`. Members holding the same facts state the same bytes.
+
+Implemented:
+- **The verifier is a standard proof verifier**, `chronolog/attest/quorum` (`rust/proof-verifiers`,
+  pinned as `ATTEST_QUORUM_CAS_REF`, built like the Lean checker): k distinct eligible signers
+  over one statement. One bad attestation refuses the whole set. The verifier decides only the
+  quorum: the caller derives who is eligible from the log's authority and gets k from the log.
+- **The log declares k** in its signed outbox consent (`consent(name, to, { quorum })`). This is
+  interim: it moves to the verifier's `registry_entry` once the ledger's registry step lands, and
+  then there is one declaration, never both.
+- **Who may attest** is one function, `attestersAt`: principals who may read the log and hold the
+  domain's key group, at the finality cut when the certificate names one. It becomes
+  `holders(cap, domain, cut)` of the shared authority model once that step lands.
+- **`page-attested/v1` certificates** carry the statement, the authority facts, the attestations
+  and the consent. With a finality certificate, the authority facts must be exactly what its
+  authority certificate accepted, so no fact that revokes an attester can be left out.
+- `observations.attest(name)` posts a member's attestation in the outbox, and
+  `share(name, { evidence: 'attested' })` collects the attestations of the statement this device
+  states.
 
 The receiver verifies a handful of ML-DSA signatures in milliseconds and shows "attested by 2 of
 5 members". It trusts that quorum, and nothing else. A page whose owner controls membership could
@@ -184,6 +225,33 @@ volunteer prover, a GPU host. The existing code is its starting point and stays 
 - **Upgrade in place.** A page shows Tier R or Tier A at once, and the verdict becomes "proved"
   when the receipt arrives. Coverage is compared as today, so a proof over fewer facts than the
   attested set shows "proved through cut H′".
+
+**The cheap wins, done** (executor profile, `prover execute` with `RISC0_PPROF_OUT`, user cycles):
+- **In-place ML-DSA-65** (`proofs/sequence/page/core/src/mldsa65.rs`). It follows the pq-crystals
+  arithmetic (Montgomery multiplication, lazy reduction) in place, instead of the `ml-dsa` crate's
+  value-returning arrays. It is checked against the `ml-dsa` crate (every byte of a signature
+  flipped three ways, 10k+ cases), the @noble/post-quantum vectors, and the hint-encoding rules.
+- **The expanded matrix cached per author key** within a run (decoding a key with ExpandA costs
+  about 0.52 M cycles).
+- **Committed signature statements.** Both guests commit, per batch, `signatures: { chunk: 16,
+  count, digests }`: one SHAKE256 digest of `tr ‖ µ ‖ SHAKE256(sig)` per 16 checks, in witness
+  order. This is the statement of the ML-DSA circuit (proofs/mldsa-air `layout::statement_digest`;
+  its vectors are checked here). `verify_signatures` is the one function that checks signatures,
+  so the circuit can replace it without changing what is committed. Computing the entries costs
+  about 0.1 M cycles per fact, in both guests.
+- **Authentication receipts cached by batch** (`tools/prove-page-observation.mjs`). Facts are cut
+  into batches of 16, one digest each. Each batch's receipt is kept, keyed by its fact ids, in a
+  cache of receipts, journals and salts, never facts. A later proof reuses every full batch it
+  still covers, so a new ballot re-proves at most one batch of 16 plus the projection. One
+  receipt per fact, composed as assumptions in the projection, remains the next step: with a
+  224 KB succinct receipt each, separate per-fact receipts would not fit the 16-receipt bundle.
+
+| Witness | Before (`ml-dsa` crate) | After |
+| --- | ---: | ---: |
+| authenticate, the fixture (2 ballots, one voter) | 5,631,127, 7 segments (po2 20), 2 Keccak batches | 2,294,741, 3 segments, 1 Keccak batch (−59%) |
+| authenticate, 4 ballots by 4 voters | about 11.2 M (2.8 M each) | 5,597,054, 6 segments (1.40 M each, −50%) |
+| authenticate, 4 ballots by 1 voter | about 11.2 M | 4,034,607, 5 segments (1.01 M each, −64%) |
+| project, the fixture | 284,293 | 485,020 (+0.1 M per fact for the statement entries) |
 
 ## One registry: jets with a proving form
 
@@ -222,7 +290,7 @@ On Chronolog OS:
 3. **`page-replay/v2`** with the §8 finality certificate.
 4. **Tier Z incremental:** per-fact authentication receipts cached by fact id, and a projection that
    composes them.
-5. **The `memcpy`-free ML-DSA guest**, measured with the same executor profile.
+5. **The `memcpy`-free ML-DSA guest**, measured with the same executor profile (done; see Tier Z).
 6. **A GPU datasheet**, and then a decision on an ML-DSA circuit.
 
 What the verified-poll browser check uses meanwhile:

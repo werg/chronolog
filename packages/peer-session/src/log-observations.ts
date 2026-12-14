@@ -220,13 +220,16 @@ export class PageObservations {
    * Attest `page-sequence` export `name` as a member: evaluate its program over the facts this device
    * holds of the export's domain (the replay module), sign the statement and post the signature in
    * the outbox. Returns the statement's SHA-256. Members holding the same facts state the same bytes,
-   * so their attestations add up (`share(name, { evidence: 'attested' })`).
+   * so their attestations add up (`share(name, { evidence: 'attested' })`). Writes nothing when this
+   * key already attested the same statement, so a device may attest after every change.
    */
   async attest(name: string): Promise<string> {
     const { attestationMessage } = await import('@chronolog/materializer')
     const statement = await this.#statement(name)
     const digest = bytesToHex(sha256Sync(statement))
     this.#outboxDomain()
+    const listed = await this.#host.query<readonly { key: string }[] | null>(PAGE_OUTBOX_TOPIC, { attestations: name, statement: digest })
+    if ((listed ?? []).some(a => a.key === this.#host.identity.publicKeyHex)) return digest
     await this.#write('attest', { name, statement: digest, signature: bytesToBase64(signMLDSA65Sync(this.#host.identity.signingSeed, attestationMessage(statement))) })
     return digest
   }
@@ -604,6 +607,8 @@ export class PageOutbox {
     const consent = await this.#observations.consentOf(name)
     if (consent === null || (consent.to !== '*' && !consent.to.includes(target))) throw new Error('PAGE_OUTBOX_NOT_CONSENTED')
     const packet = await this.#observations.share(name, options)
+    // Attestations are delivered only once they meet the declared quorum
+    if (options.evidence === 'attested') await lib.verifyPageObservation(packet, { sandbox: this.#host.sandbox })
     await this.#host.cas.putManyVerified(packet.nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
     const certificate = lib.pageObservationId(packet.certificate)
     const root = parseCasRef(certificate)

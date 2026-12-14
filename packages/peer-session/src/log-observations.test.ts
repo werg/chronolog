@@ -346,8 +346,14 @@ describe('page-sequence results attested by members (Tier A)', () => {
     await expect(source.owner.observations.share('tally', { evidence: 'attested' }).then(p => verifyPageObservation(p))).rejects.toThrow('PAGE_OBSERVATION_ATTESTATION_UNDECLARED')
     await source.owner.observations.consent('tally', [target.genesis.logId], { quorum: 2 })
     const digest = await source.owner.observations.attest('tally')
-    // One attestation of two
+    // Attesting the same statement again writes nothing
+    const outbox = source.owner.session.domainOfTopic('chronolog.outbox')!
+    const written = source.owner.session.heldFacts(outbox)!.length
+    expect(await source.owner.observations.attest('tally')).toBe(digest)
+    expect(source.owner.session.heldFacts(outbox)!.length).toBe(written)
+    // One attestation of two: not delivered
     await expect(source.owner.observations.share('tally', { evidence: 'attested' }).then(p => verifyPageObservation(p))).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
+    await expect(source.owner.outbox.send('tally', target.genesis.logId, { evidence: 'attested' })).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
     await source.voter.sync()
     expect(await source.voter.observations.attest('tally')).toBe(digest)
     await source.owner.sync()
