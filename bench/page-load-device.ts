@@ -68,7 +68,7 @@ const union = (xs: [number, number][]) => {
 }
 
 const store = await NativeBytesStore.open(storePath)
-const wire = connectLogService(page.base, { fetch: meteredFetch, webSocket: false })
+const wire = connectLogService(page.base, { fetch: meteredFetch, signals: false })
 setFinePerfTimers(process.argv.includes('--fine-timers'))
 resetPerfCounters()
 const inspector = PROFILE ? new InspectorSession() : null

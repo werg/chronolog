@@ -89,7 +89,7 @@ async function scenario(reducer: string, n: number): Promise<ScenarioResult> {
   const handler = createLogServiceHandler(host, { prefix: '/log' })
   /** One metered HTTP wire per device, so A's and B's traffic are counted apart. */
   const wire = (meter: Meter) => connectLogService('http://bench.test/log', {
-    webSocket: false,
+    signals: false,
     async fetch(input: string, init: RequestInit) {
       meter.calls++
       const body = init.body

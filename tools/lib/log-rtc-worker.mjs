@@ -8,7 +8,7 @@ const wasmModule = await globalThis.WebAssembly.compileStreaming(globalThis.fetc
 const signals = []
 let app, store, genesis, disconnected = false
 const host = connectLogService(globalThis.location.origin + '/log', {
-  webSocket: false,
+  signals: false,
   fetch(url, init) {
     if (disconnected) throw new Error('OFFLINE')
     return globalThis.fetch(url, init)

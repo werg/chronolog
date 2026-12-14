@@ -133,7 +133,7 @@ try {
   const owned = await LogApplicationSession.open({
     identity: owner, store: nativeStore, genesis, syncIntervalMs: 0,
     host: connectLogService(base + '/log', {
-      webSocket: false,
+      signals: false,
       fetch(url, init) {
         if (hostClosed) throw new Error('OFFLINE')
         return fetch(url, init)
