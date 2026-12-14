@@ -62,6 +62,13 @@ export interface LogBranchOptions {
    * Ignored for shared branches (which sync directly through their child log).
    */
   readonly follow?: boolean
+  /**
+   * Start from a past moment: the domain just after this write in this device's fold order
+   * (`LogApplicationSession.readViewAt`), folded without running anything. Such a branch does not
+   * follow the log (`follow: true` is refused) and a rebase returns it to that moment. Refuses as
+   * `readViewAt` does, and with `BRANCH_AT_PENDING` when a step there was never answered here.
+   */
+  readonly at?: { readonly factId: string }
   /** Called whenever an automatic or manual rebase completes on a local branch. */
   readonly onRebase?: (result: LogBranchRebaseResult) => void
 }

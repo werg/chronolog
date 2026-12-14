@@ -361,6 +361,45 @@ export interface LogSessionSnapshot {
   readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
 }
 
+/** Where a read of the past stops (`LogSession.snapshotAt`): just after a fact in this device's fold order, or at a time. */
+export type LogMomentTarget = { readonly factId: string } | { readonly atMs: number }
+
+/** A step a read of the past cannot answer without running it: its domain shows the state before its fact. */
+export interface LogMomentPending {
+  readonly domain: string
+  readonly factId: string
+  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, `CONTINUATION_EXECUTION_REQUIRED:<drv>`, missing content, ...). */
+  readonly reason: string
+}
+
+/** The moment a read of the past shows. */
+export interface LogMoment {
+  /** The last fact at or before it in this device's fold order (`null`: none). */
+  readonly factId: string | null
+  readonly authorTimeMs: number
+  /** Whether every domain it shows is final through it: no fact can still change what it shows. */
+  readonly final: boolean
+  /** Steps it could not answer without running them, one per domain at most. */
+  readonly pending: readonly LogMomentPending[]
+  /** Private domains it leaves out: this device could not read them then (`then`) or cannot now (`now`). */
+  readonly withheld: readonly { readonly domain: string; readonly access: 'then' | 'now' }[]
+}
+
+/** What a read of the past cost: facts reused from engines this device kept, and facts folded again. */
+export interface LogMomentCost {
+  /** Facts the engines it started from had already folded (kept copies, the live or settled fold). */
+  readonly reused: number
+  /** Facts it folded on top of them, with recorded answers and trusted claims only. */
+  readonly folded: number
+}
+
+/** A read of the past (`LogSession.snapshotAt`): a snapshot of that moment, never pinned. */
+export interface LogMomentSnapshot {
+  readonly snapshot: LogSessionSnapshot
+  readonly at: LogMoment
+  readonly cost: LogMomentCost
+}
+
 /** What one domain's captured state folded: immutable references, read lazily. */
 export interface FoldedCut {
   /** The final records; the state folded the first `settledCount`. */
@@ -533,6 +572,8 @@ export interface SessionForkOptions {
   readonly following: 'none' | 'all' | { readonly domain: string }
   /** Only for `baseCut: 'current'`: O(1) full-history inherited-epoch fork vs. disclosure-scoped clean-fork reconstruction. */
   readonly forkMode?: 'full-history' | 'clean-fork'
+  /** Only for `baseCut: 'current'`: a past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
+  readonly at?: { readonly base: ForkBase; readonly tail: readonly SignedFact[]; readonly engine: DomainFoldEngine }
   /** Domain to fork (defaults to the first domain). */
   readonly domain?: string
   /** Optional SQLite-CAS inputs for `forkMode: 'clean-fork'` disclosure-scoped reconstruction via `@chronolog/derivations`. */

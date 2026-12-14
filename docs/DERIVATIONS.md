@@ -105,6 +105,32 @@ derivations in a copy-on-write in-memory CAS. Cold reads consult the parent CAS 
 fetches and outputs stay in the overlay. It cannot be shared or published and closing it discards
 its local content. Scratchpads do not follow the parent by default.
 
+**Reading a past moment.** `app.readViewAt({ factId })` (or `{ atMs }`) is a `LogReadView` of the
+application just after that write in this device's fold order (or after every write at or before
+that time), with `at: { factId, authorTimeMs, final, pending, withheld }` and `cost: { reused,
+folded }`. Each domain goes on from the furthest engine this device kept at or before the moment
+(a copy of the live fold kept every 64 facts, the live or settled fold, a copy an earlier read of
+the past kept, else the checkpoint or genesis) and folds the facts after it with the answers this
+device recorded (executed or proved) and the claims it trusts. A session that executes trusts its
+own claims there, so its answers outlive a reopen. Nothing runs: a step neither answers stays
+pending (`at.pending` names it, and its domain shows the state before its fact), and content is
+fetched as the fold asks for it, as in any fold. The view commits to the authority and bindings as
+of the moment and to no local view, so its state root and query answers are those of a replica that
+folded exactly up to the moment, also after a reopen and on a cold replica. It refuses with
+`TIME_TRAVEL_UNKNOWN_FACT`, `TIME_TRAVEL_BEFORE_HISTORY` (before the log, or before a domain's
+checkpoint, whose history this device does not hold) and `TIME_TRAVEL_NO_ACCESS` (a write in a
+private domain this device could not read then or cannot now; `access` says which). Other private
+domains it cannot read are left out and listed in `at.withheld`. The owner port serves it
+(`RemoteLogApplication.readViewAt`). It is a read: it adds no transition to the fold, so the
+bounded fold models are unchanged.
+
+`app.branch({ domain, shared, follow: false, at: { factId } })` starts a branch from that moment,
+folded the same way and then run with the log's own programs and latest bindings. A shared one
+names the moment as its fork base (the final prefix through a time every fact of which is at or
+before it, then the tail through it), which every participant folds. A branch from the past does
+not follow the log (`follow: true` is `BRANCH_AT_FOLLOW_UNSUPPORTED`), a rebase returns it to that
+moment, and a moment with a pending step is `BRANCH_AT_PENDING`.
+
 In the ordinary `executeWasiProcV3` command path, `fd_read` and `fd_pread` copy only the requested ranges from committed drive files and immutable package blobs into guest buffers. A package directory can be inspected without fetching its `libRoot` index. A file stat reads its blob root to determine logical size. The first write to a committed drive file still materializes a writable copy. Repeated append writes grow that copy geometrically. The per-invocation program cache reuses compiled modules on CAS and query retries while each execution gets fresh guest memory.
 
 Compilers that track header identity by inode can set `inputs.packageInodes` to `"path-v1"`. For descendants of `/pkg`, both directory entries and file stat use 2^48 plus the first 48 bits of SHA-256 over the normalized absolute UTF-8 path. Two headers with identical bytes at different paths therefore have independent identities. Older requests retain their original inode values. This option is part of the derivation key.
