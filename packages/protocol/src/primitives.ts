@@ -1,6 +1,6 @@
 import { perfCount, sha256Sync } from '@chronolog/canonical'
 import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
-export { installMLDSA65Module, mldsa65ForgetKeys } from './mldsa65.js'
+export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
 import { ProtocolError, protocolInvariant } from './errors.js'

@@ -286,5 +286,13 @@
     "replace": "['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2',",
     "suite": "packages/records/src/cas-objects.test.ts",
     "test": "refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID"
+  },
+  {
+    "id": "wasm-mldsa65-preload-sync",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "installed ?? await compileWasm(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')",
+    "replace": "installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')",
+    "suite": "packages/protocol/src/mldsa65-load.test.ts",
+    "test": "preload compiles off the first check: the first signature and verification compile nothing on this thread"
   }
 ]

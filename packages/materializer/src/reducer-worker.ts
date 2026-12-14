@@ -8,6 +8,7 @@
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { kernelComputeTasks, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
@@ -418,6 +419,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     if (loopback) { void handle(message).catch(() => undefined); return }
     tail = tail.then(() => handle(message)).catch(() => undefined)
   })
+  // ML-DSA (signature-receipt tasks) compiles asynchronously, not on the first check
+  if (!loopback) void preloadMLDSA65().catch(() => undefined)
   // Announce this worker: until then the host treats a failure as workers being unavailable here.
   post({ t: 'ready' })
 }

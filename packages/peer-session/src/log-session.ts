@@ -18,6 +18,7 @@ interface BodyPeer {
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck } from '@chronolog/kernel'
@@ -539,6 +540,8 @@ export class LogSession {
 
   /** A session that first restores what its store holds (facts, outbox, authority, keys). */
   static async open(options: LogSessionOptions): Promise<LogSession> {
+    // ML-DSA compiles asynchronously here, never on the first check
+    await preloadMLDSA65()
     const session = new LogSession(options)
     await session.#restore()
     return session

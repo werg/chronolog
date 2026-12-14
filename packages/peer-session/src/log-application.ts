@@ -23,7 +23,7 @@ import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chron
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
+import { importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65 } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
@@ -1002,8 +1002,9 @@ export class LogApplicationSession {
     const derive = captureLogDeriveOptions(options.derive)
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
-    const [, { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
+    const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer'),
+      preloadMLDSA65(),
       import('./content.js'),
       import('./content-mirror.js'),
       import('./machine-provider.js'),

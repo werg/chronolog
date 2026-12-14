@@ -9,7 +9,7 @@
  *
  * Callers go through `primitives.ts`, which fixes the context and keeps the verification memo.
  */
-import { compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { MLDSA65_WASM_BASE64 } from './mldsa65-wasm.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SEED_BYTES, MLDSA65_SIGNATURE_BYTES } from './standard-constants.js'
 
@@ -52,11 +52,36 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
   return out
 }
 
+function instantiate(module: WebAssembly.Module): Loaded {
+  const exports = instantiateWasm(module).exports as unknown as MLDSA65Exports
+  return { exports, io: exports.io_ptr(), chunk: exports.chunk_ptr() }
+}
+
+let preloading: Promise<void> | null = null
+
+/**
+ * Compile the module asynchronously and load it, so the first signature or verification finds it
+ * ready instead of compiling ~120 KB synchronously (docs/KERNEL_WORKER.md, "Compiling
+ * WebAssembly"). Session open and worker start call it; calling it again is free. A module given to
+ * `installMLDSA65Module` is used as is.
+ */
+export function preloadMLDSA65(): Promise<void> {
+  if (loaded !== null) return Promise.resolve()
+  preloading ??= (async () => {
+    try {
+      const module = installed ?? await compileWasm(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')
+      loaded ??= instantiate(module)
+    } finally {
+      preloading = null
+    }
+  })()
+  return preloading
+}
+
+/** The loaded module; before any `preloadMLDSA65` finished, compiled here (counted as a sync compile). */
 function load(): Loaded {
   if (loaded !== null) return loaded
-  const module = installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')
-  const exports = instantiateWasm(module).exports as unknown as MLDSA65Exports
-  loaded = { exports, io: exports.io_ptr(), chunk: exports.chunk_ptr() }
+  loaded = instantiate(installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65'))
   return loaded
 }
 
