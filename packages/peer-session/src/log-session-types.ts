@@ -1,7 +1,7 @@
 import type { LogCheckpointClaim, ExportedViewCut } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
-import type { DomainFoldEngine } from '@chronolog/kernel'
+import type { ComputeRunner, DomainFoldEngine } from '@chronolog/kernel'
 import type { CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
@@ -511,6 +511,12 @@ export interface LogSessionOptions {
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
+   * signatures of a batch of peer or service facts and anchor statements are checked there first
+   * and the session's own checks find the receipts. Nothing it accepts or rejects changes.
+   */
+  readonly computePool?: ComputeRunner | null
   /**
    * Run topics bound on-log (`bind` assertions) to pinned modules: the content store holding (and
    * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`

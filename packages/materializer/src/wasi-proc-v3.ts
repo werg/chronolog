@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -1849,7 +1849,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   // Fix 2: global pure-derivation memo hit (context-free!)
   if (drvHash !== undefined && auditMode !== true) {
     const memo = lookupPureWasiProcV3Memo(drvHash)
-    if (memo !== undefined) return memo
+    if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
   }
 
   if (!isRecord(inputs)) {
@@ -1903,6 +1903,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     : descriptor.maxFuel
   const programHash = parseCasRef(descriptor.program)
   const runCanonical = async (instantiate?: WasiProcV3Instantiate): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
+    // The program runs (a jet's engine or the canonical one): counted on the thread that runs it
+    perfCount(instantiate === undefined ? 'wasi-proc-v3.run.canonical' : 'wasi-proc-v3.run.engine')
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
     const treeRoot = wasiDriveRoot(context)
 

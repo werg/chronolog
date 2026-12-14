@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
+import { computeDerivationHash, type ComputePriority, type DerivationRecordV2 } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 
@@ -106,7 +106,17 @@ export interface DeriveRefusal { readonly error: string }
  */
 export interface DeriveHost {
   answer(request: DeriveRequest, view?: DeriveView, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
-  resolve(request: DeriveRequest, view?: DeriveView): Promise<void>
+  resolve(request: DeriveRequest, view?: DeriveView, scheduling?: DeriveScheduling): Promise<void>
+}
+
+/**
+ * How the runs a resolution starts are scheduled on a pooled reducer host (`WorkerReducerHost`):
+ * the priority of the call that asked, and whether that call waits on them (`nested`: a run its
+ * parent is suspended on never queues). Scheduling only: never part of a key, memo or result.
+ */
+export interface DeriveScheduling {
+  readonly priority?: ComputePriority
+  readonly nested?: boolean
 }
 
 const PENDING_BRAND = Symbol.for('chronolog.derivation-pending')

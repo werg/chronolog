@@ -12,6 +12,13 @@ pnpm tsx bench/pagelog.bench.ts              # crypto, service time per submit c
 pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS reducer call
 pnpm tsx bench/replay-ci.mjs memory 128 5    # a late-authored fact: time to a query that includes it
 node --import tsx bench/ordered-replay.mjs   # the same, appended vs authored halfway
+
+pnpm tsx bench/content.bench.ts              # blob/content pull: 1 and 16 MiB, 0 and 50 ms RTT
+pnpm tsx bench/coldopen.bench.ts --sizes 400,2000,5000 --json bench/results/coldopen-after.json
+pnpm tsx bench/coldopen.bench.ts --sizes 2000 --stores memory --scenarios reopen --reps 1 --profile /tmp/prof
+pnpm tsx bench/admission.bench.ts --sizes 1,10,30,60,120  # control-op cost as the roster grows
+pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --json out.json [--profile dir]  # page load phases
+pnpm tsx bench/worker-memory.bench.ts        # RSS of a worker with QuickJS + SQLite-wasm loaded
 ```
 
 The v2 session benchmarks (`coldopen`, `coldmerge`, `admission`, `admission-calls`,
@@ -658,9 +665,9 @@ high; wall times are indicative, the test pins counters only):
   of all-busy), and a worker beyond the first stops after 30 s idle. Sequential warm calls never
   start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
 - WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
-  (`ReducerSandbox.runJob`); a worker runs the canonical engine (no `JetRegistry` crosses), so a
-  program with a native jet runs at canonical speed there. Not measured here: no jet ships in this
-  repository; Chronolog OS's wasmtime WASI jet is the case to measure.
+  (`ReducerSandbox.runJob`); a worker runs them with the session's live worker-safe jets
+  (docs/KERNEL_WORKER.md "Jets on workers"). Not measured here: no jet ships in this repository;
+  Chronolog OS's wasmtime WASI jet on a worker is the case to measure (queued).
 - A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
   the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
   load (≈ 0.5 s from source in Node).
@@ -1082,3 +1089,147 @@ Per operation, from `BENCH_TABLES=1 pnpm vitest run --config vitest.bench.config
 | `members` (older stack) | admission mean 232, 579 and 2,156 ms at 100, 250 and 500 members. It grows with the roster; stopped at the 25-minute limit before 1,000 |
 | `content` | 16 MiB public pull 0.97–1.09 s, private 1.36–1.40 s |
 | `coldmerge` | N=200: merge 2.05 s (memory), 3.03 s (native) |
+
+## Where page load time goes (compute-pool phase 1, 2026-12-14)
+
+Measured before building one compute pool for deterministic work (verification, folds,
+derivations). Chronolog main `a20f857a` plus phase timers (`b4b2e02c`). The machine was shared
+(16 cores, load average 20-40), so read the wall times as noisy and compare counts.
+
+`bench/page-load.bench.ts`: a page log served over HTTP by a separate host process
+(`bench/page-load-host.ts`, `LogService` on `node:sqlite`). An owner and three members write
+2,400 facts across three domains: `notes` (public, `chronolog/sql`), `chat` (public, a ring
+module), and `team` (the private group, a ring module). The bench counts the facts the log held:
+notes 960, chat 840, team 600. A measured member opens each phase in a fresh process
+(`bench/page-load-device.ts`, `NativeBytesStore`) and syncs until it holds every final fact.
+Phase timers come from `perfCounters` (`*.ms`). Async timers overlap concurrent work, so they
+overstate CPU time. Per-call hot paths (CBOR encode and decode, SHA-256) are counted only, unless
+the bench runs with `--fine-timers` (`setFinePerfTimers`): timing them costs two clock reads per call. CPU time comes from the `--profile` CPU profiles, one category per sample by
+the nearest named frame (tendriller-perf `scripts/bench/profile-breakdown.mjs`).
+
+### In-process phases (Node 24, one process per open)
+
+| Phase | Ready | Busy CPU | Network | ML-DSA verify | Reduces | Notes |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| cold, checkpoints (admins) | 3.4 s | 0.9 s | 13 calls, 7.6 MB, 0.26 s outstanding | 402 / 176 ms (391 anchor statements) | 0 | install 51 ms, lockbox 19 ms |
+| warm reopen | 0.34-0.42 s | | 5 calls, 3.6 MB | 0 | 0 | authority refold 22-24 ms |
+| cold replay (trust none) | 49.3 s | 25.7 s | 15 calls, 24.1 MB, 2.7 s outstanding | 3,400 / 2.2 s | 2,401 | see below |
+| catch-up, 300 new facts | 9.1 s | 4.8 s | 9 calls, 6.4 MB, 1.2 s outstanding | 418 / 311 ms | 300 | |
+| warm after catch-up | 5.4 s | 5.5 s | 0 | 0 | 300 | main has no device fold snapshot: refolds the tail |
+
+CPU by kind of work (ms, profile samples):
+
+| Phase | QuickJS | domain fold (JS) | ML-DSA | SQLite | CBOR | authority | hashing | decryption | GC | other/root |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold, checkpoints | 83 | 9 | 199 | 31 | 70 | 23 | 21 | 16 | 51 | 339 |
+| cold replay | 10,076 | 5,948 | 2,297 | 1,321 | 1,127 | 411 | 573 | 525 | 554 | 2,134 |
+| catch-up 300 | 1,588 | 708 | 389 | 318 | 480 | 147 | 135 | 91 | 92 | 760 |
+| warm after catch-up | 2,533 | 993 | 21 | 471 | 552 | 196 | 139 | 52 | 107 | 344 |
+
+What the numbers say:
+
+- **A checkpointed cold open does almost no compute.** 0.9 s of the 3.4 s is CPU, and 391 of the
+  402 signature checks are the service's anchor statements. The rest of the time is waiting for
+  the host and the device's storage worker (`NativeBytesStore` answers each request in a
+  `postMessage` round trip; the profile shows ~100 ms gaps after `request@native.ts`). A pool
+  can't speed this path up. Fewer round trips, and verifying the anchor statements off the main
+  thread, can.
+- **Replay is reducer-bound.** Of 25.7 s busy, QuickJS takes 10.1 s and the fold's own JS 5.9 s.
+  4.7 s of the 16.4 s inside `reduce` is `LogAuthorityView.grants(cut)`. Its cache is keyed by
+  the exact cut, and each fact has its own cut, so 2,400 facts evaluate the authority 2,440 times
+  (`fold.authority.at`, 420 ms) and rebuild the grants table 2,400 times. Its inner loop is
+  `authorityAllows` → `ReferenceResult.has` → `tupleKeyHex`; encoding the values takes 1.3 s.
+  Grants only change at an authority fact or at a time rule's boundary. Caching them per register
+  snapshot and validity interval saves about a fifth of replay CPU without a pool.
+- **Signature checks are 2.3 s of replay** (3,400 checks, about 0.65 ms each). They're independent
+  per fact, so they're the first thing to spread over workers.
+- **The per-domain folds overlap.** `fold.rebuild:notes` 14.5 s, `chat` 12.3 s and `team` 4.3 s
+  run concurrently on one thread (async). A pool with one worker per domain (authority first)
+  runs them in parallel; each domain's fold stays sequential.
+- CAS body compression (`encodeCasBody` → zlib) takes 0.9 s of replay on the main thread.
+- No jets were registered on these pages: `jet.resolve` 0, `jet.hit` 0, `jet.audit` 0.
+
+### Memory per worker (`bench/worker-memory.bench.ts`, Node 24)
+
+| Workers | RSS increase, empty workers | RSS increase, QuickJS + SQLite-wasm loaded (2,000-row table) |
+| ---: | ---: | ---: |
+| 1 | 27 MB | 223 MB |
+| 2 | 33 MB | 297 MB |
+| 4 | 77 MB | 543 MB |
+
+The slope is about 17 MB per empty worker and about 107 MB per loaded worker. QuickJS plus
+SQLite-wasm with a 2,000-row table adds about 90 MB, of which about 43 MB is JS heap and 135-152 MB
+is external (wasm memory) in the first worker. At `hardwareConcurrency - 1` workers on an 8-core
+laptop, a loaded pool costs about 750 MB. So the pool keeps domain engines warm only in workers
+that fold that domain, and verification workers load neither QuickJS nor SQLite.
+
+### Browser (Tendriller, Chromium)
+
+Queued (the owner runs measurements): tendriller-perf `scripts/bench/run.mjs --scenarios large
+--large-gap 300 --cpu-profile` against a Tendriller built on this branch, then
+`scripts/bench/profile-breakdown.mjs` on the profiles, per thread (page, session worker).
+
+
+## One worker pool (phase 2, 2026-12-14)
+
+A device runs reducer calls, derivation jobs and **compute tasks** on one pool: the reducer
+host's (`WorkerReducerHost`, docs/KERNEL_WORKER.md "Scheduling" and "Compute tasks"). A compute
+task (`@chronolog/kernel` `compute-pool.ts`) is a pure function of its input, named by `kind`, with
+no sandbox, CAS or host reads, so a worker that ran only tasks never loads QuickJS or SQLite.
+Where any of them runs never changes its answer: on a worker, or on the calling thread through the
+in-process endpoint, which serves the same protocol.
+
+- **Size.** At most `computePoolCap()` active workers: `hardwareConcurrency - 1`, at least 1, and 1
+  on a phone. A worker waiting on a nested run (a `derive` or `topicQuery` host read) does not
+  count, up to a ceiling of the cap plus `nestedWorkers` (8). Past the ceiling, a nested run runs in
+  process instead of waiting for a worker it may itself hold.
+- **Priority.** `own` (this device's writes and queries) > `ingest` > `verify` (backlog) > `long`
+  (derivation jobs, Linux boots). A freed worker takes the most urgent waiting call, first come
+  first served within one. When every worker the cap allows runs long work, `own` and `ingest`
+  work runs in process rather than wait (on a phone, the only worker booting Linux). Priority is
+  scheduling only: it is never posted, keyed or hashed.
+- **Order.** Tasks with the same `chain` run one after another, so one domain's fold stays
+  sequential at any pool size. `runBatch` returns results in input order.
+- **Jets.** One dispatch wherever a run happens (`worker-jets.ts`): the session registry sends a
+  worker its live worker-safe jets and audit rate; the worker resolves and audits as the session
+  would, and reports hits, audits and quarantines back.
+- **Messages.** Structured clones; a `transfer` list moves buffers. No SharedArrayBuffer.
+
+**Signature checks run on the pool first.** A worker checks signatures with the one acceptance
+rule (`verifyMLDSA65Sync`) and returns a receipt for each signature it accepted
+(`collectMLDSA65Receipts`). The session adds the receipts to its verification memo
+(`acceptMLDSA65Receipts`), and its unchanged checks then find them there.
+
+The pool never decides what is accepted. A signature without a receipt, such as a forgery or one
+past the batch limit (half the 4,096-entry memo), is checked on the session thread as before. A page
+log uses its reducer host for this (`OpenLogApplicationOptions.reducerHost`, the default host
+otherwise; `LogSessionOptions.computePool` for a bare session), for these sources:
+- a service page of entries;
+- its anchor statements;
+- a peer's facts, envelopes (outer signature) and anchor statements.
+
+A pool whose workers don't listen yet is skipped, because the session thread would only do the
+same work earlier while the caller waits. A pool without workers runs the same path in process.
+
+`reducer-pool-scheduling.test.ts` checks that a reader's peer ingest of the authority, 12 notes with
+one forged fact, and the anchors with one forged statement comes out identical in four setups: no
+pool, in process, one worker and two workers. The comparison covers accepted, added and rejected
+facts, state, final commands and statuses. With workers, the session thread checks exactly the
+two forgeries (`mldsa65.verify` 2). Without workers, it checks every signature once. Mutations are
+in `tools/mutations/hosts.json`.
+
+Not yet on the pool:
+- **Per-domain folds and pinned programs** as compute tasks (`chain` gives per-domain order).
+- **The inner signature of a private fact.** It is checked after decryption.
+
+Measure with `pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --pool N --json out.json`.
+Here `N` is the most workers (a `createSourceReducerHost({ maxWorkers: N })` as the reader's
+`reducerHost`); 0, or leaving it out, runs the default host in process, with no prewarm. The
+summary line reports these counters per phase:
+- session-thread `verifies`;
+- `poolVerifies` (`pool.worker:mldsa65.verify`);
+- `receipts`;
+- `jetHits` and `jetAudits`;
+- `rssMB`.
+
+Numbers on the unified pool: queued (CHECK REQUEST, page-load `--pool 0/1/4`).

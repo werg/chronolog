@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   decryptEpochPayload,
   encryptEpochPayload,
@@ -202,13 +202,13 @@ export async function openGroupLockbox(params: {
     recipientHex: params.lockbox.recipientHex,
     keyCommitment: params.lockbox.keyCommitment,
   })
-  const opened = await mlkemOpenBase(
+  const opened = await perfTimeAsync('decrypt.lockbox', () => mlkemOpenBase(
     params.identity.wrapSecretKey,
     params.lockbox.encapsulatedKey,
     params.lockbox.ciphertext,
     info,
     aad,
-  )
+  ))
   if (opened.length !== 32 && opened.length !== 64) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
   const epochKey = opened.slice(0, 32)
   if (epochKeyCommitment(epochKey) !== params.lockbox.keyCommitment) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
@@ -369,11 +369,11 @@ export async function decryptFactFromGroup(
     label: envelope.label,
     epoch: envelope.epoch,
   })
-  const plaintext = await decryptEpochPayload(
+  const plaintext = await perfTimeAsync('decrypt.fact', () => decryptEpochPayload(
     groupKey,
     { epoch: BigInt(envelope.epoch), nonce, ciphertext },
     aad,
-  )
+  ))
   const fact = decodeSignedFact(plaintext)
   if (options.signatureChecked !== true && !verifySignedFact(fact)) {
     throw new Error('DECRYPTED_FACT_INVALID_SIGNATURE')

@@ -54,6 +54,12 @@ export interface ModuleProgramOptions {
   readonly queryFuel?: number
   /** The `chronolog:derive` host of a binding that is granted derivations (see `bindingDerivations`). */
   readonly deriveHost?: (binding: BindRegister) => DeriveHost | undefined
+  /**
+   * This device's author key (hex): folding a fact it signed is this device's write, so its reduce
+   * (and the derivations it waits on) runs as `own` work on a pooled host; any other fact's as
+   * `ingest`. Scheduling only: never part of the call's result.
+   */
+  readonly localAuthor?: string
 }
 
 /**
@@ -275,6 +281,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         },
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
+        priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',
         contentReads: { declared: declaredContent({ label: ctx.label, parts: ctx.updates.map(u => ({ kind: 'command', topic: u.topic, command: u.command, input: u.input })), content: ctx.content }) },
       }
       const res = await options.sandbox.invoke(invocation)

@@ -2,8 +2,8 @@
 import { Worker } from 'node:worker_threads'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 
-/** The pool's timing (`WorkerReducerHostOptions`) passes through unchanged. */
-export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
+/** The pool's size and timing (`WorkerReducerHostOptions`) pass through unchanged. */
+export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'maxWorkers' | 'nestedWorkers' | 'agingMs' | 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
   /** The reducer worker module (`@chronolog/peer-session/reducer-worker`), or with `eval`, script source starting it. */
   readonly workerUrl: URL | string
   readonly eval?: boolean
@@ -53,6 +53,9 @@ export function createNodeReducerHostAt(options: NodeReducerHostOptions): Worker
     })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
+    ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
+    ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
     ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
     ...(options.spareAfterMs === undefined ? {} : { spareAfterMs: options.spareAfterMs }),

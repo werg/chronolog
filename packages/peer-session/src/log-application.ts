@@ -21,7 +21,7 @@ import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeer
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
-import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry } from '@chronolog/kernel'
+import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -1012,7 +1012,10 @@ export class LogApplicationSession {
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
     const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
     // The materializer (loaded above) registers the in-process endpoint a worker host falls back to
-    const sandbox = options.sandbox ?? (options.reducerHost ?? defaultReducerHost()).sandbox({
+    const reducerHost = options.reducerHost ?? defaultReducerHost()
+    // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
+    const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
+    const sandbox = options.sandbox ?? reducerHost.sandbox({
       builtins,
       ...(resolvedJetRegistry !== undefined ? { jetRegistry: resolvedJetRegistry } : {}),
       ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
@@ -1027,6 +1030,7 @@ export class LogApplicationSession {
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(computePool !== null ? { computePool } : {}),
     })
     const app = new LogApplicationSession(session, derive?.attest ?? false, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,

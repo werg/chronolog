@@ -5,16 +5,16 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf } from './d
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorSignatureCheck, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { STANDARD_REGISTRY } from './program-registry.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
+import { computeFactId, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, parseCasRef, plainCasTransferBody, readBlobDag } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
@@ -432,6 +432,7 @@ export class LogSession {
     }
     this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
+    this.#computePool = options.computePool ?? null
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
@@ -444,6 +445,8 @@ export class LogSession {
       logId: options.logId,
       cas: modules.cas,
       sandbox: modules.sandbox,
+      // This device's writes fold as `own` work on a pooled host
+      localAuthor: this.identity.publicKeyHex,
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
       deriveHost: binding => {
         const descriptors = bindingDerivations(binding)
@@ -2476,6 +2479,15 @@ export class LogSession {
    */
   async #ingestEntries(domain: string, entries: readonly StoredLogEntry[], source: 'service' | 'store' = 'service'): Promise<{ added: number; locked: boolean }> {
     const ingested: string[] = []
+    if (source === 'service' && this.#computePool !== null) {
+      const checks: SignatureCheck[] = []
+      for (const e of entries) {
+        if (e === null || typeof e !== 'object' || this.#holdsVerified(domain, e)) continue
+        if (e.publicFact !== undefined) checks.push({ fact: e.publicFact })
+        else if (e.encryptedEnvelope !== undefined) checks.push({ envelope: e.encryptedEnvelope })
+      }
+      await this.#prewarm(checks, 'ingest')
+    }
     try {
       return await this.#ingestEntriesNow(domain, entries, ingested, source === 'store')
     } finally {
@@ -2539,6 +2551,29 @@ export class LogSession {
     return { added, locked: false }
   }
 
+  readonly #computePool: ComputeRunner | null
+
+  /**
+   * Check these signatures on the compute pool's workers first (`prewarmSignatures`): the checks
+   * that follow find the receipts. Without a pool, or before its workers run, nothing happens.
+   */
+  async #prewarm(checks: readonly SignatureCheck[], priority: ComputePriority): Promise<void> {
+    if (this.#computePool === null || checks.length === 0) return
+    try { await prewarmSignatures(this.#computePool, checks, priority) } catch { /* every signature is still checked here */ }
+  }
+
+  /** Anchor statements' signatures for `#prewarm` (none a book already holds is left out: `add` skips those itself). */
+  #anchorChecks(statements: readonly AnchorStatement[]): SignatureCheck[] {
+    const checks: SignatureCheck[] = []
+    if (this.#computePool === null) return checks
+    for (const s of statements) {
+      if (s === null || typeof s !== 'object') continue
+      const check = anchorSignatureCheck(s)
+      if (check !== null) checks.push(check)
+    }
+    return checks
+  }
+
   /** Whether this device holds a public entry's fact as verified already (its id hashes the fact with its signature). */
   #holdsVerified(domain: string, e: StoredLogEntry): boolean {
     if (e.publicFact === undefined) return false
@@ -2582,7 +2617,10 @@ export class LogSession {
       const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter,
         ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
       if (typeof response.next !== 'string' || typeof response.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
-      if (response.anchors.length > 0) this.#takeAnchors(response.anchors)
+      if (response.anchors.length > 0) {
+        await this.#prewarm(this.#anchorChecks(response.anchors), 'ingest')
+        this.#takeAnchors(response.anchors)
+      }
       anchorsAfter = response.nextAnchors
       this.#anchorCursors.set(domain, anchorsAfter)
       const page = await this.#ingestEntries(domain, response.entries)
@@ -2694,7 +2732,7 @@ export class LogSession {
         if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       }
     }
-    engine.importState({ ...cp.state, settledHeight: -1 })
+    perfTime('checkpoint.import', () => engine.importState({ ...cp.state, settledHeight: -1 }))
     return engine
   }
 
@@ -3150,6 +3188,7 @@ export class LogSession {
       ok.push(s)
     }
     if (ok.length === 0) return { accepted, rejected }
+    await this.#prewarm(this.#anchorChecks(ok), 'ingest')
     const changed = this.#takeAnchors(ok, false, (s, result) => {
       // A statement not taken for its signature (the check just made is remembered) is the peer's forgery
       if ((result === 'invalid' || result === 'future') && !verifyAnchorStatement(s)) rejected++
@@ -3190,6 +3229,7 @@ export class LogSession {
    */
   async ingestAnchors(statements: readonly AnchorStatement[]): Promise<number> {
     this.#assertOpen()
+    await this.#prewarm(this.#anchorChecks(statements), 'verify')
     const before = [...this.#anchors.values()].reduce((n, b) => n + b.version, 0)
     const changed = this.#takeAnchors(statements)
     await this.#refold(changed)
@@ -3664,6 +3704,10 @@ export class LogSession {
   }
 
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
+    return perfTimeAsync(`fold.rebuild:${domain}`, () => this.#foldDomainEngineTimed(domain))
+  }
+
+  async #foldDomainEngineTimed(domain: string): Promise<void> {
     this.#folding.add(domain)
     // A fold that stops part way leaves the live engine part way: nothing goes on from it
     let done = false
@@ -3901,15 +3945,30 @@ export class LogSession {
     let rejected = 0
     const entries: StoredLogEntry[] = []
     const known = this.#knownFacts.get(domain)
+    const held = (id: string): boolean => domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true : known!.has(id)
+    // Behind the checkpoint this domain started from: its state holds it, nothing to check or keep
     const floor = this.#checkpointBases.get(domain)?.throughMs
+    const behind = (f: SignedFact): boolean => floor !== undefined && (f.authorTime ?? 0) <= floor
+    // Ids computed for the pool's checks, kept for the loop below (which decides everything again)
+    const ids = new Map<SignedFact, string>()
+    if (this.#computePool !== null) {
+      const checks: SignatureCheck[] = []
+      for (const f of facts) {
+        try {
+          if (domainLabel(spec) !== 'public' || f.label !== domainLabel(spec) || !targetMatchesLog(f.target, genesis)) continue
+          const id = computeFactId(f)
+          ids.set(f, id)
+          if (!held(id) && !behind(f)) checks.push({ fact: f })
+        } catch { /* refused below */ }
+      }
+      await this.#prewarm(checks, 'ingest')
+    }
     for (const f of facts) {
       let id: string
       try {
         if (domainLabel(spec) !== 'public' || f.label !== domainLabel(spec) || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }
-        id = computeFactId(f)
-        const held = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true : known!.has(id)
-        // Behind the checkpoint this domain started from: its state holds it, nothing to check or keep
-        if (held || (floor !== undefined && (f.authorTime ?? 0) <= floor)) { accepted.push(id); continue }
+        id = ids.get(f) ?? computeFactId(f)
+        if (held(id) || behind(f)) { accepted.push(id); continue }
         if (!verifySignedFact(f)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       accepted.push(id)
@@ -3954,6 +4013,17 @@ export class LogSession {
     const added: string[] = []
     let rejected = 0
     const floor = this.#checkpointBases.get(domain)?.throughMs
+    if (this.#computePool !== null) {
+      const checks: SignatureCheck[] = []
+      for (const env of envelopes) {
+        if (env === null || typeof env !== 'object' || env.label !== domainLabel(spec)) continue
+        const named = env.outerNoticeHeader?.factHash
+        if (named !== undefined && known.has(named)) continue
+        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) continue
+        checks.push({ envelope: env })
+      }
+      await this.#prewarm(checks, 'ingest')
+    }
     for (const env of envelopes) {
       let fact: SignedFact
       try {

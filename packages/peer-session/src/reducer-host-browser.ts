@@ -21,6 +21,12 @@ export interface BrowserReducerHostOptions {
   readonly sqliteWasmModule?: WebAssembly.Module
   /** Start the workers only at `host.start()` (see `WorkerReducerHostOptions.deferStart`). */
   readonly deferStart?: boolean
+  /** See `WorkerReducerHostOptions.maxWorkers` (default hardwareConcurrency − 1, 1 on a phone). */
+  readonly maxWorkers?: number
+  /** See `WorkerReducerHostOptions.nestedWorkers`. */
+  readonly nestedWorkers?: number
+  /** See `WorkerReducerHostOptions.agingMs`. */
+  readonly agingMs?: number
 }
 
 /** Wrap a browser `Worker` as a reducer endpoint. */
@@ -43,5 +49,8 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
     spawn: (index: number) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${index}` })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
+    ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
+    ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
   })
 }

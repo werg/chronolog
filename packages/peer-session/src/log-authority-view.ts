@@ -1,3 +1,4 @@
+import { perfTime } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, evaluateLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -180,7 +181,7 @@ export class LogAuthorityView {
   }
 
   #refold(): void {
-    this.#timeline = evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true)
+    this.#timeline = perfTime('fold.authority', () => evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true))
     this.#times.clear()
     this.#version++
   }
@@ -239,7 +240,7 @@ export class LogAuthorityView {
       registers = snapshot
     }
     const genesis = authorityGenesisOf(this.#genesis)
-    const evaluation = evaluationOf(genesis, registers)
+    const evaluation = perfTime('fold.authority.at', () => evaluationOf(genesis, registers))
     const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
     if (this.#times.size > 64) this.#times.clear()
     this.#times.set(timeMs, at)

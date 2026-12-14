@@ -204,6 +204,15 @@ export function signAnchorStatement(signer: { readonly publicKey: Uint8Array; re
   return statement
 }
 
+/** The statement's signature as a compute pool check (`prewarmSignatures`), or null when it is malformed. */
+export function anchorSignatureCheck(s: AnchorStatement): { readonly mldsa: { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array } } | null {
+  try {
+    return anchorStatementProblem(s) === null ? { mldsa: { publicKey: hexToBytes(s.signer), message: statementBytes(s), signature: s.signature } } : null
+  } catch {
+    return null
+  }
+}
+
 export function verifyAnchorStatement(s: AnchorStatement): boolean {
   try {
     return anchorStatementProblem(s) === null && verifyMLDSA65Sync(hexToBytes(s.signer), statementBytes(s), s.signature)
