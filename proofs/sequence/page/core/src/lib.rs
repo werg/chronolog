@@ -6,8 +6,7 @@
 pub mod mldsa65;
 mod shared;
 use chronolog_mldsa_plan::{chunk_plan, Caps};
-use chronolog_sequence_core::{hash, snapshot_commitment, Expr};
-use shared::{boolean as as_boolean, decode as decode_canonical, eval as evaluate, integer as as_integer, name as is_name, safe as checked, scalar as is_scalar, MAX_SAFE as MAX_SAFE_INTEGER};
+use shared::{hash, snapshot_commitment, Expr, boolean as as_boolean, decode as decode_canonical, eval as evaluate, integer as as_integer, name as is_name, safe as checked, scalar as is_scalar, MAX_SAFE as MAX_SAFE_INTEGER};
 use mldsa65::{StatementEntry, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_cbor::Value as Cbor;
@@ -646,6 +645,20 @@ mod tests {
         let mut p: PageProgram = serde_json::from_str(&w.program).unwrap();
         mutate(&mut p);
         w.program = serde_json::to_string(&p).unwrap();
+    }
+    /// The rules moved from the v2 core keep its bytes: the vectors are computed independently
+    /// (SHA-256 of `u32be len ‖ domain ‖ 0 ‖ bytes`; the snapshot over compact sorted-key JSON).
+    #[test]
+    fn shared_rules_keep_the_v2_bytes() {
+        assert_eq!(hash("chronolog/test", b"abc"), "ce645f5ce78c55e20cd51c5d5f2c0e91f5e45ac0cedb8128e100a65c2485bc4e");
+        let state = json!({"b": 1, "a": [true, null, "x"]});
+        let coverage = vec!["c1".to_string(), "c2".to_string()];
+        assert_eq!(snapshot_commitment(&"ab".repeat(32), &coverage, &state, &[7; 32]).unwrap(), "97cc77c19be33a22c8bc751b4258233f34f63abbcb32dbd1bca0c127529e83ff");
+        assert_eq!(snapshot_commitment("x", &coverage, &state, &[7; 31]).unwrap_err(), "snapshot_salt_length");
+        let text = r#"{"op":"and","args":[{"op":"eq","left":{"op":"field","path":["topic"]},"right":{"op":"literal","value":"ballots"}},{"op":"not","arg":{"op":"exists","path":["x"]}}]}"#;
+        let e: Expr = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&e).unwrap(), text);
+        assert!(serde_json::from_str::<Expr>(r#"{"op":"field","path":[],"extra":1}"#).is_err());
     }
     #[test]
     fn signed_facts_authenticate_and_link_to_the_tally() {
