@@ -330,7 +330,7 @@ This profile supplies the current WASI Preview 1 file/process subset and `chrono
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
 
 - `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
-- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). In a job compiled with `polls: 'io+fuel'`, a package command with a stoppable build runs as a [child process](#child-processes) instead: `waitpid` then waits for it, and with `WNOHANG` answers `EAGAIN` while it runs. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2.
+- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). In a job compiled with `polls: 'io+fuel'`, a package command with a stoppable build runs as a [child process](#child-processes) instead: `waitpid` then waits for it, and with `WNOHANG` answers `EAGAIN` while it runs. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2. A process with 128 children it has not reaped gets `EAGAIN` from `posix_spawn`.
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not the terminal answers `NOTTY` (59), a closed one `BADF`. Only proc-tree processes with a `tty` have a terminal: their standard descriptors and `/dev/tty` (`NXIO` without one). The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL` and `VEOF`, `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. `VTIME`, `VLNEXT`, `VREPRINT`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters and proc-tree `signal`/`resize` deliveries), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
@@ -568,6 +568,10 @@ fact where the job spawned it.
   budget renews each step (`per-transition`) gives a child at most its `maxFuel`. A child that
   uses its own budget ends with SIGXCPU and the job's `waitpid` reports it; one that uses a
   budget it shared with the job leaves the job none, and both end with SIGXCPU.
+- **Process IDs.** A job's tree numbers its processes from one counter: the job is PID 1 with
+  parent 0, a child process sees the PID its parent's `posix_spawn` returned and its parent's
+  PID (`proc_ids`), and a process's children, as processes or inside its step, get PIDs no other
+  process of the tree has had. The job's record keeps the next one (`nextGuestPid`).
 - **Terminal and signals.** Input to a job (`deliver`) reaches its foreground process: the child
   it waits for, down the chain. A signal to a job is queued for every process in that chain, each
   taking it at its next boundary, and `step: true` runs the one in front. Ctrl-C typed at a
@@ -577,19 +581,33 @@ fact where the job spawned it.
   writes shows in the job's `stdoutDelta` in the same fact and joins the job's streams when the
   job next runs.
 - **Pipes.** A child's descriptors 0 to 2 may be pipe ends, as `subprocess.run(capture_output=True)`,
-  `Popen` and a shell pipeline give them. Such a pipe becomes a pipe between processes, kept by
+  `Popen` and a shell pipeline give them, and so may descriptors from 4 on that its spawn passes
+  it explicitly: a file action `dup2(old, fd)` with `fd` above 2, `dup2(fd, fd)` included, keeps
+  `fd` open in the child, as `pass_fds` does (at most 16). Such a pipe becomes a pipe between processes, kept by
   the process tree (`pipes` query): it holds up to 64 KiB, stored as content between steps, and
   knows which processes hold its read and write ends. A blocking read of an empty pipe, a write
   to a full one and a `poll` on such ends wait (`waitReason: 'pipe'`) while another process holds
   the other end; a read once no writer is left is end of file, and a write once no reader is left
   fails with `EPIPE`. In the fact where a step changes a pipe (its bytes or who holds it), the
   processes waiting on it go on (up to the fact's 8 chained quanta; others are left ready to step).
-  A process that ends, by exiting or a signal, lets go of its ends. A descriptor set `O_NONBLOCK`
+  A process that ends, by exiting or a signal, lets go of its ends. A fork (the `fork` command)
+  holds the ends its process holds when it forks and gets a PID of its own; a fork of an earlier
+  step holds none, and the ends its checkpoint has read end of file. A descriptor set `O_NONBLOCK`
   answers `EAGAIN` instead of waiting. Under `polls: 'io+fuel'`, `fd_write` is a wait point like
   `fd_read`.
+- **A child inside the step that would wait on a pipe.** A child running inside its parent's
+  step cannot stop there. When it would wait on a pipe between processes that was there when
+  the step began, and another process can still add bytes (a read) or make room (a write), the
+  step is given up: the process stays as it was before it, its input kept, pays the fuel the
+  step used, and waits (`waitReason: 'pipe'`); once the pipe changes the step runs again from
+  its start. A pipe made in that step, or one that cannot change in its favor (a read of a full
+  pipe, a write that filled an empty one), answers `EAGAIN` as before: such a child gets no more
+  than one pipe's 64 KiB from another process.
 - **What stays inside the step.** A command without a stoppable build, a program file, a child
-  whose descriptor 0 to 2 is a socket, a child's own children, and every child of a one-shot run.
-  A child process gets only descriptors 0 to 2: its other descriptors close, as if close-on-exec.
+  whose descriptor 0 to 2 is a socket, one passed a socket, a file or descriptor 3 (its
+  preopened root), the children of a child inside the step (it cannot wait for them), and every
+  child of a one-shot run. A child process gets its descriptors 0 to 2 and those passed to it:
+  its other descriptors close, as if close-on-exec.
 - **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
   trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
 
@@ -599,9 +617,10 @@ that the reservation covers a running child and is released when it ends, that a
 waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
 that used a shared budget ends the job. The bounded model [ProcessPipes](../specs/tla/ProcessPipes.tla)
 checks that a pipe between processes loses and makes up no byte and holds no more than its
-capacity, that no process waits on a pipe that has already changed (a reader on bytes or on its
-writer's end, a writer on room or on its reader's end), that a process that ended holds no end,
-and that end of file comes only once the writer let go and every byte was read. Tests:
+capacity, that no process waits on a pipe that cannot change for it (a reader on a pipe no writer
+holds or none can add to, a writer on room or on its reader's end), a step given up included, that a process that ended holds no end,
+and that end of file comes only once every writer, a fork of one included, let go and every
+byte was read. Tests:
 `proc-tree-children.test.ts` and `proc-tree-pipes.test.ts`.
 
 ### Who may use a process

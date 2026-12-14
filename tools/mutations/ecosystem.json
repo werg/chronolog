@@ -184,6 +184,62 @@
     "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
   },
   {
+    "id": "ecosystem-pids-tree-counter-not-kept",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "numberPids(cur, self, out);",
+    "replace": "void 0;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "ecosystem-pids-parent-always-job",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const ppid = proc.guestPid === undefined ? 0 : (cur.procs[proc.parentPid]?.guestPid ?? 1);",
+    "replace": "const ppid = proc.guestPid === undefined ? 0 : 1;",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "ecosystem-fork-drops-pipe-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (source === existing) holdPipesOf(cur, pid, childPid);",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
+  },
+  {
+    "id": "ecosystem-fork-shares-its-process-pid",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(guestPid !== undefined ? { guestPid } : {}),",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
+  },
+  {
+    "id": "ecosystem-pipes-given-up-step-drops-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (out.rewound === true) return { ok: true };",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
+    "id": "ecosystem-passed-fd-refused",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "((s.fd >= 0 && s.fd <= 2) || (s.fd >= 4 && s.fd < 1024))",
+    "replace": "(s.fd >= 0 && s.fd <= 2)",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
+    "id": "ecosystem-given-up-first-step-loses-stdio",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(proc.checkpointRoot === null && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),",
+    "replace": "...(proc.step === 0 && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",

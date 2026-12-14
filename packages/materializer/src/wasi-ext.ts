@@ -16,6 +16,16 @@ const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 
 const RIGHTS_FD_READ = 2n, RIGHTS_FD_WRITE = 64n, RIGHTS_POLL = 1n << 27n
 const FDFLAGS_NONBLOCK = 4
 const MAX_ENV_BYTES = 65536, MAX_CWD_BYTES = 4096
+/**
+ * Children a process may have that it has not reaped, and the PID past the last one a namespace
+ * gives (Linux's `PID_MAX_LIMIT`). A job's process tree numbers its processes from one counter.
+ */
+const MAX_CHILDREN = 128, PID_MAX = 4_194_304
+/**
+ * The lowest descriptor a process child can be passed beyond its standard streams (3 is its
+ * preopened root), and how many it can be passed.
+ */
+export const FIRST_PASSED_FD = 4, MAX_PASSED_FDS = 16
 
 interface FileDescription {
   readonly kind: string
@@ -61,9 +71,12 @@ export interface SharedPipeReport {
   readonly write: boolean
 }
 
-/** A process child's standard stream that is an end of a pipe between processes. */
+/**
+ * A process child's descriptor that is an end of a pipe between processes: a standard stream (0 to
+ * 2), or one its parent passed it explicitly (`FIRST_PASSED_FD` or above).
+ */
 export interface SharedStdio {
-  readonly fd: 0 | 1 | 2
+  readonly fd: number
   readonly pipe: string
   readonly end: 'read' | 'write'
 }
@@ -93,6 +106,8 @@ class LocalNetwork {
   nextId = 1
   // PID 1 is the process that owns the namespace; spawned children start at 2.
   nextPid = 2
+  /** The bytes each pipe between processes held when the step began. */
+  readonly sharedAtStart = new Map<string, number>()
 
   create(kind: Endpoint['kind'], domain = 0, type = STREAM): Endpoint {
     const ep: Endpoint = { kind, domain, type, id: this.nextId++, refs: 1, pending: [], packets: [],
@@ -114,6 +129,11 @@ export class ExtDescriptors<F extends FileDescription> {
   readonly handles = new Map<number, number>()
   /** Pipe and socket descriptors set non-blocking. */
   readonly nonblock = new Set<number>()
+  /**
+   * Descriptors above 2 a spawn's file actions named as a `dup2` target, `dup2(fd, fd)` included:
+   * not close-on-exec, so a process child gets them too.
+   */
+  readonly passed = new Set<number>()
   constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0) {}
 
   free(start = 4): number {
@@ -131,6 +151,7 @@ export class ExtDescriptors<F extends FileDescription> {
     if (id === undefined) return this.files.delete(fd) ? 0 : BADF
     this.handles.delete(fd)
     this.nonblock.delete(fd)
+    this.passed.delete(fd)
     this.net.release(id)
     return 0
   }
@@ -275,7 +296,7 @@ export class WasiExt<F extends FileDescription> {
 
   restore(state: StoredWasiExt, load: (id: number) => F | undefined): void {
     if (state.endpoints.length > MAX_ENDPOINTS || state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPPINGS ||
-        state.children.length > 128) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+        state.children.length > MAX_CHILDREN || !(state.nextPid <= PID_MAX)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     this.net.nextId = state.nextId
     this.net.nextPid = Math.max(2, state.nextPid)
     for (const { bytes, ...saved } of state.endpoints) {
@@ -296,29 +317,53 @@ export class WasiExt<F extends FileDescription> {
     }
   }
 
+  /** The PID the next spawned child gets. */
+  get nextPid(): number {
+    return this.net.nextPid
+  }
+
+  /** Number new children from `floor` on: PIDs below it belong to other processes of the job's tree. */
+  reservePids(floor: number): void {
+    if (floor > this.net.nextPid && floor <= PID_MAX) this.net.nextPid = floor
+  }
+
   /** Whether a read or write on `fd` that cannot go on waits for another process: a blocking end of a pipe between processes. */
   waitsElsewhere(fd: number): boolean {
     return this.endpoint(fd)?.shared !== undefined && !this.table.nonblock.has(fd)
   }
 
   /**
-   * Make the pipes whose ends a process child gets as its standard streams pipes between processes,
-   * named `scope:n`. The child gets only fds 0-2: its other descriptors close as if close-on-exec.
-   * Null when one of its streams is a socket: such a child runs inside the step.
+   * Whether a step that waits on `fd` inside a child that runs in the step, and so is run again
+   * from its start, could then get further: the pipe between processes was there when the step
+   * began, and another process can still add bytes (a read) or make room (a write).
+   */
+  waitCanEnd(fd: number, write: boolean): boolean {
+    const ep = this.endpoint(fd)
+    if (ep?.shared === undefined || this.table.nonblock.has(fd)) return false
+    const start = this.net.sharedAtStart.get(ep.shared)
+    return start !== undefined && (write ? start > 0 : start < SHARED_PIPE_CAPACITY)
+  }
+
+  /**
+   * Make the pipes whose ends a process child gets as its standard streams, or that its spawn
+   * passed it explicitly (`passed`), pipes between processes, named `scope:n`. Its other
+   * descriptors close as if close-on-exec. Null when one of them is a socket, or a passed one is
+   * not a pipe end (a file) or below `FIRST_PASSED_FD`: such a child runs inside the step.
    */
   shareStdio(child: ExtDescriptors<F>, scope: string): SharedStdio[] | null {
     const stdio: SharedStdio[] = []
-    for (const fd of [0, 1, 2] as const) {
-      const id = child.handles.get(fd)
-      if (id === undefined) continue
-      const ep = this.endpoints.get(id)!
-      if (ep.kind === 'socket') return null
+    const passed = [...child.passed].sort((a, b) => a - b)
+    if (passed.length > MAX_PASSED_FDS || passed.some(fd => fd < FIRST_PASSED_FD || !child.handles.has(fd))) return null
+    const fds = [0, 1, 2, ...passed].filter(fd => child.handles.has(fd))
+    if (fds.some(fd => this.endpoints.get(child.handles.get(fd)!)!.kind === 'socket')) return null
+    for (const fd of fds) {
+      const ep = this.endpoints.get(child.handles.get(fd)!)!
       if (ep.shared === undefined) {
         const peer = this.peer(ep)
         ep.shared = `${scope}:${Math.min(ep.id, peer?.id ?? ep.id)}`
         if (peer !== undefined) peer.shared = ep.shared
       }
-      stdio.push({ fd, pipe: ep.shared, end: ep.kind })
+      stdio.push({ fd, pipe: ep.shared, end: ep.kind === 'read' ? 'read' : 'write' })
     }
     // Until the step ends the child's ends stay open here: the child holds them from its first step.
     for (const s of stdio) {
@@ -373,6 +418,7 @@ export class WasiExt<F extends FileDescription> {
       r.start = 0
       r.used = 0
       if (pipe !== undefined && pipe.data.length > 0) ringCopy(r, pipe.data, true)
+      if (pipe !== undefined) this.net.sharedAtStart.set(id, pipe.data.length)
       for (const ep of [r, w]) if (ep.refs === 0) this.endpoints.delete(ep.id)
     }
   }
@@ -511,7 +557,7 @@ export class WasiExt<F extends FileDescription> {
     this.host.charge()
     if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > 65536 || count < 0 || count > 256) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (this.net.nextPid > 129) return AGAIN
+    if (this.children.size >= MAX_CHILDREN || this.net.nextPid >= PID_MAX) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
@@ -533,7 +579,10 @@ export class WasiExt<F extends FileDescription> {
         const at = (actions >>> 0) + i * 12, op = view.getInt32(at, true)
         const from = view.getInt32(at + 4, true), to = view.getInt32(at + 8, true)
         let rc: number
-        if (op === 1) rc = child.dup2(from, to)
+        if (op === 1) {
+          rc = child.dup2(from, to)
+          if (!rc && to > 2) child.passed.add(to)
+        }
         else if (op === 2 && !to) rc = child.close(from)
         else if (op === 3 || op === 4) rc = this.launchOption(op, from, to, options)
         else rc = INVAL

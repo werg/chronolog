@@ -1,4 +1,4 @@
-import { ExtDescriptors, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
+import { ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
@@ -231,6 +231,13 @@ export interface WasiProcV3QuantumOutput {
   readonly spawned?: readonly WasiProcV3QuantumSpawn[]
   /** The pipes between processes this process held an end of. */
   readonly pipes?: readonly WasiProcV3QuantumPipe[]
+  /**
+   * A child running inside the step would have waited on a pipe between processes: the step was
+   * given up (`checkpointRoot` is the one it began from) and runs again once the pipe changes.
+   */
+  readonly rewound?: true
+  /** With `quantum.procIds`, or when it started a child process: the PID its next child would get. */
+  readonly nextPid?: number
   /** Signals this quantum's terminal input raised (Ctrl-C): the whole foreground group gets them. */
   readonly ttySignals?: readonly number[]
   readonly httpRequest?: Readonly<Record<string, JsonValue>>
@@ -753,6 +760,8 @@ function buildQuantumWasiHost(init: {
   readonly pipeScope?: string
   /** A new child process's standard streams that are pipe ends. */
   readonly stdio?: readonly SharedStdio[]
+  /** A process of a job's tree: its PID and its parent's as it sees them, and the next PID the tree gives. */
+  readonly procIds?: QuantumProcIds
 }): {
   readonly imports: WebAssembly.Imports
   readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global) => void
@@ -764,6 +773,7 @@ function buildQuantumWasiHost(init: {
   readonly waitReason: () => 'quantum' | 'input' | 'stdin' | 'child' | 'pipe' | `http:${string}`
   readonly waitPid: () => number | undefined
   readonly spawned: readonly WasiProcV3QuantumSpawn[]
+  readonly nextPid: () => number
   /** Release this step's pipes between processes (before `snapshotState`). */
   readonly sharedPipes: () => readonly SharedPipeReport[]
   readonly ttySignals: readonly number[]
@@ -1156,7 +1166,7 @@ function buildQuantumWasiHost(init: {
           ? init.processes(name) : undefined
         // Its pipe ends at fds 0 to 2 become pipes between processes; a socket keeps it in the step.
         const stdio = command !== undefined && init.pipeScope !== undefined ? ext.shareStdio(child, init.pipeScope)
-          : command !== undefined && [0, 1, 2].every(fd => !child.handles.has(fd)) ? [] : null
+          : command !== undefined && [0, 1, 2].every(fd => !child.handles.has(fd)) && child.passed.size === 0 ? [] : null
         if (command !== undefined && stdio !== null) {
           if (spawned.length >= MAX_SPAWNS_PER_QUANTUM) return 6
           spawned.push({
@@ -1251,8 +1261,9 @@ function buildQuantumWasiHost(init: {
     const file = openCommittedVfsFile(cas, existing, partition)
     return file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file)
   }
-  let ext = makeExt(new ExtDescriptors(fds))
+  let ext = makeExt(new ExtDescriptors(fds, undefined, init.procIds?.pid ?? 1, init.procIds?.ppid ?? 0))
   if (init.state.ext) ext.restore(init.state.ext, id => id < 0 ? mappedFiles.get(id) : fds.get(id))
+  if (init.procIds !== undefined) ext.reservePids(init.procIds.nextPid)
   if ((init.pipes?.length ?? 0) > 0 || (init.stdio?.length ?? 0) > 0) {
     extUsed = true
     // A stream that is a pipe end replaces the standard stream at its fd.
@@ -1260,8 +1271,13 @@ function buildQuantumWasiHost(init: {
     ext.openShared(init.pipes ?? [], init.stdio ?? [])
   }
 
-  /** A blocking end of a pipe between processes that cannot go on: the process stops until another one acts on it. */
-  const pipeWait = (fd: number, rc: number): number => {
+  /**
+   * A blocking end of a pipe between processes that cannot go on: the process stops until another
+   * one acts on it. A child running inside the step cannot stop there: the step is given up and
+   * runs again from its start once the pipe changes (`QuantumPipeRewind`), when that can help.
+   */
+  const pipeWait = (fd: number, rc: number, write: boolean): number => {
+    if (rc === 6 && depth > 0 && ext.waitCanEnd(fd, write)) throw new QuantumPipeRewind(startFuel - ((fuel.value as bigint) + fuelFloor))
     if (rc === 6 && depth === 0 && ext.waitsElsewhere(fd)) {
       wantInputYield = true
       wantYieldReason = 'pipe'
@@ -1376,7 +1392,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
-      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false))
+      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false), false)
       const view = dv()
       const mem = u8()
       let total = 0
@@ -1453,7 +1469,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
-      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true))
+      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true), true)
       const view = dv()
       const mem = u8()
       let total = 0
@@ -1807,7 +1823,12 @@ function buildQuantumWasiHost(init: {
       const terminalWait = tty !== undefined && Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
         .some(at => dv().getUint8(at + 8) === 1 && fds.get(dv().getInt32(at + 16, true))?.kind === 'stdin')
       // Another process may make an end of a pipe between processes ready.
-      const pipeWaits = depth === 0 && Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
+      const subscriptions = Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
+      if (depth > 0 && result.block === null && subscriptions.some(at => dv().getUint8(at + 8) !== 0 &&
+          ext.waitCanEnd(dv().getInt32(at + 16, true), dv().getUint8(at + 8) === 2))) {
+        throw new QuantumPipeRewind(startFuel - ((fuel.value as bigint) + fuelFloor))
+      }
+      const pipeWaits = depth === 0 && subscriptions
         .some(at => dv().getUint8(at + 8) !== 0 && ext.waitsElsewhere(dv().getInt32(at + 16, true)))
       if (result.block === null && !terminalWait && !pipeWaits) return 16
       wantInputYield = true
@@ -1982,6 +2003,7 @@ function buildQuantumWasiHost(init: {
     waitReason: () => httpRequest !== null ? `http:${httpRequest.id}` : wantInputYield ? wantYieldReason : 'quantum',
     waitPid: () => httpRequest === null && wantInputYield && wantYieldReason === 'child' ? waitPid : undefined,
     spawned,
+    nextPid: () => ext.nextPid,
     sharedPipes: () => ext.closeShared(),
     ttySignals,
     request: () => httpRequest,
@@ -2163,6 +2185,33 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
 
 const PIPE_ID_RE = /^[A-Za-z0-9._-]{1,64}:[0-9]{1,6}$/u
 
+/**
+ * A child running inside the step would wait on a pipe between processes: the step is given up,
+ * leaving the process as it was before it with the fuel it used, until the pipe changes.
+ */
+class QuantumPipeRewind extends Error {
+  constructor(readonly used: bigint) {
+    super('WASM_CONTINUATION_PIPE_REWIND')
+  }
+}
+
+/** A process of a job's tree (`quantum.procIds`): what `proc_ids` answers, and the next PID the tree gives a child. */
+interface QuantumProcIds {
+  readonly pid: number
+  readonly ppid: number
+  readonly nextPid: number
+}
+
+function procIdsInput(quantum: Record<string, unknown>): { procIds?: QuantumProcIds } {
+  const ids = quantum.procIds as Record<string, unknown> | null | undefined
+  if (ids === null || typeof ids !== 'object') return {}
+  const { pid, ppid, nextPid } = ids
+  if (typeof pid !== 'number' || typeof ppid !== 'number' || typeof nextPid !== 'number' ||
+      !Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid) || !Number.isSafeInteger(nextPid) ||
+      pid < 1 || ppid < 0 || nextPid <= pid || nextPid > 4_194_304) return {}
+  return { procIds: { pid, ppid, nextPid } }
+}
+
 /** A quantum's pipes between processes (`quantum.pipes`), its pipe scope, and a new process's `stdio`. */
 async function sharedPipeInputs(quantum: Record<string, unknown>, first: boolean, cas: ContentAddressedStore, partition: CasPartition): Promise<{ pipes?: SharedPipeState[]; pipeScope?: string; stdio?: SharedStdio[] }> {
   const pipes: SharedPipeState[] = []
@@ -2181,9 +2230,10 @@ async function sharedPipeInputs(quantum: Record<string, unknown>, first: boolean
     pipes.push({ id: p.id, data, readersElsewhere: p.readersElsewhere === true, writersElsewhere: p.writersElsewhere === true })
   }
   const stdio: SharedStdio[] = []
-  for (const raw of first && Array.isArray(quantum.stdio) ? quantum.stdio.slice(0, 3) as unknown[] : []) {
+  for (const raw of first && Array.isArray(quantum.stdio) ? quantum.stdio.slice(0, 3 + MAX_PASSED_FDS) as unknown[] : []) {
     const s = raw as Record<string, unknown> | null
-    if (s === null || typeof s !== 'object' || (s.fd !== 0 && s.fd !== 1 && s.fd !== 2) || typeof s.pipe !== 'string' || !PIPE_ID_RE.test(s.pipe) ||
+    if (s === null || typeof s !== 'object' || typeof s.fd !== 'number' || !Number.isSafeInteger(s.fd) ||
+        (!(s.fd >= 0 && s.fd <= 2) && !(s.fd >= FIRST_PASSED_FD && s.fd < 1024)) || typeof s.pipe !== 'string' || !PIPE_ID_RE.test(s.pipe) ||
         (s.end !== 'read' && s.end !== 'write') || stdio.some(o => o.fd === s.fd)) continue
     stdio.push({ fd: s.fd, pipe: s.pipe, end: s.end })
   }
@@ -2195,11 +2245,12 @@ async function sharedPipeInputs(quantum: Record<string, unknown>, first: boolean
 }
 
 /** The children a quantum started as processes and the signals its terminal input raised. */
-function processOutput(host: { readonly spawned: readonly WasiProcV3QuantumSpawn[]; readonly ttySignals: readonly number[] } | null,
-  pipes: readonly WasiProcV3QuantumPipe[] = []): Pick<WasiProcV3QuantumOutput, 'spawned' | 'ttySignals' | 'pipes'> {
+function processOutput(host: { readonly spawned: readonly WasiProcV3QuantumSpawn[]; readonly ttySignals: readonly number[]; readonly nextPid: () => number } | null,
+  pipes: readonly WasiProcV3QuantumPipe[] = [], numbered = false): Pick<WasiProcV3QuantumOutput, 'spawned' | 'ttySignals' | 'pipes' | 'nextPid'> {
   if (host === null) return {}
   return {
     ...(host.spawned.length > 0 ? { spawned: host.spawned } : {}),
+    ...(numbered || host.spawned.length > 0 ? { nextPid: host.nextPid() } : {}),
     ...(pipes.length > 0 ? { pipes } : {}),
     ...(host.ttySignals.length > 0 ? { ttySignals: host.ttySignals } : {}),
   }
@@ -2369,6 +2420,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       ...(program.profile?.polls === 'io+fuel' && options.commandBuild !== undefined ? { processes: options.commandBuild } : {}),
       childOutput: { stdout: concatBytes(...childOutput.stdout), stderr: concatBytes(...childOutput.stderr) },
       ...await sharedPipeInputs(quantum, prevWasiState === undefined, cas, partition),
+      ...procIdsInput(quantum),
     })
   }
 
@@ -2403,6 +2455,23 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     )
   } catch (err) {
     if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError || err instanceof PendingWasmCompileError) throw err
+    if (err instanceof QuantumPipeRewind) {
+      const used = err.used < 0n ? 0n : err.used
+      // Its memory and step are the ones it began from (none before its first step).
+      const output: Omit<WasiProcV3QuantumOutput, 'memoryRoot'> & { readonly memoryRoot?: string } = {
+        status: 'suspended',
+        waitReason: 'pipe',
+        rewound: true,
+        ...(typeof quantum.checkpointRoot === 'string' ? { checkpointRoot: quantum.checkpointRoot } : {}),
+        ...(prevMemoryRoot !== null ? { memoryRoot: prevMemoryRoot } : {}),
+        stepIndex: prevStepIndex,
+        waitTimeoutMs: null,
+        cumulativeFuelUsed: (prevFuelUsed + used).toString(),
+        quantumFuelUsed: Number(used),
+        usage: { wasmOps: Number(used), jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 },
+      }
+      return { output: output as unknown as JsonValue, reads }
+    }
     // The engine's own stack ran out below the program's metered depth limit: how deep a host
     // can go depends on the engine and the thread, so this is the device's failure, never the
     // process's recorded outcome.
@@ -2480,7 +2549,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       ...(quantum.inspect === true && wasiHost !== null ? { openFds: wasiHost.openFds() } : {}),
       waitReason: wasiHost !== null ? wasiHost.waitReason() : 'quantum',
       ...(wasiHost?.waitPid() !== undefined ? { waitPid: wasiHost.waitPid()! } : {}),
-      ...processOutput(wasiHost, pipes),
+      ...processOutput(wasiHost, pipes, quantum.procIds !== undefined),
       waitTimeoutMs: wasiHost !== null ? wasiHost.waitTimeoutMs() : null,
       checkpointRoot: casRef(ckptHash),
       memoryRoot,
@@ -2509,7 +2578,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     status: 'exited',
     exitCode,
     ...(res.signal !== undefined ? { signal: res.signal } : {}),
-    ...processOutput(wasiHost, pipes),
+    ...processOutput(wasiHost, pipes, quantum.procIds !== undefined),
     value: serializeQuantumReturn(res.value),
     memoryRoot,
     stepIndex: prevStepIndex + 1,

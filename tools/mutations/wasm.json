@@ -464,6 +464,62 @@
     "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
   },
   {
+    "id": "wasm-pids-child-sees-namespace-ids",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "new ExtDescriptors(fds, undefined, init.procIds?.pid ?? 1, init.procIds?.ppid ?? 0)",
+    "replace": "new ExtDescriptors(fds)",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "wasm-pids-tree-floor-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (init.procIds !== undefined) ext.reservePids(init.procIds.nextPid)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "wasm-spawn-unreaped-children-unbounded",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "this.children.size >= MAX_CHILDREN || ",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one"
+  },
+  {
+    "id": "wasm-pipes-inline-wait-not-given-up",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (rc === 6 && depth > 0 && ext.waitCanEnd(fd, write)) throw new QuantumPipeRewind(startFuel - ((fuel.value as bigint) + fuelFloor))\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
+    "id": "wasm-pipes-given-up-for-a-pipe-of-the-same-step",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "return start !== undefined && (write ? start > 0 : start < SHARED_PIPE_CAPACITY)",
+    "replace": "return true",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
+    "id": "wasm-passed-fd-closed-in-child",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (!rc && to > 2) child.passed.add(to)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
+    "id": "wasm-passed-non-pipe-fd-made-a-process",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (passed.length > MAX_PASSED_FDS || passed.some(fd => fd < FIRST_PASSED_FD || !child.handles.has(fd))) return null",
+    "replace": "if (passed.length > MAX_PASSED_FDS) return null",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",

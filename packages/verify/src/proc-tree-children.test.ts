@@ -74,6 +74,40 @@ const LOOP = wasm(`(module
   (memory (export "memory") 1)
   (func (export "_start") (local $i i32) (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l))))`)
 
+// Exits with ten times its PID plus its parent's, as `proc_ids` gives them.
+const WHO = wasm(`(module
+  (import "wasi_ext" "proc_ids" (func $ids (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (drop (call $ids (i32.const 0)))
+    (call $exit (i32.add (i32.mul (i32.load (i32.const 0)) (i32.const 10)) (i32.load (i32.const 4))))))`)
+
+// Spawns and reaps 130 children running inside its step, then spawns children without reaping them
+// until a spawn fails: exits with how many it spawned then, or 99 if none failed or not with EAGAIN.
+const MANY = wasm(`(module
+  (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "/pkg/whoin")
+  (func (export "_start") (local $i i32) (local $rc i32)
+    (loop $reaped
+      (local.set $rc (call $spawn (i32.const 64) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 16)))
+      (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
+      (local.set $rc (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)))
+      (if (local.get $rc) (then (call $exit (i32.add (i32.const 150) (local.get $rc)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $reaped (i32.lt_u (local.get $i) (i32.const 130))))
+    (local.set $i (i32.const 0))
+    (block $full (loop $kept
+      (local.set $rc (call $spawn (i32.const 64) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 16)))
+      (br_if $full (local.get $rc))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $kept (i32.lt_u (local.get $i) (i32.const 200)))))
+    (if (i32.ne (local.get $rc) (i32.const 6)) (then (call $exit (i32.const 99))))
+    (call $exit (local.get $i))))`)
+
 async function fixture(context: TestContext) {
   clearPureWasiProcV3Memo()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -105,11 +139,15 @@ async function fixture(context: TestContext) {
     inline: await pkg('inline', HELLO, { build: false }),
     loop: await pkg('loop', LOOP),
     short: await pkg('short', LOOP, { maxFuel: 3 * QUANTUM }),
+    who: await pkg('who', WHO),
+    whoin: await pkg('whoin', WHO, { build: false }),
+    mid: await pkg('mid', parent('who', 'none')),
   }
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries({
     hello: parent('hello', 'none'), inline: parent('inline', 'none'), loop: parent('loop', 'none'),
     deaf: parent('loop', 'ignore'), short: parent('short', 'ignore'),
+    who: parent('who', 'none'), mid: parent('mid', 'none'), whoin: parent('whoin', 'none'), many: MANY,
   })) {
     descriptors[name] = await putWasiProcV3Descriptor(app.cas, {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
@@ -162,6 +200,28 @@ describe("a job's children are processes", () => {
     expect(await spawn('old', 'inline')).toMatchObject({ outcome: 'accepted' })
     expect(await row('old')).toMatchObject({ status: 'exited', exitCode: 3, step: 1 })
     expect(await row('old.2')).toBeUndefined()
+    const final = await tree()
+    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  })
+
+  it("numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one", async context => {
+    const { tree, row, get, spawn, reopen } = await fixture(context)
+    // The job is PID 1; its child process is the PID its posix_spawn returned, its parent the job.
+    expect(await spawn('one', 'who')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('one.2')).toMatchObject({ command: 'who', status: 'exited', exitCode: 21 })
+    expect(await row('one')).toMatchObject({ status: 'exited', exitCode: 21 })
+    // A child's own child process gets the tree's next PID, not one its parent's siblings had.
+    expect(await spawn('two', 'mid')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('two.2')).toMatchObject({ command: 'mid', status: 'exited', exitCode: 32 })
+    expect(await row('two.2.3')).toMatchObject({ command: 'who', status: 'exited', exitCode: 32 })
+    expect(await row('two')).toMatchObject({ status: 'exited', exitCode: 32 })
+    expect(await get('two')).toMatchObject({ nextGuestPid: 4 })
+    // A child inside the step sees the same numbers.
+    expect(await spawn('three', 'whoin')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('three')).toMatchObject({ status: 'exited', exitCode: 21 })
+    // PIDs go on past 129; the nearest refusal: the 129th child not yet reaped fails with EAGAIN.
+    expect(await spawn('many', 'many', { quantumFuel: 100 * QUANTUM })).toMatchObject({ outcome: 'accepted' })
+    expect(await row('many')).toMatchObject({ status: 'exited', exitCode: 128 })
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })

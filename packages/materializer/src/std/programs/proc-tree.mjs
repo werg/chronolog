@@ -40,6 +40,10 @@ const MAX_PROCS = 256;
 const MAX_INBOX = 128;
 const MAX_REMEMBERED = 128;
 const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
+/** The PID past the last one a job's tree gives (Linux's `PID_MAX_LIMIT`). */
+const PID_MAX = 4194304;
+/** Descriptors beyond its standard streams a process child can be passed. */
+const MAX_PASSED_FDS = 16;
 // Quanta one fact may run beyond its first: children started and parents woken by a child's end.
 const MAX_CHAINED_QUANTA = 8;
 const MAX_PIPES = 64;
@@ -444,7 +448,10 @@ function runAndSettle(cur, proc, tx, ctx, opts, events, chain) {
 function afterQuantum(cur, ran, tx, ctx, events, chain) {
   const self = ran.proc;
   const out = ran.out;
+  // A step given up changed no pipe and started nothing.
+  if (out.rewound === true) return { ok: true };
   const pipesChanged = applyPipes(cur, self, out);
+  numberPids(cur, self, out);
   const nowMs = Number(tx.authorTimestampMs || 0);
   if (self.command && self.parentPid !== null && cur.procs[self.parentPid] && !ended(cur.procs[self.parentPid])) {
     const shown = typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '';
@@ -476,6 +483,35 @@ function afterQuantum(cur, ran, tx, ctx, events, chain) {
   if (!woke.ok) return woke;
   if (ended(cur.procs[self.pid])) return reap(cur, cur.procs[self.pid], tx, ctx, events, chain);
   return { ok: true };
+}
+
+// A fork joins every pipe between processes its process holds an end of, at the same ends.
+function holdPipesOf(cur, from, to) {
+  for (const id of Object.keys(cur.pipes ?? {}).sort()) {
+    const pipe = cur.pipes[id];
+    const add = list => list.includes(from) && !list.includes(to) ? [...list, to].sort() : list;
+    cur.pipes[id] = { ...pipe, readers: add(pipe.readers), writers: add(pipe.writers) };
+  }
+}
+
+// A process of a job's tree sees the PIDs the tree numbers: its own (1 for the job), its parent's
+// (0 for the job) and the next one the tree gives, past every PID its processes have given.
+function procIdsFor(cur, proc) {
+  const leader = cur.procs[proc.group ?? proc.pid];
+  const floor = leader?.nextGuestPid;
+  if (proc.guestPid === undefined && floor === undefined) return null;
+  const pid = proc.guestPid ?? 1;
+  const ppid = proc.guestPid === undefined ? 0 : (cur.procs[proc.parentPid]?.guestPid ?? 1);
+  return { pid, ppid, nextPid: Math.max(floor ?? 2, pid + 1) };
+}
+
+// The tree's next PID once a process's quantum has given some.
+function numberPids(cur, self, out) {
+  if (!Number.isSafeInteger(out.nextPid) || out.nextPid < 2 || out.nextPid > PID_MAX) return;
+  const leaderPid = self.group ?? self.pid;
+  const leader = cur.procs[leaderPid];
+  if (!leader || (leader.nextGuestPid ?? 2) >= out.nextPid) return;
+  cur.procs[leaderPid] = { ...leader, nextGuestPid: out.nextPid };
 }
 
 function signalName(signo) {
@@ -514,10 +550,10 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
       (spawn.maxFuel !== undefined && !(Number.isSafeInteger(spawn.maxFuel) && spawn.maxFuel > 0))) {
     return { ok: false, code: 'proc:invalid_spawn' };
   }
-  // Its pipe streams: ends of pipes its parent holds.
+  // Its descriptors that are pipe ends (standard streams, or passed from 4 on): ends of pipes its parent holds.
   const stdio = spawn.stdio === undefined ? [] : spawn.stdio;
-  if (!Array.isArray(stdio) || stdio.length > 3 || !stdio.every((s, i) => s && typeof s === 'object' &&
-      (s.fd === 0 || s.fd === 1 || s.fd === 2) && stdio.findIndex(o => o.fd === s.fd) === i &&
+  if (!Array.isArray(stdio) || stdio.length > 3 + MAX_PASSED_FDS || !stdio.every((s, i) => s && typeof s === 'object' &&
+      Number.isSafeInteger(s.fd) && ((s.fd >= 0 && s.fd <= 2) || (s.fd >= 4 && s.fd < 1024)) && stdio.findIndex(o => o.fd === s.fd) === i &&
       (s.end === 'read' || s.end === 'write') && typeof s.pipe === 'string' && cur.pipes?.[s.pipe] !== undefined &&
       (cur.pipes[s.pipe].readers.includes(parent.pid) || cur.pipes[s.pipe].writers.includes(parent.pid) || s.pipe.startsWith(parent.pid + ':')))) {
     return { ok: false, code: 'proc:invalid_spawn' };
@@ -759,6 +795,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   if (!(quantumFuel > 0)) return { ok: false, code: 'proc:fuel_budget' };
   const deliveries = proc.inbox.slice();
   const pipes = pipesFor(cur, proc.pid);
+  const procIds = procIdsFor(cur, proc);
   const driveState = typeof ctx.topic === 'function' ? ctx.topic(cur.drive) : undefined;
   const context = driveState != null ? { drive: driveState } : {};
   const out = derive({
@@ -770,11 +807,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
         entry: proc.entry,
         args: proc.args,
         ...(proc.command ? { command: proc.command } : {}),
-        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.checkpointRoot === null && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
         // What names the pipes it shares with its children, the pipes it holds, and a new child's pipe streams.
         ...(proc.wasi ? { pipeScope: proc.pid } : {}),
         ...(pipes.length > 0 ? { pipes } : {}),
-        ...(proc.step === 0 && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),
+        // Its PID and its parent's as the job's tree numbers them, and the next PID the tree gives.
+        ...(procIds !== null ? { procIds } : {}),
+        ...(proc.checkpointRoot === null && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),
         fuelPolicy: proc.halt.fuelPolicy,
         maxFuel: proc.halt.maxFuel,
         quantumFuel,
@@ -828,6 +867,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
+    // A child inside the step would have waited on a pipe between processes: the step was given
+    // up, and the process waits as it was before it, its input kept, until the pipe changes.
+    if (out.rewound === true) {
+      if (out.waitReason !== 'pipe' || (out.checkpointRoot ?? null) !== proc.checkpointRoot) return { ok: false, code: 'proc:invalid_rewind' };
+      Object.assign(next, { inbox: proc.inbox, openFds: proc.openFds, ramRoot: proc.ramRoot, stdout: proc.stdout, stderr: proc.stderr,
+        frame: proc.frame ?? null, tty: proc.tty });
+    }
     const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
     const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' || out.waitReason === 'pipe' ||
       (out.waitReason === 'child' && Number.isSafeInteger(out.waitPid)) ? out.waitReason : 'quantum';
@@ -839,7 +885,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     next.httpRequest = http ? out.httpRequest : null;
     next.waitReason = waitReason;
     next.waitPid = waitReason === 'child' ? out.waitPid : null;
-    next.checkpointRoot = out.checkpointRoot;
+    next.checkpointRoot = out.rewound === true ? proc.checkpointRoot : out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
     next.pendingContinuation = {
       stepId: tx.opId,
@@ -1220,12 +1266,20 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:invalid_capabilities' };
       }
 
+      // A fork of a process of a job's tree is a process of that tree with a PID of its own.
+      const leaderPid = existing.group ?? pid;
+      const guestPid = existing.guestPid !== undefined ? Math.max(cur.procs[leaderPid]?.nextGuestPid ?? 2, existing.guestPid + 1) : undefined;
+      if (guestPid !== undefined && guestPid >= PID_MAX) return { ok: false, code: 'proc:pid_exhausted' };
       const child = {
         ...source,
         capabilities,
         pid: childPid,
         parentPid: pid,
         children: [],
+        ...(guestPid !== undefined ? { guestPid } : {}),
+        // It has no children of its own yet, and nothing set aside for them.
+        ...(source.reserved !== undefined ? { reserved: '0' } : {}),
+        ...(source.reservation !== undefined ? { reservation: '0' } : {}),
         owner: principalOf(tx),
         ownerKey: String(tx.author),
         incarnation: existing.incarnation + 1,
@@ -1246,8 +1300,12 @@ export const procTreeComponent = {
       rememberStep(child, tx);
       child.stateRoot = computeProcRoot(child);
       cur.procs[pid] = { ...existing, children: [...existing.children, childPid] };
+      if (guestPid !== undefined && cur.procs[leaderPid] !== undefined) cur.procs[leaderPid] = { ...cur.procs[leaderPid], nextGuestPid: guestPid + 1 };
       cur.procs[childPid] = child;
       cur.order.push(childPid);
+      // It holds the ends of pipes between processes its process holds now, as after fork(2). A
+      // fork of an earlier step holds none: the ends in its checkpoint read end of file.
+      if (source === existing) holdPipesOf(cur, pid, childPid);
       return {
         ok: true,
         state: cur,
