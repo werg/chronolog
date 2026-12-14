@@ -50,6 +50,7 @@ import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMat
 import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
 import {
   LOG_CHANGED_SIGNAL,
+  NOTICE_MAX_ENTRIES,
   LogSession,
   familyRootOf,
   createPseudonym,
@@ -534,12 +535,27 @@ export const SIGNAL_STREAM_STABLE_MS = 30_000
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
- * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
- * outside the mesh): otherwise the links carried the change, finality included, and it syncs at
- * most every `CHANGE_SYNC_LINKED_MS`.
+ * long for its links to bring what the notice names (`LogChangeNotice.entries`), then syncs unless
+ * it holds every named entry of a domain it reads: a writer outside the mesh, or a fact no link
+ * passed on, is fetched at once. When its links carried the change it syncs at most every
+ * `CHANGE_SYNC_LINKED_MS` (finality comes with the statements its links pass on).
  */
 const CHANGE_LINK_GRACE_MS = 2_000
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
+
+const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
+const NOTICE_ENTRY_ID = /^[0-9a-f]{64}$/u
+
+/** The `[domain, entry id]` pairs a change notice names (`LogChangeNotice`), or `null` when it names none it can vouch for. */
+function noticeEntries(notice: unknown): [string, string][] | null {
+  if (!isRecordLike(notice) || !Array.isArray(notice.entries) || notice.entries.length > NOTICE_MAX_ENTRIES) return null
+  const out: [string, string][] = []
+  for (const e of notice.entries as unknown[]) {
+    if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || typeof e[1] !== 'string' || !NOTICE_ENTRY_ID.test(e[1])) return null
+    out.push([e[0], e[1]])
+  }
+  return out
+}
 
 interface StoredOperation {
   readonly domain: string
@@ -3733,6 +3749,8 @@ export class LogApplicationSession {
 
   /** When the earliest change notice not yet acted on arrived (a member with links), and its check. */
   #changeHeardAt: number | null = null
+  /** What the notices heard since then name (`null`: one could not name them all). */
+  #changeNamed: [string, string][] | null = []
   /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
   #changeSyncAt = Date.now()
 
@@ -3740,14 +3758,21 @@ export class LogApplicationSession {
    * The log's change notice: sync, unless links already carried the change (`CHANGE_*`). A signer
    * of the log's anchor statements always syncs: the sync signs and hands in what it owes.
    */
-  #heardChange(): void {
+  #heardChange(notice: unknown): void {
     if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }
+    const named = noticeEntries(notice)
+    // Lockboxes are on the service alone: a member that lacks a key fetches them now
+    if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#kick(0); return }
+    this.#changeNamed = named === null || this.#changeNamed === null ? null : [...this.#changeNamed, ...named]
     if (this.#changeHeardAt !== null) return
-    const heardAt = this.#changeHeardAt = Date.now()
+    this.#changeHeardAt = Date.now()
     const check = setTimeout(() => {
       this.#changeHeardAt = null
+      const entries = this.#changeNamed
+      this.#changeNamed = []
       if (this.#closed) return
-      if (this.session.linkNewsAt < heardAt - CHANGE_LINK_GRACE_MS) { this.#kick(0); return }
+      // Anything named that no link brought (or a notice that could not say) is fetched now
+      if (entries === null || entries.some(([domain, id]) => this.#readable(domain) && !this.session.holdsEntry(domain, id))) { this.#kick(0); return }
       const now = Date.now()
       if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
       this.#kick(this.#changeSyncAt - now)
@@ -3797,7 +3822,7 @@ export class LogApplicationSession {
         for (const relayed of signals) {
           // The service's notice that the log settled new facts (no participant can send a `$` topic)
           if (relayed.topic === LOG_CHANGED_SIGNAL) {
-            this.#heardChange()
+            this.#heardChange(relayed.payload)
             continue
           }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)

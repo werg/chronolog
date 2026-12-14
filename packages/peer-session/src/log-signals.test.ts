@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
+import { notaryPolicy } from './log-anchors.js'
 import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
@@ -275,6 +276,24 @@ describe('signals on the mesh and the relay', () => {
     await outside.sync()
     await expect.poll(feed, { timeout: 10_000 }).toBe(2)
     expect(syncs).toHaveBeenCalled()
+  }, 120_000)
+
+  it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
+    // The service anchors the log, so no member owes it a sync for its statements
+    const page = await meshPage(3, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    await page.apps[2]!.close()
+    // A writer outside the mesh (the agentic case: a member no link of the reader reaches)
+    const outside = await page.open(2, false)
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
+    const [reader, linked] = page.apps as [LogApplicationSession, LogApplicationSession]
+    await expect.poll(() => reader.peers.list().length, { timeout: 10_000 }).toBe(1)
+    const feed = async () => reader.query<string[]>('feed', null)
+    // Its link brings a fact, and the notice of the outside write comes with the notice of that one
+    await linked.write('feed', 'add', 'over the link')
+    await outside.write('feed', 'add', 'only on the service')
+    // The link carried the first; the second is named by the notice and held by no link: fetched
+    // now, not at a sync ten minutes on
+    await expect.poll(feed, { timeout: 8_000 }).toEqual(expect.arrayContaining(['over the link', 'only on the service']))
   }, 120_000)
 
   it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {

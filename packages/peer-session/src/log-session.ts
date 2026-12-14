@@ -277,6 +277,8 @@ export {
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   LOG_CHANGED_SIGNAL,
+  NOTICE_MAX_ENTRIES,
+  type LogChangeNotice,
 } from './log-session-wire-limits.js'
 export {
   LOG_CHECKPOINT_FORMAT,
@@ -2956,6 +2958,22 @@ export class LogSession {
     let set = ids.get(innerId)
     if (set === undefined) ids.set(innerId, set = new Set())
     set.add(entryId)
+    let held = this.#heldEntryIds.get(domain)
+    if (held === undefined) this.#heldEntryIds.set(domain, held = new Set())
+    held.add(entryId)
+  }
+
+  /** Per domain, the envelope ids of the private facts held (`#noteEntryId`), for `holdsEntry`. */
+  readonly #heldEntryIds = new Map<string, Set<string>>()
+
+  /**
+   * Whether this device holds the entry the service keeps as `entryId` in `domain` (a change
+   * notice names them): a fact by its id, a private fact by its envelope's, or a write the log
+   * refused. A member with links that holds every entry a notice names need not sync for it.
+   */
+  holdsEntry(domain: string, entryId: string): boolean {
+    if (domain === AUTHORITY_DOMAIN) return this.#authorityView?.has(entryId) === true
+    return this.#knownFacts.get(domain)?.has(entryId) === true || this.#heldEntryIds.get(domain)?.has(entryId) === true || this.#refusedWrites.has(entryId)
   }
 
   /** Every id a held fact is known by: its own and its envelopes'. */

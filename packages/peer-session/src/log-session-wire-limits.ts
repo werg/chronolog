@@ -92,3 +92,19 @@ export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewC
 /** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
 export const LOG_CHANGED_SIGNAL = '$log'
+/** Entries one change notice names at most; past this it names none (`entries: null`) and listeners sync. */
+export const NOTICE_MAX_ENTRIES = 32
+
+/**
+ * The payload of a change notice (`LOG_CHANGED_SIGNAL`): a fresh `mark` (a public pull names it, so
+ * a cache in front of the service answers with a page made after the notice), the entries the
+ * service stored since its last notice as `[domain, entry id]` (the id it stores and serves: a
+ * public fact's id, a private fact's envelope id; `null` when it cannot name them all), and
+ * `lockboxes` when it stored key lockboxes. A member with links that already holds every named
+ * entry need not sync for it: its links carried them.
+ */
+export interface LogChangeNotice {
+  readonly mark: string
+  readonly entries: readonly (readonly [string, string])[] | null
+  readonly lockboxes?: true
+}

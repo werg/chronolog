@@ -33,7 +33,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import { signalRecipientDigest, verifyLogSignalFrame, type LogSignalFrame } from './log-signal-frame.js'
 interface HostLogState {
@@ -259,6 +259,7 @@ export class LogService {
         for (const logId of this.#touched) this.#logs.delete(logId)
         this.#seq = null
         this.#appended.clear()
+        this.#announced.clear()
         throw err
       } finally {
         this.#pendingReadNonce = null
@@ -428,6 +429,18 @@ export class LogService {
   }
 
   readonly #appended = new Set<string>()
+  /**
+   * Per log, what its next notice names (`LogChangeNotice`): the entries stored since the last one
+   * (`null` once more than `NOTICE_MAX_ENTRIES`, or after a restore: a listener then syncs), and
+   * whether lockboxes were stored. Statements alone name nothing.
+   */
+  readonly #announced = new Map<string, { entries: [string, string][] | null; lockboxes: boolean }>()
+
+  #announce(logId: string): { entries: [string, string][] | null; lockboxes: boolean } {
+    let a = this.#announced.get(logId)
+    if (a === undefined) this.#announced.set(logId, a = { entries: [], lockboxes: false })
+    return a
+  }
 
   /**
    * Tell a host's pushed listeners (`signalListener`) that these logs hold new facts, anchors or
@@ -447,7 +460,14 @@ export class LogService {
     for (const logId of logs) {
       const ring = this.#ring(logId)
       const log = this.#logs.get(logId)
-      const payload = log === undefined ? null : { mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))) }
+      const announced = this.#announced.get(logId)
+      this.#announced.delete(logId)
+      const payload: LogChangeNotice | null = log === undefined ? null : {
+        mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
+        // Statements alone name nothing: links pass them on, and the next sync takes the rest
+        entries: announced === undefined ? [] : announced.entries,
+        ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
+      }
       this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
     }
   }
@@ -741,7 +761,10 @@ export class LogService {
       if (!boxes.ok) return boxes
       for (const lb of boxes.fresh) this.#putLockbox(log, lb)
       // A member waiting for its key hears of it as of a new fact (it has no timer while pushed)
-      if (boxes.fresh.length > 0) this.#appended.add(logId)
+      if (boxes.fresh.length > 0) {
+        this.#appended.add(logId)
+        this.#announce(logId).lockboxes = true
+      }
       return { ok: true as const, present: boxes.present }
     })
   }
@@ -892,6 +915,11 @@ export class LogService {
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
     this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + entry.factId, key)
     this.#appended.add(logId)
+    const announced = this.#announce(logId)
+    if (announced.entries !== null) {
+      if (announced.entries.length < NOTICE_MAX_ENTRIES) announced.entries.push([entry.domain, entry.factId])
+      else announced.entries = null
+    }
     return entry
   }
 
@@ -2622,6 +2650,7 @@ export class LogService {
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
       this.#appended.add(logId)
+      this.#announce(logId).entries = null
       const log = await this.#getLog(logId)
       // The guest facts the limits count, indexed again (log-guest-quota.ts)
       for (const spec of genesis.domains) {

@@ -622,5 +622,13 @@
     "replace": "    if (this.#closed) return\n    this.#emitStatus()",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "a member a link makes a writer hears it at once and takes its key group's key over the link, with no service request on any side"
+  },
+  {
+    "id": "peers-linked-defers-unheld-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (entries === null || entries.some(([domain, id]) => this.#readable(domain) && !this.session.holdsEntry(domain, id))) { this.#kick(0); return }",
+    "replace": "if (entries === null) { this.#kick(0); return }",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds"
   }
 ]
