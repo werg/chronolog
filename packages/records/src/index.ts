@@ -1,5 +1,6 @@
 export * from './bytes-store.js'
 export * from './cas.js'
+export * from './cas-errors.js'
 export * from './cas-body-encoding.js'
 export * from './cas-retention.js'
 export * from './cas-objects.js'

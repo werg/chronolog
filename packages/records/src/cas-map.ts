@@ -21,7 +21,7 @@
  * update rewrites only the touched path, never a large sibling page.
  *
  * Reads are synchronous over the CAS's RAM tiers (`getSync`) and fault with
- * {@link CasMissingNodeError}; {@link hydrateCasRead} loads the one missing node and retries.
+ * {@link CasMissingNodeError}. `hydrateCasRead` loads the one missing node and retries.
  */
 import {
   assertCanonicalCbor,
@@ -34,6 +34,7 @@ import {
   type CborValue,
 } from '@chronolog/canonical'
 import { computeCasHash, type CasPartition, type ContentAddressedStore } from './cas.js'
+import { CasMissingNodeError } from './cas-errors.js'
 
 export const CAS_MAP_FORMAT = 'chronolog-cas-map/v1'
 /** Entries a leaf holds before it splits into a branch. */
@@ -59,43 +60,6 @@ function positionOf(key: string): string {
   return bytesToHex(sha256Sync(POSITION_BUF))
 }
 const byKey = <T extends readonly [string, ...unknown[]]>(a: T, b: T): number => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
-
-const CAS_MISSING_NODE_BRAND = Symbol.for('chronolog.CasMissingNodeError')
-
-/** A CAS node a synchronous read needs is not in RAM. `hydrateCasRead` loads it and retries. */
-export class CasMissingNodeError extends Error {
-  readonly code = 'CAS_MISSING_NODE'
-  readonly [CAS_MISSING_NODE_BRAND] = true
-  constructor(readonly hash: string, readonly partition: CasPartition | 'any') {
-    super(`CAS_MISSING_NODE: ${hash}`)
-    this.name = 'CasMissingNodeError'
-  }
-  static override [Symbol.hasInstance](value: unknown): boolean {
-    return typeof value === 'object' && value !== null && (CAS_MISSING_NODE_BRAND in value || Object.prototype.isPrototypeOf.call(CasMissingNodeError.prototype, value))
-  }
-}
-
-/**
- * Run a synchronous CAS read, loading each node it faults on until it completes. Retains
- * faulted nodes for the duration of the read so a working set larger than the LRU cache
- * never evicts an already-loaded node across restarts. A node the store does not hold rethrows.
- */
-export async function hydrateCasRead<T>(cas: ContentAddressedStore, read: () => T): Promise<T> {
-  const seen = new Set<string>()
-  const release = cas.retainReads()
-  try {
-    for (;;) {
-      try { return read() } catch (error) {
-        if (!(error instanceof CasMissingNodeError)) throw error
-        const key = `${error.partition}:${error.hash}`
-        if (seen.has(key) || !(await cas.ensureLoaded(error.hash, error.partition, { prefetch: false }))) throw error
-        seen.add(key)
-      }
-    }
-  } finally {
-    release()
-  }
-}
 
 /** Value encoding of one map kind. `kind` is bound into every node, so maps of different kinds never alias. */
 export interface CasMapCodec<V> {

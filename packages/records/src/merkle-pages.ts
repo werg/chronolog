@@ -1,6 +1,6 @@
 import { bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
 import type { CasNode, CasPartition, ContentAddressedStore } from './cas.js'
-import { CasMissingNodeError } from './cas-map.js'
+import { CasMissingNodeError } from './cas-errors.js'
 
 export const MERKLE_PAGE_SIZE = 4096
 export const MERKLE_FANOUT = 64
