@@ -2449,14 +2449,18 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError) throw err
     if (err instanceof QuantumPipeRewind) {
       const used = err.used < 0n ? 0n : err.used
-      const output: WasiProcV3QuantumOutput = {
+      // Its memory and step are the ones it began from (none before its first step).
+      const output: Omit<WasiProcV3QuantumOutput, 'memoryRoot'> & { readonly memoryRoot?: string } = {
         status: 'suspended',
         waitReason: 'pipe',
         rewound: true,
         ...(typeof quantum.checkpointRoot === 'string' ? { checkpointRoot: quantum.checkpointRoot } : {}),
+        ...(prevMemoryRoot !== null ? { memoryRoot: prevMemoryRoot } : {}),
+        stepIndex: prevStepIndex,
         waitTimeoutMs: null,
         cumulativeFuelUsed: (prevFuelUsed + used).toString(),
         quantumFuelUsed: Number(used),
+        usage: { wasmOps: Number(used), jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 },
       }
       return { output: output as unknown as JsonValue, reads }
     }
