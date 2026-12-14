@@ -240,6 +240,9 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
+          // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
+          ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
+          abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),
           isDeterministicCode: isDeterministicSandboxCode,
         })
       },
@@ -308,8 +311,9 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
   ) => {
+    options?.signal?.throwIfAborted()
     const { fact, nowMs } = buildFact(parts, options)
     const base = session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries()))
     const authority: AuthorityOracle = scratchPrograms === null ? base : {
@@ -320,6 +324,10 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         (engine.getBinding(topic) === undefined ? undefined : { account: base.account?.(session.identity.publicKeyHex, position) ?? null }),
     }
     const scratchpad = scratchPrograms !== null
+    const factId = computeFactId(fact)
+    // Its runs may stop at the signal's abort (a one-shot run on a run lane stops at once).
+    const signal = options?.signal
+    if (signal !== undefined) session.abortable.set(factId, signal)
     if (!scratchpad) session.suppressPendingAttestations++
     try {
       const { outcomes } = await session.fold(engine, {
@@ -329,8 +337,15 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         statementTimeMs: nowMs,
         isSettled: false,
       }, undefined, scratchpad ? fetchScratch : undefined)
-      return { factId: computeFactId(fact), outcomes }
+      // An abort while it folded rejects it: the caller keeps nothing of the fold.
+      signal?.throwIfAborted()
+      return { factId, outcomes }
+    } catch (error) {
+      // A run the abort stopped fails the fold: the batch rejects with the reason.
+      signal?.throwIfAborted()
+      throw error
     } finally {
+      if (signal !== undefined) session.abortable.delete(factId)
       if (!scratchpad) session.suppressPendingAttestations--
     }
   }

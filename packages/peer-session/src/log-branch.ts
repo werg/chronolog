@@ -87,16 +87,21 @@ export interface LogBranch {
   readonly logId?: string
   /** Uncommitted accepted submissions currently held on this branch. */
   readonly pending: readonly LogBranchEntry[]
-  /** Run an update batch on the branch using the real reducers, derivations, and `applyFrom`. */
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest'>): Promise<LogBranchSubmitResult>
+  /**
+   * Run an update batch on the branch using the real reducers, derivations, and `applyFrom`. With
+   * `signal`, as for `LogApplicationSession.submit`: an abort rejects it with the signal's reason, at
+   * once for a one-shot run on a run lane (`derive.runLane`), and the branch keeps nothing of the
+   * batch (no pending entry, no state change).
+   */
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
   /** Convenience single-topic write on the branch (mirrors `app.write`). */
   write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   /** Query a topic against the branch's current state. */
   query(topic: string, input: unknown): Promise<unknown>
   /** Read a topic's raw folded state from the branch. */
   topicState(topic: string): unknown
-  /** Preview a submission against the branch's current state without keeping its mutations. */
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
+  /** Preview a submission against the branch's current state without keeping its mutations. `signal`: as for `submit`. */
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
   /** Subscribe to branch state updates (local submits, rebases, or shared-branch syncs). */
   subscribe(listener: () => void): () => void
   /** Rebase a local branch onto the parent log's current state (or sync a shared branch). */
@@ -124,7 +129,7 @@ export interface SessionBranchEngine {
   query(topic: string, input: unknown): Promise<unknown>
   apply(
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
   ): Promise<{
     readonly factId: string
     readonly accepted: boolean
@@ -133,7 +138,7 @@ export interface SessionBranchEngine {
   }>
   simulate(
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
   ): Promise<{
     readonly factId: string
     readonly outcomes: readonly CommandOutcomeRecord[]

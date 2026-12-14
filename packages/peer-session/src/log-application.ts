@@ -4214,12 +4214,14 @@ export class LogApplicationSession {
       get pending() { return [...pending] },
       submit: async (submission): Promise<LogBranchSubmitResult> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        submission.signal?.throwIfAborted()
         await rebasing
         this.#checkAssumptions(domain, submission.assumes)
         const parts = checkUpdates(submission.updates)
         const res = await engine.apply(parts, {
           ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
           ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         })
         const mapped = mapBranchOutcomes(parts, res.outcomes)
         if (res.accepted) {
@@ -4248,12 +4250,14 @@ export class LogApplicationSession {
       topicState: topic => engine.topicState(topic),
       simulate: async (submission): Promise<LogSimulation> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        submission.signal?.throwIfAborted()
         await rebasing
         this.#checkAssumptions(domain, submission.assumes)
         const parts = checkUpdates(submission.updates)
         const res = await engine.simulate(parts, {
           ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
           ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         })
         return { outcomes: mapBranchOutcomes(parts, res.outcomes), states: res.topicStates }
       },
