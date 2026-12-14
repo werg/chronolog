@@ -27,7 +27,8 @@ import { derive } from 'chronolog:derive';
 import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
-    const stdin = 'cas:sha256-' + put(tx.payload.stdin);
+    // Input the submitter uploaded is named, not carried: a replica holds it only once a run reads it
+    const stdin = tx.payload.stdinRef ?? 'cas:sha256-' + put(tx.payload.stdin);
     const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
       inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
     }, context: null });
@@ -110,20 +111,25 @@ describe('lazy against eager replicas', () => {
         maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
       })
     })
+    const inputs: string[] = []
     for (const stdin of ['one', 'two', 'three']) {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      const stdinRef = casRef((await putBlobDag(app.cas, utf8(stdin), 'public')).hash)
+      inputs.push(stdinRef)
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await app.sync()
     expect(app.costs().executedSteps).toBe(3)
 
     const lazyIdentity = createLogIdentity(), eagerIdentity = createLogIdentity()
     const heldProgram: boolean[] = []
+    const heldInputs: boolean[] = []
     const lazyOpen = open(TRUST, lazyIdentity)
     const run = await compareLazyEager({
       eager: open(EXECUTE, eagerIdentity),
       lazy: async store => {
         const replica = await lazyOpen(store)
         heldProgram.push(await replica.cas.get(programHash, 'public') !== null)
+        heldInputs.push(await replica.cas.get(inputs[0]!.slice('cas:sha256-'.length), 'public') !== null)
         return replica
       },
       budget: { instantiations: 0, executedSteps: 0, verifiedSteps: 0 },
@@ -133,6 +139,8 @@ describe('lazy against eager replicas', () => {
     expect(run.background.trustedSteps).toBe(3)
     // Folding the log cost the lazy replica the claims' small JSON nodes, never the program
     expect(heldProgram[0]).toBe(false)
+    // nor the input its steps read: forcing them fetches it, as content the run reaches for
+    expect(heldInputs[0]).toBe(false)
     expect(run.lazyAttestation).toMatchObject({ claimed: 3, executed: 0, verified: 0, claimers: [owner.publicKeyHex] })
     expect(run.forced).toMatchObject({ verified: 3, overturned: 0 })
     expect(run.forced.fuel).toBeGreaterThan(0)

@@ -27,13 +27,13 @@ import {
   type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike, type JsonValue,
 } from '@chronolog/protocol'
 import {
-  CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
+  CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PAGE_SIZE, MACHINE_PROFILE,
   putMachineDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
 import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, SovereignFuelMeter, type ComputePriority } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '../../materializer/src/wasi-proc-v3.js'
@@ -508,6 +508,51 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(runtime.usedBy(LOG_ID)).toContain('chronolog:machine')
     expect(phases).toEqual(expect.arrayContaining(['fetching', 'ready']))
     expect(host.poolStats().inProcessCalls).toBe(0)
+  }, 120_000)
+
+  it('a machine run on a worker reports the pages it touched, as in process: the same answer and the same advice', async () => {
+    const { BuiltinRuntime } = await import('@chronolog/materializer/builtin-runtime')
+    const { machineProvider } = await import('../../peer-session/src/machine-provider.js')
+    // A guest that counts in x5 and stores the count to RAM_BASE + 256: it touches the first pages alone
+    const program = new Uint8Array(new Uint32Array([0x00000317, 0x00128293, 0x10533023, 0xff9ff06f]).buffer)
+    const host = `import { open } from 'chronolog:machine';
+export default {
+  derive({ inputs, emulator }) {
+    const m = open({ emulator, snapshot: null, ramRoot: inputs.ramRoot, ramSize: 1048576 });
+    m.step(inputs.cycles);
+    const roots = m.checkpoint();
+    m.close();
+    return { output: roots, reads: {} };
+  },
+  query() { return true; },
+};`
+    const run = async (sandbox: ReducerSandbox) => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const emulator = await cas.put(EMULATOR, [], 'public')
+      const fn = await putMachineDescriptor(cas, {
+        format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
+        host: { module: `cas:sha256-${await cas.put(utf8(host), [], 'public')}`, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
+      })
+      const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: h => { throw new Error(`missing ${h}`) } })
+      ram.writeFrom(0, program)
+      ram.writeFrom((1 << 20) - MACHINE_PAGE_SIZE, new Uint8Array(MACHINE_PAGE_SIZE))
+      const request = { fn, inputs: { ramRoot: `cas:sha256-${ram.commit()}`, cycles: 2000 }, context: null }
+      const table = new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' }, logId: LOG_ID })
+      await table.resolve(request)
+      const answer = table.known(request)!
+      const advice = answer.hotPagesRef === undefined ? null : new TextDecoder().decode((await cas.get(answer.hotPagesRef.slice('cas:sha256-'.length), 'public'))!.bytes)
+      return { outputRoot: answer.outputRoot, advice }
+    }
+    const pool = await readyWorkerHost()
+    const onWorker = pool.sandbox({ builtins: new BuiltinRuntime({ prefetch: false, providers: [machineProvider()] }) })
+    sandboxes.push(onWorker)
+    const inProcess = new QuickJsSandbox()
+    sandboxes.push(inProcess)
+    const reference = await run(inProcess)
+    expect(reference.advice).not.toBeNull()
+    // The sets cross back with the call's answer: a callback cannot be posted to a worker
+    expect(await run(onWorker)).toEqual(reference)
+    expect(pool.poolStats().inProcessCalls).toBe(0)
   }, 120_000)
 })
 

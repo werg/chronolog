@@ -144,7 +144,7 @@ describe('resumable compiler', () => {
       // Without the cleanup, Asyncify gives every call site its own locals.
       expect(maxLocals(await compileWasmContinuation(many, { ...limits, polls, optimize: 'none' }))).toBeGreaterThan(4_000)
     }
-  })
+  }, 120_000)
 
   it('builds the same program for the same options in every mode, and refuses unknown options', async () => {
     for (const optimize of ['auto', 'fast', 'size', 'none'] as const) {

@@ -45,6 +45,7 @@ import type {
   ProgramBuildClaim,
   WasmContinuationCompileOptions,
   DerivationStep,
+  VerifyTally,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, type IdleHandle, type IdleJob } from './idle-prefetch.js'
@@ -958,7 +959,9 @@ export class LogSession {
           if (!table.executes || !table.hasClaimed) continue
           if (target.topic !== undefined && !this.#tableTopics(table, domain).includes(target.topic)) continue
           if (ofFact != null && ![...ofFact.steps.values()].includes(table)) continue
-          const run = await this.#withContent(() => table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table))
+          // One tally across the reruns after a fetch: a step verified before the fault stays counted
+          const tally: VerifyTally = { verified: 0, overturned: [] }
+          const run = await this.#withContent(() => table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table, tally))
           verified += run.verified + run.overturned.length
           overturned += run.overturned.length
         }

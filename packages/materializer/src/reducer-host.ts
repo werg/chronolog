@@ -10,6 +10,7 @@
  *   same host runs its calls on an in-process endpoint: the same messages, proxies and host reads.
  * - `inProcessReducerHost`: a bare `QuickJsSandbox` per kernel (tests and explicit callers).
  */
+import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
 import { applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
@@ -129,7 +130,7 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'localViewReader'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'derive' | 'localViewReader'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
@@ -137,6 +138,8 @@ export interface WireInvocation {
   readonly builtins?: ReducerInvocationInput['builtins']
   readonly topicBindings?: ReducerInvocationInput['topicBindings'] | null
   readonly observeReads: boolean
+  /** The caller takes the working sets of the machines the call ran (`onMachineWorkingSets`): sent back with its answer. */
+  readonly observeWorkingSets?: true
 }
 
 /**
@@ -176,6 +179,8 @@ export type FromWorker =
     /** A job's durable writes, stored before its answer is returned. */
     readonly durable?: readonly WireDurablePut[]
     readonly reads: readonly string[]
+    /** The working sets of the machines the call ran, when it was asked for them (`observeWorkingSets`). */
+    readonly workingSets?: readonly MachineWorkingSet[]
     readonly perf: Readonly<Record<string, number>>
     /** What the call's jets did on a worker, for the session registry (`applyWorkerJetReport`). */
     readonly jets?: WireJetReport
@@ -690,9 +695,10 @@ function invocationPriority(input: ReducerInvocationInput): ComputePriority {
  * (the parity tests compare them). A compute task's are kept apart (`pool.worker:`, `#taskOn`):
  * they count work the session also does itself (its signature checks), and would double it.
  */
-function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void): void {
+function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void, onWorkingSets?: (sets: readonly MachineWorkingSet[]) => void): void {
   for (const put of reply.puts) cas.putSync(put.bytes, put.links, put.partition)
   if (onCasRead !== undefined) for (const hash of reply.reads) onCasRead(hash)
+  if (onWorkingSets !== undefined && reply.workingSets !== undefined) onWorkingSets(reply.workingSets)
   for (const [name, n] of Object.entries(reply.perf)) perfCount(name, n)
 }
 
@@ -784,7 +790,7 @@ class WorkerSandbox implements ReducerSandbox {
       ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas } }
       : { t: 'invoke', id, sid: this.#sid, cid, input: wire, ...(jets === undefined ? {} : { jets }) }
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, { late: reply => { this.#applyJets(reply) } })
-    settle(input.cas, reply, input.onCasRead)
+    settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)
     this.#applyJets(reply)
     return answer(reply, hostFailure) as ReducerInvocationResult
   }
@@ -849,7 +855,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader, priority: _priority, nested: _nested, topics, state, imports, builtins, topicBindings, historyRows, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, localViewReader: _localViewReader, priority: _priority, nested: _nested, topics, state, imports, builtins, topicBindings, historyRows, ...rest } = input
   const wireRest: WireInvocation['rest'] = historyRows === undefined
     ? rest
     : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
@@ -865,6 +871,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
     state: stateRef,
     topics: delta.wire,
     observeReads: input.onCasRead !== undefined,
+    ...(input.onMachineWorkingSets !== undefined ? { observeWorkingSets: true as const } : {}),
   }
   if (mirror.imports !== imports) { mirror.imports = imports; out.imports = imports }
   if (mirror.builtins !== builtins) { mirror.builtins = builtins; out.builtins = builtins }

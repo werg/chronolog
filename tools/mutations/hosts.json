@@ -2,8 +2,8 @@
   {
     "id": "hosts-session-callback-posted",
     "source": "packages/materializer/src/reducer-host.ts",
-    "find": "const { cas: _cas, onCasRead: _onCasRead, derive: _derive, localViewReader: _localViewReader,",
-    "replace": "const { cas: _cas, onCasRead: _onCasRead, localViewReader: _localViewReader,",
+    "find": "const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, localViewReader: _localViewReader,",
+    "replace": "const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, localViewReader: _localViewReader,",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
   },
@@ -398,5 +398,13 @@
     "replace": "  return Math.max(1, Math.floor(cores))",
     "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
     "test": "caps active workers at hardwareConcurrency − 1, at least one, one on a phone; no spawn means in process"
+  },
+  {
+    "id": "hosts-worker-working-sets-dropped",
+    "source": "packages/materializer/src/reducer-worker.ts",
+    "find": "reads: [...reads], ...takeWorkingSets(id), perf, ...(report",
+    "replace": "reads: [...reads], perf, ...(report",
+    "suite": "packages/verify/src/page-log-host-parity.test.ts",
+    "test": "a machine run on a worker reports the pages it touched, as in process: the same answer and the same advice"
   }
 ]

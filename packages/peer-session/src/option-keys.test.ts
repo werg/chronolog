@@ -75,7 +75,7 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
     const base = { genesis, host, identity: creator, store: new MemoryBytesStore(), syncIntervalMs: 0 }
     const where = 'LogApplicationSession.open'
     await expect(LogApplicationSession.open(loose({ ...base, webSocket: false }))).rejects.toThrow(unknown('webSocket', where))
-    await expect(LogApplicationSession.open(loose({ ...base, derive: { policy: null, verify: true } }))).rejects.toThrow(unknown('verify', `${where} derive`))
+    await expect(LogApplicationSession.open(loose({ ...base, derive: { policy: null, verifyAll: true } }))).rejects.toThrow(unknown('verifyAll', `${where} derive`))
     await expect(LogApplicationSession.open(loose({ ...base, derive: { policy: null, processProofs: { verifier: new Uint8Array() } } }))).rejects.toThrow(unknown('verifier', `${where} derive.processProofs`))
     await expect(LogApplicationSession.open(loose({ ...base, checkpoints: { trust: 'none', every: 1 } }))).rejects.toThrow(unknown('every', `${where} checkpoints`))
     await expect(LogApplicationSession.open(loose({ ...base, peers: { maxPeers: 3 } }))).rejects.toThrow(unknown('maxPeers', `${where} peers`))

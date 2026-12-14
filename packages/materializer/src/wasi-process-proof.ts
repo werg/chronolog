@@ -9,7 +9,7 @@ import { readProofBlob } from './proof-blobs.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
-import { MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
+import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
   isInlineWasiProcV3Output,

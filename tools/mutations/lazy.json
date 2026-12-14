@@ -306,8 +306,8 @@
   {
     "id": "lazy-fact-verify-all",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table)",
-    "replace": "table.verifyClaimed()",
+    "find": "table.verifyClaimed(ofFact == null ? undefined : a => ofFact.steps.get(a.keys.execKey) === table, tally)",
+    "replace": "table.verifyClaimed(undefined, tally)",
     "suite": "packages/peer-session/src/log-lazy-replicas.test.ts",
     "test": "badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps"
   },
@@ -670,5 +670,13 @@
     "replace": "        for (const r of resume) this.#options.onBlindResume?.(r.root, r.bytes)\n",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "a lazy resume with no advice is reported, so the rest of its image can come while idle; one with advice is not"
+  },
+  {
+    "id": "lazy-verify-tally-per-attempt",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "a => ofFact.steps.get(a.keys.execKey) === table, tally))",
+    "replace": "a => ofFact.steps.get(a.keys.execKey) === table))",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
   }
 ]

@@ -258,7 +258,7 @@ describe('one pool: scheduling', () => {
     const call = (level: number, run?: DeriveScheduling): Promise<unknown> => sandbox.invoke({
       cas, topics: {}, state: null, perfLabel: `level-${level}`, ...run,
       derive: {
-        resolve: async (_request: unknown, _view: unknown, nested?: DeriveScheduling) => { answers.set(level, level + 1 < depth ? await call(level + 1, nested) : await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })) },
+        resolve: async (_request: unknown, _view: unknown, _factId: string | undefined, nested?: DeriveScheduling) => { answers.set(level, level + 1 < depth ? await call(level + 1, nested) : await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { priority: 'own' })) },
         answer: () => answers.get(level),
       },
     } as never)
@@ -288,7 +288,7 @@ describe('one pool: scheduling', () => {
     const parent = started(sandbox.invoke({
       cas, topics: {}, state: null, perfLabel: 'parent',
       derive: {
-        resolve: async (_request: unknown, _view: unknown, run?: DeriveScheduling) => {
+        resolve: async (_request: unknown, _view: unknown, _factId: string | undefined, run?: DeriveScheduling) => {
           scheduling = run
           parentAsked()
           childResult = await sandbox.invoke({ cas, topics: {}, state: null, perfLabel: 'child', ...run } as never)

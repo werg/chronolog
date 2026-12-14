@@ -5,6 +5,7 @@
  * Invocations and derivation jobs (`derivation-job.ts`) run one at a time in arrival order; CAS and
  * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
+import type { MachineWorkingSet } from './machine-bridge.js'
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { kernelComputeTasks, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
@@ -247,6 +248,14 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(wire.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: wire.nestedQueryMemo }),
   })
 
+  /** The machine working sets each call reported (`observeWorkingSets`), until its answer carries them. */
+  const workingSetsOf = new Map<number, readonly MachineWorkingSet[]>()
+  const takeWorkingSets = (id: number): { workingSets?: readonly MachineWorkingSet[] } => {
+    const sets = workingSetsOf.get(id)
+    workingSetsOf.delete(id)
+    return sets === undefined ? {} : { workingSets: sets }
+  }
+
   /** Ask the session a host read of call `id`. */
   const ask = (id: number) => (read: HostRead): Promise<HostReadReply> => new Promise(resolve => {
     const rid = ++nextRid
@@ -280,6 +289,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       topics: topics.record,
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
+      // A function never crosses: the sets go back with the call's answer
+      ...(wire.observeWorkingSets === true ? { onMachineWorkingSets: (sets: readonly MachineWorkingSet[]) => { workingSetsOf.set(id, sets) } } : {}),
     }
   }
 
@@ -288,7 +299,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     const reads = new Set<string>()
     let value: unknown, error: ReturnType<typeof toWireError> | undefined
     try { value = await call(reads) } catch (cause) { error = toWireError(cause) }
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], perf: {} })
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], ...takeWorkingSets(id), perf: {} })
   }
 
   /** Run one call with `cas` recording its writes (a job's durable ones too); reply with value or error, writes, reads, perf. */
@@ -315,7 +326,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     resetPerfCounters()
     const puts = [...recorded.values()]
     const report = jets.take()
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], perf, ...(report === undefined ? {} : { jets: report }) },
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...takeWorkingSets(id), perf, ...(report === undefined ? {} : { jets: report }) },
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 

@@ -113,6 +113,12 @@ export interface DerivationOverturn {
  */
 export type DerivationBasis = 'executed' | 'claimed' | 'proven'
 
+/** What `verifyClaimed` ran, kept across its calls. */
+export interface VerifyTally {
+  verified: number
+  readonly overturned: DerivationOverturn[]
+}
+
 export interface DerivationAnswer {
   /** The executed descriptor's profile, carried unchanged by publication and verification. */
   readonly profile: DerivationDescriptor['profile']
@@ -905,21 +911,21 @@ export class DerivationTable implements DeriveHost {
   /**
    * Run every answer this replica took from claims. One that matches becomes executed; one that
    * does not is replaced by what running it gave, and reported (`onOverturn`): a fold that used it
-   * must fold again. `select` runs only the answers it picks (a sampled audit).
+   * must fold again. `select` runs only the answers it picks (a sampled audit). `tally` counts
+   * across calls: a caller that runs it again after fetching what a run lacked (an answer verified
+   * before the fault is no longer claimed, so a second call skips it) passes the same one.
    */
-  async verifyClaimed(select?: (answer: DerivationAnswer) => boolean): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
-    let verified = 0
-    const overturned: DerivationOverturn[] = []
+  async verifyClaimed(select?: (answer: DerivationAnswer) => boolean, tally: VerifyTally = { verified: 0, overturned: [] }): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
     for (const a of [...this.#displaced, ...this.#answers.values()]) {
       if (a.basis !== 'claimed' || (select !== undefined && !select(a))) continue
       const overturn = await this.#verifyAnswer(a)
       if (overturn === null) {
-        verified++
+        tally.verified++
         continue
       }
-      overturned.push(overturn)
+      tally.overturned.push(overturn)
     }
-    return { verified, overturned }
+    return { verified: tally.verified, overturned: [...tally.overturned] }
   }
 
   /**
