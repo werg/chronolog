@@ -94,6 +94,26 @@ export class LogSessionStore {
     await this.flush()
   }
 
+  #deviceId: Promise<string> | null = null
+
+  /**
+   * This device's own id for the log: 128 random bits made on first use and kept in the store, so
+   * every reopen of the store answers the same, another store (another device or browser profile)
+   * its own, and two logs on one device ids no service can link.
+   */
+  deviceId(): Promise<string> {
+    return this.#deviceId ??= (async () => {
+      await this.flush()
+      const held = await this.#store.get(this.#prefix + 'd')
+      const id = held === null ? null : decodeKernelCbor(held)
+      if (typeof id === 'string' && /^[0-9a-f]{32}$/u.test(id)) return id
+      const made = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+      this.#put('d', made)
+      await this.flush()
+      return made
+    })()
+  }
+
   putGenesis(genesis: unknown): void {
     this.#put('g', genesis)
   }

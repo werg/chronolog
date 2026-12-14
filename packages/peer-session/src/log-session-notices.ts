@@ -12,6 +12,7 @@ import type { DomainRecord, StoredLogEntry, NoticeSubscription, ProcessedNoticeR
 import { entryFactId } from './log-entries.js'
 import { reportBadNotice, confirmBadNotice } from './log-session-authority-commands.js'
 import { errorMessage } from './log-session-wire-limits.js'
+import { deviceSubscriptionId } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionNoticesAccess {
@@ -26,6 +27,8 @@ export interface LogSessionNoticesAccess {
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
   readonly notificationViews: Map<string, NotificationViewSpec>
   readonly domainSpecs: Map<string, DomainRecord>
+  /** This device's own id for the log (`LogSessionStore.deviceId`; per session with no store). */
+  deviceId(): Promise<string>
 }
 
 /**
@@ -71,11 +74,15 @@ export async function subscribeNotices(session: LogSessionNoticesAccess, params:
       layer1Wakeups: params.layer1Wakeups ?? existing.layer1Wakeups,
     }
   }
+  // Keyed by this device: a reopen replaces the subscription the service holds for it (and what
+  // was queued while closed stays for it); another device of the same principal holds its own
+  const device = await session.deviceId()
   const sub = await session.withHostClock(() => session.host!.registerSubscription(
     session.request('subscribe', session.logId, {
       group: params.group,
       opaqueTags,
       ...(params.layer1Wakeups !== undefined ? { layer1Wakeups: params.layer1Wakeups } : {}),
+      device,
     }),
   ))
   session.subscriptionsByGroup.set(params.group, {
@@ -84,6 +91,21 @@ export async function subscribeNotices(session: LogSessionNoticesAccess, params:
     layer1Wakeups: sub.layer1Wakeups,
   })
   return sub
+}
+
+/**
+ * End this device's notice subscription for `group` at the service (`unregisterSubscription`): for
+ * a real departure (leaving the log, forgetting the device). Closing keeps it, so notices queue
+ * while the device is away. A group this device holds none for is no change (`false`).
+ */
+export async function unsubscribeNotices(session: LogSessionNoticesAccess, group: string): Promise<boolean> {
+  if (!session.host) throw new Error('SESSION_NO_HOST')
+  // A reopened session has not subscribed again: the device's subscription id is known anyway
+  const subscriptionId = session.subscriptionsByGroup.get(group)?.subscriptionId ??
+    deviceSubscriptionId(session.identity.publicKeyHex, session.logId, group, await session.deviceId())
+  const { removed } = await session.withHostClock(() => session.host!.unregisterSubscription(session.request('unsubscribe', session.logId, { subscriptionId })))
+  session.subscriptionsByGroup.delete(group)
+  return removed
 }
 
 export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {

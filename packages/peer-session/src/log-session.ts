@@ -68,7 +68,7 @@ import {
   publishDeclaredContent,
   declarations,
 } from './log-session-authoring.js'
-import { type LogSessionNoticesAccess, subscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
+import { type LogSessionNoticesAccess, subscribeNotices, unsubscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
 import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
 import {
@@ -3209,12 +3209,22 @@ export class LogSession {
 
   // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
 
+  /**
+   * Subscribe this device to `group`'s notices. The service keys the subscription by this device
+   * (`LogSessionStore.deviceId`), so a reopen of the same store replaces it, and closing keeps it:
+   * notices queue while the device is away. `unsubscribeNotices` ends it.
+   */
   subscribeNotices(params: {
     readonly group: string
     readonly selectors: readonly string[]
     readonly layer1Wakeups?: boolean
   }): Promise<NoticeSubscription> {
     return this.#whileOpen(() => subscribeNotices(this.#noticesAccess, params))
+  }
+
+  /** End this device's notice subscription for `group` at the service; none held is no change (`false`). */
+  unsubscribeNotices(group: string): Promise<boolean> {
+    return this.#whileOpen(() => unsubscribeNotices(this.#noticesAccess, group))
   }
 
   pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
@@ -3616,7 +3626,16 @@ export class LogSession {
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
       notificationViews: this.#notificationViews,
       domainSpecs: this.#domainSpecs,
+      deviceId: () => this.#deviceId(),
     }
+  }
+
+  #sessionDeviceId: Promise<string> | null = null
+
+  /** This device's own id for the log: kept in its store, or made once per session with none. */
+  #deviceId(): Promise<string> {
+    if (this.#store !== null) return this.#store.deviceId()
+    return this.#sessionDeviceId ??= Promise.resolve(bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))))
   }
 
   #reconcileAccessView?: LogSessionReconcileAccess

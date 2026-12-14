@@ -126,5 +126,29 @@
     "replace": "      if (false) {",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again"
+  },
+  {
+    "id": "recovery-notice-reopen-adds-subscription",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        : deviceSubscriptionId(checked.signerHex, request.logId, request.body.group, device)\n",
+    "replace": "        : `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`\n",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
+  },
+  {
+    "id": "recovery-notice-key-ignores-device",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "`device-subscription:${subscriberHex}:${logId}:${group}:${device}`",
+    "replace": "`device-subscription:${subscriberHex}:${logId}:${group}`",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
+  },
+  {
+    "id": "recovery-notice-unsubscribe-anyones",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')\n      log.subscriptions.delete(subscriptionId)",
+    "replace": "      log.subscriptions.delete(subscriptionId)",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices"
   }
 ]

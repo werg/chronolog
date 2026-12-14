@@ -104,6 +104,8 @@ export const PUT_ANCHORS_BATCH = 256
 const SEQ_CURSOR = /^s(\d{15})$/u
 const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
 const ANCHOR_CURSOR = /^\d{15}$/u
+/** A device's own id for one log (`LogSessionStore.deviceId`): 128 random bits, hex. */
+const DEVICE_ID = /^[0-9a-f]{32}$/u
 
 /** The author time an entry shows, or null when its envelope hides it. */
 function shownAuthorTime(entry: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): number | null {
@@ -1984,12 +1986,17 @@ export class LogService {
   /**
    * Subscribe the request's signer to notices of one group. A reader of the log may subscribe to
    * its groups; anyone may follow a published export (`export:<view>`), which is public.
+   *
+   * With `device` (a device's own id for this log, `deviceSubscriptionId`), the subscription is
+   * that device's for the group: subscribing again (a reopen) replaces it instead of adding one,
+   * and keeps what is queued for it. Without one, each request makes a new subscription.
    */
   registerSubscription(
     request: SignedHostRequest<{
       readonly group: string
       readonly opaqueTags: readonly string[]
       readonly layer1Wakeups?: boolean
+      readonly device?: string
     }>,
   ): Promise<NoticeSubscription> {
     return this.#run(async () => {
@@ -2001,19 +2008,25 @@ export class LogService {
           throw new Error('SUBSCRIPTION_EXPORT_INVALID')
         }
       }
+      const device = (request.body as { readonly device?: unknown }).device
+      if (device !== undefined && (typeof device !== 'string' || !DEVICE_ID.test(device))) throw new Error('SUBSCRIPTION_DEVICE_INVALID')
       const checked = await this.#checkRequest(log, request, 'subscribe', isExport ? null : 'read')
       if (!checked.ok) throw new Error(checked.reason)
+      // From the single-use request, so it stays unique when the log moves to another service; a
+      // device's own is a function of who, which log, which group and which device
+      const subscriptionId = device === undefined
+        ? `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`
+        : deviceSubscriptionId(checked.signerHex, request.logId, request.body.group, device)
       let existingForSubscriber = 0
       for (const s of log.subscriptions.values()) {
-        if (s.subscriberHex === checked.signerHex) existingForSubscriber += 1
+        if (s.subscriberHex === checked.signerHex && s.subscriptionId !== subscriptionId) existingForSubscriber += 1
       }
       if (existingForSubscriber >= 64) {
         throw new Error('SUBSCRIPTION_LIMIT_EXCEEDED')
       }
       const hardened = this.#hidesMetadata(log, request.body.group)
       const sub: NoticeSubscription = {
-        // From the single-use request, so it stays unique when the log moves to another service
-        subscriptionId: `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`,
+        subscriptionId,
         logId: request.logId,
         subscriberHex: checked.signerHex,
         group: request.body.group,
@@ -2842,6 +2855,14 @@ export const SIGNAL_TTL_MS = 120_000
  * signed facts and requests. Service-internal methods (join attestations, retention, sweeping) are
  * left out; a host exposes them only to its own operator.
  */
+/**
+ * The id of the notice subscription a device holds for `group` (`registerSubscription` with
+ * `device`): the same on every reopen of that device, different for another device of the signer.
+ */
+export function deviceSubscriptionId(subscriberHex: string, logId: string, group: string, device: string): string {
+  return `sub-${bytesToHex(sha256Sync(utf8(`device-subscription:${subscriberHex}:${logId}:${group}:${device}`))).slice(0, 32)}`
+}
+
 export const LOG_SERVICE_METHODS = [
   'info',
   'relaySignalFrame',
