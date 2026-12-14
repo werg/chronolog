@@ -26,6 +26,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
+import type { ContentProgress } from './log-content-progress.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, signedInGuestMaySignal, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
@@ -974,8 +975,10 @@ export class LogApplicationSession {
         }
         const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true }).catch(() => null)
         if (local !== null) return local
-        // Fetch the content's nodes (and everything they link) from the log service, then read here
-        await this.session.fetchContent([rootOf(target)]).catch(() => 0)
+        // Fetch the content's nodes (and everything they link) from the log service, then read here;
+        // a public blob's reference declares its size, so its progress has a total
+        const total = typeof target === 'object' && target.profile === 'chronolog-blob-v2' ? target.bytes : undefined
+        await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined).catch(() => 0)
         return store.get(target, getOptions ?? {})
       },
       // Whether the log holds it: its root node alone answers, never what the root links
@@ -1305,6 +1308,15 @@ export class LogApplicationSession {
   /** What this session paid since it opened (`LogSession.costs`, docs/LAZY_REPLICAS.md). */
   costs(): ReturnType<LogSession['costs']> {
     return this.session.costs()
+  }
+
+  /**
+   * Hear how far each cold content read is: `{ ref, received, total?, done }` (`ContentProgress`),
+   * for "Downloading 12 MB of 40 MB" while a package or blob streams in. `total` only when known.
+   * Throttled; display only (`LogSession.onContentProgress`). Returns the unsubscribe.
+   */
+  onContentProgress(listener: (progress: ContentProgress) => void): () => void {
+    return this.session.onContentProgress(listener)
   }
 
   /**

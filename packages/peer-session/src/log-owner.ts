@@ -44,6 +44,7 @@ import type { DerivationEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { LogPreview, PreviewAttachment } from './log-previews.js'
+import type { ContentProgress } from './log-content-progress.js'
 import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -102,6 +103,7 @@ type OwnerMessage =
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'signal'; readonly subscription: number; readonly signal: LogSignal }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[]; readonly members: readonly LogPresenceMember[] }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'peers'; readonly enabled: boolean; readonly peers: readonly LogPeerInfo[] }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'contentProgress'; readonly progress: ContentProgress }
 
 /**
  * Methods an application adds to its owner (called as `extensions.call(name, args)`), with the
@@ -126,7 +128,7 @@ const READ_METHODS = new Set([
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
   'jetDiagnostics',
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
-  'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read',
+  'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
@@ -203,6 +205,7 @@ export function serveLogApplication(
   })
   /** Leases this attachment holds (released when it detaches). */
   const leases = new Map<number, DemandLease>()
+  let stopProgress: (() => void) | undefined
   let nextLeaseId = 1
   const lease = (id: number) => {
     const found = leases.get(id)
@@ -411,6 +414,11 @@ export function serveLogApplication(
     attestation: (target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }) =>
       typeof target === 'object' && target.factId !== undefined ? session.attestation({ factId: target.factId }) : session.attestation(target),
     costs: (): SessionCosts => plainCosts(session.costs()),
+    // Progress goes to a client only while it listens: a session tracks none while nobody does
+    'contentProgress.watch': (on: boolean) => {
+      stopProgress?.()
+      stopProgress = on ? session.onContentProgress(progress => post({ protocol: LOG_OWNER_PROTOCOL, event: 'contentProgress', progress })) : undefined
+    },
     derivationEvidence: () => session.derivationEvidence,
     'previews.list': (topic: string, previewOptions?: { readonly author?: string }) => session.previews.list(topic, previewOptions),
     'previews.read': (preview: PreviewAttachment) => session.previews.read(preview),
@@ -455,6 +463,7 @@ export function serveLogApplication(
   const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
   return () => {
     port.removeEventListener('message', onMessage)
+    stopProgress?.()
     stopChange()
     stopStatus()
     stopExtension?.()
@@ -637,6 +646,8 @@ export interface RemoteLogApplication {
   }
   readonly status: LogApplicationStatus
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
+  /** The owner's cold content reads as they stream in (`LogApplication.onContentProgress`). */
+  onContentProgress(listener: (progress: ContentProgress) => void): () => void
   sync(): Promise<void>
   setOnline(online: boolean): Promise<void>
   close(): void
@@ -672,6 +683,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   let status: LogApplicationStatus
   const changeListeners = new Set<(change: LogChange) => void>()
   const statusListeners = new Set<(status: LogApplicationStatus) => void>()
+  const progressListeners = new Set<(progress: ContentProgress) => void>()
   const extensionListeners = new Set<(message: unknown) => void>()
   const signalListeners = new Map<number, (signal: LogSignal) => void>()
   let nextSubscription = 1
@@ -713,6 +725,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         peersEnabled = m.enabled
         peerList = m.peers
         each(peerListeners, peerList)
+      } else if (m.event === 'contentProgress') {
+        each(progressListeners, m.progress)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
         grants = m.grants
@@ -1120,6 +1134,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       statusListeners.add(listener)
       return () => {
         statusListeners.delete(listener)
+      }
+    },
+    onContentProgress(listener) {
+      // The owner sends progress while this client has a listener
+      if (progressListeners.size === 0) void call('contentProgress.watch', true).catch(() => {})
+      progressListeners.add(listener)
+      return () => {
+        if (!progressListeners.delete(listener) || progressListeners.size > 0) return
+        void call('contentProgress.watch', false).catch(() => {})
       }
     },
     attestation: ((target?: string | { readonly topic?: string; readonly domain?: string; readonly factId?: string }) =>

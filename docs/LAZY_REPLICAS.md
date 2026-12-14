@@ -240,6 +240,34 @@ const bytes = shown && await app.previews.read(shown)               // one node,
 - `LogSession.previews({ domain, topic, authorHex })` and `readPreview` are the session-level
   calls. Facts the log refused or withdrew show none.
 
+### Content progress
+
+A lazily loaded package or blob streams in when it is first read. A page can show how far it
+is ("Downloading 12 MB of 40 MB"):
+
+```ts
+const stop = app.onContentProgress(({ ref, received, total, done }) => {
+  // ref: 'cas:sha256-…', the blob or the tree a run reads whole (a package)
+  // received: data bytes held so far; total: only when known; done: the read ended
+})
+```
+
+- **What reports.** A whole read reports: `app.content.get(ref)` (and `LogSession.fetchContent`),
+  and a tree that a fold fetches for a run that reads it whole, such as a WASI package. A read
+  of single nodes, such as a range, a page or a claim node, reports nothing. So does a read of
+  content this device already holds.
+- **Bytes.** `received` counts the leaf nodes (the data) under `ref`, including the leaves held
+  before the read, so a resumed read starts where the last one stopped. `total` is present only
+  when the read knows it exactly, from a public blob reference's declared `bytes`. A package tree
+  has no total: it is never estimated.
+- **Timing.** A read reports at most every 100 ms (`CONTENT_PROGRESS_INTERVAL_MS`). The last report
+  has `done: true`; a completed read with a total reports `received === total`.
+- **Display only.** No fold, hash, claim or replay sees it, and it does not change what is fetched
+  or when. The session tracks nothing while no listener is attached.
+- **Page clients.** `connectLogApplication(port).onContentProgress` and `LogSession.onContentProgress`
+  work the same. The owner sends a client's progress only while that client has a listener
+  (`contentProgress.watch`).
+
 ## Verification
 
 - **Bounded model.** `specs/tla/LazyReplicas.tla` folds one step on an eager and a lazy replica:

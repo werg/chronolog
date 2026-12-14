@@ -47,7 +47,13 @@ export async function fetchBoundedContent(
   limits: ContentFetchLimits,
   fetch?: (hashes: readonly string[]) => Promise<ContentResponse>,
   traversal: 'tree' | 'nodes' = 'tree',
-  options: { readonly closure?: boolean } = {},
+  options: {
+    readonly closure?: boolean
+    /** Each node of the graph as it is admitted, held or fetched (`ContentReadProgress.node`). */
+    readonly onNode?: (hash: string, bytes: number, links: readonly string[], fetched: boolean) => void
+    /** After each answer is stored. */
+    readonly onAnswer?: () => void
+  } = {},
 ): Promise<number> {
   const closure = options.closure === true && traversal === 'tree'
   // Capture limits and roots before the first await: a mutable caller cannot expand the budget.
@@ -71,7 +77,7 @@ export async function fetchBoundedContent(
   let edges = 0
   let fetched = 0
   let cursor = 0
-  const admit = (hash: string, encoded: Uint8Array): readonly string[] => {
+  const admit = (hash: string, encoded: Uint8Array, fetched: boolean): readonly string[] => {
     if (encoded.byteLength > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
     bytes += encoded.byteLength
     const node = decodeCasNode(encoded)
@@ -80,6 +86,7 @@ export async function fetchBoundedContent(
     }
     if (node.links.length > maxEdges - edges) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:edges')
     edges += node.links.length
+    options.onNode?.(hash, node.bytes.byteLength, node.links, fetched)
     return traversal === 'tree' ? node.links : []
   }
   while (cursor < pending.length) {
@@ -93,7 +100,7 @@ export async function fetchBoundedContent(
       if (visited.has(hash)) continue
       const encoded = await cas.getRaw(hash, 'public')
       if (encoded === null) { missing.push(hash); continue }
-      const links = admit(hash, encoded)
+      const links = admit(hash, encoded, false)
       visited.add(hash)
       for (const link of links) discover(link)
     }
@@ -127,7 +134,7 @@ export async function fetchBoundedContent(
       if (isCompressedCasBody(encoded)) {
         try { encoded = decodeCasBody(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
       }
-      const links = admit(item.hash, encoded)
+      const links = admit(item.hash, encoded, true)
       answered.add(item.hash)
       children.delete(item.hash)
       captured.push({ hash: item.hash, bytes: encoded, partition: 'public' })
@@ -141,6 +148,7 @@ export async function fetchBoundedContent(
     if (!missing.some(hash => answered.has(hash))) throw new Error('CONTENT_FETCH_NO_PROGRESS')
     await cas.putManyVerified(captured)
     fetched += captured.length
+    options.onAnswer?.()
     for (const hash of answered) {
       // A node the answer carried unasked is discovered here, and is not asked for again.
       if (!discovered.has(hash)) discovered.add(hash)

@@ -430,5 +430,37 @@
     "replace": "",
     "suite": "packages/materializer/src/machine-hot-pages.test.ts",
     "test": "advice nodes are bounded and parsed strictly"
+  },
+  {
+    "id": "lazy-progress-unthrottled",
+    "source": "packages/peer-session/src/log-content-progress.ts",
+    "find": "      if (last !== undefined && now - last < CONTENT_PROGRESS_INTERVAL_MS) return\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "reports each read at most every interval and always its end; tracks nothing without a listener"
+  },
+  {
+    "id": "lazy-progress-held-reported",
+    "source": "packages/peer-session/src/log-content-progress.ts",
+    "find": "    if (fetched) this.#cold.add(root)\n",
+    "replace": "    this.#cold.add(root)\n",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "a tree read whole reports its leaves' bytes as they arrive, under its root, only when something was cold"
+  },
+  {
+    "id": "lazy-progress-interior-counted",
+    "source": "packages/peer-session/src/log-content-progress.ts",
+    "find": "    if (links.length === 0) this.#received.set(root",
+    "replace": "    this.#received.set(root",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "a tree read whole reports its leaves' bytes as they arrive, under its root, only when something was cold"
+  },
+  {
+    "id": "lazy-progress-untotalled",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined)",
+    "replace": "await this.session.fetchContent([rootOf(target)], undefined, undefined)",
+    "suite": "packages/peer-session/src/log-content-progress.test.ts",
+    "test": "a cold blob read reports up to its declared size, a held one nothing, and a page client hears the owner's reads while it listens"
   }
 ]
