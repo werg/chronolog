@@ -3596,25 +3596,52 @@ export class LogApplicationSession {
     }
   }
 
-  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
+  /** A published checkpoint's bundle: its parts, fetched six at a time and joined in claim order. */
+  async #checkpointBundle(bundle: NonNullable<BootCheckpoint['bundle']>): Promise<Uint8Array> {
     const partConcurrency = 6
+    const parts: Uint8Array[] = []
+    const { refs } = bundle
+    for (let i = 0; i < refs.length; i += partConcurrency) {
+      // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in claim
+      // order so the bundle and the first diagnostic are independent of network timing.
+      const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => this.content.get(ref as BlobReference)))
+      for (const part of wave) {
+        if (part.status === 'rejected') throw part.reason
+        if (part.value === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+        parts.push(part.value)
+      }
+    }
+    return concatParts(parts)
+  }
+
+  /**
+   * Keep published checkpoints as starting points for reads of the past (`readViewAt`): fetch each
+   * bundle and hand it to the session, which checks it as it checks a checkpoint to start from. A
+   * read at or after one starts from it rather than from the genesis, and a read at its exact cut
+   * (`{ atMs: checkpoint.throughMs }`) is served even before this device's own checkpoint.
+   * Returns the domains kept and the ones refused, with why.
+   */
+  async keepPastCheckpoints(checkpoints: readonly BootCheckpoint[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+    const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
+    const refused: { domain: string; reason: string }[] = []
+    for (const checkpoint of checkpoints) {
+      if (checkpoint.bundle === undefined) { refused.push({ domain: checkpoint.claim.domain, reason: 'CHECKPOINT_BUNDLE_UNAVAILABLE' }); continue }
+      try {
+        candidates.push({ checkpoint, bundle: await this.#checkpointBundle(checkpoint.bundle) })
+      } catch (err) {
+        refused.push({ domain: checkpoint.claim.domain, reason: err instanceof Error ? err.message : String(err) })
+      }
+    }
+    const res = await this.session.addPastCheckpoints(candidates)
+    return { kept: res.kept, refused: [...refused, ...res.refused] }
+  }
+
+  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
       if (rebase !== undefined ? !rebase.has(domain) : (this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
-        const parts: Uint8Array[] = []
-        const { refs } = cp.bundle
-        for (let i = 0; i < refs.length; i += partConcurrency) {
-          // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in claim
-          // order so the bundle and the first diagnostic are independent of network timing.
-          const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => this.content.get(ref as BlobReference)))
-          for (const part of wave) {
-            if (part.status === 'rejected') throw part.reason
-            if (part.value === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
-            parts.push(part.value)
-          }
-        }
-        return { checkpoint: cp, bundle: concatParts(parts) }
+        return { checkpoint: cp, bundle: await this.#checkpointBundle(cp.bundle) }
       } catch (err) {
         this.#noteRetryAfter(err)
         return { domain, error: err instanceof Error ? err.message : String(err) }

@@ -86,6 +86,12 @@ A `chronolog/vfs` binding may set `config.policy`:
 | `lockedPaths` | `{ prefix, topic, flag }[]`: a truthy flag on the named topic locks the prefix to non-admin writes. |
 | `maxFileBytes` | Limits resulting file bytes (UTF-8, decoded base64, sparse growth or inspectable CAS blob length). `writeFile` accepts `casRef` for a raw blob or blob DAG. |
 
+`writeFile { path, pageRoot }` copies a file by reference: the file takes the pages another file
+(or an earlier version, as a restore from a past moment does) holds, with the size and page size
+those pages record, and no byte crosses again. It must come alone (no `text`, `base64`, `bytes`,
+`ref`, `casRef` or `replace: false`), else `vfs:invalid_ref`; a different `pageSize` is
+`vfs:page_size_mismatch`, and `maxFileBytes` applies to the copy.
+
 These are write ACLs, not read confidentiality. Direct commands and staged `applyFrom` use the same
 policy and normalized absolute paths; `.` and `..` are not path segments. Moves and deletes cannot
 cross protected subtrees. Size checks also apply to administrators. Bind account and lock-flag
@@ -109,7 +115,7 @@ application just after that write in this device's fold order (or after every wr
 that time), with `at: { factId, authorTimeMs, final, pending, withheld }` and `cost: { reused,
 folded }`. Each domain goes on from the furthest engine this device kept at or before the moment
 (a copy of the live fold kept every 64 facts, the live or settled fold, a copy an earlier read of
-the past kept, else the checkpoint or genesis) and folds the facts after it with the answers this
+the past kept, else the latest checkpoint at or before the moment, or the genesis) and folds the facts after it with the answers this
 device recorded (executed or proved) and the claims it trusts. A session that executes trusts its
 own claims there, so its answers outlive a reopen. Nothing runs (an engine it reuses from the live fold gets programs that never run first): a step neither answers stays
 pending (`at.pending` names it, and its domain shows the state before its fact), and content is
@@ -117,10 +123,15 @@ fetched as the fold asks for it, as in any fold. The view commits to the authori
 of the moment and to no local view, so its state root and query answers are those of a replica that
 folded exactly up to the moment, also after a reopen and on a cold replica. It refuses with
 `TIME_TRAVEL_UNKNOWN_FACT`, `TIME_TRAVEL_BEFORE_HISTORY` (before the log, or before a domain's
-checkpoint, whose history this device does not hold) and `TIME_TRAVEL_NO_ACCESS` (a write in a
+checkpoint, whose history this device does not hold, other than at a checkpoint's own cut) and `TIME_TRAVEL_NO_ACCESS` (a write in a
 private domain this device could not read then or cannot now; `access` says which). Other private
 domains it cannot read are left out and listed in `at.withheld`. The owner port serves it
-(`RemoteLogApplication.readViewAt`). It is a read: it adds no transition to the fold, so the
+(`RemoteLogApplication.readViewAt`). `app.keepPastCheckpoints(checkpoints)` keeps published
+checkpoints (checked as a checkpoint to start from is, and outdated by a later withdrawal) as
+starting points, the newest eight per domain, across reopen: a read at or after one starts there
+rather than at the genesis, and a device that started from a newer checkpoint reads the state at an
+older one's exact cut (`{ atMs: checkpoint.throughMs }`); moments between them stay before its
+history. It is a read: it adds no transition to the fold, so the
 bounded fold models are unchanged.
 
 `app.branch({ domain, shared, follow: false, at: { factId } })` starts a branch from that moment,

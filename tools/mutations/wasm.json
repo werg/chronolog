@@ -322,7 +322,7 @@
   {
     "id": "wasm-slices-default-action-over-own-handling",
     "source": "packages/materializer/src/wasm-continuation-prototype.ts",
-    "find": "    !WebAssembly.Module.imports(module).some(i => i.module === 'wasi_ext' && i.name === 'sig_next')",
+    "find": "    !WebAssembly.Module.imports(module).some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event'))",
     "replace": "    true",
     "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
     "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
@@ -1326,5 +1326,13 @@
     "replace": "  const first = guardedCasOf as unknown as { byOwner?: Map<object, ContentAddressedStore> }\n  first.byOwner ??= new Map()\n  let guard = first.byOwner.get(owner)\n  if (guard === undefined) first.byOwner.set(owner, (guard = createGuard(base, sink)))\n",
     "suite": "packages/materializer/src/wasi-process-derive.test.ts",
     "test": "tables on one thread share the runner but each reads only its own store"
+  },
+  {
+    "id": "wasm-poll-event-signal-default-action",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": " || (i.module === 'chronolog_proc' && i.name === 'poll_event'))",
+    "replace": ")",
+    "suite": "packages/verify/src/wasi-proc-v3-phase4.test.ts",
+    "test": "runs WASI + Asyncify continuations inside chronolog/proc-tree with halt/permission specs, await_input, deliver, catchable signals, and O(1) CoW fork"
   }
 ]

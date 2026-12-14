@@ -504,9 +504,9 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
 - **Signals land at the next boundary.** A boundary is where a step resumes the program and where
   it stops. A queued signal (a proc-tree `signal`, or Ctrl-C at the terminal) takes effect at the
   next one: a program that exports `raise` runs its handler there (CPython raises
-  KeyboardInterrupt), a program that takes signals itself through `sig_next` keeps them queued
-  until it asks, and any other program gets the default action: SIGHUP, SIGINT, SIGQUIT,
-  SIGTERM, SIGUSR1, SIGUSR2 and every other signal whose default ends a process end it with exit
+  KeyboardInterrupt), a program that takes signals itself through `sig_next` (or
+  `chronolog_proc.poll_event`, which hands it every queued delivery) keeps them queued until it
+  asks, and any other program gets the default action: SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2 and every other signal whose default ends a process end it with exit
   status `128 + n` (the step's output names `signal: n`); SIGCHLD, SIGCONT, SIGURG, SIGWINCH and
   the stop signals stay queued and change nothing. SIGKILL always ends the process at once. The
   signal is a recorded input of the step and the boundary is a fuel count, so the executing

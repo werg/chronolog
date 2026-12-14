@@ -36,6 +36,8 @@ export interface LogSessionCheckpointsAccess {
   readonly store: LogSessionStore | null
   /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
   guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
+  /** Keep a checked checkpoint as a starting point for reads of the past. */
+  keepPastCheckpoint(base: LogCheckpointBase): void
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
@@ -110,12 +112,44 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
  * before installing the base. The cut must be inside the authority's final prefix here (so no later
  * authority fact can change who could sign it). Refused domains replay instead.
  */
+type CheckpointCandidate = { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }
+
+/**
+ * A published checkpoint's bundle checked against its claim: the claim is signed, names this log,
+ * the bundle's domain, cut and root; the authority is final through the cut; the claimer held
+ * `trustedCap` on the domain at the cut; the log is not Paranoid; and no fact was withdrawn since.
+ * Throws the reason otherwise.
+ */
+function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string, { checkpoint, bundle }: CheckpointCandidate, named: (domain: string) => void) {
+  const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
+  const domain = header.domain
+  named(domain)
+  if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
+  const claim = checkpoint.claim
+  if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
+  const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
+  if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
+  const regs = session.authorityView!.atTime(claim.throughMs).registers
+  if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+  if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+  if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
+  return { domain, header, nodes, headerText, claim }
+}
+
+/** The bundle carries every content node its header names, and its count is a count. */
+async function takeContent(session: LogSessionCheckpointsAccess, header: LogCheckpointHeader, nodes: readonly TransferredCasNode[]): Promise<void> {
+  if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
+  const hashes = new Set(nodes.map(n => n.hash))
+  if (nodes.length !== header.nodes.length || header.nodes.some(h => !hashes.has(h))) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
+  await session.modulePrograms?.options.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
+}
+
 export async function installCheckpoints(...args: Parameters<typeof installCheckpointsNow>): ReturnType<typeof installCheckpointsNow> {
   return perfTimeAsync('checkpoint.install', () => installCheckpointsNow(...args))
 }
 
 async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
-  candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
+  candidates: readonly CheckpointCandidate[],
   options?: {
     /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */
     readonly trustedCap?: string
@@ -135,27 +169,14 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   // a replica with no service (peers only) installs a checkpoint a peer handed it alike. The log's
   // genesis is loaded and checked against its id before anything is installed
   await session.logGenesis()
-  for (const { checkpoint, bundle } of candidates) {
+  for (const candidate of candidates) {
       let domain = '?'
       try {
-        const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
-        domain = header.domain
-        if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
-        const claim = checkpoint.claim
-        if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
-        const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
-        if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
-        const regs = session.authorityView!.atTime(claim.throughMs).registers
-        if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
-        if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
-        if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
+        const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
         } else if (session.checkpointBases.has(domain) || session.knownFacts.get(domain)?.size) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
-        if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
-        const hashes = new Set(nodes.map(n => n.hash))
-        if (nodes.length !== header.nodes.length || header.nodes.some(h => !hashes.has(h))) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
-        await session.modulePrograms?.options.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
+        await takeContent(session, header, nodes)
         const base = { ...header, stateRoot: claim.stateRoot }
         if (rebase.has(domain)) {
           for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
@@ -172,4 +193,25 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }
     }
     return { installed, refused }
+}
+
+/**
+ * Keep published checkpoints as starting points for reads of the past (`LogSession.snapshotAt`),
+ * checked as `installCheckpoints` checks them, whatever history the domain holds. A domain keeps
+ * the newest `PAST_CHECKPOINTS` of them.
+ */
+export async function addPastCheckpoints(session: LogSessionCheckpointsAccess, candidates: readonly CheckpointCandidate[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+  await session.logGenesis()
+  const kept: string[] = []
+  const refused: { domain: string; reason: string }[] = []
+  for (const candidate of candidates) {
+    let domain = '?'
+    try {
+      const { header, nodes, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })
+      await takeContent(session, header, nodes)
+      session.keepPastCheckpoint({ ...header, stateRoot: claim.stateRoot })
+      kept.push(domain)
+    } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }
+  }
+  return { kept, refused }
 }

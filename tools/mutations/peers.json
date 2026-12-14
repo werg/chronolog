@@ -982,5 +982,37 @@
     "replace": "    this.#stop.abort(new Error('LOG_PEERS_CLOSED'))\n    const links = [...this.#links]\n",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a closing session's offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after"
+  },
+  {
+    "id": "peers-time-travel-past-checkpoint-unused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    for (const c of [...(base ? [base] : []), ...(this.#pastCheckpoints.get(domain) ?? [])]) {",
+    "replace": "    for (const c of [...(base ? [base] : [])]) {",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-time-travel-withdrawn-checkpoint-start",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (c.throughMs > cut.t || (c !== base && (c.withdrawn ?? 0) < withdrawn)) continue",
+    "replace": "      if (c.throughMs > cut.t) continue",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-time-travel-before-base-served",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (cut.id === AFTER_EVERY_FACT && this.#checkpointStart(domain, cut)?.throughMs === cut.t) continue",
+    "replace": "      continue",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-time-travel-past-checkpoint-unchecked",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "      const { header, nodes, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })",
+    "replace": "      const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)\n      const claim = { stateRoot: checkpointStateRoot(headerText) }\n      domain = header.domain",
+    "suite": "packages/peer-session/src/log-time-travel.test.ts",
+    "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
   }
 ]

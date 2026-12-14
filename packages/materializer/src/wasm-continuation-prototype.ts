@@ -394,9 +394,11 @@ export async function runWasmContinuationQuantum(
   let suspended = false
   /** Guest code the host runs inside a host call (a constructor in `dlopen`) cannot stop. */
   let nested = 0
-  // A program that takes no signals itself gets their default actions from the host.
+  // A program that takes no signals itself gets their default actions from the host. One that
+  // imports `sig_next`, or `chronolog_proc.poll_event` (which hands it each queued delivery, signals
+  // included), takes them when it asks.
   const defaultActions = options.boundarySignal !== undefined &&
-    !WebAssembly.Module.imports(module).some(i => i.module === 'wasi_ext' && i.name === 'sig_next')
+    !WebAssembly.Module.imports(module).some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event'))
   const boundary = (): void => {
     if (!defaultActions) return
     const signo = options.boundarySignal?.() ?? 0
