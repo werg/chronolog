@@ -386,8 +386,8 @@
   {
     "id": "authority-register-map-omitted-when-empty",
     "source": "packages/peer-session/src/datalog-authority.ts",
-    "find": "      keyringScopes: this.keyringScopes,\n",
-    "replace": "      ...(this.keyringScopes.size > 0 ? { keyringScopes: this.keyringScopes } : {}),\n",
+    "find": "      grants: this.grants,\n",
+    "replace": "      ...(this.grants.size > 0 ? { grants: this.grants } : {}),\n",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "commits every register, empty or not: one record shape and one row set per state"
   },
