@@ -33,7 +33,7 @@ export type DerivationRunner = (
 export type WasiDerivationRunner = DerivationRunner
 
 /** The built-in QuickJS profile cannot be replaced by a host registration. */
-export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v1' | 'wasi-proc-v2'>
+export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v2'>
 
 /** A wildcard applies within a WASI profile. */
 export type DerivationRunnerRegistry = Readonly<Partial<Record<RegisteredDerivationProfile, Readonly<Record<string, DerivationRunner>>>>>
@@ -106,7 +106,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
   const registrations = drv.profile === 'wasi-cas-v1'
     ? options.runners?.[drv.profile] ?? options.wasiRunners
-    : drv.profile === 'wasi-proc-v1' || drv.profile === 'wasi-proc-v2'
+    : drv.profile === 'wasi-proc-v2'
       ? options.runners?.[drv.profile] : undefined
   const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0

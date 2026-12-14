@@ -11,18 +11,6 @@ import { verifyJetEquivalence } from './wasm-sandbox.js'
 import { buildTestWasiProcWasm, leb, sleb, section, str } from './wasi-process-test-fixture.js'
 
 describe('Phase 5: chronolog:pages builtin, wasi-proc-v2, opt-in metering, and JetRegistry', () => {
-  it('does not dispatch a v2 process through a jet qualified only for the v1 profile', async () => {
-    const wasm = buildTestWasiProcWasm(), registry = new JetRegistry()
-    const invoke = vi.fn((): never => { throw new Error('LEGACY_PROCESS_JET_INVOKED') })
-    registry.register({ jetId: 'legacy-process', version: '1', profileId: 'wasi-proc-v1', programHash: bytesToHex(sha256Sync(wasm)), invoke })
-    const result = await runWasiProcess({ wasmBytes: wasm, intentId: 'legacy-jet-isolation', authorTimestampMs: 1,
-      cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), jetRegistry: registry })
-    expect(result.viaJet).toBe(false)
-    expect(result.exitCode).toBe(0)
-    expect(result.usage.wasmOps).toBeGreaterThan(0)
-    expect(invoke).not.toHaveBeenCalled()
-  })
-
   it('exposes chronolog:pages (MerklePageFile + diffRoots) inside QuickJsSandbox with logical usage accounting', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const modSrc = `

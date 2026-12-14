@@ -245,12 +245,11 @@ results. A formerly successful invalid-pointer result must be recomputed under
 the upgraded pinned runtime; neither an old memo nor an old execution claim
 establishes its v2 result. Preserve old signed v1 facts and receipts as history.
 
-Old v1 derivation records still decode and can be inspected. Reproducing their
-historical computation requires a separately pinned legacy runtime registered
-explicitly under `wasi-proc-v1`. The current `createWasiProcessRunner()` refuses
-v1 even if registered under that name, the reducer table reports
-`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor, and a v1 claim
-or profile-specific jet cannot satisfy a v2 computation. The separate
+Old v1 derivation records still decode, but nothing runs them: no runner can be
+registered for `wasi-proc-v1` (`evaluateDerivation` refuses one with
+`DERIVATION_RUNNER_MISSING:wasi-proc-v1`), no jet can qualify for it, and the
+reducer table reports `DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old
+descriptor. A v1 claim cannot satisfy a v2 computation. The separate
 `wasi-cas-v1` runner is unchanged.
 
 ### Execution bounds

@@ -30,7 +30,7 @@ async function blobText(cas: ContentAddressedStore, ref: string): Promise<string
 }
 
 describe('canonical WASI process derivations', () => {
-  it('keeps legacy records inspectable without running or relabeling them under v2 semantics', async () => {
+  it('decodes a wasi-proc-v1 record but runs it under no runner, not even one registered for v1', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const current = await descriptor(cas)
     const currentNode = await putDerivationNode(cas, current)
@@ -40,8 +40,9 @@ describe('canonical WASI process derivations', () => {
     const before = cas.listKnownHashes('public').slice().sort()
     await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners }))
       .rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v1')
-    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners: { 'wasi-proc-v1': { '*': runner } } }))
-      .rejects.toThrow('WASI_PROCESS_PROFILE_INVALID')
+    // No runner registration exists for v1: one supplied under its name is never consulted
+    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners: { 'wasi-proc-v1': { '*': runner } } as unknown as typeof runners }))
+      .rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v1')
     expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
   })
 
