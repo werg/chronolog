@@ -1,0 +1,86 @@
+/*
+ * Tamarin Prover model: page-log group lockboxes, format chronolog/lockbox/v4
+ * (packages/peer-session/src/log-session-identity.ts, sealGroupLockbox/openGroupLockbox).
+ *
+ * A lockbox seals one epoch key of key group G on log L to one recipient device R under
+ * ML-KEM-768. The HKDF info names the suite, log, group and epoch, and the AAD names the
+ * suite, log, group, epoch, recipient and the key commitment, so all of them are bound into
+ * the box (modelled as fields of the encrypted term). The log commits the key commitment
+ * (the group_epoch register). Opening requires the recipient's own wrap key, the
+ * ML-KEM-768 suite, and a key matching the committed commitment.
+ *
+ * Keyrings (recovery, central, invite) are ordinary recipient devices here: which devices
+ * receive a lockbox is the authority rule (read on keys:G, reached through pid: or
+ * keyring:<scope> grants), checked by the TLA+ models, not a cryptographic one.
+ * The pseudonym seed a lockbox may carry next to the epoch key is not modelled.
+ *
+ * Run with: tamarin-prover --prove specs/crypto/group_lockbox.spthy
+ */
+theory ChronologGroupLockbox
+begin
+
+builtins: asymmetric-encryption
+
+functions:
+  commit/1,
+  suite_mlkem/0
+
+/* A device with its persistent ML-KEM-768 wrap key; its id (recipientHex) is public */
+rule RegisterDevice:
+  [ Fr(~D), Fr(~sk) ]
+  -->
+  [ !DeviceKey(~D, ~sk), !DevicePub(~D, pk(~sk)), Out(<~D, pk(~sk)>) ]
+
+rule CompromiseDevice:
+  [ !DeviceKey(D, ~sk) ]
+  --[ Compromised(D) ]->
+  [ Out(~sk) ]
+
+/* A courier starts epoch $E of group $G on log $L, the log commits its key commitment,
+ * and the first lockbox goes to recipient R */
+rule NewEpoch:
+  [ Fr(~k), !DevicePub(R, pkR) ]
+  --[ EpochKey($L, $G, $E, ~k), Sealed($L, $G, $E, R, ~k) ]->
+  [ !Epoch($L, $G, $E, ~k), !Committed($L, $G, $E, commit(~k)),
+    Out(<suite_mlkem, $L, $G, $E, R, commit(~k),
+         aenc(<'lockbox_v4', suite_mlkem, $L, $G, $E, R, commit(~k), ~k>, pkR)>) ]
+
+/* A holder of the epoch key seals it to a further member (admission, rewrap) */
+rule SealToMember:
+  [ !Epoch(L, G, E, k), !DevicePub(R, pkR) ]
+  --[ Sealed(L, G, E, R, k) ]->
+  [ Out(<suite_mlkem, L, G, E, R, commit(k),
+         aenc(<'lockbox_v4', suite_mlkem, L, G, E, R, commit(k), k>, pkR)>) ]
+
+/* openGroupLockbox: the box names this device, the suite is ML-KEM-768
+ * (LOCKBOX_SUITE_UNSUPPORTED), the box opens under the stated suite and context, and the
+ * key matches the commitment the log holds for that context (LOCKBOX_COMMITMENT_MISMATCH) */
+rule OpenLockbox:
+  [ !DeviceKey(R, ~sk), !Committed(L, G, E, commit(k)),
+    In(<suite, L, G, E, R, commit(k), aenc(<'lockbox_v4', suite, L, G, E, R, commit(k), k>, pk(~sk))>) ]
+  --[ OnlySuite(suite), Opened(R, suite, L, G, E, k) ]->
+  [ ]
+
+restriction only_post_quantum_suite:
+  "All s #i. OnlySuite(s) @ #i ==> s = suite_mlkem"
+
+/* An epoch key leaks only through the compromise of a device it was sealed to */
+lemma lockbox_epoch_key_secrecy:
+  "All L G E k #i #j. EpochKey(L, G, E, k) @ #i & K(k) @ #j
+    ==> Ex R #s #c. Sealed(L, G, E, R, k) @ #s & Compromised(R) @ #c"
+
+/* A device takes as the key of (L, G, E) only the key the log committed for exactly that context */
+lemma lockbox_opens_only_committed_key:
+  "All R s L G E k #i. Opened(R, s, L, G, E, k) @ #i
+    ==> Ex #j. EpochKey(L, G, E, k) @ #j & #j < #i"
+
+/* No lockbox opens under any suite but ML-KEM-768, even one built by a compromised member */
+lemma lockbox_sole_post_quantum_suite:
+  "All R s L G E k #i. Opened(R, s, L, G, E, k) @ #i ==> s = suite_mlkem"
+
+/* The recipient of a lockbox opens it, with no device compromised */
+lemma member_opens_sealed_lockbox: exists-trace
+  "Ex R L G E k #i #j. Sealed(L, G, E, R, k) @ #i & Opened(R, suite_mlkem, L, G, E, k) @ #j
+    & #i < #j & not (Ex D #c. Compromised(D) @ #c)"
+
+end

@@ -43,7 +43,7 @@ try {
   if (!values['skip-crypto']) {
     const log = run(process.execPath, ['tools/verify-crypto.mjs', '--require-tools'])
     const match = /^\[verify:crypto\] COMPLETE: (\d+) proof files verified; 0 skipped; 0 failed\.$/mu.exec(log)
-    if (!match || Number(match[1]) < 8) throw new Error('Incomplete symbolic proof suite')
+    if (!match || Number(match[1]) < 9) throw new Error('Incomplete symbolic proof suite')
     crypto = { verified: Number(match[1]), skipped: 0, failed: 0 }
   }
   let lean = { skipped: true }

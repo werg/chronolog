@@ -31,7 +31,7 @@ const control = path.includes('crypto-control-') && mode !== 'ignored-control';
 if (path.endsWith('.spthy')) {
   const names = [...fs.readFileSync(path, 'utf8').matchAll(/^lemma\\s+(\\w+)\\s*:\\s*(exists-trace)?/gm)];
   for (const [, name, kind] of mode === 'missing-lemma' ? names.slice(1) : names) {
-    const failed = mode === 'false' || (control && name === 'child_grant_never_leaks_parent_content');
+    const failed = mode === 'false' || (control && (name === 'child_grant_never_leaks_parent_content' || name === 'lockbox_sole_post_quantum_suite'));
     console.log(name + ' (' + (mode === 'wrong-kind' ? 'all-traces' : kind || 'all-traces') + '): ' +
       (failed ? 'falsified - found trace' : 'verified') + ' (1 steps)');
   }
@@ -62,10 +62,10 @@ if (mode === 'exit-error') process.exit(1);
 }
 
 // Stub executables use POSIX shebangs. The native proof workflow runs on Linux.
-it.skipIf(process.platform === 'win32')('requires every native verdict and both negative controls', () => {
+it.skipIf(process.platform === 'win32')('requires every native verdict and every negative control', () => {
   const success = run('true')
   expect(success.status, success.stdout + success.stderr).toBe(0)
-  expect(success.stdout).toContain('COMPLETE: 8 proof files verified; 0 skipped; 0 failed.')
+  expect(success.stdout).toContain('COMPLETE: 9 proof files verified; 0 skipped; 0 failed.')
 })
 
 it.skipIf(process.platform === 'win32').each(Object.entries({
@@ -113,7 +113,7 @@ it('requires native tools by default and labels an explicitly partial run incomp
       env: { ...process.env, PATH: '' }, encoding: 'utf8',
     })
     expect(result.status).toBe(flags.includes('--allow-missing-tools') ? 0 : 1)
-    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 8 skipped')
+    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 9 skipped')
     expect(result.stdout).not.toContain('[verify:crypto] COMPLETE:')
   }
 })
