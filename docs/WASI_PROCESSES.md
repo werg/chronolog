@@ -515,8 +515,10 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   worker: the write rejects at once, and the run leaves nothing behind, since the worker writes
   to the session's store only when the run ends. The next run starts on a new worker. A run that
   ends gives its worker back, and the lane keeps one idle worker warm, its compiled programs
-  cached. Without a lane, or without a signal, a one-shot run runs on the session's thread and an
-  abort takes effect when it ends. A sliced job step runs on the session's thread too: its slice
+  cached. A branch's `submit` and `simulate` (`LogBranch`, also through a page's owner port)
+  take a signal the same way: an aborted batch rejects with the signal's reason, and the branch
+  keeps nothing of it (no pending entry, no state change). Without a lane, or without a signal, a
+  one-shot run runs on the session's thread and an abort takes effect when it ends. A sliced job step runs on the session's thread too: its slice
   bounds it. `tools/bench-stoppable-runs.ts` measures a program's one-shot run on the thread and
   on a lane, and its sliced build run to its end.
 - **Proofs.** A `posix/v1` [process proof](WASI_PROCESS_PROOFS.md) proves a whole one-shot run

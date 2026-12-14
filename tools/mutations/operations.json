@@ -102,5 +102,53 @@
     "replace": "      materialized: async () => this.#outcomes(this.#current(operationId, first).record) ?? this.#settled(operationId, first),",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "materialized() answers with the local fold once it holds the write, and never waits for finality"
+  },
+  {
+    "id": "operations-branch-batch-not-abortable",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "    if (signal !== undefined) session.abortable.set(factId, signal)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
+  },
+  {
+    "id": "operations-branch-abort-reported-as-fault",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "    } catch (error) {\n      // A run the abort stopped fails the fold: the batch rejects with the reason.\n      signal?.throwIfAborted()\n      throw error",
+    "replace": "    } catch (error) {\n      throw error",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
+  },
+  {
+    "id": "operations-scratchpad-runs-off-the-lane",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "          abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
+  },
+  {
+    "id": "operations-branch-preview-not-abortable",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),\n          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),\n        })\n        return { outcomes: mapBranchOutcomes",
+    "replace": "          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),\n        })\n        return { outcomes: mapBranchOutcomes",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
+  },
+  {
+    "id": "operations-owner-branch-abort-dropped",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "const result = await b.submit({ ...submission, ...signal })",
+    "replace": "const result = await b.submit(submission)",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
+  },
+  {
+    "id": "operations-client-branch-abort-not-sent",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission, opened.id)",
+    "replace": "abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', { ...submission, signal: undefined }, opened.id)",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
   }
 ]

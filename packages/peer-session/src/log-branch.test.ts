@@ -1,6 +1,14 @@
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { describe, expect, it, type TestContext } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import { WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor } from '@chronolog/materializer'
+import {
+  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcessDescriptor, putWasiProcV3Descriptor,
+} from '@chronolog/materializer'
+import { nodeReducerEndpoint } from './reducer-host-node.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
@@ -79,6 +87,110 @@ async function setupCounter(context: TestContext, options: { readonly settlement
   await app.sync()
   return { host, owner, genesis, app }
 }
+
+// (module (memory (export "memory") 1) (func (export "_start") (local i32) (loop (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br 0))))
+const SPIN = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+  0x03, 0x02, 0x01, 0x00,
+  0x05, 0x03, 0x01, 0x00, 0x01,
+  0x07, 0x13, 0x02, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00,
+  0x0a, 0x12, 0x01, 0x10, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b,
+])
+
+const RUN_MODULE = `import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const { key, which } = tx.payload;
+    const out = derive({ fn: ctx.config.derive.descriptors[which], inputs: { args: [key] }, context: null });
+    return { ok: true, state: { ...(state ?? {}), [key]: out.exitCode ?? out.rejected ?? null } };
+  },
+  query(state) { return state ?? null; }
+};`
+
+/** A run-lane worker from source (a test runs TypeScript). */
+function runLaneWorkerCode(): string {
+  const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href
+  const entry = new URL('./reducer-worker-serve.ts', import.meta.url).href
+  return `
+    const { parentPort, workerData } = require('node:worker_threads');
+    import(${JSON.stringify(tsx)}).then(m => m.register()).then(() => import(${JSON.stringify(entry)})).then(({ serveReducerWorkerPort }) => {
+      serveReducerWorkerPort({
+        postMessage: (message, transfer) => parentPort.postMessage(message, transfer ?? []),
+        onMessage: listener => parentPort.on('message', listener),
+      }, workerData.lane);
+    });`
+}
+
+describe('LogBranch with an AbortSignal', () => {
+  it('stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port', async context => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['tool'] }] })
+    let started = 0
+    const code = runLaneWorkerCode()
+    const lane = createWasiRunLane(() => nodeReducerEndpoint(new Worker(code, { eval: true, workerData: { lane: 'run' } })))
+    const counted: typeof lane = { run: (job, signal) => { started++; return lane.run(job, signal) }, close: () => { lane.close() } }
+    context.onTestFinished(() => { counted.close() })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true, runLane: counted } })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    const descriptor = async (maxFuel: number) => putWasiProcV3Descriptor(app.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(await app.cas.put(SPIN, [], 'public')), maxMemoryBytes: 1024 * 1024, maxFuel,
+    })
+    // A runaway (about ten seconds here), and one that runs out of fuel at once.
+    const descriptors = [await descriptor(20_000_000_000), await descriptor(1_000_000)]
+    const module = casRef(await app.cas.put(utf8(RUN_MODULE), [], 'public'))
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
+    await app.sync()
+    const ch = new MessageChannel()
+    const stop = serveLogApplication(app, ch.port1, { access: 'write' })
+    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
+    const client = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => client.close())
+
+    const run = (key: string, which: number) => ({ updates: [{ topic: 'tool', command: 'run', input: { key, which } }] })
+    /** Abort once the run is on its worker: it rejects with the reason at once, not after the run would have ended. */
+    const abortWhileRunning = async (start: (signal: AbortSignal) => Promise<unknown>) => {
+      const controller = new AbortController()
+      const before = started
+      const running = start(controller.signal)
+      // At most two seconds: a run kept off the lane never starts there (and blocks this thread).
+      for (let i = 0; i < 400 && started === before; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      expect(started).toBe(before + 1)
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+      const aborted = Date.now()
+      controller.abort()
+      await expect(running).rejects.toMatchObject({ name: 'AbortError' })
+      expect(Date.now() - aborted).toBeLessThan(2_000)
+    }
+    for (const branch of [await app.branch({ domain: 'os', scratchpad: true }), await client.branch({ domain: 'os', scratchpad: true })]) {
+      context.onTestFinished(() => branch.close())
+      // An entry before the aborted batch: a run that ends (out of fuel), on the session's thread.
+      expect(await branch.submit(run('short', 1))).toMatchObject({ accepted: true })
+      const pending = branch.pending
+      const state = await branch.topicState('tool')
+      expect(state).toMatchObject({ short: expect.anything() })
+      await abortWhileRunning(signal => branch.submit({ ...run('gone', 0), signal }))
+      await abortWhileRunning(signal => branch.simulate({ ...run('gone', 0), signal }))
+      // The branch kept nothing of either: no pending entry, no state change.
+      expect(branch.pending).toEqual(pending)
+      expect(await branch.topicState('tool')).toEqual(state)
+      // The nearest refusal: with a signal never aborted, the same kind of batch is kept as without one.
+      const kept = new AbortController()
+      expect(await branch.submit({ ...run('lane', 1), signal: kept.signal })).toMatchObject({ accepted: true })
+      expect(branch.pending).toHaveLength(pending.length + 1)
+      expect(await branch.topicState('tool')).toEqual({ ...(state as object), lane: (state as Record<string, unknown>).short })
+    }
+    // The parent log has nothing of any branch.
+    expect(await app.query('tool', null)).toBeNull()
+    expect(app.session.interruptedFolds.size).toBe(0)
+  }, 60_000)
+})
 
 describe('LogApplicationSession.branch', () => {
   it('runs local branches over the real fold engine, auto-rebases with conflict reporting, and publishes back', async context => {

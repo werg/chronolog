@@ -298,14 +298,15 @@ export function serveLogApplication(
       logBranches.set(id, opened)
       return wireLogBranch(id, opened)
     },
-    'branch.submit': async (id: number, submission: Parameters<LogBranch['submit']>[0]) => {
+    'branch.submit': (id: number, submission: Parameters<LogBranch['submit']>[0], token?: number) => withAbort(token, async signal => {
       const b = logBranch(id)
-      const result = await b.submit(submission)
+      const result = await b.submit({ ...submission, ...signal })
       return { result, pending: b.pending }
-    },
+    }),
     'branch.query': (id: number, topic: string, input: unknown) => logBranch(id).query(topic, input),
     'branch.topicState': (id: number, topic: string) => logBranch(id).topicState(topic),
-    'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0]) => logBranch(id).simulate(submission),
+    'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0], token?: number) =>
+      withAbort(token, signal => logBranch(id).simulate({ ...submission, ...signal })),
     'branch.rebase': async (id: number) => {
       const b = logBranch(id)
       const result = await b.rebase()
@@ -468,11 +469,12 @@ export interface RemoteLogBranch {
   readonly genesis?: DomainLogGenesis
   readonly logId?: string
   readonly pending: readonly LogBranchEntry[]
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest'>): Promise<LogBranchSubmitResult>
+  /** With `signal`: an abort asks the owner to abort it, as `LogBranch.submit` does. */
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
   write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   topicState<T = unknown>(topic: string): Promise<T | undefined>
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
   rebase(): Promise<LogBranchRebaseResult>
   publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly RemoteLogOperation[]>
   close(): Promise<void>
@@ -683,14 +685,14 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
    * failure.
    */
   let nextAbort = 1
-  const abortableCall = <T>(method: string, payload: { readonly signal?: AbortSignal }): Promise<T> => {
+  const abortableCall = <T>(method: string, payload: { readonly signal?: AbortSignal }, ...before: unknown[]): Promise<T> => {
     const { signal, ...rest } = payload
-    if (signal === undefined) return call<T>(method, rest)
+    if (signal === undefined) return call<T>(method, ...before, rest)
     if (signal.aborted) return Promise.reject(signal.reason)
     const token = nextAbort++
     const onAbort = () => { void call('call.abort', token).catch(() => undefined) }
     signal.addEventListener('abort', onAbort, { once: true })
-    return call<T>(method, rest, token)
+    return call<T>(method, ...before, rest, token)
       .catch((error: unknown) => { throw signal.aborted ? signal.reason : error })
       .finally(() => signal.removeEventListener('abort', onAbort))
   }
@@ -762,7 +764,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         return pendingEntries
       },
       submit: async submission => {
-        const after = await live<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission)
+        if (closed) throw Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })
+        // With a signal, an abort asks the owner to abort it, as the session's submit does.
+        const after = await abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission, opened.id)
         pendingEntries = after.pending
         return after.result
       },
@@ -777,7 +781,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       },
       query: <T>(topic: string, input: unknown = null) => live<T>('branch.query', topic, input),
       topicState: <T>(topic: string) => live<T | undefined>('branch.topicState', topic),
-      simulate: submission => live<LogSimulation>('branch.simulate', submission),
+      simulate: submission => closed
+        ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' }))
+        : abortableCall<LogSimulation>('branch.simulate', submission, opened.id),
       rebase: async () => {
         const after = await live<{ result: LogBranchRebaseResult; pending: readonly LogBranchEntry[] }>('branch.rebase')
         pendingEntries = after.pending
