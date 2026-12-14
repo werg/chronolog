@@ -4,7 +4,7 @@
  *
  * Usage:
  *   pnpm dev:sync-downstream ../tendriller
- *   pnpm dev:sync-downstream ../tendriller --packages peer-session,authority,pack --allow-dirty
+ *   pnpm dev:sync-downstream ../tendriller --packages peer-session,kernel,pack --allow-dirty
  *   pnpm dev:sync-downstream ../my-app --release --prune
  */
 
@@ -58,7 +58,7 @@ function detectArtifactDir(targetDir, targetPkg) {
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    packages: { type: 'string', default: 'peer-session,authority,pack' },
+    packages: { type: 'string', default: 'peer-session,pack' },
     'artifact-dir': { type: 'string' },
     release: { type: 'boolean', default: false },
     'allow-dirty': { type: 'boolean', default: false },
@@ -71,7 +71,7 @@ const { values, positionals } = parseArgs({
 
 const targetArg = positionals[0]
 if (!targetArg) {
-  process.stderr.write('Usage: node tools/sync-local-downstream.mjs <target-repo-dir> [--packages peer-session,authority,pack] [--allow-dirty|--release] [--artifact-dir dir] [--prune] [--no-install] [--dry-run]\n')
+  process.stderr.write('Usage: node tools/sync-local-downstream.mjs <target-repo-dir> [--packages peer-session,pack] [--allow-dirty|--release] [--artifact-dir dir] [--prune] [--no-install] [--dry-run]\n')
   process.exit(1)
 }
 if (values.release && values['allow-dirty']) {
