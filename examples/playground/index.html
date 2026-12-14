@@ -13,7 +13,7 @@
 <p>Both runs start at the same genesis. Each gets its own signed schema migration. The reservation bytes and operation IDs stay identical when you switch rules.</p>
 <p>The transaction reads the <code>admission</code> view. If allowed, it adds the requester to the waitlist when the seat is occupied, then claims any empty seat.</p>
 <pre><code id="diff"></code></pre></details>
-<p>Try giving Bob the earlier author time in a fresh run. The signed author time determines replay order, with the author key and operation ID breaking ties.</p>
+<p>Try giving Bob the earlier author time in a fresh run. The signed author time determines replay order, with the signed fact ID breaking ties.</p>
 <footer><a href="https://github.com/werg/chronolog">Source on GitHub</a></footer>
 <template id="peer"><article><h2></h2>
 <dl class="result"><div><dt>Seat holder</dt><dd class="holder">Opening…</dd></div><div><dt>Waitlist</dt><dd class="waitlist">—</dd></div></dl>

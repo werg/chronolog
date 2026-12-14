@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { applicationEffectId, type JsonValue } from '@chronolog/protocol'
+import type { DomainAuthorHead } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
-import { commitExecutionPartition, executionHandle, executionView } from './execution-state.js'
 
 const TX = { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }
 
-async function setup(source: string, sandbox = new QuickJsSandbox()): Promise<{ sandbox: QuickJsSandbox; input: (over?: Partial<ReducerInvocationInput>) => ReducerInvocationInput }> {
+async function setup(source: string, sandbox = new QuickJsSandbox(), partition: 'private' | 'public' = 'private'): Promise<{ sandbox: QuickJsSandbox; input: (over?: Partial<ReducerInvocationInput>) => ReducerInvocationInput }> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const hash = await cas.put(utf8(source), [], 'private')
+  const hash = await cas.put(utf8(source), [], partition)
   const input = (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
@@ -122,27 +122,22 @@ describe('QuickJsSandbox ctx', () => {
     };
   `
 
-  it('reads operation receipts and topic revisions from explicit execution state', async () => {
+  it('reads operation receipts and topic revisions from explicit execution state', async context => {
     const { sandbox, input } = await setup(CTX_PROBE)
-    const receipt = (opId: string, outcome: 'accepted' | 'rejected') => ({
-      outcome, code: null, stamp: { generation: 0, opId, author: TX.author, authorTimestampMs: '1' },
-      topics: ['t'], logId: 'ab'.repeat(32), operationId: opId, requestKey: executionHandle('ab'.repeat(32), 'encrypted/default', TX.author, opId),
-    })
-    const execution = await commitExecutionPartition(input().cas, {}, 'default', {
-      ops: {
-        ['a'.repeat(64)]: { receipt: receipt('a'.repeat(64), 'accepted') },
-        ['b'.repeat(64)]: { receipt: receipt('b'.repeat(64), 'rejected') },
-      },
-      topicHeads: { t: 'f'.repeat(64) },
-    })
+    context.onTestFinished(() => sandbox.dispose())
     const out = await value(sandbox, input({
       state: { s: 1 }, payload: { p: 2 }, config: { c: 3 },
       topics: { t: { v: 1 }, $mounts: { mounts: { m1: { topics: {} } } } },
-      executionState: executionView(execution, 'default', true),
+      executionState: {
+        private: {
+          outcomes: new Map<string, 'accepted' | 'rejected'>([['a'.repeat(64), 'accepted'], ['b'.repeat(64), 'rejected']]),
+          topics: new Map<string, string>([['t', 'f'.repeat(64)]]),
+        },
+      },
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['views', 'logId', 'keyExposures', 'observe', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
+      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,
@@ -154,6 +149,72 @@ describe('QuickJsSandbox ctx', () => {
       tx: { ...TX, payload: { p: 2 } }, state: { s: 1 },
       coercionThrows: true,
     } })
+  })
+
+  it('binds page-log grants, views and effect identity to each invocation', async context => {
+    const { sandbox, input } = await setup(`
+      export default { reduce(state, tx, ctx) {
+        if (!ctx.can('writer')) ctx.reject('denied');
+        return { ok: true, state: [ctx.topic('t'), ctx.views, ctx.effectId('send'), ctx.effectId('send', 1)] };
+      } };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    const request = { logId: 'ab'.repeat(32), topic: 'application', partition: 'public', author: TX.author, commandId: TX.operationId } as const
+    const run = (grants: string[]) => value(sandbox, input({
+      topics: { t: 3 }, interpretationContext: { version: 1 }, authorityGrants: { [TX.author]: grants },
+      effectIdentity: { request, prefix: '' },
+    }))
+    expect(await run(['writer'])).toEqual({ ok: true, state: [
+      3, { version: 1 }, applicationEffectId(request, 'send'), applicationEffectId(request, 'send', 1),
+    ] })
+    expect(await run([])).toMatchObject({ ok: false, code: 'denied' })
+  })
+
+  it('restricts nested control queries to public heads, outcomes and views', async () => {
+    const { sandbox, input } = await setup(`
+      export default { query(state, payload, ctx) {
+        const reads = [ctx.topicLastOpId('t'), ctx.authorLastOpId('a'), ctx.authorLastOpTime('a'), ctx.opOutcome('x'), ctx.views];
+        return payload ? reads : [reads, ctx.query('$admission', true)];
+      } };
+    `, new QuickJsSandbox(), 'public')
+    try {
+      expect(await value(sandbox, input({
+        method: 'query', topicBindings: { $admission: { module: 'app/m' } },
+        interpretationContext: 'private', publicInterpretationContext: 'public',
+        executionState: {
+          public: { authors: new Map<string, DomainAuthorHead>([['a', { opId: 'pub', authorTimestampMs: 1 }]]) },
+          private: {
+            authors: new Map<string, DomainAuthorHead>([['a', { opId: 'priv', authorTimestampMs: 2 }]]),
+            topics: new Map<string, string>([['t', 'priv']]),
+            outcomes: new Map<string, 'accepted'>([['x', 'accepted']]),
+          },
+        },
+      }))).toEqual([['priv', 'priv', 2, 'accepted', 'private'], [null, 'pub', 1, null, 'public']])
+    } finally { sandbox.dispose() }
+  })
+
+  it('reads domain heads and refuses unavailable history even when an in-memory view has an outcome', async context => {
+    const { sandbox, input } = await setup(`
+      export default { query(state, payload, ctx) {
+        const read = fn => { try { return fn(); } catch (error) { return error.message.split(':')[0]; } };
+        const author = '${'ab'.repeat(32)}';
+        return [read(() => ctx.topicLastOpId('t')), read(() => ctx.authorLastOpId(author)),
+          read(() => ctx.authorLastOpTime(author)), read(() => ctx.opOutcome('x'))];
+      } };
+    `)
+    context.onTestFinished(() => sandbox.dispose())
+    const invoke = (known: boolean) => value(sandbox, input({
+      method: 'query',
+      executionState: { public: { outcomes: new Map<string, 'accepted'>([['x', 'accepted']]) } },
+      foldHeads: {
+        known,
+        topics: new Map<string, string>(known ? [['t', 'fact']] : []),
+        // Author heads are keyed by principal id (`authorHeadKey`)
+        authors: new Map<string, DomainAuthorHead>(known ? [['ab'.repeat(32), { opId: 'fact', authorTimestampMs: 42 }]] : []),
+      },
+    }))
+    expect(await invoke(true)).toEqual(['fact', 'fact', 42, 'op_outcome'])
+    expect(await invoke(false)).toEqual(['fold_heads', 'fold_heads', 'fold_heads', 'op_outcome'])
   })
 
   it('passes query/describe/onConflict arguments in their documented positions', async () => {

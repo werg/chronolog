@@ -19,13 +19,11 @@ function discover(dir) {
   return files
 }
 
-// The browser worker is explicitly qualified in the Playwright workflow. Any
-// other integration suite must be picked up by the native Vitest configuration.
-const browser = 'packages/verify/src/browser-consensus.integration.ts'
-const files = values.native ? discover('packages/verify/src').filter(file => file !== browser).sort()
+// Every integration suite is picked up by the native Vitest configuration.
+const files = values.native ? discover('packages/verify/src').sort()
   : ['packages', 'test', 'tools'].flatMap(discover).sort()
 if (values.list) {
-  process.stdout.write(JSON.stringify(values.native ? { native: files, browser: [browser] } : { fast: files, excluded: [] }, null, 2) + '\n')
+  process.stdout.write(JSON.stringify(values.native ? { native: files } : { fast: files, excluded: [] }, null, 2) + '\n')
   process.exit(0)
 }
 

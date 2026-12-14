@@ -30,16 +30,19 @@ try {
       node.textContent = value
     }, text)
     await setTimeout(550)
-    if (action) await action()
+    if (action) {
+      await action()
+      await page.waitForFunction(() => !document.querySelector('#policy').disabled)
+    }
     await setTimeout(seconds * 1000)
   }
-  await caption('Two disconnected devices. One seat. Each runs its own SQLite replica.', null, 4)
+  await caption('Two offline devices share one seat. Each runs its own SQLite replica.', null, 4)
   await caption('Alice signs her reservation at time 10. Her local transaction succeeds.', () => cards.first().locator('.reserve').click(), 4)
   await caption('Bob signs at time 20. His device also shows a successful booking.', () => cards.last().locator('.reserve').click(), 5)
   await caption('Deliver Bob’s request to Alice. She already knows about the earlier booking.', () => page.locator('#ba').click(), 6)
   await caption('Now deliver Alice’s request. Bob replays both. His receipt changes to already_reserved.', () => page.locator('#ab').click(), 7)
   await caption('Both hold the same state root, although each saw its own request arrive first.', null, 5)
-  await caption('Switch the SQL policy. Replay the very same signed requests in the waitlist run.', () => policy.selectOption('waitlist'), 7)
+  await caption('Switch the SQL policy. The waitlist uses the same signed requests.', () => policy.selectOption('waitlist'), 7)
   await caption('Alice holds the seat. Bob is on the waitlist. Both requests are accepted.', null, 6)
   await caption('Start a fresh run and give Bob the earlier author time to reverse the winner.', null, 5)
 } finally { await context.close(); await browser.close() }

@@ -1201,7 +1201,6 @@ export class LogService {
    *  - minWriteEpoch ingress gating (`EPOCH_ROTATION_REQUIRED`),
    *  - Datalog tumbling ingress rate windows (`INGRESS_RATE_LIMITED`),
    *  - ML-DSA-65 signature / OuterNoticeHeader verification,
-   *  - canonical Prolly delta commitment & signed DomainSettlementStatement,
    *  - Layer-1 & Layer-2 notice delivery (respecting Hardened Metadata & bad_notice revocations).
    */
   submitEntry(

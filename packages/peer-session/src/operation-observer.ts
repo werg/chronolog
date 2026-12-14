@@ -3,7 +3,6 @@ interface ObservableOperations<T> {
   readonly operations: { get(id: string): Promise<{ inspect(): Promise<T> } | null> }
   onChange(listener: () => void): () => void
   onStatus(listener: () => void): () => void
-  onFacts?(listener: () => void): () => void
 }
 
 /** A bounded, cancellation-safe view of all independent facts about one retained intent. */
@@ -22,9 +21,9 @@ export function observeOperation<T>(
         const invalidate = (): void => { dirty = true; wake?.(); wake = undefined }
         if (signal.aborted) return
         let last: string | undefined
-        const stops = [session.onChange(invalidate), session.onStatus(invalidate), session.onFacts?.(invalidate)]
+        const stops = [session.onChange(invalidate), session.onStatus(invalidate)]
         const dispose = () => {
-          for (const stop of stops.splice(0)) stop?.()
+          for (const stop of stops.splice(0)) stop()
           invalidate()
         }
         signal.addEventListener('abort', dispose, { once: true })

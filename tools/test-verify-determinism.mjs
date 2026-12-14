@@ -3,7 +3,7 @@
  * Cross-host determinism gate for Chronolog's on-log verification engines:
  *   1. Passing and refuted `chronolog-prop-qjs` runs over `quickjs-inline`
  *   2. Bounded TLA+ success, counterexample, budget exhaustion and ownership fences
- *   3. Production application replay, request conflicts and stable command effect identities
+ *   3. Production application replay, stale assumptions and stable command effect identities
  *   4. WASI process derivation with logical time, intent-seeded randomness and page commits
  *   5. Experimental automatic Wasm continuations, with fresh instances and renewable quanta
  *   6. Source-pinned native admission with constructor accounting and live vector restoration
@@ -91,10 +91,14 @@ const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 
 const PROBE_FN = `
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical';
 import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
-import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage,
+import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, verifyReducerPackage,
   ContinuationChain, DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
   CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putMachineDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
-import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
+import { canonicalJson } from '@chronolog/protocol';
+import { computeFactId, signFact } from '@chronolog/kernel';
+import { buildLogGenesis, computeGenesisLogId, createLogIdentity, LogSession } from './packages/peer-session/src/log-session.ts';
+import { bindingProgramHash } from './packages/peer-session/src/datalog-authority.ts';
+import { createModuleProgram } from './packages/peer-session/src/log-programs.ts';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { compileInstrumentedWasiModule } from '@chronolog/materializer';
 import { DEFAULT_NANODA_MAX_MEMORY_BYTES, runNanodaKernelWasi } from './packages/verify/src/lean.ts';
@@ -322,7 +326,7 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
   const pkg = await putPackageDag(cas, {
     name: 'det-probe',
-    files: { 'index.js': utf8("export default { reduce(s, tx, ctx) {   const previous = s && typeof s === 'object' && typeof s.count === 'number' ? s.count : 0;   return { ok: true, state: { count: previous + 1, effect: ctx.effectId('receipt') },     events: [{ topic: 'receipt', slot: 'receipt', payload: previous + 1 }] }; } };") },
+    files: { 'index.js': utf8('export default { reduce(s) { return { ok: true, state: { count: (s?.count ?? 0) + 1 } } } }') },
     exports: { '.': 'index.js' },
     builtins: [],
   });
@@ -397,23 +401,36 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     });
     const processNode = await cas.get(processResult.outputHash, 'public');
     if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');
-    const genesis = {
-      version: 1, privateLog: false, salt: new Uint8Array(16).fill(7),
-      initialTopics: { $reducers: { runtime: { js: DEFAULT_RUNTIME_MANIFEST.js, builtins: {} }, imports: {}, topics: { app: { module: pkg.ref } } }, app: null },
-      limits: { maxFuel: 100000, maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65536, maxUpdatesPerOp: 1 },
-    };
-    const kernel = new TopicKernel({ genesis, cas, ...(wasmModule ? { wasmModule } : {}) });
-    const facts = [2, 1, 3].map(time => {
-      const core = { version: 1, logId: kernel.logId, author: new Uint8Array(1952).fill(4),
-        operationId: time === 3 ? 'second' : 'same-request', authorTimestampMs: BigInt(time),
-        nonce: new Uint8Array(16).fill(time), visibility: 'public', updates: [{ topic: 'app', input: time }] };
-      return { core, opId: operationIdDigest(core) };
-    });
-    const computed = await kernel.materialize(facts);
-    if (computed.outcomes.map(outcome => outcome.outcome).join(',') !== 'accepted,rejected,accepted') throw new Error('application_outcomes_invalid');
-    const application = { revision: computed.revision.digest, state: kernel.topic('app'),
-      outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
-    kernel.dispose();
+    // Pin the fixture's clock, keys and nonce so every host signs the exact same bytes.
+    const identity = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(5) });
+    const { genesis: template } = buildLogGenesis({ creator: identity, settlement: 'none', createdAtMs: 0 });
+    const body = { ...template, nonce: '07'.repeat(16) };
+    const logId = computeGenesisLogId(body);
+    const genesis = { ...body, logId };
+    const reducer = "export default { reduce(s, tx, ctx) { return { ok: true, state: { count: (s?.count ?? 0) + 1, effect: ctx.effectId('receipt') } } } }";
+    const module = casRef(await cas.put(utf8(reducer), [], 'public'));
+    const binding = { domain: 'public', topic: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null };
+    const program = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas, sandbox });
+    const replica = () => new LogSession({ genesis, logId, identity, domains: genesis.domains, now: () => 10,
+      programs: [program], initialBindings: [{ domain: 'public', topic: 'app', programHash: program.hash, initialState: null }] });
+    const facts = [1, 2, 3].map(authorTime => signFact({
+      v: 1, author: identity.publicKey, authorTime, label: 'public', target: { kind: 'log', logId },
+      commandId: 'request-' + authorTime,
+      ...(authorTime === 2 ? { assumes: [{ topic: 'app', lastOpId: null }] } : {}),
+      parts: [{ kind: 'command', topic: 'app', command: 'inc', input: authorTime }],
+    }, identity.signingSeed));
+    const session = replica();
+    await session.ingestPeerFacts('public', [facts[1]]);
+    await session.ingestPeerFacts('public', [facts[0], facts[2]]);
+    const ordered = replica();
+    await ordered.ingestPeerFacts('public', facts);
+    if (ordered.computeStateRoot() !== session.computeStateRoot()) throw new Error('application_replay_diverged');
+    const engine = session.getEngine('public');
+    const outcomes = facts.map(fact => engine.getOutcome(computeFactId(fact), 0)?.status);
+    const state = engine.getTopicState('app');
+    if (outcomes.join(',') !== 'accepted,rejected,accepted' || state.count !== 2 || !/^[0-9a-f]{64}$/.test(state.effect))
+      throw new Error('application_outcomes_invalid');
+    const application = { revision: session.computeStateRoot(), state, outcomes };
     const continuation = await continuationProbe();
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, modelResults,
       refutedOutput: refutation.outputRef, counterexample: refutation.result.counterexampleRef,

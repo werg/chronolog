@@ -1482,7 +1482,7 @@ describe('delegation from a Home log', () => {
     expect(imports()).toBe(1)
     const entries = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<LogService['readExportedView']>))
     expect(entries.flatMap(e => e.entries)).toHaveLength(3)
-    const grants = new Map(page.delegations()[0]!.grants.map(g => [g.accountId ?? g.deviceHex, g.role]))
+    const grants = new Map<string, DelegationGrant['role']>(page.delegations()[0]!.grants.map(g => [g.accountId ?? g.deviceHex, g.role]))
     expect(grants.get('acct:member-1')).toBe('reader')
     expect(grants.get('acct:newcomer')).toBe('writer')
     expect(grants.has('acct:member-2')).toBe(false)
@@ -1622,7 +1622,7 @@ describe('a session served over a message port', () => {
     const bound = bindApplicationSession(remote, defineApplication({
       id: 'notes', version: '1', queries: {},
       commands: { add: defineCommand({ description: 'Add a note', input: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, topic: 'notes', command: 'add' }) },
-    }) as never) as unknown as { command(name: string, input: unknown, o?: { operationId?: string }): Promise<{ finalized(): Promise<{ outcome: string }> }> }
+    }))
     const viaRoute = await bound.command('add', { text: 'routed' }, { operationId: 'routed-1' })
     expect((await viaRoute.finalized()).outcome).toBe('accepted')
     await remote.sync()

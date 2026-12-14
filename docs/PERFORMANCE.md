@@ -8,22 +8,21 @@
 pnpm bench                                   # kv + sql reducers, N = 100,500,1000
 pnpm bench --sizes 400,2000 --reducers sql --json bench/results/run.json
 BENCH_DEBUG=1 pnpm bench --sizes 50          # phase logging
+pnpm tsx bench/pagelog.bench.ts              # crypto, service time per submit call, cold readers
 pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS reducer call
-pnpm tsx bench/content.bench.ts              # blob/content pull: 1 and 16 MiB, 0 and 50 ms RTT
-pnpm tsx bench/coldopen.bench.ts --sizes 400,2000,5000 --json bench/results/coldopen-after.json
-pnpm tsx bench/coldopen.bench.ts --sizes 2000 --stores memory --scenarios reopen --reps 1 --profile /tmp/prof
-pnpm tsx bench/admission.bench.ts --sizes 1,10,30,60,120  # control-op cost as the roster grows
+pnpm tsx bench/replay-ci.mjs memory 128 5    # a late-authored fact: time to a query that includes it
+node --import tsx bench/ordered-replay.mjs   # the same, appended vs authored halfway
 ```
 
-`bench/coldopen.bench.ts` measures, per N (SQL reducer, private log): reopen of device + session
-from a `MemoryBytesStore` and a `NativeBytesStore` (median of 3), the same with the persisted
-materialized cache deleted, and a fresh peer's time to the author's revision ("first state") and
-to completed synchronization, with snapshot bootstrap disabled (`snapshotBootstrap: false`, full
-replay) and enabled. `--profile <dir>` writes a `.cpuprofile` per measured phase.
+The v2 session benchmarks (`coldopen`, `coldmerge`, `admission`, `admission-calls`,
+`admission-memo`, `members`, `content`, `http-catchup` and `no-consensus`) were removed with the
+v2 runtime. The sections below that cite them, and their files in `bench/results/`, are
+historical baselines of that runtime.
 
-`bench/sync.bench.ts` reports, per log size N: local submit ms/op (first and last decile, so per-op
-growth with N is visible), reopen, cold sync to a fresh peer (wall time and wire bytes each way),
-steady-state live latency A→B, and reconnect with nothing new. Each phase also records
+`bench/sync.bench.ts` runs two devices of one owner on a page log, over the HTTP wire of an
+in-process `LogService`. It reports, per log size N: local write ms/op (first and last decile, so
+per-op growth with N is visible), reopen, cold sync of a device with an empty store (wall time,
+wire bytes each way and calls), steady-state live latency A→B, and reopening B with nothing new. Each phase also records
 `perfCounters()` from `@chronolog/canonical`: SHA-256 calls and bytes, CBOR encode/decode,
 ML-DSA-65 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
 messages by kind. Counters are deterministic, so compare them when wall time is noisy.

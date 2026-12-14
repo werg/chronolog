@@ -1,6 +1,6 @@
 /**
- * Where reducer invocations run (docs/KERNEL_WORKER.md). A `TopicKernel` asks its `ReducerHost`
- * for one `ReducerSandbox`; the kernel itself (order, outcomes, commit) stays on the session thread.
+ * Where reducer invocations run (docs/KERNEL_WORKER.md). The session obtains a sandbox from
+ * its reducer host and keeps the domain fold on the session thread.
  *
  * - In process (`inProcessReducerHost`, the default): a `QuickJsSandbox` per kernel, as before.
  * - Worker (`createWorkerReducerHost`): the same sandbox code on dedicated threads, one per lane
@@ -9,16 +9,10 @@
  */
 import { CasMissingNodeError } from '@chronolog/records'
 import { perfCount } from '@chronolog/canonical'
-import type { ComputationResult, JsonValue, RuntimeManifest } from '@chronolog/protocol'
+import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
-import {
-  LiveExecutionPartition,
-  type ExecutionStateView,
-  type PortableExecutionPartition,
-} from './execution-state.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
-import type { ReplayStepProof, ReplayStepVerdict } from './replay-steps.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
 
 /** One kernel's reducer sandbox (`QuickJsSandbox` in process, or its proxy on a reducer worker). */
@@ -35,20 +29,9 @@ export interface ReducerSandbox {
   dispose(): void
 }
 
-/** `verifyReplayStep` inputs (the `$builders` `prove` verdict), engine options without a host. */
-export interface ReducerHostVerifyOptions {
-  readonly cas: ContentAddressedStore
-  readonly proof: ReplayStepProof
-  readonly derivation: ComputationResult
-  readonly fuelBudget: number
-  readonly sandboxOptions: QuickJsSandboxOptions
-}
-
 export interface ReducerHost {
   /** A sandbox for one kernel. Engine options only; `sqliteDriver` decides whether SQLite is on. */
   sandbox(options: QuickJsSandboxOptions): ReducerSandbox
-  /** The `$builders` replay-step verdict (a bounded replay, so it runs where reducers run). */
-  verifyReplayStep(options: ReducerHostVerifyOptions): Promise<ReplayStepVerdict>
   /** The compiled SQLite-CAS module the session loaded (a worker host forwards it, never recompiles). */
   useSqliteWasm?(module: WebAssembly.Module | undefined): void
   /**
@@ -123,12 +106,6 @@ export interface WireSandboxOptions {
   readonly nestedQueryMemo?: boolean
 }
 
-export type WireViewPartition =
-  | { readonly id: string; readonly root: string }
-  | { readonly id: string; readonly portable: PortableExecutionPartition }
-
-export interface WireView { readonly partitions: readonly WireViewPartition[] }
-
 /** Topic states against what this sandbox's mirror holds: changed values, removed names, key order when it changed. */
 export interface WireTopics {
   readonly set: readonly (readonly [string, JsonValue])[]
@@ -138,16 +115,14 @@ export interface WireTopics {
 
 /** A reducer input without its CAS object and callbacks; shared config objects travel once per sandbox. */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'topics' | 'state' | 'executionState' | 'capabilityView' | 'imports' | 'builtins' | 'topicBindings'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'topics' | 'state' | 'capabilityView' | 'imports' | 'builtins' | 'topicBindings'>
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
-  readonly executionState: WireView | null
   readonly imports?: ReducerInvocationInput['imports']
   readonly builtins?: ReducerInvocationInput['builtins']
   readonly topicBindings?: ReducerInvocationInput['topicBindings'] | null
-  readonly capabilityView?: Omit<NonNullable<ReducerInvocationInput['capabilityView']>, 'topics' | 'executionState'> & {
+  readonly capabilityView?: Omit<NonNullable<ReducerInvocationInput['capabilityView']>, 'topics'> & {
     readonly topics: WireTopics
-    readonly executionState: WireView | null
   }
   readonly observeReads: boolean
 }
@@ -157,7 +132,6 @@ export type ToWorker =
   | { readonly t: 'close'; readonly sid: number }
   | { readonly t: 'sqlite'; readonly module: WebAssembly.Module | null }
   | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation }
-  | { readonly t: 'verify'; readonly id: number; readonly cid: number; readonly proof: ReplayStepProof; readonly derivation: ComputationResult; readonly fuelBudget: number; readonly options: WireSandboxOptions; readonly quickjs?: WebAssembly.Module }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
 
 export interface WirePut { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly partition: CasPartition }
@@ -209,8 +183,7 @@ class WorkersUnavailableError extends Error {
 
 interface Pending {
   readonly cas: ContentAddressedStore
-  /** The sandbox (one per kernel) the call is for; none for a replay-step verdict. */
-  readonly sid?: number
+  readonly sid: number
   readonly resolve: (message: Extract<FromWorker, { t: 'done' }>) => void
   readonly reject: (error: Error) => void
 }
@@ -225,7 +198,7 @@ interface SandboxMirror {
   topicBindings: unknown
 }
 
-const emptyMirror = (): SandboxMirror => ({ topics: new Map(), keys: [], capTopics: new Map(), capKeys: [], imports: undefined, builtins: undefined, topicBindings: undefined })
+const emptyMirror = (): SandboxMirror => ({ topics: new Map<string, JsonValue>(), keys: [], capTopics: new Map<string, JsonValue>(), capKeys: [], imports: undefined, builtins: undefined, topicBindings: undefined })
 
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false
@@ -248,17 +221,6 @@ function topicDelta(mirror: Map<string, JsonValue>, lastKeys: readonly string[],
   }
   const same = sameKeys(keys, lastKeys)
   return { wire: same ? { set, del } : { set, del, keys }, keys: same ? lastKeys : keys }
-}
-
-function wireView(cas: ContentAddressedStore, view: ExecutionStateView | null): WireView | null {
-  if (view === null) return null
-  return {
-    partitions: view.partitions.map(item => {
-      if ('root' in item) return { id: item.id, root: item.root }
-      if (!(item.live instanceof LiveExecutionPartition)) throw new Error('REDUCER_HOST_VIEW_UNSUPPORTED')
-      return { id: item.id, portable: item.live.portable(cas, item.id) }
-    }),
-  }
 }
 
 class Lane {
@@ -375,11 +337,11 @@ class Lane {
     }
   }
 
-  call(id: number, cas: ContentAddressedStore, message: ToWorker, sid?: number): Promise<Extract<FromWorker, { t: 'done' }>> {
+  call(id: number, cas: ContentAddressedStore, message: ToWorker, sid: number): Promise<Extract<FromWorker, { t: 'done' }>> {
     const endpoint = this.endpoint
     return new Promise((resolve, reject) => {
       if (this.#pending.size === 0) endpoint.setBusy?.(true)
-      this.#pending.set(id, sid === undefined ? { cas, resolve, reject } : { cas, sid, resolve, reject })
+      this.#pending.set(id, { cas, sid, resolve, reject })
       try { this.#send(endpoint, message, id) } catch (error) {
         this.#pending.delete(id)
         if (this.#pending.size === 0) endpoint.setBusy?.(false)
@@ -534,18 +496,8 @@ class WorkerSandbox implements ReducerSandbox {
     const id = this.#host.nextId()
     const cid = this.#host.casId(input.cas)
     // Encoding updates this sandbox's topic mirror, so it is posted in the same synchronous step
-    // (mirror updates reach the worker in the order they were made). A live execution view whose
-    // stage the CAS cache dropped is read back first, then encoding starts over.
-    let wire: WireInvocation
-    for (const seen = new Set<string>(); ;) {
-      try {
-        wire = encodeInvocation(input, lane.open(this.#sid, this.#options))
-        break
-      } catch (error) {
-        if (!(error instanceof CasMissingNodeError) || seen.has(error.hash) || await input.cas.get(error.hash, error.partition) === null) throw error
-        seen.add(error.hash)
-      }
-    }
+    // so mirror updates arrive in order. Execution views are structured-cloneable data.
+    const wire = encodeInvocation(input, lane.open(this.#sid, this.#options))
     const reply = await this.#host.track(lane.name, id, lane.call(id, input.cas, { t: 'invoke', id, sid: this.#sid, cid, input: wire }, this.#sid))
     settle(input.cas, reply, input.onCasRead)
     if (reply.error !== undefined) throw fromWireError(reply.error)
@@ -566,13 +518,10 @@ class WorkerSandbox implements ReducerSandbox {
 }
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror): WireInvocation {
-  // Views first: one that throws (a missing execution node, retried) must leave the mirror intact.
-  const { cas, onCasRead: _onCasRead, topics, state, executionState, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, topics, state, capabilityView, imports, builtins, topicBindings, historyRows, ...rest } = input
   const wireRest: WireInvocation['rest'] = historyRows === undefined
     ? rest
     : { ...rest, historyRows: typeof historyRows === 'function' ? historyRows() : historyRows }
-  const executionWire = wireView(cas, executionState)
-  const capExecution = capabilityView === undefined ? undefined : wireView(cas, capabilityView.executionState)
   const delta = topicDelta(mirror.topics, mirror.keys, topics)
   mirror.keys = delta.keys
   let stateRef: WireInvocation['state'] = { value: state }
@@ -583,14 +532,12 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror):
   if (capabilityView !== undefined) {
     const capDelta = topicDelta(mirror.capTopics, mirror.capKeys, capabilityView.topics)
     mirror.capKeys = capDelta.keys
-    const { topics: _t, executionState: _e, ...capRest } = capabilityView
-    cap = { ...capRest, topics: capDelta.wire, executionState: capExecution ?? null }
+    cap = { ...capabilityView, topics: capDelta.wire }
   }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
     rest: wireRest,
     state: stateRef,
     topics: delta.wire,
-    executionState: executionWire,
     observeReads: input.onCasRead !== undefined,
   }
   if (mirror.imports !== imports) { mirror.imports = imports; out.imports = imports }
@@ -704,30 +651,6 @@ export class WorkerReducerHost implements ReducerHost {
 
   useSqliteWasm(module: WebAssembly.Module | undefined): void {
     if (module !== undefined && this.#options.sqliteWasmModule === undefined) this.#sqliteWasm = module
-  }
-
-  async verifyReplayStep(options: ReducerHostVerifyOptions): Promise<ReplayStepVerdict> {
-    const local = async (): Promise<ReplayStepVerdict> => inProcessHost().verifyReplayStep(options)
-    if (this.#degraded || !this.#lanes.consensus.ready) return local()
-    try {
-      return await this.#verifyRemote(options)
-    } catch (error) {
-      if (!(error instanceof WorkersUnavailableError)) throw error
-      return local()
-    }
-  }
-
-  async #verifyRemote(options: ReducerHostVerifyOptions): Promise<ReplayStepVerdict> {
-    const lane = this.#lanes.consensus
-    const id = this.nextId()
-    if (options.sandboxOptions.sqliteDriver !== undefined) lane.ensureSqlite()
-    const reply = await this.track('consensus', id, lane.call(id, options.cas, {
-      t: 'verify', id, cid: this.casId(options.cas), proof: options.proof, derivation: options.derivation, fuelBudget: options.fuelBudget,
-      options: wireOptions(options.sandboxOptions), ...lane.quickjsFor(options.sandboxOptions.wasmModule),
-    }))
-    settle(options.cas, reply)
-    if (reply.error !== undefined) throw fromWireError(reply.error)
-    return reply.value as ReplayStepVerdict
   }
 
   async close(): Promise<void> {

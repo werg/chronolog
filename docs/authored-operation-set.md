@@ -26,7 +26,7 @@ To test an operation first, `session.simulate(submission)` runs it against curre
 
 ## 3. Replication & Reconnect Rewrapping
 
-Peers exchange facts over authenticated `ApplicationSecureChannel` connections (WebRTC) using sync-v3 range-fingerprint reconciliation with live push and on-demand CAS pulls, or over HTTP with `connectHttpSync(session, { baseUrl })` (see [peer-session HTTP sync](../packages/peer-session/README.md#http-sync)). `exportFacts()` / `mergeFacts()` move facts by any other means.
+Peers exchange facts over authenticated `ApplicationSecureChannel` connections (WebRTC) using sync-v3 range-fingerprint reconciliation with live push and on-demand CAS pulls. `exportFacts()` / `mergeFacts()` move facts by any other means.
 
 - Encrypted envelopes are identified by `encryptedEnvelopeDigest`, never by `opId` alone.
 - If Peer B authored offline at epoch 0 while Peer A rotated the group to epoch 1, Peer B unseals epoch 1 from `$keys` on reconnect, re-encrypts its exact original signed bytes under epoch 1, and syncs the new envelope. Every peer converges on the same `opId` and `stateRoot`.

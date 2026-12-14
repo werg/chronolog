@@ -3,32 +3,15 @@ import type { SigningPrivateKey } from '@chronolog/protocol'
 import { signMLDSA65 } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import {
-  canonicalEventPayload,
-  generateSigningKeyPair,
-  operationIdDigest,
-  type JsonValue,
-  type LogGenesis,
-  type OperationAttestation,
-  type OperationCore,
-  type TopicUpdate,
-} from '@chronolog/protocol'
+import { canonicalEventPayload, generateSigningKeyPair, type JsonValue, type OperationAttestation, type TopicUpdate } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { TopicKernel, type KernelOperationInput } from '../kernel.js'
-import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID, QuickJsSandbox } from '../quickjs-sandbox.js'
-import { seedStandardModules } from '../std-modules.js'
+import { CRYPTO_BUILTIN_ID, QuickJsSandbox } from '../quickjs-sandbox.js'
+import { standardSandbox } from './standard-sandbox.fixture.js'
 
-/**
- * The admission module's local fast paths: each must give exactly the answer of the path it
- * short-cuts (the `chronolog:crypto` builtin, a full roster scan, a verification per check).
- */
-
-const LIMITS = { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 }
-
-interface Party { readonly pk: string; readonly bytes: Uint8Array; readonly privateKey: SigningPrivateKey }
+interface Party { readonly pk: string; readonly privateKey: SigningPrivateKey }
 async function party(): Promise<Party> {
   const sig = await generateSigningKeyPair()
-  return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes, privateKey: sig.privateKey }
+  return { pk: bytesToHex(sig.publicKeyBytes), privateKey: sig.privateKey }
 }
 
 async function attest(host: Party, payload: Record<string, JsonValue>): Promise<OperationAttestation & { readonly [key: string]: JsonValue }> {
@@ -36,53 +19,12 @@ async function attest(host: Party, payload: Record<string, JsonValue>): Promise<
   return { payload, signature: bytesToHex(new Uint8Array(await signMLDSA65(host.privateKey, new Uint8Array(Uint8Array.from(msg).buffer)))) }
 }
 
-const COUNTER = 'export default { reduce(state, tx) { return { ok: true, state: (typeof state === "number" ? state : 0) + 1 }; } };'
-
-async function log(state: JsonValue, options: { privateLog?: boolean } = {}) {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const imports = { ...await seedStandardModules(cas), 'app/counter': `cas:sha256-${await cas.put(utf8(COUNTER), [], 'public')}` }
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: options.privateLog ?? false,
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports,
-        topics: {
-          $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-          notes: { module: 'app/counter' },
-          chat: { module: 'app/counter' },
-        },
-      },
-      $admission: state,
-    },
-    limits: LIMITS,
-    salt: new Uint8Array(16).fill(5),
-  }
-  const kernel = new TopicKernel({ genesis, cas })
-  const ops: KernelOperationInput[] = []
-  let n = 0
-  const run = async (author: Party, ts: number, updates: readonly TopicUpdate[], attestation?: OperationAttestation) => {
-    const core: OperationCore = {
-      version: 1, logId: kernel.logId, author: author.bytes, operationId: `op-${++n}`, authorTimestampMs: BigInt(ts),
-      nonce: crypto.getRandomValues(new Uint8Array(16)), visibility: 'public', updates,
-      ...(attestation === undefined ? {} : { attestation }),
-    }
-    const o = { opId: operationIdDigest(core), core }
-    ops.push(o)
-    const res = await kernel.materialize(ops)
-    const out = res.outcomes.find(x => x.opId === bytesToHex(o.opId))
-    return { outcome: out?.outcome ?? 'pending', code: out?.rejectionCode ?? null }
-  }
-  return { kernel, run, logId: bytesToHex(kernel.logId) }
-}
-
 const member = (p: Party, roles: Record<string, JsonValue> = {}): Record<string, JsonValue> => ({
   publicKey: p.pk, reader: true, writer: true, administrator: false, publisher: false, ...roles,
 })
 
 describe('chronolog/admission local fast paths', () => {
-  it('encodes canonical JSON locally exactly as the chronolog:crypto builtin does, falling back to it otherwise', async () => {
+  it('encodes canonical JSON locally exactly as the chronolog:crypto builtin does, falling back to it otherwise', async context => {
     // The module's own canonicalText, run in QuickJS next to the builtin, over values received
     // from the host (frozen views) and values the module builds itself.
     const program = readFileSync(new URL('./programs/admission.mjs', import.meta.url), 'utf8')
@@ -117,12 +59,12 @@ export default {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const hash = await cas.put(utf8(source), [], 'public')
     const sandbox = new QuickJsSandbox()
+    context.onTestFinished(() => sandbox.dispose())
     const res = await sandbox.invoke({
       imports: { 'test/canonical': `cas:sha256-${hash}` }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, moduleSpecifier: 'test/canonical',
       exportName: 'default', logId: 'ab'.repeat(32), method: 'query', state: corpus, payload: null, topics: {}, cas, casPartition: 'public',
       readOnly: true, executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
     })
-    sandbox.dispose()
     if (!res.ok) throw new Error(`${res.code}: ${res.detail ?? ''}`)
     const pairs = res.value as [string, string][]
     expect(pairs).toHaveLength(corpus.length + 8)
@@ -135,43 +77,53 @@ export default {
     }
   })
 
-  it('verifies member attestations through the local and the builtin encodings alike', async () => {
+  it('verifies member attestations through the local and the builtin encodings alike', async context => {
     const admin = await party(), host = await party()
-    const { run, logId } = await log({ members: { [admin.pk]: member(admin, { administrator: true, publisher: true }) }, admission: { hostKey: host.pk, accounts: ['acct-1'] } })
+    const vm = await standardSandbox({ $admission: {
+      members: { [admin.pk]: member(admin, { administrator: true, publisher: true }) }, admission: { hostKey: host.pk, accounts: ['acct-1'] },
+    } })
+    context.onTestFinished(vm.dispose)
+    const { logId } = vm
     const admitWith = async (newcomer: Party, extra: Record<string, JsonValue>, tamper = false) => {
       const attestation = await attest(host, { logId, publicKey: newcomer.pk, accountId: 'acct-1', issuedAt: 1_000, expiresAtMs: 900_000, ...extra })
       const signature = tamper ? (attestation.signature[0] === '0' ? '1' : '0') + attestation.signature.slice(1) : attestation.signature
-      return run(admin, 2_000 + Number.parseInt(newcomer.pk.slice(0, 6), 16) % 1000, [{ topic: '$admission', input: { action: 'setMember', member: member(newcomer), attestation: { payload: attestation.payload, signature } } }])
+      return vm.reduce('$admission', admin.pk, {
+        action: 'setMember', member: member(newcomer), attestation: { payload: attestation.payload, signature },
+      }, 2_000)
     }
     const [a, b, c, d] = await Promise.all([party(), party(), party(), party()])
     // Printable ASCII (local encoding), with sorted org groups.
-    expect(await admitWith(a, { groups: ['github-team:acme/infra', 'google-domain:acme.com'] })).toEqual({ outcome: 'accepted', code: null })
+    expect(await admitWith(a, { groups: ['github-team:acme/infra', 'google-domain:acme.com'] })).toMatchObject({ ok: true })
     // Non-ASCII (builtin encoding).
-    expect(await admitWith(b, { email: 'zoë@example.com', label: 'Zoë’s laptop' })).toEqual({ outcome: 'accepted', code: null })
+    expect(await admitWith(b, { email: 'zoë@example.com', label: 'Zoë’s laptop' })).toMatchObject({ ok: true })
     // A wrong signature fails on either path.
-    expect(await admitWith(c, { groups: ['g:x'] }, true)).toEqual({ outcome: 'rejected', code: 'attestation_signature_invalid' })
-    expect(await admitWith(d, { email: 'ünïcode@example.com' }, true)).toEqual({ outcome: 'rejected', code: 'attestation_signature_invalid' })
+    expect(await admitWith(c, { groups: ['g:x'] }, true)).toMatchObject({ ok: false, code: 'attestation_signature_invalid' })
+    expect(await admitWith(d, { email: 'ünïcode@example.com' }, true)).toMatchObject({ ok: false, code: 'attestation_signature_invalid' })
   })
 
-  it('checks a host pass once per operation, whatever the number of updates it authorizes', async () => {
+  it('applies a host pass to each permitted update and rejects a privileged update', async context => {
     const admin = await party(), host = await party(), visitor = await party()
-    const { run, logId, kernel } = await log({
+    const vm = await standardSandbox({ $admission: {
       members: { [admin.pk]: member(admin, { administrator: true, publisher: true }) },
       admission: { hostKey: host.pk, passes: { maxAgeMs: 3_600_000, capabilities: ['writer'] } },
+    } })
+    context.onTestFinished(vm.dispose)
+    const { logId } = vm
+    const authorize = (updates: TopicUpdate[], attestation?: OperationAttestation) => vm.authorize({
+      logId, author: visitor.pk, authorTimestampMs: 20_000, operationId: 'pass', opId: '1'.repeat(64), visibility: 'public',
+      updates, ...(attestation === undefined ? {} : { attestation }),
     })
     const pass = await attest(host, { grant: 'pass', logId, publicKey: visitor.pk, capabilities: ['writer'], issuedAt: 10_000, expiresAtMs: 70_000 })
     const forged = { payload: pass.payload, signature: (pass.signature[0] === '0' ? '1' : '0') + pass.signature.slice(1) }
     const twoTopics: TopicUpdate[] = [{ topic: 'notes', input: { n: 1 } }, { topic: 'chat', input: { n: 2 } }, { topic: 'notes', input: { n: 3 } }]
-    expect(await run(visitor, 20_000, twoTopics)).toEqual({ outcome: 'rejected', code: 'writer_required' })
-    expect(await run(visitor, 20_001, twoTopics, forged)).toEqual({ outcome: 'rejected', code: 'writer_required' })
-    expect(await run(visitor, 20_002, twoTopics, pass)).toEqual({ outcome: 'accepted', code: null })
-    expect(kernel.topic('notes')).toBe(2)
-    expect(kernel.topic('chat')).toBe(1)
+    expect(await authorize(twoTopics)).toMatchObject({ ok: false, code: 'writer_required' })
+    expect(await authorize(twoTopics, forged)).toMatchObject({ ok: false, code: 'writer_required' })
+    expect(await authorize(twoTopics, pass)).toMatchObject({ ok: true })
     // A pass never satisfies an administrator check, even next to updates it does authorize.
-    expect(await run(visitor, 20_003, [{ topic: 'notes', input: {} }, { topic: '$seals', input: {} }], pass)).toEqual({ outcome: 'rejected', code: 'admin_required' })
+    expect(await authorize([{ topic: 'notes', input: {} }, { topic: '$seals', input: {} }], pass)).toMatchObject({ ok: false, code: 'admin_required' })
   })
 
-  it('ranks every device of an account, wherever its record sits in the members map, to admit the next one', async () => {
+  it('ranks every device of an account, wherever its record sits in the members map, to admit the next one', async context => {
     const admin = await party(), host = await party()
     const parties = await Promise.all(Array.from({ length: 12 }, () => party()))
     // Devices of acct-d spread over buckets, with different roles; one record names the account
@@ -192,15 +144,16 @@ export default {
     ]
     const members: Record<string, JsonValue> = { [admin.pk]: member(admin, { administrator: true, publisher: true }) }
     for (const d of devices) members[d.publicKey as string] = d
-    const { run, logId } = await log({ members, admission: { hostKey: host.pk, accounts: [] } })
-    const admitBy = async (author: Party, p: Party, roles: Record<string, JsonValue>, ts: number) => run(author, ts, [{
-      topic: '$admission',
-      input: { action: 'setMember', member: member(p, roles), attestation: await attest(host, { logId, publicKey: p.pk, accountId: 'acct-d', issuedAt: 1_000, expiresAtMs: 900_000 }) },
-    }])
+    const vm = await standardSandbox({ $admission: { members, admission: { hostKey: host.pk, accounts: [] } } })
+    context.onTestFinished(vm.dispose)
+    const admitBy = async (author: Party, p: Party, roles: Record<string, JsonValue>, ts: number) => vm.reduce('$admission', author.pk, {
+      action: 'setMember', member: member(p, roles),
+      attestation: await attest(host, { logId: vm.logId, publicKey: p.pk, accountId: 'acct-d', issuedAt: 1_000, expiresAtMs: 900_000 }),
+    }, ts)
     // The best device of acct-d is the writer with publisher (writer rank, then publisher): the next
     // device joins exactly at that role, admitted by a non-administrator reader.
-    expect(await admitBy(readerDev!, newcomer!, {}, 2_000)).toEqual({ outcome: 'rejected', code: 'attestation_policy_mismatch' })
-    expect(await admitBy(readerDev!, newcomer!, { administrator: true, publisher: true }, 2_001)).toEqual({ outcome: 'rejected', code: 'attestation_policy_mismatch' })
-    expect(await admitBy(readerDev!, newcomer!, { publisher: true }, 2_002)).toEqual({ outcome: 'accepted', code: null })
+    expect(await admitBy(readerDev!, newcomer!, {}, 2_000)).toMatchObject({ ok: false, code: 'attestation_policy_mismatch' })
+    expect(await admitBy(readerDev!, newcomer!, { administrator: true, publisher: true }, 2_001)).toMatchObject({ ok: false, code: 'attestation_policy_mismatch' })
+    expect(await admitBy(readerDev!, newcomer!, { publisher: true }, 2_002)).toMatchObject({ ok: true })
   })
 })

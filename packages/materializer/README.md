@@ -1,25 +1,6 @@
 # `@chronolog/materializer`
 
-The deterministic Chronolog kernel: `TopicKernel`, the QuickJS-NG and pure-WASM sandboxes, the derivation evaluator, and the pinned standard module library. Peers, browser Workers, candidate verifiers and native protocol hosts share this executor. See [pinned interpretation and complete revisions](../../docs/INTERPRETATION.md).
-
-## `TopicKernel` (`kernel.ts`)
-
-- **Interpretation and replay:** a pinned program selects exact facts and derives immutable context. The chronological default uses `(authorTimestampMs, author, opId)`; custom public interpreters execute in the same deterministic sandbox. `materialize`, simulation, historical queries, cache verification and prepared candidates all use the shared kernel. A changed context reexecutes affected computation, and retained roots include every required original and code dependency.
-- **Partitioned roots:** each partition root commits its topic hashes and explicit execution-state root (`public`, `default`, and each key group), and those combine into the log's `stateRoot` (`chronolog/state/v4`). The execution state holds receipt, idempotency, effect-coverage, revision, author-head and epoch-counter maps. History digests remain separate audit commitments (`chronolog/history/v2`). `partitionRoots()` exposes both; a blind host and a full replica agree on `public`.
-- **Control partition and key groups:** on private logs, `public` ops may touch only `$*` topics, and encrypted ops only application topics. Each application topic belongs to one key group (`$reducers.topics[t].group`, immutable on private logs: `reducers:group_binding_immutable`). An encrypted op must use its topics' group (`group:mismatch`), may read only `$*` topics plus its own group (`group:foreign_assumption`), and is limited by the group's `maxOpsPerEpoch` (`epoch_op_budget_exhausted`).
-- **Log targeting:** `$admission.authorizeLogTarget(state, tx, ctx)` runs for every operation, including admission-only changes. `tx.logId` is the signed target and `ctx.logId` the destination. Missing hooks preserve exact-log matching. Standard rules and `$forks` status admit explicit foreign sources without granting author roles. Verified imports expose `tx.importedFrom`; their original operation hashes deduplicate accepted imports. See [Forking and merging](../../docs/FORKS.md).
-- **`$admission`:** `authorize(state, tx, ctx)` gates operations that update non-admission topics fail-closed before their reducers run (a topic reducer can only tighten it); `verify(before, after, tx, ctx)` checks cross-topic post-conditions; `admit(state, { logId, ops, evidence, pinnedFrontier }, ctx)` decides history admission (`createAdmissionEvaluator()`); `signalPolicy(author, atMs?)` resolves the first-match signal rules that apply to one author (roles, scopes, `agent`, keys). The attested policy changes field by field (`setMode`, `setOwnerGrant`, `setAgentGrant`, `pinHostKey`, `setPasses`, `addAccount`/`removeAccount`, `createInvite`/`revokeInvite`), attestation-backed admissions grant exactly the policy's role for the attested subject, host passes (`grant: 'pass'` records under `passes`) let public-log authors act as writers without membership ([host passes](../../docs/CRDT_CONTRACT.md#attested-policy-roles-and-invites); the kernel rejects attestations on private logs), and invite caps (`maxUses`) are counted in canonical order; see the [CRDT contract](../../docs/CRDT_CONTRACT.md#attested-policy-roles-and-invites).
-- **`$seals`:** checked before every commit. A sealed reducer pins the topic's binding tag, which covers the module reference, export, config, runtime, and the full import map, so sealing any reducer freezes the import map (`seal:reducer_locked`). Path seals reject changes to `frozen` paths (`seal:path_frozen`) and non-appending changes to `append-only` paths (`seal:path_append_only`); seals can never be weakened (`seal:cannot_weaken`). On private logs, public `$seals.paths` may name only `$*` topics (`seal:private_path_public`); application paths are sealed in the encrypted `chronolog.seals.<group>` topic and enforced inside that group's partition (`seal:private_path_foreign_group` otherwise).
-- **Replay:** passes run one at a time per kernel and yield to the event loop every ~20 ms (nothing commits until a pass ends, so yielding never changes an outcome). Kernels of one replica can share a `publicEvaluations` store (`createPublicEvaluationStore()`): on a private log a public op's evaluation depends only on the public partition, so it runs in QuickJS once per pre-state. Pure nested queries (`ctx.can`) are memoized with their exact fuel.
-- **Also:** `simulate(op)` (zero side effects), `query`, `describe`, `snapshot`, `bootstrapFromCheckpoint`, `exportMaterializedCache` / `restoreMaterializedCache`, and the committed `executionState` roots.
-
-`executionHandle()` delegates to the canonical `commandRequestKey`: signed log, application owner,
-immutable privacy scope, author and command ID. The scope is `public` or `encrypted/<group>`; key
-epochs and signed attempts do not create a new logical request. The execution ledger stores the
-original request key with each receipt so partition projections cannot change its namespace.
-Equivalent retries reuse their receipt, while conflicting semantic inputs reject. Effects derive
-from that exact key plus a declared slot and generation. Receipt reads retain their CAS partition
-checks, missing-dependency behavior and deterministic read charges.
+Deterministic QuickJS-NG and pure-WASM sandboxes, derivation evaluation and pinned standard programs for page logs.
 
 ## `QuickJsSandbox` (`quickjs-sandbox.ts`)
 
@@ -43,19 +24,9 @@ Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `c
 
 ## Derivations and attestations (`derivation.ts`, `wasi-cas-runner.ts`, `wasi-process-runner.ts`)
 
-`evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, `createWasiProcessRunner()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`), and `ClaimVerifier` (independent recomputation of `chronolog-attestation/v1` claims from `@chronolog/protocol`'s `signClaim` / `verifyClaim`). Execution adapters register by profile and pinned function in `runners[profile][fn]`; a wildcard stays inside its profile. See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).
+`evaluateDerivation()`, `verifyDerivationOutput()`, `createBytesStoreDerivationMemo()`, `createWasiCasRunner()`, `createWasiProcessRunner()`, salted private inputs (`derivationInputs`, `openSaltedDerivationInput`). Execution adapters register by profile and pinned function in `runners[profile][fn]`; a wildcard stays inside its profile. See [Derivations, claims, challenges and sanctions](../../docs/DERIVATIONS.md).
 
 `wasi-proc-v2` derivations bind a command's Wasm bytes, explicit argv/environment, input files/stdin/page roots, logical time, RNG intent and limits. The canonical runner returns streams, final files, committed page roots, exit code and usage in one linked CAS result. It isolates failed guest writes, bounds input hydration, and reuses only a bounded private compilation cache. `putWasiProcessDescriptor()` grants that same execution to a reducer through `chronolog:derive`, so the reducer can commit the result in its ordinary atomic transition. The shared derivation table preserves claim verification and effect boundaries. See [Deterministic WASI processes](../../docs/WASI_PROCESSES.md).
-
-### Replay checkpoints
-
-`createReplayCheckpoint()` compiles a state derivation with profile `chronolog-replay-v1`: exact signed history, genesis, admission context, and declared CAS dependencies produce a committed materialized cache. `evaluateDerivation()` re-executes it through the shared derivation API, and `readReplayCheckpoint()` loads its output. Private state replay inputs/outputs remain in private CAS; control replay contains public operations only. Signatures authenticate provenance and history-inclusion decisions; they never establish the correctness of a computed output. See [Forking and merging](../../docs/FORKS.md#a-checkpoint-is-a-replay-derivation).
-
-A compiler may resume with `base: { computation }`. Both compilation and evaluation independently replay its complete ancestry from signed original operations. No state-only base, caller trust declaration, builder signature or persisted memo can replace that computation. Changed admission decisions and late earlier operations fall back to complete replay when the original history is available; missing history leaves verification unavailable. Fork origins remain unsupported as independent replay ancestry until source-computation verification is implemented.
-
-Replay ancestry is bounded to 64 recursive levels. An evaluator does not accept a signer-authorized boundary to bypass that limit. Checkpoint coverage and operation metadata remain O(history count), and cold verification retains and replays original signed bodies. Process-local opaque kernel frontier receipts allow safe reuse of locally computed state; serialized caches are checked against original facts. Generic derivation memos are storage hints: only outputs independently produced in the same process and execution context may be reused.
-
-`TopicKernel.evaluateTransition()` and replay step proofs check a conditional transition from a supplied pre-state. They do not authenticate that pre-state as log truth, and cannot produce a verified frontier receipt or install live state. This preserves bounded step checks without a state-trust bootstrap path.
 
 ## Finite computation prefixes (`continuation-chain.ts`)
 
@@ -79,6 +50,3 @@ API does not register native Linux. See [verified finite computation prefixes](.
 interpretation modules. Application exports use named commands/queries and the shared executable
 schema validator; explicit `*Component` exports provide reusable internal logic. See the
 [standard module catalog](../../docs/ARCHITECTURE.md#standard-modules) for the complete list.
-
-
-Bounded replay step proofs currently require a source without `$admission` state or binding and refuse `$admission`/`$reducers` mutations. An empty evidence list alone does not establish open history admission; custom admission needs an exact policy-state witness before this proof profile can support it. Full independent replay still supports history-admission policies.

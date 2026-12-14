@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { applicationCommand, applicationDefinitionDigest, applicationInterfaceDigest, defineApplication, defineCommand, defineQuery } from './definition.js'
 import { bindApplicationSession } from './application-binding.js'
-import { sessionFixture } from './test-fixture.js'
+import { openMessages } from './log-ux.fixture.js'
+import { createApplicationBackend } from './application-backend.js'
+import { createScopedApplicationTools } from './tools.js'
 
 const command = defineCommand({ description: 'Store a value', input: { type: 'string', minLength: 1 }, topic: 'values', command: 'put' })
 const query = defineQuery({ description: 'Read values', input: { type: 'null' }, topic: 'values', query: 'all' })
@@ -28,7 +30,7 @@ describe('declarative application interfaces', () => {
   })
 
   it('binds local and remote-shaped owners through the production executor and releases query views on failure', async () => {
-    const f = await sessionFixture({ count: 1 }), session = await f.open(0)
+    const { session } = await openMessages()
     try {
       const bound = bindApplicationSession(session, defineApplication({ id: 'messages', version: '1',
         commands: { post: defineCommand({ description: 'Post', input: { type: 'string' }, topic: 'messages', command: 'say' }) },
@@ -36,13 +38,25 @@ describe('declarative application interfaces', () => {
       }))
       await (await bound.command('post', 'bound')).materialized()
       expect((await bound.query('all')).value).toMatchObject({ events: [{ payload: 'bound' }] })
-      expect(bound.revision()).toEqual(session.revision())
-      expect(Reflect.get(bound, 'revision')).toBe(Reflect.get(bound, 'revision'))
+      expect(bound.revision).toEqual(session.revision)
+      expect(Reflect.get(bound, 'readView')).toBe(Reflect.get(bound, 'readView'))
       await expect(bound.command('post', 9)).rejects.toThrow()
+      const backend = createApplicationBackend(bound)
+      expect((await backend.events.read()).events).toHaveLength(1)
+      const allowed = ['post']
+      const tools = createScopedApplicationTools(session, { definition: bound.definition, commands: allowed })
+      allowed.push('anything')
+      await expect(tools.execute({ kind: 'command', name: 'anything', operationId: 'denied' }, { caller: 'one' }))
+        .rejects.toThrow('APPLICATION_TOOL_COMMAND_FORBIDDEN')
+      const request = { kind: 'command', name: 'post', input: 'once', operationId: 'retry' } as const
+      await tools.execute(request, { caller: 'one' })
+      await tools.execute(request, { caller: 'one' })
+      expect(session.topic('messages')).toHaveLength(2)
+      await expect(tools.execute({ kind: 'inspect', operationId: 'retry' }, { caller: 'two' })).rejects.toThrow('APPLICATION_TOOL_OPERATION_FORBIDDEN')
       let released = 0
       const failing = bindApplicationSession({
         applicationId: session.applicationId, submit: async () => null, command: async () => null, query: async (_name: string, _input?: unknown) => null,
-        readView: async () => ({ revision: session.revision(), query: async () => { throw Error('missing-page') }, release() { released++ } }),
+        readView: async () => ({ revision: session.revision, query: async () => { throw Error('missing-page') }, release() { released++ } }),
       }, definition())
       await expect(failing.query('values', null)).rejects.toThrow('missing-page')
       expect(released).toBe(1)

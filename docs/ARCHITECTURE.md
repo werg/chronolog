@@ -31,14 +31,9 @@ Membership, capabilities, delegation, settlement verification, publishing rules,
 2. **SQL/DBSP + DRed Evaluator** (`packages/datalog/src/sql-dbsp.ts`) for incremental Z-set maintenance and recursive deletion, and
 3. **Rust Pure-WASM Authority Jet** (`packages/datalog/wasm/authority-jet.wasm`, `packages/datalog/src/wasm-jet.ts`) for standard presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`, `settlementAndHistory`, `publishingAndBuilders`, `fuelAndNotifications`, `paranoidAxes`). Constrained serverless hosts (`tier: 'worker'`) allow statically bundled jets and fail loudly with `authority:unsupported_ruleset_on_worker` on custom or dynamic WASM predicate rulesets.
 
-### Height-Stratified Clocks & Monotonic Takeover Fences
+### Finality
 
-`DomainSettlementTracker` (`packages/kernel/src/consensus-state.ts`) models sequencer, Raft CFT, Tendermint BFT, external notary, and clockless domains under one settlement contract:
-
-- **Height-stratified verification:** statement `h + 1` is verified strictly against committed state at height `h`, pinning exact dependency links (`maxLinkLagMs`).
-- **Monotonic `recoveryFence`:** revoking a standby/recovery principal advances `recoveryFence`, preventing a revoked standby from resurrecting itself by anchoring a timed takeover at an earlier height (`TAKEOVER_BELOW_RECOVERY_FENCE`). Only revocations and governed takeovers move the fence (a sequencer's signed `recoveryFence` is ignored), and the fence never binds a governed takeover.
-- **Anchored, clock-checked takeovers:** a takeover's `predecessor` must be the statement held at its anchor (an anchor no longer held fails closed). A timed takeover goes on only from the tip and is measured on the verifier's own clock (`applyStatement(…, { nowMs })`), never on the time the standby signs; without a clock it is refused. Contracts need `1 ≤ threshold ≤ n`, a strict majority for Raft and more than two thirds for Tendermint committees (`settlementContractProblem`).
-- **Conflict safety & supersession:** competing valid takeovers at the same `(preTakeoverEpoch, anchorHeight)` halt advancement (`takeover-conflict`); old-epoch statements arriving after a takeover are fenced as `superseded` without falsely slashing an honest partitioned primary, and a deposed epoch's equivocation is kept as evidence (`deposedEquivocations`) but never halts the current epoch; a governed takeover can always move a halted domain on; and `protectCertifiedPrefix` blocks weaker takeovers from rolling back certified committee prefixes that released irreversible effects.
+Finality has one model: genesis-named signers' hash-chained anchor statements (`packages/peer-session/src/log-anchors.ts`, [finality](FINALITY.md)). There is no settlement tracker, takeover fence or consensus driver.
 
 ### Sovereign 3-Layer Fuel & Gas
 

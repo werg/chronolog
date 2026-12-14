@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { commitExecutionPartition, executionHandle, executionView } from '../../materializer/src/execution-state.js'
+import type { ExecutionStateView } from '../../materializer/src/execution-view.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from '../../materializer/src/quickjs-sandbox.js'
 import { createSqliteCasDriver } from './driver.js'
 
@@ -29,16 +29,18 @@ async function fixture() {
     reduce(state, tx, ctx) { return { ok: true, state: ctx.query('notes', null) }; },
     query(state, input, ctx) { return ctx.query('notes', null); },
   };`), [], 'public')}`
-  const execution = await commitExecutionPartition(cas, {}, 'default', {
-    ops: { [OP]: { receipt: { outcome: 'accepted', code: null, stamp: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' }, topics: ['notes'], logId: LOG, operationId: 'write', requestKey: executionHandle(LOG, 'encrypted/default', AUTHOR, 'write') } } },
-    topicHeads: { notes: OP }, authorHeads: { [AUTHOR]: { generation: 0, opId: OP, author: AUTHOR, authorTimestampMs: '1' } },
-  })
+  // A standalone reducer's caller-supplied execution snapshot: receipts, topic and author heads
+  const execution: ExecutionStateView = { private: {
+    outcomes: new Map([[OP, 'accepted' as const]]),
+    topics: new Map([['notes', OP]]),
+    authors: new Map([[AUTHOR, { opId: OP, authorTimestampMs: 1 }]]),
+  } }
   const driver = await createSqliteCasDriver()
   const input = (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/sql': sql, 'app/outer': outer }, builtins: { 'chronolog:sqlite': driver.builtinId },
     topicBindings: { notes: { module: 'app/sql' } }, moduleSpecifier: 'app/sql', exportName: 'default',
     method: 'query', logId: LOG, state: null, payload: null, topics: { notes: null },
-    executionState: executionView(execution, 'default', true), publicOnly: false,
+    executionState: execution, publicOnly: false,
     historyRows: [{ seq: 1, opId: OP, author: AUTHOR, operationId: 'write', authorTimestampMs: 1, visibility: 'encrypted', outcome: 'accepted', rejectionCode: null }],
     cas, casPartition: 'private', readOnly: true, local: true,
     maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000, ...over,
@@ -46,8 +48,8 @@ async function fixture() {
   return { store, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver }) }
 }
 
-describe('SQLite explicit execution state and read-side history', () => {
-  it('reads receipts and revisions from cold shared state, with history confined to the local top-level query', async () => {
+describe('SQLite explicit execution snapshot and read-side history', () => {
+  it('reads receipts and heads from the caller snapshot, with history confined to the local top-level query', async () => {
     const { store, input, sandbox } = await fixture()
     const cas = new ContentAddressedStore({ store })
     expect(await sandbox.invoke(input({ cas }))).toEqual({ ok: true, value: ['accepted', OP, OP, 1] })
@@ -59,19 +61,9 @@ describe('SQLite explicit execution state and read-side history', () => {
       .toEqual({ ok: true, value: ['accepted', OP, OP, 0] })
   })
 
-  it('keeps missing state dependencies uncatchable through SQL scalar callbacks', async () => {
+  it('answers nothing from an empty snapshot and no private receipts to a public-only read', async () => {
     const { input, sandbox } = await fixture()
-    const executionState = { partitions: [{ id: 'default', root: `cas:sha256-${'e'.repeat(64)}` }] }
-    await expect(sandbox.invoke(input({ method: 'reduce', executionState })))
-      .rejects.toMatchObject({ name: 'MissingDependencyError', hash: 'e'.repeat(64), kind: 'cas' })
-  })
-
-  it('loads a topic revision only when its SQL column is read', async () => {
-    const { input, sandbox } = await fixture()
-    const executionState = { partitions: [{ id: 'default', root: `cas:sha256-${'e'.repeat(64)}` }] }
-    expect(await sandbox.invoke(input({ exportName: 'catalog', executionState, payload: { sql: 'SELECT topic FROM chronolog_topics' } })))
-      .toEqual({ ok: true, value: [['notes']] })
-    await expect(sandbox.invoke(input({ exportName: 'catalog', executionState, payload: { sql: 'SELECT last_op_id FROM chronolog_topics' } })))
-      .rejects.toMatchObject({ name: 'MissingDependencyError', hash: 'e'.repeat(64) })
+    expect(await sandbox.invoke(input({ executionState: null, local: false }))).toEqual({ ok: true, value: [null, null, null, 0] })
+    expect(await sandbox.invoke(input({ publicOnly: true, local: false }))).toEqual({ ok: true, value: [null, null, null, 0] })
   })
 })

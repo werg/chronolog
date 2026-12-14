@@ -1,51 +1,73 @@
+// How long a device takes to fold one fact that arrives late in authored order: appended after
+// everything it holds ("append"), or authored halfway through ("halfway", so half the domain refolds).
+//   node --import tsx bench/ordered-replay.mjs [priorInserts=32] [repeats=5]
 import assert from 'node:assert/strict'
 import { cpus } from 'node:os'
 import process from 'node:process'
-import { createApplicationSession, MemoryBytesStore, openApplicationDevice } from '@chronolog/peer-session'
-import { openLocalLog } from '../examples/local-log.mjs'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 const length = Number(process.argv[2] ?? 32), repeats = Number(process.argv[3] ?? 5)
 if (![length, repeats].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error('Use positive integer counts')
+const COUNT = { query: 'sql', arguments: { sql: 'SELECT count(*) AS n FROM journal', format: 'objects' } }
+const INSERT = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
 const samples = { append: [], halfway: [] }
 for (let run = 0; run < repeats; run++) {
-  const [base, tail, late] = await openLocalLog({ topics: { journal: { module: 'chronolog/sql' } } }, 3)
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const [owner, tailAuthor, lateAuthor] = [0, 1, 2].map(() => createLogIdentity())
+  // Nothing is ever final ('none'), so a fact authored in the past is never refused as late
+  const genesis = await createLog(host, {
+    creator: owner, settlement: 'none',
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['journal'] }],
+    initialAuthority: [tailAuthor, lateAuthor].map(a => ({ relation: 'admit', principalHex: a.publicKeyHex, role: 'writer' })),
+  })
+  const open = identity => LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  const base = await open(owner)
+  const peers = [base]
   try {
-    async function write(peer, time, input) {
-      const op = await peer.submit({ authorTimestampMs: BigInt(time), updates: [{ topic: 'journal', input }] })
+    await base.sync()
+    const imports = await seedStandardModules(base.cas)
+    assert.ok((await base.session.bindTopic({ domain: 'app', topic: 'journal', module: imports['chronolog/sql'], imports })).ok)
+    const t0 = Date.now() + 1
+    async function write(peer, time, command, input) {
+      const op = await peer.write('journal', command, input, { authorTimeMs: t0 + time })
       assert.equal((await op.materialized()).outcome, 'accepted')
       return op
     }
-    await write(base, 1, { command: 'migrate', arguments: { statements: ['CREATE TABLE journal(value INTEGER)'] } })
-    const schema = await base.exportFacts()
-    for (const peer of [tail, late]) await peer.mergeFacts(schema)
-    const insert = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
-    const last = await write(tail, length * 2 + 3, insert)
-    const middle = await write(late, Math.floor(length / 2) * 2 + 3, insert)
-    for (let i = 1; i <= length; ++i) await write(base, i * 2 + 2, insert)
-    const history = await base.exportFacts({ includeGenesis: true })
-    // Both destinations start from the same materialized history, including identical warm pages.
-    // Use independent destination sessions so one measured merge cannot change the other's input.
+    await write(base, 1, 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE journal(value INTEGER)'] } })
+    await base.sync()
+    // Two writers fold the schema, then go offline: the service never sees their inserts
+    const [tail, late] = [await open(tailAuthor), await open(lateAuthor)]
+    peers.push(tail, late)
+    for (const peer of [tail, late]) {
+      await peer.sync()
+      assert.equal((await peer.query('journal', COUNT)).rows[0].n, 0)
+      peer.setOnline(false)
+    }
+    const last = await write(tail, length * 2 + 3, 'exec', INSERT)
+    const middle = await write(late, Math.floor(length / 2) * 2 + 3, 'exec', INSERT)
+    for (let i = 1; i <= length; ++i) await write(base, i * 2 + 2, 'exec', INSERT)
+    await base.sync()
+    // Both destinations start from the same folded history. Use independent destination sessions
+    // so one measured fold cannot change the other's input.
     for (const [label, author, id] of (run % 2 ? [
       ['halfway', late, middle.id], ['append', tail, last.id],
     ] : [['append', tail, last.id], ['halfway', late, middle.id]])) {
-      const fact = await author.exportFactsById('public', [id])
-      assert.equal(fact.publicOps.length, 1)
-      // Use a fresh clone of the base for each measured insertion.
-      const observer = await createApplicationSession({
-        genesis: history.genesisBytes, casNodes: history.casNodes,
-        device: await openApplicationDevice({ create: true, store: new MemoryBytesStore() }),
-      })
+      const { facts } = await author.session.peerFacts('app', [id])
+      assert.equal(facts.length, 1)
+      const observer = await open(createLogIdentity())
       try {
-        await observer.mergeFacts(history)
+        await observer.sync()
+        observer.setOnline(false)
         const start = performance.now()
-        await observer.mergeFacts(fact)
-        await observer.waitOperation(id, 'materialized')
+        const { accepted } = await observer.session.ingestPeerFacts('app', facts)
+        assert.ok(accepted.includes(id))
+        const rows = (await observer.query('journal', COUNT)).rows
         samples[label].push(performance.now() - start)
-        const rows = await observer.query('journal.sql', { sql: 'SELECT count(*) FROM journal' })
-        assert.equal(rows.value.rows[0][0], length + 1)
+        assert.equal(rows[0].n, length + 1)
       } finally { await observer.close() }
     }
-  } finally { await Promise.all([base.close(), tail.close(), late.close()]) }
+  } finally { await Promise.all(peers.map(peer => peer.close())) }
 }
 console.log(JSON.stringify({ node: process.version, cpu: cpus()[0].model, priorInserts: length,
   laterExistingInserts: { append: 0, halfway: length - Math.floor(length / 2) }, milliseconds: samples }, null, 2))

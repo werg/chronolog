@@ -1,3 +1,3 @@
 export * from './cas-mirror.js'
-export * from './http-sync.js'
+export { createLogServiceHandler, connectLogService } from './log-service.js'
 export * from './pure-build-cache.js'

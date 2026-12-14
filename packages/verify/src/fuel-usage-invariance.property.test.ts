@@ -1,7 +1,6 @@
 /**
  * Fuel is consensus: a page log's fold charges each reducer call's `UsageVector` to the fact's
- * meter (`chargeUsage` in `log-programs.ts`), and a `TopicKernel` meters every call against
- * `limits.maxFuel`. So a call's usage, fuel and exhaustion point must be a function of the call
+ * meter (`chargeUsage` in `log-programs.ts`). So a call's usage, fuel and exhaustion point must be a function of the call
  * alone, never of what a replica has cached: warm QuickJS images (phase 1 restored from memory),
  * memoized nested queries, a reducer worker or the in-process sandbox, a fresh or a reused sandbox.
  * A restored image once charged its phase 1 as bare fuel units (`jsTicks` 0 where a cold call
@@ -19,16 +18,13 @@ import {
   FuelExhaustedError,
   FuelMeter,
   QuickJsSandbox,
-  QUICKJS_RUNTIME_ID,
   serveReducerWorker,
-  TopicKernel,
-  type KernelOperationInput,
   type ReducerInvocationInput,
   type ReducerInvocationResult,
   type ReducerSandbox,
   type ReducerWorkerEndpoint,
 } from '@chronolog/materializer'
-import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest, type JsonValue, type LogGenesis, type OperationCore } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { bindingProgramHash, ModulePrograms, type BindRegister, type ModuleProgram } from '@chronolog/peer-session'
 
@@ -323,54 +319,5 @@ describe('fuel usage is a function of the call alone', () => {
         for (const facts of runs.slice(1)) expect(facts).toEqual(runs[0])
       } finally { await set.dispose() }
     }), { numRuns: 20 })
-  }, 300_000)
-
-  it('kernels: state roots, outcomes and per-operation usage are identical with images on, off and warm', async () => {
-    await fc.assert(fc.asyncProperty(program, fc.array(op, { minLength: 1, maxLength: 6 }), fc.integer({ min: 1, max: 400 }), async (p, ops, maxFuel) => {
-      const { cas, imports } = await setup(p, 'public')
-      const g: LogGenesis = {
-        version: 1,
-        privateLog: false,
-        initialTopics: {
-          $reducers: {
-            runtime: { js: QUICKJS_RUNTIME_ID, builtins: CRYPTO },
-            imports,
-            topics: { w: { module: 'app/w' }, other: { module: 'app/o' } },
-          },
-          other: 3,
-        },
-        limits: { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 65_536, maxUpdatesPerOp: 2, maxFuel },
-        salt: new Uint8Array(16).fill(5),
-      }
-      const author = new Uint8Array(1952).fill(0xa2)
-      const opOf = (kernel: TopicKernel, i: number, o: Op): KernelOperationInput => {
-        const core: OperationCore = {
-          version: 1, logId: kernel.logId, author, operationId: `op-${i}`, authorTimestampMs: BigInt(100 + i),
-          nonce: new Uint8Array(16).fill(i + 1), visibility: 'public', updates: [{ topic: 'w', input: payloadOf(o) }],
-        }
-        return { opId: operationIdDigest(core), core }
-      }
-      const kernels = [
-        new TopicKernel({ genesis: g, cas, vmImages: false, nestedQueryMemo: false }),
-        new TopicKernel({ genesis: g, cas }),
-        // Warm: a second kernel whose images and memo the first warmed
-        new TopicKernel({ genesis: g, cas }),
-        new TopicKernel({ genesis: g, cas, vmImages: false }),
-      ]
-      try {
-        const results = []
-        for (const kernel of kernels) {
-          const inputs = ops.map((o, i) => opOf(kernel, i, o))
-          const res = await kernel.materialize(inputs)
-          results.push({
-            root: res.revision.stateRoot,
-            history: res.revision.historyDigest,
-            outcomes: res.outcomes.map(o => [o.opId, o.outcome, o.rejectionCode ?? null]),
-            usage: res.outcomes.map(o => kernel.operationUsage(o.opId) ?? null),
-          })
-        }
-        for (const r of results.slice(1)) expect(r).toEqual(results[0])
-      } finally { for (const kernel of kernels) kernel.dispose() }
-    }), { numRuns: 15 })
   }, 300_000)
 })

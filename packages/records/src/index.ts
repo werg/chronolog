@@ -14,7 +14,6 @@ export * from './live-channel.js'
 
 export { OverlayBytesStore } from './overlay-store.js'
 export * from './cas-view.js'
-export * from './cas-map.js'
 export * from './merkle-pages.js'
 export * from './derivation-shape.js'
 export { plainPrivateCasValue } from './private-cas-envelope.js'

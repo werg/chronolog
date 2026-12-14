@@ -1,9 +1,10 @@
 import { watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { CHRONOLOG_VERSION, decodeLogGenesis, genesisLogId } from '@chronolog/protocol'
+import type { BindRegister, DomainLogGenesis } from '@chronolog/peer-session'
+import { CHRONOLOG_VERSION } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, decodeDerivationNode, parseCasRef } from '@chronolog/records'
 import {
   deserializePackedBundle,
@@ -39,7 +40,7 @@ const HELP_TEXT = `chronolog ${CHRONOLOG_VERSION} — deterministic reducer pack
 Usage:
   chronolog init [dir] [--template counter|sql|private|worker] [--name <pkg>]
       Scaffold a standalone TypeScript Chronolog project with reducer types,
-      chronolog.config.json, and deterministic multi-peer (or blind-host Worker) tests.
+      chronolog.config.json, and tests for the application or its Worker mirror.
 
   chronolog pack [alias=path ...] [--config chronolog.config.json]
                  [--out <bundle.mjs|bundle.json>] [--lockfile <chronolog.lock.json>]
@@ -61,8 +62,8 @@ Usage:
   chronolog plan-upgrade --current <reducers.json> [--bundle <bundle.json>]
                          [--config chronolog.config.json] [--seals <seals.json>]
                          [--include-std] [--json]
-      Compute a minimal $reducers upgrade plan via planReducerSync(), reporting
-      changed imports/topics, seal blockers, and the exact $reducers input payload.
+      Compare a log's current topic bindings with packed imports, reporting
+      changed pins, affected topics and seal blockers for review.
 
   chronolog pack-npm <tarball.tgz> [--entry <path>] [--name <pkg>]
                      [--version <ver>] [--integrity <sri>]
@@ -71,8 +72,7 @@ Usage:
       chronolog-pkg/v1 module.
 
   chronolog inspect <file> [--log-id <hex>] [--op <opId>] [--json]
-      Inspect a chronolog.lock.json, chronolog-bundle/v1 JSON, snapshot bundle
-      (with --log-id), encoded LogGenesis, or local Node SQLite device file.
+      Inspect a lockfile, bundle, encoded log genesis, or local SQLite log store.
 
   chronolog --help | --version
 `
@@ -356,111 +356,96 @@ test('blind-host WinterCG CAS mirror serves public nodes with zero decryption ke
     }
   }
 
+  const sql = template === 'sql'
   const isPrivate = template === 'private'
-  const indexSource = template === 'sql'
-    ? `import { createLogGenesis, createApplicationSession, createSigningIdentity, MemoryBytesStore, openApplicationDevice } from '@chronolog/peer-session'
+  const command = sql ? 'add' : 'increment'
+  const query = sql ? 'list' : 'summary'
+  const args = sql ? "{ id: '1', title: 'Ship the app' }" : '{ delta: 3 }'
+  const appSource = `import {
+  bindApplicationSession, createLog, createLogIdentity, defineApplication,
+  LogApplicationSession, LogService, MemoryBytesStore,${isPrivate ? ' bytesToHex, generateEpochKey, groupEpoch,' : ''}
+} from '@chronolog/peer-session'
+import { seedStandardModules } from '@chronolog/peer-session/kernel'
 import { bundle } from './generated/reducers.bundle.mjs'
 
-const identity = await createSigningIdentity()
-const created = await createLogGenesis({
-  creator: { publicKey: identity.publicKey, administrator: true, writer: true, reader: true, publisher: true },
-  privateLog: false,
-  bundle,
-  topics: { app: { module: 'app/main' } },
+const input = ${sql ? `{
+  type: 'object',
+  properties: { id: { type: 'string', minLength: 1 }, title: { type: 'string', minLength: 1 } },
+  required: ['id', 'title'],
+}` : `{
+  type: 'object',
+  properties: { delta: { type: 'integer', minimum: 1 } },
+  required: ['delta'],
+}`}
+const definition = defineApplication({
+  id: 'app', version: '1',
+  commands: {
+    ${command}: { topic: 'app', command: '${command}', description: '${sql ? 'Add an item' : 'Increase the count'}', input },
+    ${sql ? "toggle: { topic: 'app', command: 'toggle', description: 'Toggle an item', input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }," : "decrement: { topic: 'app', command: 'decrement', description: 'Decrease the count', input },"}
+  },
+  queries: {
+    ${query}: { topic: 'app', query: '${query}', description: '${sql ? 'List items' : 'Read the counter'}', input: { type: 'object', properties: {} } },
+  },
 })
-const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true, managedSigner: identity })
-const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
-try {
-  const op = await session.submit({ updates: [{ topic: 'app', input: { command: 'add', arguments: { id: '1', title: 'Ship sovereign app' } } }] })
-  await op.materialized()
-  const { value } = await session.query('app', { query: 'list', arguments: {} })
-  console.log('Items:', value)
-} finally {
-  await session.close()
+
+export async function createApp() {
+  const host = new LogService()
+  const identity = createLogIdentity()
+${isPrivate ? `  const group = bytesToHex(crypto.getRandomValues(new Uint8Array(32)))
+  const key = generateEpochKey()
+` : ''}  const genesis = await createLog(host, {
+    creator: identity,
+    domains: [{ domain: 'app', label: ${isPrivate ? 'group' : "'public'"}, topics: ['app'], isDefaultDomain: true }],
+${isPrivate ? '    initialGroups: [groupEpoch(group, key)],\n' : ''}  })
+  const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
+  try {
+${isPrivate ? '    session.session.setGroupKey(group, 1, key)\n' : ''}    await session.sync()
+    await session.cas.putManyVerified(bundle.casNodes)
+    const imports = { ...await seedStandardModules(session.cas), ...bundle.imports }
+    await session.bindTopic({ topic: 'app', module: imports['app/main'], imports })
+    return bindApplicationSession(session, definition)
+  } catch (error) {
+    await session.close()
+    throw error
+  }
 }
 `
-    : `import { createLogGenesis, createApplicationSession, createSigningIdentity, createWrapKeyPair, importWrapPrivateKey, MemoryBytesStore, openApplicationDevice } from '@chronolog/peer-session'
-import { bundle } from './generated/reducers.bundle.mjs'
+  const indexSource = `import { createApp } from './app.mjs'
 
-const identity = await createSigningIdentity()
-const wrap = await createWrapKeyPair()
-const privateLog = ${isPrivate ? 'true' : 'false'}
-const epoch0Key = privateLog ? crypto.getRandomValues(new Uint8Array(32)) : undefined
-const created = await createLogGenesis({
-  creator: { publicKey: identity.publicKey, wrapKey: wrap.publicKey, administrator: true, writer: true, reader: true, publisher: true },
-  privateLog,
-  ...(epoch0Key ? { epoch0Key } : {}),
-  bundle,
-  topics: { app: { module: 'app/main' } },
-})
-const device = await openApplicationDevice({
-  store: new MemoryBytesStore(),
-  create: true,
-  managedSigner: identity,
-  managedWrapKey: { publicKey: wrap.publicKey, privateKey: await importWrapPrivateKey(wrap.privateKey) },
-})
-const session = await createApplicationSession({
-  device,
-  genesis: created.genesisBytes,
-  casNodes: created.casNodes,
-  ...(epoch0Key ? { epochKeys: new Map([[0, epoch0Key]]) } : {}),
-})
+const app = await createApp()
 try {
-  const op = await session.submit({ updates: [{ topic: 'app', input: { command: 'increment', arguments: { delta: 3 } } }] })
-  await op.materialized()
-  const { value } = await session.query('app', { query: 'summary', arguments: {} })
-  console.log('Summary:', value)
+  const operation = await app.command('${command}', ${args})
+  const result = await operation.materialized()
+  if (result.outcome === 'rejected') throw new Error(result.rejectionCode)
+  const { value } = await app.query('${query}', {})
+  console.log('${sql ? 'Items' : 'Summary'}', value)
 } finally {
-  await session.close()
+  await app.close()
 }
 `
-
-  const testSource = template === 'sql'
-    ? `import assert from 'node:assert/strict'
+  const testSource = `import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createReducerTest } from '@chronolog/peer-session/testing'
-import { bundle } from '../src/generated/reducers.bundle.mjs'
+import { createApp } from '../src/app.mjs'
 
-test('sql items converge across offline peers', async () => {
-  const t = await createReducerTest({ bundle, peers: ['alice', 'bob'] })
+test('the packed app handles commands offline and retries only once', async () => {
+  const app = await createApp()
   try {
-    await t.command('add', { id: 'a', title: 'Alice task' }, { as: 'alice', timestampMs: 10 })
-    await t.command('add', { id: 'b', title: 'Bob task' }, { as: 'bob', timestampMs: 20 })
-    await t.syncAll()
-    const converged = await t.assertConverged({ query: 'list', arguments: {} })
-    assert.equal(converged.value.length, 2)
+    app.setOnline(false)
+    const submit = () => app.command('${command}', ${args}, { operationId: 'first' })
+    const operation = await submit()
+    assert.equal((await operation.materialized()).outcome, 'accepted')
+    assert.equal((await submit()).id, operation.id)
+${sql ? `    const toggle = await app.command('toggle', { id: '1' })
+    assert.equal((await toggle.materialized()).outcome, 'accepted')
+    const { value } = await app.query('list', {})
+    assert.equal(value.length, 1)
+    assert.equal(value[0].done, 1)` : `    const tooMuch = await app.command('decrement', { delta: 4 })
+    assert.equal((await tooMuch.materialized()).rejectionCode, 'underflow')
+    const { value } = await app.query('summary', {})
+    assert.equal(value.count, 3)`}
   } finally {
-    await t.close()
+    await app.close()
   }
-})
-`
-    : `import assert from 'node:assert/strict'
-import test from 'node:test'
-import { createReducerTest, testReplayDeterminism } from '@chronolog/peer-session/testing'
-import { bundle } from '../src/generated/reducers.bundle.mjs'
-
-test('counter commands converge across offline peers', async () => {
-  const t = await createReducerTest({ bundle, peers: ['alice', 'bob'], privateLog: ${isPrivate ? 'true' : 'false'} })
-  try {
-    await t.command('increment', { delta: 10 }, { as: 'alice', timestampMs: 10 })
-    await t.command('decrement', { delta: 4 }, { as: 'bob', timestampMs: 20 })
-    await t.syncAll()
-    const converged = await t.assertConverged({ query: 'summary', arguments: {} })
-    assert.equal(converged.value.count, 6)
-  } finally {
-    await t.close()
-  }
-})
-
-test('replay determinism holds across arrival orders', async () => {
-  const res = await testReplayDeterminism({
-    bundle,
-    steps: [
-      { peer: 'alice', input: { command: 'increment', arguments: { delta: 5 } }, timestampMs: 100 },
-      { peer: 'bob', input: { command: 'decrement', arguments: { delta: 2 } }, timestampMs: 200 },
-    ],
-  })
-  assert.equal(res.state.count, 3)
 })
 `
 
@@ -469,6 +454,7 @@ test('replay determinism holds across arrival orders', async () => {
     'tsconfig.json': `${JSON.stringify(tsconfig, null, 2)}\n`,
     'chronolog.config.json': `${JSON.stringify(config, null, 2)}\n`,
     'src/reducers/main.ts': reducerSource,
+    'src/app.mjs': appSource,
     'src/index.mjs': indexSource,
     'test/app.test.mjs': testSource,
   }
@@ -782,10 +768,14 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
   if (parsed.values.current === undefined) {
     throw new Error('PLAN_UPGRADE_CURRENT_REQUIRED: pass --current <reducers-state.json>')
   }
-  const current = JSON.parse(await readFile(resolve(cwd, parsed.values.current), 'utf8')) as Record<string, unknown>
-  const seals = parsed.values.seals === undefined
-    ? null
-    : (JSON.parse(await readFile(resolve(cwd, parsed.values.seals), 'utf8')) as Record<string, unknown>)
+  // Accept an exported session.bindings() array or a single binding's import map.
+  type Binding = Pick<BindRegister, 'topic' | 'module' | 'imports'>
+  const current = JSON.parse(await readFile(resolve(cwd, parsed.values.current), 'utf8')) as Binding[] | Pick<Binding, 'imports'>
+  const bindings = Array.isArray(current) ? current : []
+  const maps = Array.isArray(current) ? bindings.map(binding => binding.imports) : [current.imports]
+  if (maps.some(map => !map || typeof map !== 'object' || Array.isArray(map))) throw new Error('PLAN_UPGRADE_INVALID_IMPORTS')
+  const seals = parsed.values.seals === undefined ? {} :
+    JSON.parse(await readFile(resolve(cwd, parsed.values.seals), 'utf8')) as { readonly reducers?: Readonly<Record<string, boolean>> }
 
   let bundle: { readonly imports: Readonly<Record<string, string>>; readonly casNodes: readonly { readonly hash: string; readonly partition: 'public' | 'private'; readonly bytes: Uint8Array }[] } | undefined
   if (parsed.values.bundle !== undefined) {
@@ -801,34 +791,39 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
     }
   }
 
-  const kernelMod = await import('@chronolog/peer-session/kernel')
-  const plan = await kernelMod.planReducerSync({
-    current,
-    ...(seals === null ? {} : { seals }),
-    ...(bundle === undefined ? {} : { bundle }),
-    ...(parsed.values['include-std'] ? { includeStandardModules: true } : {}),
-  })
-
+  const wanted = new Map<string, string>()
+  if (parsed.values['include-std']) {
+    const { STANDARD_MODULE_IMPORTS } = await import('@chronolog/peer-session')
+    for (const map of maps) for (const alias of Object.keys(map)) {
+      if (Object.hasOwn(STANDARD_MODULE_IMPORTS, alias)) wanted.set(alias, STANDARD_MODULE_IMPORTS[alias]!)
+    }
+  }
+  for (const [alias, ref] of Object.entries(bundle?.imports ?? {})) wanted.set(alias, ref)
+  const changedImports = [...wanted.keys()].filter(alias => {
+    const existing = maps.filter(map => Object.hasOwn(map, alias))
+    return !existing.length || existing.some(map => map[alias] !== wanted.get(alias))
+  }).sort()
+  const changedTopics: string[] = []
+  const blockedBySeals: string[] = []
+  for (const binding of bindings) {
+    if (!changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) continue
+    if (seals.reducers?.[binding.topic]) blockedBySeals.push(binding.topic)
+    else changedTopics.push(binding.topic)
+  }
   const report = {
-    upToDate: plan.input === null,
-    changedImports: plan.changedImports,
-    changedTopics: plan.changedTopics,
-    blockedBySeals: plan.blockedBySeals,
-    casNodeCount: plan.casNodes.length,
-    input: plan.input,
+    upToDate: changedImports.length === 0, changedImports, changedTopics, blockedBySeals,
+    casNodeCount: bundle?.casNodes.length ?? 0,
+    pins: Object.fromEntries(changedImports.map(alias => [alias, wanted.get(alias)])),
   }
   if (parsed.values.json) {
     out(`${JSON.stringify(report, null, 2)}\n`)
-  } else if (plan.input === null) {
+  } else if (report.upToDate) {
     out('Log reducers are already up to date.\n')
-    if (plan.blockedBySeals.length > 0) {
-      out(`  blocked by seals: ${plan.blockedBySeals.join(', ')}\n`)
-    }
   } else {
-    out(`Upgrade plan (${plan.casNodes.length} CAS nodes):\n`)
-    if (plan.changedImports.length > 0) out(`  changed imports: ${plan.changedImports.join(', ')}\n`)
-    if (plan.changedTopics.length > 0) out(`  changed topics:  ${plan.changedTopics.join(', ')}\n`)
-    if (plan.blockedBySeals.length > 0) out(`  blocked by seals: ${plan.blockedBySeals.join(', ')}\n`)
+    out(`Upgrade plan (${report.casNodeCount} CAS nodes)\n`)
+    for (const alias of changedImports) out(`  ${alias} -> ${wanted.get(alias)}\n`)
+    if (changedTopics.length) out(`  affected topics: ${changedTopics.join(', ')}\n`)
+    if (blockedBySeals.length) out(`  blocked by seals: ${blockedBySeals.join(', ')}\n`)
   }
   return 0
 }
@@ -904,37 +899,39 @@ async function inspectSqliteDevice(
   logId?: string,
   opId?: string,
 ): Promise<Record<string, unknown>> {
-  const nativeMod = await import('@chronolog/peer-session/native')
-  const device = await nativeMod.openNativeDevice({ path: devicePath })
+  const { NativeBytesStore } = await import('@chronolog/peer-session/native')
+  const { LogSessionStore, computeGenesisLogId, computeFactId } = await import('@chronolog/peer-session')
+  const store = await NativeBytesStore.open(devicePath)
   try {
-    const info: Record<string, unknown> = {
-      kind: 'device',
-      path: devicePath,
-      publicKey: device.identity.publicKey,
-    }
-    if (logId !== undefined) {
-      const session = await nativeMod.createApplicationSession({ device, logId })
-      try {
-        const view = await session.readView()
-        try {
-          info.logId = session.logId
-          info.stateRoot = view.revision.stateRoot
-          info.historyDigest = view.revision.historyDigest
-          info.orderLength = view.revision.orderLength
-          info.partitionRoots = session.partitionRoots()
-        } finally {
-          view.release()
-        }
-        if (opId !== undefined) {
-          info.operation = await session.inspectOperation(opId)
-        }
-      } finally {
-        await session.close()
+    if (logId === undefined) {
+      if (opId !== undefined) throw new Error('INSPECT_LOG_ID_REQUIRED: pass --log-id with --op')
+      const logs: string[] = []
+      for await (const { key } of store.iteratePrefix('ls/')) {
+        const match = /^ls\/([0-9a-f]{64})\/g$/u.exec(key)
+        if (match) logs.push(match[1]!)
       }
+      return { kind: 'device', path: devicePath, logs }
+    }
+    const state = await new LogSessionStore(store, logId).load()
+    if (state === null) throw new Error(`INSPECT_LOG_NOT_FOUND:${logId}`)
+    const genesis = state.genesis as DomainLogGenesis
+    if (genesis.logId !== logId || computeGenesisLogId(genesis) !== logId) throw new Error('INSPECT_GENESIS_MISMATCH')
+    const domains = genesis.domains.map(({ domain }) => ({
+      domain, facts: state.facts.get(domain)?.size ?? 0, checkpoint: state.checkpointBases.has(domain),
+    }))
+    const info: Record<string, unknown> = { kind: 'device', path: devicePath, logId, domains, pending: state.outbox.length }
+    if (opId !== undefined) {
+      for (const [domain, facts] of state.facts) {
+        const fact = facts.get(opId)
+        if (fact === undefined || computeFactId(fact) !== opId) continue
+        info.operation = { opId, domain, authorTimeMs: fact.authorTime, pending: state.outbox.some(entry => entry.factId === opId) }
+        break
+      }
+      if (!info.operation) throw new Error(`INSPECT_FACT_NOT_FOUND:${opId}`)
     }
     return info
   } finally {
-    await device.close()
+    await store.close()
   }
 }
 
@@ -951,16 +948,21 @@ async function cmdInspect(args: readonly string[], cwd: string, out: (s: string)
   const target = parsed.positionals[0]
   if (target === undefined) throw new Error('INSPECT_FILE_REQUIRED')
   const fullPath = resolve(cwd, target)
-  const rawBytes = new Uint8Array(await readFile(fullPath))
-
-  let report: Record<string, unknown> | null = null
-
-  // 1. SQLite device file detection
-  if (rawBytes.byteLength >= 16 && new TextDecoder().decode(rawBytes.subarray(0, 16)) === SQLITE_HEADER) {
-    report = await inspectSqliteDevice(fullPath, parsed.values['log-id'], parsed.values.op)
+  // Read only the header of a potentially large SQLite file before opening the log store.
+  const file = await open(fullPath, 'r')
+  const header = new Uint8Array(SQLITE_HEADER.length)
+  try {
+    await file.read(header, 0, header.length, 0)
+  } finally {
+    await file.close()
   }
+  const sqlite = new TextDecoder().decode(header) === SQLITE_HEADER
+  let report: Record<string, unknown> | null = sqlite
+    ? await inspectSqliteDevice(fullPath, parsed.values['log-id'], parsed.values.op)
+    : null
+  const rawBytes = sqlite ? new Uint8Array() : await readFile(fullPath)
 
-  // 2. JSON lockfile / bundle detection
+  // JSON lockfile / bundle detection
   if (report === null) {
     const text = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes).trim()
     if (text.startsWith('{')) {
@@ -991,31 +993,14 @@ async function cmdInspect(args: readonly string[], cwd: string, out: (s: string)
     }
   }
 
-  // 3. Binary LogGenesis or SnapshotBundle detection
   if (report === null) {
+    const { computeGenesisLogId, decodeKernelCbor } = await import('@chronolog/peer-session')
     try {
-      const genesis = decodeLogGenesis(rawBytes)
-      report = {
-        kind: 'genesis',
-        logId: genesisLogId(genesis),
-        privateLog: genesis.privateLog,
-        topics: Object.keys(genesis.initialTopics),
-      }
+      const genesis = decodeKernelCbor(rawBytes) as DomainLogGenesis
+      if (genesis.v !== 1 || !Array.isArray(genesis.domains) || computeGenesisLogId(genesis) !== genesis.logId) throw new Error('Invalid genesis')
+      report = { kind: 'genesis', logId: genesis.logId, domains: genesis.domains }
     } catch {
-      if (parsed.values['log-id'] !== undefined) {
-        try {
-          const kernelMod = await import('@chronolog/peer-session/kernel')
-          const header = await kernelMod.readSnapshotBundleHeader(rawBytes, parsed.values['log-id'])
-          if (header !== null) {
-            report = { kind: 'snapshot', header }
-          }
-        } catch {
-          // Fall through to unrecognized format error
-        }
-      }
-      if (report === null) {
-        throw new Error(`INSPECT_UNRECOGNIZED_FORMAT:${fullPath} (for snapshot bundles, pass --log-id <hex>)`)
-      }
+      throw new Error(`INSPECT_UNRECOGNIZED_FORMAT:${fullPath}`)
     }
   }
 

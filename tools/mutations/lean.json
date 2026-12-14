@@ -29,7 +29,7 @@
     "find": "[`${expectedNsPrefix}bodyHash`]: extracted.bodyHash,",
     "replace": "",
     "suite": "packages/verify/src/lean-cert.test.ts",
-    "test": "enforces on-log lean-cert $seals.specs with real ledger proof (BIND_CONST, namespace check, contract-pinned upgrades v1->v2, and exportName check)"
+    "test": "binds a certificate to its source contract, body hash and theorem namespace"
   },
   {
     "id": "lean-retain-opened-certificate-ref",

@@ -14,8 +14,7 @@ import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonica
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession } from '../packages/peer-session/src/log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../packages/peer-session/src/log-session.js'
+import { LogApplicationSession, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '@chronolog/peer-session'
 
 const seed = (name: string) => sha256Sync(utf8(`chronolog/page-proof-fixture/v1/${name}`))
 const GROUP = bytesToHex(sha256Sync(utf8('chronolog/page-proof-fixture/v1/ballots-group')))

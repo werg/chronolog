@@ -1,8 +1,15 @@
 import { ApplicationContent, type ContentAuthority } from './content.js'
-import { sessionFixture } from './test-fixture.js'
+import { createSigningIdentity } from '@chronolog/authority'
+import { MemoryBytesStore } from '@chronolog/records'
+import { generateEpochKey } from './log-session-identity.js'
 
 export async function contentFixture(count = 2) {
-  const fixture = await sessionFixture({ count })
+  const fixture = {
+    identities: await Promise.all(Array.from({ length: count }, () => createSigningIdentity())),
+    stores: Array.from({ length: count }, () => new MemoryBytesStore()),
+    applicationId: 'aa'.repeat(32),
+    epochKey: generateEpochKey(),
+  }
   const readers = new Set(fixture.identities.map(i => i.publicKey))
   const authorities: ContentAuthority[] = fixture.identities.map(() => ({
     applicationId: fixture.applicationId,

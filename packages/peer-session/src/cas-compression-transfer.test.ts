@@ -21,7 +21,6 @@ import {
   encodeCasSubgraphBundle,
 } from './cas-mirror.js'
 import { fetchBoundedContent } from './content-fetch.js'
-import { createHttpSyncHandler, decodeHttpSyncPayload, encodeHttpSyncPayload, type BlindSyncStore } from './http-sync.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
 /** A 4 KiB guest RAM page: zero but for a few words. */
@@ -124,35 +123,6 @@ describe('compressed CAS transfer over the mirror', () => {
   })
 })
 
-describe('compressed CAS transfer over HTTP sync', () => {
-  it('replies with compressed bodies only when asked, and refuses a tampered compressed push', async () => {
-    const plain = encodeCasNode(page(3))
-    const hash = hashCasNode(plain)
-    const stored: { hash: string; bytes: Uint8Array }[] = []
-    const store: BlindSyncStore = {
-      listIds: async () => [],
-      getFacts: async () => [],
-      putFacts: async (_endpoint, _items, cas) => { stored.push(...cas); return { accepted: 0 } },
-      getCasNodes: async (_endpoint, hashes) => hashes.includes(hash) ? [{ hash, bytes: plain }] : [],
-    }
-    const handler = createHttpSyncHandler({ store })
-    const call = async (payload: Parameters<typeof encodeHttpSyncPayload>[0]) => handler(new Request('https://h.test/sync/control', { method: 'POST', body: encodeHttpSyncPayload(payload).slice() }))
-    const base = { format: 'chronolog-http-sync/v3', ranges: [], push: [], want: [], casWant: [hash] } as const
-    const asked = decodeHttpSyncPayload(new Uint8Array(await (await call({ ...base, casEncodings: ['deflate-raw'] })).arrayBuffer()))
-    expect(asked.casEncodings).toEqual(['deflate-raw'])
-    expect(isCompressedCasBody(asked.casPush![0]!.bytes)).toBe(true)
-    const notAsked = decodeHttpSyncPayload(new Uint8Array(await (await call(base)).arrayBuffer()))
-    expect(notAsked.casPush![0]!.bytes).toEqual(plain)
-
-    const ok = await call({ format: 'chronolog-http-sync/v3', ranges: [], push: [], want: [], casPush: [{ hash, bytes: encodeCasBody(plain) }] })
-    expect(ok.status).toBe(200)
-    expect(stored).toEqual([{ hash, bytes: plain }])
-    const tampered = encodeCasBody(plain).slice(); tampered[10] = tampered[10]! ^ 0xff
-    const bad = await call({ format: 'chronolog-http-sync/v3', ranges: [], push: [], want: [], casPush: [{ hash, bytes: tampered }] })
-    expect(bad.status).toBe(400)
-  })
-})
-
 describe('compressed content on the log service', () => {
   it('puts and gets compressed bodies, bounds fetched frames, and keeps plain callers plain', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -198,37 +168,5 @@ describe('compressed content on the log service', () => {
     new DataView(bomb.buffer).setUint32(4, 4111)
     await expect(fetchBoundedContent(new ContentAddressedStore({ store: new MemoryBytesStore() }), [leaf], { ...limits, maxBytes: 1 << 20 }, answer(bomb)))
       .rejects.toThrow('CONTENT_FETCH_NODE_INVALID')
-  })
-})
-
-describe('compressed CAS transfer between peers', () => {
-  it('sends stored public bodies compressed only when asked, keeps private ones plain, and ingests either', async () => {
-    const { createLogGenesis } = await import('./genesis.js')
-    const { openApplicationDevice } = await import('./device.js')
-    const { createApplicationSession } = await import('./runtime.js')
-    const devices = await Promise.all([0, 1].map(() => openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
-    const created = await createLogGenesis({
-      creator: { publicKey: devices[0]!.identity.publicKey, reader: true, writer: true, administrator: true },
-      privateLog: false,
-      imports: { 'app/main': 'export default { reduce(s, tx) { return { ok: true, state: tx.payload } } }' },
-      topics: { main: { module: 'app/main' } },
-    })
-    const [a, b] = await Promise.all(devices.map(device => createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })))
-    try {
-      const pub = await a!.cas.put(page(5), [], 'public')
-      const priv = await a!.cas.put(page(6), [], 'private')
-      const asked = await a!.exportCasNodes([pub, priv], true, { compression: 'deflate-raw' })
-      expect(asked.map(node => [node.partition, isCompressedCasBody(node.bytes)])).toEqual([['public', true], ['private', false]])
-      const plain = await a!.exportCasNodes([pub], true)
-      expect(isCompressedCasBody(plain[0]!.bytes)).toBe(false)
-      const sub = await a!.exportCasNodes([pub], false, { subgraph: true, compression: 'deflate-raw' })
-      expect(isCompressedCasBody(sub[0]!.bytes)).toBe(true)
-      // The receiving peer inflates, checks and stores them like plain nodes.
-      await (await b!.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [asked[0]!], retentions: [], evidence: [] })).materialized
-      expect((await b!.cas.get(pub, 'public'))!.bytes).toEqual(page(5))
-      const tampered = asked[0]!.bytes.slice(); tampered[9] = tampered[9]! ^ 0x40
-      await expect(b!.ingestFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: [{ ...asked[0]!, hash: hashCasNode(encodeCasNode(page(7))), bytes: tampered }], retentions: [], evidence: [] }))
-        .rejects.toThrow(/HASH_MISMATCH|CAS_/u)
-    } finally { await Promise.all([a!.close(), b!.close()]) }
   })
 })

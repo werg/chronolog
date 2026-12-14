@@ -3,13 +3,11 @@ import fc from 'fast-check'
 import {checkedInputSchema, validateInput} from '../../authority/src/input-schema.js'
 import {
   AUTHORITY_CONTEXT, AUTHORITY_COMMAND_SCHEMA, AUTHORITY_INTERPRETATION_REF, DEFAULT_RUNTIME_MANIFEST,
-  authorityPolicyOf, assertValidReducersConfig,
   authorityCommandId, authorityGrant, deriveAuthorityContext, type AuthorityCommand,
   type AuthorityInterpretationFact, type JsonValue, type AuthorityPolicy,
 } from '@chronolog/protocol'
 import {ContentAddressedStore,MemoryBytesStore} from '@chronolog/records'
 import {QuickJsSandbox,seedStandardModules} from '@chronolog/materializer'
-import {createLogGenesis} from '../../peer-session/src/genesis.js'
 
 const source='ab'.repeat(32),a='11'.repeat(1952),b='22'.repeat(1952)
 const hash=(n:number)=>n.toString(16).padStart(64,'0')
@@ -69,18 +67,4 @@ it('publishes the same complete endorsement schema enforced inside pinned execut
   expect(validateInput(schema,{...issue,extra:true}).ok).toBe(false)
   expect(validateInput(schema,{...issue,grant:{...issue.grant,wrapKey:'wrong'}}).ok).toBe(false)
   expect(validateInput(schema,{action:'revoke',epoch:'root',generation:hash(1)}).ok).toBe(true)
-})
-
-it('qualifies the complete standard authority binding, policy, interpretation and immutable seal', async () => {
-  const {genesis} = await createLogGenesis({creator:{publicKey:a},privateLog:false,authority:policy})
-  expect(authorityPolicyOf(genesis)).toEqual(policy)
-  const reducers=assertValidReducersConfig(genesis.initialTopics.$reducers),binding=reducers.topics.$authority!
-  const topic=(changes:Record<string,JsonValue>)=>({...genesis,initialTopics:{...genesis.initialTopics,
-    $reducers:{...reducers,topics:{...reducers.topics,$authority:{...binding,...changes}}} as unknown as JsonValue}})
-  for(const changed of [topic({module:'cas:sha256-'+hash(900)}),topic({closedImports:false}),topic({config:{policy:{...policy,threshold:1}}}),
-    {...genesis,interpretation:{...genesis.interpretation!,export:'chronological'}},
-    {...genesis,initialTopics:{...genesis.initialTopics,$seals:{reducers:{$authority:false}}}}])
-    expect(()=>authorityPolicyOf(changed)).toThrow('AUTHORITY_PROFILE_INVALID')
-  const ordinary=await createLogGenesis({creator:{publicKey:a},privateLog:false})
-  expect(authorityPolicyOf(ordinary.genesis)).toBeUndefined()
 })

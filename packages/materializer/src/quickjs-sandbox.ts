@@ -2,9 +2,6 @@ import { invocationEffectId, type InvocationEffectIdentity } from './effect-iden
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
-import { normalizeObservationProjection } from './observations.js'
-import { keyExposureKey } from './key-exposure.js'
-import { observationContextKey } from './observation-context.js'
 import {
   newQuickJSWASMModuleFromVariant,
   newVariant,
@@ -57,7 +54,6 @@ import {
   type ChronologPackageNode,
   type ContentAddressedStore,
   type MerklePageSize,
-  CasMissingNodeError,
 } from '@chronolog/records'
 import {
   FuelExhaustedError,
@@ -71,7 +67,7 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
-import type { CostSchedule, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
@@ -82,7 +78,7 @@ import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type Deriv
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
+import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
 import type { ReducerHost } from './reducer-host.js'
 import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
@@ -308,7 +304,7 @@ export interface SqliteBuiltinDriver {
     readonly opId: string
     /**
      * `chronolog_tx.fact_id`: the id the fold's last-write lookups name this write by (a page log's
-     * `tx.factId`). Omitted, it is `opId` (`TopicKernel` names writes by operation id).
+     * `tx.factId`). Defaults to `opId` when omitted.
      */
     readonly factId?: string
     readonly opTimeMs: bigint
@@ -325,14 +321,8 @@ export interface SqliteBuiltinDriver {
 }
 
 export interface QuickJsSandboxOptions {
-  /** Verifier-owned read footprint, including absent ctx.observe lookups. */
-  readonly onObservationRead?: (key: string, value: JsonValue) => void
-  /** Verification can reject profiles whose execution depends on exposure evidence. */
-  readonly onKeyExposureRead?: () => void
   /** Optional verifier profile: reject a larger/unmetered resolved invocation without executing it. */
   readonly verificationMaxFuel?: number
-  /** Trusted build-time imports of supported proof verifiers, keyed by their instrumented code hash. */
-  readonly observationProofModules?: Readonly<Record<string, WebAssembly.Module>>
   /**
    * Where kernels run reducer calls (`reducer-host.ts`): default in process; a worker host keeps
    * long calls off the session thread. Kernels and replays built from these options inherit it.
@@ -368,14 +358,8 @@ export interface QuickJsSandboxOptions {
   readonly auditMode?: boolean
 }
 
-/** A domain fold's topic and author heads (structurally `DomainFoldHeads` of `@chronolog/kernel`). */
-export interface InvocationFoldHeads {
-  readonly topics: ReadonlyMap<string, string>
-  /** By principal id hex (`authorHeadKey`); programs may still ask by public key. */
-  readonly authors: ReadonlyMap<string, { readonly opId: string; readonly authorTimestampMs: number }>
-  /** False for a fold that keeps no history (an ephemeral topic): every lookup fails. */
-  readonly known: boolean
-}
+/** A domain fold's topic and author heads; authors by principal id (`authorHeadKey`), asked by public key or principal id. */
+export type InvocationFoldHeads = DomainFoldHeads
 
 /** What a page-log program gets for a fact's outcome (`ctx.opOutcome`, SQL `chronolog_op`). */
 export const OP_OUTCOME_UNAVAILABLE = 'op_outcome:unavailable: a page-log program cannot read a fact\'s outcome (a checkpoint carries none); read topic or author last writes'
@@ -402,7 +386,6 @@ export interface ReducerInvocationInput {
   readonly publicInterpretationContext?: JsonValue | undefined
   /** Logical request identity for pure stable effect IDs; never a release authorization. */
   readonly effectIdentity?: InvocationEffectIdentity | undefined
-  readonly keyExposureValues?: Readonly<Record<string, JsonValue>> | undefined
   /**
    * The log's authority as data: each principal's capabilities at the command's authority height.
    * When given, `ctx.can(capability, actor)` answers from it (a log with a Datalog authority);
@@ -421,7 +404,6 @@ export interface ReducerInvocationInput {
   readonly foldHeads?: InvocationFoldHeads | undefined
   /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
   readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
-  readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   /**
@@ -480,7 +462,7 @@ export interface ReducerInvocationInput {
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
   }
   readonly conflict?: AssumptionFailureInfo
-  /** Immutable, committed execution-state roots visible to this invocation; no history callbacks. */
+  /** In-memory heads and outcomes for standalone calls. A page log supplies foldHeads instead. */
   readonly executionState: ExecutionStateView | null
   /** Restrict visible topics to controls, independently of whether CAS access is public-only. */
   readonly publicOnly: boolean
@@ -683,7 +665,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
+  (topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -737,7 +719,7 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
     depth, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
+    input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
     '\u0000' + configJson(input.authorityGrants) + '\u0000' + payloadJson
 }
@@ -760,7 +742,7 @@ const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -982,11 +964,7 @@ export class QuickJsSandbox {
     return guardedCasOf(this, cas, () => this.#faultSink)
   }
 
-  readonly #onObservationRead: QuickJsSandboxOptions['onObservationRead']
-  readonly #onKeyExposureRead: QuickJsSandboxOptions['onKeyExposureRead']
   constructor(options: QuickJsSandboxOptions = {}) {
-    this.#onObservationRead = options.onObservationRead
-    this.#onKeyExposureRead = options.onKeyExposureRead
     this.#wasmModule = options.wasmModule
     // Warm the shared instance; invocations resolve it again (a retired instance is replaced).
     loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
@@ -995,7 +973,7 @@ export class QuickJsSandbox {
     this.#watchdogMs = options.watchdogMs ?? 2_000
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
-    this.#nestedMemo = options.onObservationRead === undefined && options.onKeyExposureRead === undefined && options.nestedQueryMemo !== false
+    this.#nestedMemo = options.nestedQueryMemo !== false
     this.#jetRegistry = options.jetRegistry
     this.#auditMode = options.auditMode === true
     this.#wasmSandbox = new WasmSandbox({
@@ -1319,8 +1297,6 @@ export class QuickJsSandbox {
       interpretationContext: nestedPublicOnly ? input.publicInterpretationContext ?? input.interpretationContext : input.interpretationContext,
       publicInterpretationContext: input.publicInterpretationContext,
       effectIdentity: input.effectIdentity,
-      observationValues: input.observationValues,
-      keyExposureValues: input.keyExposureValues,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
@@ -1329,9 +1305,7 @@ export class QuickJsSandbox {
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
       publicOnly: nestedPublicOnly,
-      executionState: nestedPartition === 'public' && input.executionState !== null
-        ? { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') }
-        : input.executionState,
+      executionState: input.executionState,
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
       casPartition: nestedPartition,
@@ -1563,34 +1537,22 @@ export class QuickJsSandbox {
       stateRoots ??= new Set(contentResourceHashes([input.state]))
       if (!stateRoots.has(hash)) input.onCasRead(hash)
     }
-    const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
-      ? (input.executionState.partitions.length === 1 && input.executionState.partitions[0]!.id === 'public'
-        ? input.executionState
-        : { partitions: input.executionState.partitions.filter(partition => partition.id === 'public') })
-      : input.executionState
-    const readExecution = <T>(read: () => T): T => {
-      try { return read() } catch (error) {
-        if (error instanceof CasMissingNodeError) return tripMissing(error.hash, 'cas')
-        // The kernel wrote these registers: a read that fails otherwise is the device's fault
-        if (error instanceof MissingDependencyError || error instanceof HostFaultError) throw error
-        const fault = new HostFaultError(`execution state: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
-        stack.hostFault ??= fault
-        throw fault
-      }
-    }
+    // Scope standalone history here for both top-level and nested invocations.
+    const executionState = readPartition === 'public' || input.publicOnly ? publicExecutionView(input.executionState) : input.executionState
     // One lookup per question for SQL and `ctx` alike: a page-log fold's heads, else the execution state
     const foldHeads = input.foldHeads
-    const foldAuthorHead = (heads: InvocationFoldHeads, author: string): { readonly opId: string; readonly authorTimestampMs: number } | null => {
+    const authorHead = (author: string) => {
+      if (foldHeads === undefined) return executionAuthorHead(executionState, author)
       const key = authorHeadKey(author)
       if (key === null) return null
-      const head = heads.authors.get(key)
+      const head = foldHeads.authors.get(key)
       if (head !== undefined) return head
-      if (!heads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
+      if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
       return null
     }
     const opOutcome = (opId: string): 'accepted' | 'rejected' | null => {
       if (foldHeads !== undefined) throw new FoldHistoryUnavailableError(OP_OUTCOME_UNAVAILABLE)
-      return readExecution(() => executionReceipt(input.cas, executionState, opId)?.outcome ?? null)
+      return executionReceipt(executionState, opId)
     }
     const topicLastOpId = (topic: string): string | null => {
       if (foldHeads !== undefined) {
@@ -1599,18 +1561,10 @@ export class QuickJsSandbox {
         if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
         return null
       }
-      return input.publicOnly && !isControlTopic(topic) ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
+      return input.publicOnly && !isControlTopic(topic) ? null : executionTopicHead(executionState, topic)
     }
-    const authorLastOpId = (author: string): string | null => foldHeads !== undefined
-      ? foldAuthorHead(foldHeads, author)?.opId ?? null
-      : readExecution(() => executionAuthorHead(input.cas, executionState, author)?.opId ?? null)
-    const authorLastOpTime = (author: string): number | null => {
-      if (foldHeads !== undefined) return foldAuthorHead(foldHeads, author)?.authorTimestampMs ?? null
-      return readExecution(() => {
-        const head = executionAuthorHead(input.cas, executionState, author)
-        return head === null ? null : Number(head.authorTimestampMs)
-      })
-    }
+    const authorLastOpId = (author: string): string | null => authorHead(author)?.opId ?? null
+    const authorLastOpTime = (author: string): number | null => authorHead(author)?.authorTimestampMs ?? null
     const inspectModule = (hash: string): DecodedCasModule => {
       modules?.add(hash)
       return this.#inspectCasModuleSync(hash, cas, readPartition, h => tripMissing(h, 'module'))
@@ -1929,7 +1883,7 @@ export class QuickJsSandbox {
         type HostFn = (...args: QuickJSHandle[]) => QuickJSHandle | void
         let hostImpls: Map<string, HostFn> | null = null
         const bindFn = (name: string, fn: HostFn): void => {
-          hostImpls ??= new Map()
+          hostImpls ??= new Map<string, HostFn>()
           hostImpls.set(name, fn)
         }
         let hostObj: QuickJSHandle
@@ -2026,7 +1980,8 @@ export class QuickJsSandbox {
               state: targetState,
               payload: normalizeJsonValue(rawQueryInput),
               topics: mt,
-              executionState: { partitions: Object.entries(roots).map(([id, root]) => ({ id, root: root as string })) },
+              // A mounted snapshot supplies topics only. Never inherit the caller's history.
+              executionState: null,
               publicOnly: mounted.privateLog,
               ...(binding.config === undefined ? {} : { config: binding.config }),
               cas: input.cas,
@@ -2339,7 +2294,7 @@ export class QuickJsSandbox {
                 fuel,
               })
               const id = nextDbId++
-              openDbs ??= new Map()
+              openDbs ??= new Map<number, SqliteDbHandle>()
               openDbs.set(id, db)
               return ctx.newNumber(id)
             })
@@ -2425,7 +2380,7 @@ export class QuickJsSandbox {
                 onMissingCas: (hash, parent) => tripMissing(hash, 'cas', parent),
               }))
               const id = nextPageFileId++
-              openPageFiles ??= new Map()
+              openPageFiles ??= new Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }>()
               openPageFiles.set(id, { file, readOnly })
               return ctx.newNumber(id)
             })
@@ -2794,7 +2749,7 @@ export class QuickJsSandbox {
               }) as number
               const m = log.live.get(id)
               if (m === undefined) throw new Error('MACHINE_HANDLE_CLOSED')
-              openMachines ??= new Map()
+              openMachines ??= new Map<number, MachineInstance>()
               openMachines.set(id, m)
               return ctx.newNumber(id)
             })
@@ -2968,7 +2923,7 @@ export class QuickJsSandbox {
             const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
             if (res.error) throw new VmThrow(res.error)
             cached = own(res.value)
-            topicCache ??= new Map()
+            topicCache ??= new Map<string, QuickJSHandle>()
             topicCache.set(key, cached)
           }
           return cached
@@ -2978,20 +2933,6 @@ export class QuickJsSandbox {
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
           switch (name as CtxMemberName) {
-            case 'keyExposures': {
-              requireExternalDependency('ctx.keyExposures')
-              this.#onKeyExposureRead?.()
-              return vmView(input.keyExposureValues?.[keyExposureKey(vmString(args[0]), vmString(args[1]), vmString(args[2]))] ?? [])
-            }
-            case 'observe': {
-              requireExternalDependency('ctx.observe')
-              const source = vmString(args[0])
-              const projection = normalizeObservationProjection(JSON.parse(vmStringifyInput(args[1])) as unknown)
-              const key = observationContextKey(source, projection)
-              const value = input.observationValues?.[key] ?? { status: 'pending', required: [], result: null }
-              this.#onObservationRead?.(key, value)
-              return vmView(value)
-            }
             case 'effectId': {
               if (input.effectIdentity === undefined) return vmView({ code: 'effect:command_required' })
               const slotH = args[0]

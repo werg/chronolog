@@ -10,22 +10,14 @@ import {
   putTreeDag,
 } from '@chronolog/records'
 import { signClaim } from '@chronolog/protocol'
-import {
-  createApplicationSession,
-  createLogGenesis,
-  dryRunReducerUpgrade,
-} from './index.js'
 import { openApplicationDevice } from './device.js'
 import {
   createBytesStoreCasMirrorStore,
   createCasMirrorClient,
   createCasMirrorHandler,
 } from './mirror.js'
-import {
-  collectControlReferencedCasHashes,
-  replayBlindHostControl,
-} from './kernel.js'
-import { decodeOperationCore, decodeSignedOperation, operationIdDigest } from '@chronolog/protocol'
+import { QuickJsSandbox, evaluateDerivation } from '@chronolog/materializer'
+import { collectControlReferencedCasHashes } from './control-cas-refs.js'
 
 async function makeDevice() {
   const store = new MemoryBytesStore()
@@ -65,7 +57,7 @@ async function startMirrorServer(handler: (req: Request) => Promise<Response>) {
   }
 }
 
-describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & Blind-Host Engine', () => {
+describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & control roots', () => {
   it('serves single nodes (304 + Range), CBOR subgraphs, chronolog-tree/v1 files, and verified attestations', async () => {
     const mirrorStore = createBytesStoreCasMirrorStore(new MemoryBytesStore())
     const handler = createCasMirrorHandler({
@@ -164,7 +156,6 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & Blind-Host En
       const client = createCasMirrorClient(srv.baseUrl)
       const builderA = await makeDevice()
       const builderB = await makeDevice()
-      const consumer = await makeDevice()
 
       // Create a deterministic output artifact + derivation node
       const buildCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -200,138 +191,31 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & Blind-Host En
       expect(await client.publishDerivationAttestation(attA)).toBe(true)
       expect(await client.publishDerivationAttestation(attB)).toBe(true)
 
-      // Consumer log configures $builders with threshold=2 and casMirrors=[srv.baseUrl]
-      const genesis = await createLogGenesis({
-        creator: {
-          publicKey: consumer.device.identity.publicKey,
-          wrapKey: consumer.wrapKey.publicKey,
-          subject: 'agent',
-        },
-        privateLog: false,
-        builders: {
-          builders: [builderA.device.identity.publicKey, builderB.device.identity.publicKey],
-          threshold: 2,
-        },
-      })
-      const session = await createApplicationSession({
-        device: consumer.device,
-        genesis: genesis.genesisBytes,
-        casNodes: genesis.casNodes,
-        casMirrors: [srv.baseUrl],
-      })
+      const claims = await client.fetchDerivationAttestations(drv.ref)
+      expect(claims.attestations).toHaveLength(2)
+      expect(Object.keys(claims)).toEqual(['attestations'])
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const sandbox = new QuickJsSandbox()
+      const evaluate = () => evaluateDerivation({ cas, sandbox, drvRefOrHash: drv.ref })
       try {
-        // A quorum claim cannot substitute for missing code or its execution.
-        const claims = await client.fetchDerivationAttestations(drv.ref)
-        expect(claims.attestations).toHaveLength(2)
-        expect(Object.keys(claims)).toEqual(['attestations'])
-        await expect(session.evaluateDerivation(drv.ref)).rejects.toThrow()
-        await session.cas.putManyVerified(await buildCas.collectSubgraph([drv.hash], { allowedPartition: 'public' }))
-        await expect(session.evaluateDerivation(drv.ref)).rejects.toThrow('PINNED_BUILDER_EXECUTED')
-        expect(session.cas.hasSync(outPkg.hash, 'public')).toBe(false)
-
-      } finally {
-        await session.close()
-      }
-    } finally {
-      await srv.close()
-    }
+        await expect(evaluate()).rejects.toThrow()
+        await cas.putManyVerified(await buildCas.collectSubgraph([drv.hash], { allowedPartition: 'public' }))
+        await expect(evaluate()).rejects.toThrow('PINNED_BUILDER_EXECUTED')
+        expect(cas.hasSync(outPkg.hash, 'public')).toBe(false)
+      } finally { sandbox.dispose() }
+    } finally { await srv.close() }
   })
 
-  it('runs replayBlindHostControl, dryRunReducerUpgrade, and native genesis admission', async () => {
-    const owner = await makeDevice()
-    const genesis = await createLogGenesis({
-      creator: {
-        publicKey: owner.device.identity.publicKey,
-        wrapKey: owner.wrapKey.publicKey,
-        subject: 'device',
-        reader: true,
-        writer: true,
-        administrator: true,
-        publisher: true,
-      },
-      privateLog: true,
-      admission: {
-        hostKey: 'aa'.repeat(32),
-        mode: 'attested',
-        accounts: ['acct-1'],
-        grant: { reader: true, writer: true, administrator: true },
-        invites: [],
-      },
-      topics: {
-        db: { module: 'chronolog/sql' },
-      },
-      packages: {
-        'app/counter': {
-          name: 'app/counter',
-          files: {
-            'index.js': 'import { step } from "./math.js"; export default { reduce(s, tx) { return { ok: true, state: step(s || 0, tx.payload?.n || 1) }; }, query(s) { return s || 0; } };',
-            'math.js': 'export function step(a, b) { return a + b; }',
-          },
-          exports: { '.': 'index.js' },
-        },
-      },
+  it('walks only public execution and control references, including transitive links', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const leaf = await cas.put(utf8('leaf'), [], 'public')
+    const root = await cas.put(utf8('root'), [leaf], 'public')
+    const mounted = await cas.put(utf8('mount'), [], 'public')
+    const other = await cas.put(utf8('private'), [], 'private')
+    const kept = await collectControlReferencedCasHashes({
+      cas, executionState: { public: casRef(root), default: casRef(other) },
+      topics: { $mounts: { casRoots: [mounted] }, other: casRef(other) },
     })
-
-    // Verify native admission + subject embedded without post-hoc re-encode!
-    const initPerms = genesis.genesis.initialTopics.$admission as Record<string, unknown>
-    expect((initPerms.admission as Record<string, unknown>).mode).toBe('attested')
-    expect(Object.values(initPerms.members as Record<string, Record<string, unknown>>)[0]?.subject).toBe('device')
-
-    const session = await createApplicationSession({
-      device: owner.device,
-      genesis: genesis.genesisBytes,
-      casNodes: genesis.casNodes,
-      ...(genesis.epoch0Key === undefined ? {} : { epochKeys: new Map([[0, genesis.epoch0Key]]) }),
-    })
-    try {
-      // Publish a release (automatically builds chronolog-tree/v1 treeRoot!)
-      await session.publishRelease({
-        entry: 'index.html',
-        files: [{ path: 'index.html', bytes: utf8('<h1>App</h1>'), type: 'text/html' }],
-      })
-      const pub = (await session.query('$publications', {})).value as { current?: { treeRoot?: string } }
-      expect(pub.current?.treeRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-
-      // Dry-run a candidate reducer upgrade before installing
-      const dry = await dryRunReducerUpgrade({
-        specifier: 'app/v2',
-        pkg: {
-          name: 'app/v2',
-          files: { 'index.js': 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + (tx.payload?.d || 2) }; }, query(s) { return s || 0; } };' },
-          exports: { '.': 'index.js' },
-        },
-        sampleInputs: [{ payload: { d: 5 } }],
-      })
-      expect(dry.ok).toBe(true)
-      expect(dry.sampleOutcomes[0]?.ok).toBe(true)
-      expect(dry.sampleQueryResult).toBe(5)
-
-      // Replay through upstream replayBlindHostControl
-      const facts = await session.exportPublicControlFacts()
-      const kernelOps = facts.publicOps.map(raw => {
-        const signed = decodeSignedOperation(raw)
-        return { opId: operationIdDigest(signed.coreBytes), core: decodeOperationCore(signed.coreBytes), verified: true }
-      })
-      const blind = await replayBlindHostControl({
-        genesis: genesis.genesis,
-        publicOps: kernelOps,
-        publicCasNodes: facts.casNodes.map(n => ({ hash: n.hash, bytes: n.bytes })),
-      })
-      expect(blind.roster.mode).toBe('attested')
-      expect(blind.roster.administrators).toContain(owner.device.identity.publicKey)
-      expect(blind.roster.publishers).toContain(owner.device.identity.publicKey)
-      // Reachability includes transitive package files AND publication treeRoot!
-      const refHashes = await collectControlReferencedCasHashes({
-        genesis: genesis.genesis,
-        topics: blind.topics,
-        executionState: blind.executionState,
-        publicOps: kernelOps.map(o => o.core),
-        casNodes: new Map(facts.casNodes.map(n => [n.hash, n.bytes])),
-      })
-      expect(refHashes.size).toBe(blind.referencedCasHashes.size)
-      expect(blind.referencedCasHashes.has(pub.current!.treeRoot!.slice('cas:sha256-'.length))).toBe(true)
-    } finally {
-      await session.close()
-    }
+    expect(kept).toEqual(new Set<string>([leaf, root, mounted]))
   })
 })

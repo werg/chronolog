@@ -7,11 +7,11 @@
  * informational only. Two coarse, deliberately generous ceilings are not counters and only catch
  * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s) and the JS heap
  * growth across 100 repeated jet evaluations (<= 64 MiB, a GC-dependent measurement):
- *   1. Chronological steady-state append: O(1) reducer calls & bounded SHA-256 work per appended op.
- *   2. `order-key` incremental append: O(1) `vm.orderKey` and `vm.reduce` calls per appended op.
- *   3. `append-only` settled-batch append: 0 rewinds of settled heights, O(1) batch execution.
- *   4. `SortedInputIndex` incremental merge: sub-quadratic scaling at N=200 + 10.
- *   5. SQLite-CAS clean-fork (`clean: true`) reconstruction scaling + zero deleted-secret leakage.
+ *   1. Appending a signed fact invokes QuickJS once with bounded hashing work.
+ *   2. A retry of the original request runs no reducer.
+ *   3. Duplicate peer delivery leaves the fold untouched.
+ *   4. A single Prolly mutation rewrites only the affected paths.
+ *   5. SQLite-CAS clean-fork reconstruction scaling + zero deleted-secret leakage.
  *   6. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
  *      and 100-iteration repeated evaluation heap/RSS stability.
  *   7. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
@@ -20,6 +20,7 @@
  *   9. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
  *      members (counter), and its wall time stays flat (ratio < 2.5, generous absolute ceiling).
  */
+import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -37,24 +38,20 @@ import {
   NegentropyReconciler,
   encodeKernelCbor,
 } from '@chronolog/kernel'
-import type { DomainProgram, NegentropyItem } from '@chronolog/kernel'
+import type { NegentropyItem } from '@chronolog/kernel'
 import {
   LogApplicationSession,
   LogService,
-  LogSession,
-  createApplicationSession,
+  type LogSession,
   generateEpochKey,
   groupEpoch,
-  createLogGenesis,
   createLogIdentity,
-  openApplicationDevice,
-  admitPrincipal,
+  notaryPolicy,
   applyAuthorityFact,
   AuthorityRegisters,
   createAuthorityFact,
   createLog,
   evaluateAuthority,
-  publishCheckpointClaim,
   publishExportedView,
   evaluateNotificationRules,
   readDelegationImport,
@@ -69,211 +66,56 @@ import {
   setProllyEntry,
 } from '@chronolog/prolly'
 import type { ProllyEntry } from '@chronolog/prolly'
-import {
-  AUTHORITY_INTERPRETATION_REF,
-  generateSigningKeyPair,
-  genesisLogId,
-  operationIdDigest,
-  type JsonValue,
-  type LogGenesis,
-  type OperationCore,
-} from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import {
-  CAS_BUILTIN_ID,
-  CRYPTO_BUILTIN_ID,
-  QUICKJS_RUNTIME_ID,
-  TopicKernel,
-  seedStandardModules,
-  type KernelOperationInput,
-} from '@chronolog/materializer'
+import type { JsonValue } from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { seedStandardModules } from '@chronolog/materializer'
+import { reconstructCleanForkDb } from '@chronolog/derivations'
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(`BENCH_REGRESSION: ${message}`)
 }
 
-function makeOp(
-  logId: Uint8Array,
-  author: Uint8Array,
-  operationId: string,
-  authorTimestampMs: bigint,
-  payload: JsonValue,
-  nonce: number,
-): KernelOperationInput {
-  const core: OperationCore = {
-    version: 1,
-    logId,
-    author,
-    operationId,
-    authorTimestampMs,
-    nonce: new Uint8Array(16).fill(nonce & 0xff),
-    visibility: 'public',
-    updates: [{ topic: 'kv', input: payload }],
-  }
-  return { opId: operationIdDigest(core), core, verified: true }
+const kvProgram = await readFile(new URL('./lib/log-bench-kv.mjs', import.meta.url))
+
+async function openBenchLog(topic: string) {
+  const identity = createLogIdentity()
+  const host = new LogService()
+  const genesis = await createLog(host, {
+    creator: identity, domains: [{ domain: 'app', label: 'public', topics: [topic], isDefaultDomain: true }],
+  })
+  const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  await app.sync()
+  return app
 }
 
-const KV_MOD = `
-export default {
-  reduce(state, tx) {
-    const next = Object.assign({}, state || {});
-    next[tx.payload.k] = tx.payload.v;
-    return { ok: true, state: next };
-  },
-};
-`
-
-const ORDER_KEY_MOD = `
-export default {
-  mode: 'order-key',
-  primary: 'authorTimestampMs',
-  orderKey(fact) {
-    const t = Number(fact.authorTimestampMs);
-    return [t, fact.author, fact.id];
-  },
-};
-`
-
-async function checkChronologicalO1Append(): Promise<Record<string, number>> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const stdImports = await seedStandardModules(cas)
-  const modHash = await cas.put(utf8(KV_MOD), [], 'public')
-  const author = await generateSigningKeyPair()
-  const authorHex = bytesToHex(author.publicKeyBytes)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: false,
-    salt: new Uint8Array(16).fill(1),
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports: { ...stdImports, '@app/kv': `cas:sha256-${modHash}` },
-        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, kv: { module: '@app/kv' } },
-      },
-      $admission: { members: { [authorHex]: { publicKey: authorHex, reader: true, writer: true, administrator: true, publisher: true } } },
-      kv: {},
-    },
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-  }
-  const logId = genesisLogId(genesis)
-  const kernel = new TopicKernel({ genesis, cas })
+async function checkLogAppend(): Promise<Record<string, number>> {
+  const app = await openBenchLog('kv')
   try {
-    const ops: KernelOperationInput[] = []
+    const hash = await app.cas.put(kvProgram, [], 'public')
+    await app.bindTopic({ topic: 'kv', module: `cas:sha256-${hash}`, initialState: {} })
+    app.setOnline(false)
     for (let i = 0; i < 60; i++) {
-      ops.push(makeOp(logId, author.publicKeyBytes, `op-${i}`, BigInt(1000 + i), { k: `k${i}`, v: i }, i))
+      const op = await app.write('kv', 'set', { k: `k${i}`, v: i })
+      assert((await op.materialized()).outcome === 'accepted', 'kv prefix write failed')
     }
-    await kernel.materialize(ops)
-
-    // Append 1 new op at the tip: must execute O(1) reducer calls, never O(N)!
+    const append = () => app.write('kv', 'set', { k: 'tip', v: 999 }, { operationId: 'op-tip' })
     resetPerfCounters()
     const t0 = performance.now()
-    ops.push(makeOp(logId, author.publicKeyBytes, 'op-tip', 2000n, { k: 'tip', v: 999 }, 99))
-    await kernel.materialize(ops)
+    const tip = await append()
     const ms = Math.round((performance.now() - t0) * 100) / 100
-    const c = perfCounters()
-    assert((c['vm.reduce'] ?? 0) === 1, `chronological tip append expected vm.reduce=1, got ${c['vm.reduce'] ?? 0}`)
-    assert((c['vm.authorize'] ?? 0) <= 1, `chronological tip append expected vm.authorize<=1, got ${c['vm.authorize'] ?? 0}`)
-    assert((c['sha256Sync'] ?? 0) <= 64, `chronological tip append expected sha256Sync<=64 (O(change)), got ${c['sha256Sync'] ?? 0}`)
-    return { ms, vmReduce: c['vm.reduce'] ?? 0, vmAuthorize: c['vm.authorize'] ?? 0, sha256Sync: c['sha256Sync'] ?? 0 }
-  } finally {
-    kernel.dispose()
-  }
-}
-
-async function checkOrderKeyO1Append(): Promise<Record<string, number>> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const stdImports = await seedStandardModules(cas)
-  const modHash = await cas.put(utf8(KV_MOD), [], 'public')
-  const interpHash = await cas.put(utf8(ORDER_KEY_MOD), [], 'public')
-  const author = await generateSigningKeyPair()
-  const authorHex = bytesToHex(author.publicKeyBytes)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: false,
-    salt: new Uint8Array(16).fill(2),
-    interpretation: { module: `cas:sha256-${interpHash}`, export: 'default', config: null, mode: 'order-key', primary: 'authorTimestampMs' },
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports: { ...stdImports, '@app/kv': `cas:sha256-${modHash}` },
-        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, kv: { module: '@app/kv' } },
-      },
-      $admission: { members: { [authorHex]: { publicKey: authorHex, reader: true, writer: true, administrator: true, publisher: true } } },
-      kv: {},
-    },
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-  }
-  const logId = genesisLogId(genesis)
-  const kernel = new TopicKernel({ genesis, cas })
-  try {
-    const ops: KernelOperationInput[] = []
-    for (let i = 0; i < 60; i++) {
-      ops.push(makeOp(logId, author.publicKeyBytes, `ok-${i}`, BigInt(1000 + i), { k: `k${i}`, v: i }, i))
-    }
-    await kernel.materialize(ops)
-
-    // Append 1 new op: orderKey must be called ONCE (O(1) cached keying), NOT 61 times!
+    const counters = perfCounters()
+    assert(app.topic<Record<string, number>>('kv')?.tip === 999, 'tip missing from fold')
+    assert(counters['vm.reduce'] === 1, 'tip append must run exactly one reducer')
+    assert((counters.sha256Sync ?? 0) <= 64, 'tip append exceeded 64 hashes')
+    const { facts } = await app.session.peerFacts('app', [tip.id])
     resetPerfCounters()
-    const t0 = performance.now()
-    ops.push(makeOp(logId, author.publicKeyBytes, 'ok-tip', 2000n, { k: 'tip', v: 999 }, 99))
-    await kernel.materialize(ops)
-    const ms = Math.round((performance.now() - t0) * 100) / 100
-    const c = perfCounters()
-    assert((c['vm.orderKey'] ?? 0) === 1, `order-key tip append expected vm.orderKey=1, got ${c['vm.orderKey'] ?? 0}`)
-    assert((c['vm.reduce'] ?? 0) === 1, `order-key tip append expected vm.reduce=1, got ${c['vm.reduce'] ?? 0}`)
-    return { ms, vmOrderKey: c['vm.orderKey'] ?? 0, vmReduce: c['vm.reduce'] ?? 0 }
+    assert((await append()).id === tip.id, 'retry changed the signed fact')
+    const duplicate = await app.session.ingestPeerFacts('app', facts)
+    assert(duplicate.accepted[0] === tip.id && duplicate.added.length === 0, 'duplicate delivery changed the log')
+    assert((perfCounters()['vm.reduce'] ?? 0) === 0, 'retry or duplicate delivery ran a reducer')
+    return { ms, vmReduce: counters['vm.reduce'] ?? 0, sha256Sync: counters.sha256Sync ?? 0 }
   } finally {
-    kernel.dispose()
-  }
-}
-
-async function checkAppendOnlyZeroSettledRewind(): Promise<Record<string, number>> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const stdImports = await seedStandardModules(cas)
-  const modHash = await cas.put(utf8(KV_MOD), [], 'public')
-  const author = await generateSigningKeyPair()
-  const authorHex = bytesToHex(author.publicKeyBytes)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: false,
-    salt: new Uint8Array(16).fill(3),
-    interpretation: { module: AUTHORITY_INTERPRETATION_REF, export: 'settlementOrder', config: null, mode: 'append-only' },
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports: { ...stdImports, '@app/kv': `cas:sha256-${modHash}` },
-        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, kv: { module: '@app/kv' } },
-      },
-      $admission: { members: { [authorHex]: { publicKey: authorHex, reader: true, writer: true, administrator: true, publisher: true } } },
-      kv: {},
-    },
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-  }
-  const logId = genesisLogId(genesis)
-  const kernel = new TopicKernel({ genesis, cas, fold: { high: 16, keep: 4, checkpoint: 4 } })
-  try {
-    const ops: KernelOperationInput[] = []
-    const batches: { partition: string; height: number; opIds: string[] }[] = []
-    for (let h = 1; h <= 20; h++) {
-      const op = makeOp(logId, author.publicKeyBytes, `ao-${h}`, BigInt(5000 - h), { k: `h${h}`, v: h }, h)
-      ops.push(op)
-      batches.push({ partition: 'public', height: h, opIds: [bytesToHex(op.opId)] })
-    }
-    await kernel.materialize(ops, { settlementBatches: batches })
-
-    // Append settled height 21 with an EARLIER authorTimestampMs: zero rewinds of heights 1..20!
-    resetPerfCounters()
-    const t0 = performance.now()
-    const nextOp = makeOp(logId, author.publicKeyBytes, 'ao-21', 100n, { k: 'h21', v: 21 }, 21)
-    ops.push(nextOp)
-    batches.push({ partition: 'public', height: 21, opIds: [bytesToHex(nextOp.opId)] })
-    await kernel.materialize(ops, { settlementBatches: batches })
-    const ms = Math.round((performance.now() - t0) * 100) / 100
-    const c = perfCounters()
-    assert((c['vm.reduce'] ?? 0) === 1, `append-only settled height append expected vm.reduce=1 (0 rewinds), got ${c['vm.reduce'] ?? 0}`)
-    return { ms, vmReduce: c['vm.reduce'] ?? 0 }
-  } finally {
-    kernel.dispose()
+    await app.close()
   }
 }
 
@@ -724,109 +566,79 @@ function checkNegentropyO1PrefixFingerprints(): Record<string, number> {
 }
 
 async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> {
-  const host = new LogService()
-  const alice = createLogIdentity({ accountId: 'acct:alice' })
-  const bob = createLogIdentity({ accountId: 'acct:bob' })
-  let reduceCalls = 0
-  const counterProg: DomainProgram = {
-    hash: bytesToHex(sha256Sync(utf8('reg/counter/v1'))),
-    reduce(state) {
-      reduceCalls += 1
-      return { state: (typeof state === 'number' ? state : 0) + 1 }
-    },
-  }
+  let clock = 1_700_000_000_000
+  const now = () => clock
+  const host = new LogService({ now, autoAnchor: false })
+  const identity = createLogIdentity()
   const genesis = await createLog(host, {
-    creator: alice,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    creator: identity,
+    settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['kv'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+  const options = { host, genesis, now, syncIntervalMs: 0 }
+  const writer = await LogApplicationSession.open({ ...options, identity, store: new MemoryBytesStore() })
+  const batchSize = 15
+  const appendBatch = async (start: number) => {
+    for (let i = start; i < start + batchSize; i++) {
+      clock++
+      await writer.write('kv', 'set', { k: 'value', v: i + 1 })
+    }
+    await writer.sync()
+    await host.anchor()
+    clock += 1_001
+    await host.anchor()
+    await writer.sync()
+    await writer.sync()
+  }
+  try {
+    await writer.sync()
+    const hash = await writer.cas.put(kvProgram, [], 'public')
+    await writer.bindTopic({ topic: 'kv', module: `cas:sha256-${hash}`, initialState: {} })
+    await appendBatch(0)
+    assert((await writer.publishCheckpoint('app')).length === 1, 'checkpoint was not published')
+    await appendBatch(batchSize)
+  } finally {
+    await writer.close()
+  }
 
-  const aliceS = new LogSession({
-    logId: genesis.logId,
-    identity: alice,
-    host,
-    domains: genesis.domains,
-    programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
-  })
-  // 15 commands, a checkpoint at the height that settles them, then 15 more after it. A statement
-  // settles a whole submitted batch, so the checkpoint height is read from the settled entries.
-  const N = 30
-  const author = async (from: number, to: number) => {
-    for (let i = from; i < to; i++) {
-      await aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: 1_700_000_001_000 + i })
+  // Compare a cold checkpoint read with a reader explicitly requesting full replay.
+  const read = async (trust: 'admins' | 'none') => {
+    resetPerfCounters()
+    const reader = await LogApplicationSession.open({
+      ...options, identity: createLogIdentity(), store: new MemoryBytesStore(), checkpoints: { trust },
+    })
+    try {
+      await reader.sync()
+      const session: LogSession = reader.session
+      assert((session.checkpointBaseOf('app') !== undefined) === (trust === 'admins'), 'unexpected checkpoint selection')
+      assert(reader.topic<{ value: number }>('kv')?.value === 2 * batchSize, 'catch-up lost the tip')
+      const reductions = () => perfCounters()['vm.reduce'] ?? 0
+      const count = reductions()
+      await reader.sync()
+      assert(reductions() === count, 'a repeated sync refolded the batch')
+      return { count, root: session.computeStateRoot() }
+    } finally {
+      await reader.close()
     }
   }
-  await author(0, 15)
-  await aliceS.syncWithHost()
-  const settled = await host.pullAfter(genesis.logId, 'app', '')
-  const throughMs = Math.max(...settled.entries.map(e => e.authorTime))
-  const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, stateRoot: cpRoot, signer: alice })
-  await author(15, N)
-  await aliceS.syncWithHost()
-
-  // A boot takes only delta entries that continue the session's verified chain: these 15 follow a
-  // checkpoint it has not verified, so the boot folds none of them and the next sync folds the whole
-  // chain from the session's cursor ONCE per entry (30), NEVER O(k^2)
-  const bobBoot = new LogSession({
-    logId: genesis.logId,
-    identity: bob,
-    host,
-    domains: genesis.domains,
-    programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 15 }],
-  })
-  reduceCalls = 0
-  await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([alice.publicKeyHex]) })
-  const bootReduceCalls = reduceCalls
-  assert(bootReduceCalls === 0, `a boot must not fold a delta that does not continue its verified chain, got reduceCalls=${bootReduceCalls}`)
-  await bobBoot.syncWithHost()
-  const bootSyncReduceCalls = reduceCalls
-  assert(bootSyncReduceCalls === N, `the sync after a boot expected reduceCalls=${N} (once per entry), got ${bootSyncReduceCalls}`)
-
-  // Full sequenced pullAfter of 30 entries must run reduce ONCE per entry (30), NEVER O(N^2) = 465!
-  const bobPull = new LogSession({
-    logId: genesis.logId,
-    identity: bob,
-    host,
-    domains: genesis.domains,
-    programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
-  })
-  reduceCalls = 0
-  await bobPull.syncWithHost()
-  const pullReduceCalls = reduceCalls
-  assert(pullReduceCalls === N, `sequenced pull of ${N} entries expected reduceCalls=${N} (batched O(N)), got ${pullReduceCalls}`)
-
-  return { bootReduceCalls, bootSyncReduceCalls, pullReduceCalls }
+  const boot = await read('admins')
+  const replay = await read('none')
+  assert(boot.root === replay.root, 'checkpoint catch-up diverged from genesis replay')
+  assert(boot.count === batchSize, `checkpoint tail ran ${boot.count} reducers`)
+  assert(replay.count === 2 * batchSize, `full replay ran ${replay.count} reducers`)
+  return { bootReduceCalls: boot.count, bootSyncReduceCalls: boot.count, pullReduceCalls: replay.count }
 }
 
 async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>> {
   const sqliteDriver = await createSqliteCasDriver()
   const measureCleanFork = async (rowsCount: number) => {
-    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const created = await createLogGenesis({
-      creator: {
-        publicKey: device.identity.publicKey,
-        wrapKey: device.wrapKey.publicKey,
-        reader: true,
-        writer: true,
-        administrator: true,
-      },
-      privateLog: false,
-      topics: { db: { module: 'chronolog/sql' } },
-    })
-    const session = await createApplicationSession({
-      device,
-      genesis: created.genesisBytes,
-      casNodes: created.casNodes,
-      sqliteDriver,
-    })
+    const session = await openBenchLog('db')
     const secret = `CLEAN_FORK_SECRET_${rowsCount}_NEVER_LEAK`
     try {
+      const imports = await seedStandardModules(session.cas)
+      await session.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })
+      session.setOnline(false)
       const m = await session.submit({
-        visibility: 'public',
         updates: [{
           topic: 'db',
           input: {
@@ -852,13 +664,11 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
         stmts.push({ sql: 'INSERT INTO docs_fts (body) VALUES (?)', params: [body] })
       }
       const ins = await session.submit({
-        visibility: 'public',
         updates: [{ topic: 'db', input: { command: 'exec', arguments: { statements: stmts } } }],
       })
       assert((await ins.materialized()).outcome === 'accepted', 'clean-fork bench insert failed')
 
       const del = await session.submit({
-        visibility: 'public',
         updates: [{
           topic: 'db',
           input: {
@@ -876,29 +686,32 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
 
       resetPerfCounters()
       const t0 = performance.now()
-      const fork = await session.fork({ clean: true })
+      const source = session.topic<{ dbRoot: string }>('db')
+      if (!source) throw new Error('Missing source database')
+      const targetCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const { cleanDbRoot } = reconstructCleanForkDb({
+        driver: sqliteDriver, cas: session.cas, sourceDbRoot: parseCasRef(source.dbRoot), targetCas,
+      })
       const ms = Math.round((performance.now() - t0) * 100) / 100
       const sha = perfCounters()['sha256Sync'] ?? 0
-
       const needle = Buffer.from(secret, 'utf8')
-      for (const node of fork.casNodes) {
+      const nodes = await targetCas.collectSubgraph([cleanDbRoot], { allowedPartition: 'public' })
+      assert(nodes.length > 0, 'clean fork has no reachable database pages')
+      for (const node of nodes) {
         assert(!Buffer.from(node.bytes).includes(needle), `clean-fork leaked deleted secret in CAS node ${node.hash}`)
       }
-      const childDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-      const child = await createApplicationSession({
-        device: childDevice,
-        genesis: fork.genesisBytes,
-        casNodes: fork.casNodes,
-        sqliteDriver,
+      const child = sqliteDriver.openDb({
+        dbRoot: cleanDbRoot, cas: targetCas, partition: 'public', readOnly: true,
+        actor: 'bench', opId: 'read', opTimeMs: 0n,
+        onMissingCas(hash) { throw new Error(`Missing child page ${hash}`) },
       })
       try {
-        const res = await child.query('db', { query: 'sql', arguments: { sql: 'SELECT COUNT(*) FROM docs' } })
-        const count = ((res.value as { rows: unknown[][] }).rows[0]?.[0]) as number
-        assert(count === rowsCount, `clean-fork child expected ${rowsCount} rows, got ${count}`)
+        const count = child.query('SELECT COUNT(*) FROM docs').rows[0]?.[0]
+        assert(count === rowsCount, `clean-fork child expected ${rowsCount} rows, got ${typeof count === 'bigint' || typeof count === 'number' ? count.toString() : JSON.stringify(count)}`)
       } finally {
-        await child.close()
+        child.close()
       }
-      return { ms, sha, nodes: fork.casNodes.length }
+      return { ms, sha, nodes: nodes.length }
     } finally {
       await session.close()
     }
@@ -984,9 +797,7 @@ async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<st
 
 const report = {
   ok: true,
-  chronologicalO1Append: await checkChronologicalO1Append(),
-  orderKeyO1Append: await checkOrderKeyO1Append(),
-  appendOnlyZeroSettledRewind: await checkAppendOnlyZeroSettledRewind(),
+  logAppend: await checkLogAppend(),
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
   datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),

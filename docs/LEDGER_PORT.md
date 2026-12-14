@@ -1,6 +1,6 @@
 # Porting the ledger refactors (CR-1 to CR-8) onto main
 
-Status: plan, 2026-12-14. Source: branch `feat/ledger-cr1-cr8`, six commits on Chronolog `59b7c6a5`
+Status: in progress, 2026-12-14. The owner's decisions are recorded below. Source: branch `feat/ledger-cr1-cr8`, six commits on Chronolog `59b7c6a5`
 plus an uncommitted CR-1 deletion. Target: `origin/main` `a20f857a`, 85 commits later. The
 refactors are defined in `chronolog-ledger/docs/specs/00-CHRONOLOG-REFACTORS.md`.
 
@@ -147,6 +147,60 @@ The capability matrix in spec 00 §3 maps onto main as follows:
    9. `chronolog-proof-cert/v2` and the rebuilt nanoda checker with a reproducible build script.
 3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, the full mutation groups
    touched (Node 24), `pnpm test`, `pnpm docs:check`, and `cargo` tests for the checker.
+
+## Owner decisions (2026-12-14)
+
+1. Delete `DomainSettlementTracker`, `consensus-driver.ts`, `consensus-config.ts`, the v2 consensus
+   tests, Raft and the native JSONL protocol transport (`native-protocol*.ts`, `chronolog-raft`,
+   `chronolog-bft`). Keep one optional engine, Malachite BFT, as a `LogSession` driver that produces
+   committee anchor statements and the finality certificate. Keep the step machine with its durable
+   journal (journal before send: a restart never double-signs), its Stateright model and the
+   recovery mutations. Keep the WASI reactor transport, imported lazily and only for a domain whose
+   policy names a coordinated committee. The pinned engine wasm is rebuilt without Raft in the
+   Malachite-driver step.
+2. `'settled-sequence'` is a per-domain opt-in that folds only the anchor-final prefix.
+3. The full evidence framework (`ClaimBundle`, `VerifiedClaim`, `PolicyContext`, `AcceptancePolicy`,
+   closed and local evaluation) is rebuilt on main's sources. Those sources are anchor statements
+   and the finality certificate, local replay against checkpoint-trusted computation, availability,
+   proof-registry verdicts and interpreter-registry results. `AcceptancePolicy` is built on the
+   same `decideDomain` as `whenFinal`, `queryFinal` and `factStatus`.
+4. CRL AST quotation is ported if the ledger's nanoda checks use it.
+5. Keep, in main-native form:
+   - one proof-backend registry, in which the pinned sequence verifier is a backend;
+   - an interpreter registry that `crates/crl-interpreter` plugs into;
+   - a CBOR anchor finality certificate that an offline verifier checks against the genesis policy.
+
+## The v2 zk and observation stack: ported, never dropped
+
+CR-1 removes the producers of v2 `SignedOperation`s. The v2 modules built on them are replaced by
+the page-log path that is already on main (`page-observation.ts`, `log-observations.ts`,
+`page-sequence-proof.ts`, page-fact guests, the unified sequence verifier; see
+[PAGE_OBSERVATIONS.md](PAGE_OBSERVATIONS.md)). Where that path covers a piece, the v2 duplicate is
+deleted. Where it does not, the piece is ported onto page-log facts.
+
+| v2 module (main) | Page-log coverage | Disposition |
+| --- | --- | --- |
+| `observations.ts`, `observation-context.ts`, `observation-verifier.ts` (replay certificates, coverage, knowledge join) | `createPageObservation` / `verifyPageObservation`; exact coverage by fact id; per-source knowledge with `sufficient` / `behind` / `incomparable` / `conflict` (`log-observations.test.ts`, `page-observation-proof.test.ts`, `observation-coverage.test.ts`) | Covered. The pure projection helpers move to `materializer/observation-projection.ts`. |
+| `execution-witness.ts` (authenticated input, explicitly not zero knowledge) | `PageReplayCertificate` packets carry the signed facts and content nodes, and receivers replay them | Covered. |
+| `observation-proof-verifier.ts`, `observation-sequence-verifier.ts`, `operation-sequence.ts`, `replay-sequence.ts` (zk receipts over v2 operation sequences) | `createPageProofObservation`, `verifyPageSequenceProof` over page-fact guests through the one pinned sequence verifier | Covered for live logs. The records-profile receipts in `proofs/sequence`, `sequence-proof.ts` and `createSequenceCasProofVerifier` stay, with `sequence-observation.test.ts`, `proof-authority-qualification.test.ts` and the Rust/QuickJS differential: 45 cases, run again on the rebuilt `replay` binary. The QuickJS side is the independent `verify/sequence-records-reference.ts`. |
+| `observation-outbox-verifier.ts` | Page outbox program, `follow` and consent (`log-observations.ts`) | Covered. |
+| `observation-reconcile.ts` (any holder of the original witnesses builds the union certificate, with no producer online) | `incomparable` only waits for a producer | **Port**: a receiver builds the union certificate from the facts and nodes of the packets it verified. |
+| `observation-authority-verifier.ts` (authority projections) | `foldPageDomain` refuses the authority domain, although PAGE_OBSERVATIONS.md recommends exactly this observation | **Port**: replay observations of the authority domain. |
+| `replay-steps.ts`, `replay-derivation.ts`, `history.ts`, `witness-cas.ts` (step commitments a challenger checks one chunk at a time; checkpoint-based replay past any fact cap) | Checkpoint claims sign a final fold, with no step commitments; observations stop at `PAGE_OBSERVATION_MAX_FACTS` | **Port** with the evidence framework's checkpoint-trusted computation: step commitments over authored order on `chronolog-checkpoint/v3`, and observations that start from a verified checkpoint. Derivations are already proved by `wasi-proc-v3` process proofs. |
+| `observation-disclosure.ts` (a disclosure is a policy and value over the identical replay) | None | **Port** into the evidence framework as a claim over one verified replay. |
+| `observation-limits.ts` | `PAGE_OBSERVATION_MAX_FACTS`, `PAGE_PROOF_MAX_FACTS`, packet bytes | Covered. Bounded turns return with the checkpoint port. |
+| `interpretation-program.ts`, `interpretation-host.ts` | None reachable from page logs | **Rebuilt** as the interpreter registry (decision 5). |
+
+## Further v2 stacks (cleanup audit CL24)
+
+| Module | Classification |
+| --- | --- |
+| `authority/src/settlement.ts` (`chronolog-input-settlement/v1`), `protocol/src/partition.ts`, `authority/admission.ts` settlement use | Deleted with `SettlementAdmission` in CR-1. Anchor policies replace it. |
+| Kernel settlement-statement codec (`codec.ts`) | Deleted in CR-1. `CrossLogLink.statementHash` stays, because page-log family imports use it. |
+| `chronolog-device-checkpoint-v2` (`checkpoint*.ts`) | Kept for now. It is an encrypted backup of any device `BytesStore`, and `device.ts` uses its retirement key. It is not tied to v2 sessions. Renaming the format is left to the cleanup. |
+| `http-sync*.ts` | Deleted in CR-1. Page logs sync through the log service and peer facts. |
+| `@chronolog/signals` (`SignalChannel`) | Deleted in CR-1 if nothing but `ApplicationSession` uses it. Page logs use `log-signals.ts`. |
+| `transport-webrtc/src/http.ts` (second rendezvous path, tests only) | Deleted in CR-1. Page logs relay signal frames through the log service. |
 
 ## Questions for the owner
 

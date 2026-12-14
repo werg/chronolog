@@ -1,41 +1,44 @@
-import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
-import { applicationCommand, applicationQuery, defineApplication, describeApplication, type ApplicationDefinition } from './definition.js'
-import type { CommandOptions, MaterializedRevision } from './session-types.js'
-import type { LogRevision } from './log-application.js'
+import type { LogApplicationSession, LogReadView, LogRevision, LogSubmission } from './log-application.js'
+import { applicationCommand, applicationQuery, defineApplication, describeApplication, type ApplicationDefinition, type ApplicationDescription } from './definition.js'
+
+export type LogCommandOptions = Omit<LogSubmission, 'updates'>
 
 export interface BindableApplicationSession {
   readonly applicationId: string
-  submit(input: CommandOptions & { readonly updates: readonly TopicUpdate[] }): Promise<unknown>
-  /** Commands the definition does not route (a session without one refuses them). */
-  command?(name: string, input?: unknown, options?: CommandOptions): Promise<unknown>
-  query(name: string, input?: unknown, options?: { readonly provisional?: boolean }): Promise<unknown>
-  readView(options?: { readonly provisional?: boolean }): Promise<{
-    readonly revision: MaterializedRevision | LogRevision
-    query(topic: string, input?: JsonValue): Promise<JsonValue>
-    release(): void | Promise<void>
-  }>
+  submit(input: LogSubmission): Promise<unknown>
+  command?(name: string, input?: unknown, options?: LogCommandOptions): Promise<unknown>
+  query(name: string, input: unknown): Promise<unknown>
+  readView(): Promise<Pick<LogReadView, 'revision' | 'query'> & { release(): void | Promise<void> }>
 }
 
-/**
- * Bind a serializable application interface to any local or remote session owner.
- * Commands use the same invocation compiler as ApplicationSession.command(). Queries use
- * one immutable read view and the production runtime; no app code runs in this facade.
- */
-export function bindApplicationSession<S extends BindableApplicationSession, D extends ApplicationDefinition>(session: S, definition: D): S & { readonly definition: D } {
+export type BoundApplicationSession<S extends BindableApplicationSession = LogApplicationSession,
+  D extends ApplicationDefinition = ApplicationDefinition> = {
+  readonly definition: D
+  describe(): Promise<ApplicationDescription>
+  command(name: string, input?: unknown, options?: LogCommandOptions): ReturnType<S['submit']>
+  query(name: keyof D['queries'] & string, input?: unknown): Promise<{
+    readonly applicationId: string
+    readonly revision: LogRevision
+    readonly value: unknown
+  }>
+} & S
+
+/** Route named queries through one captured view and commands through the log's normal submit path. */
+export function bindApplicationSession<S extends BindableApplicationSession, D extends ApplicationDefinition>(session: S, definition: D): BoundApplicationSession<S, D> {
   const checked = defineApplication(definition)
   const description = describeApplication(checked)
   const methods = new Map<PropertyKey, unknown>()
-  const command = async (name: string, input: unknown = {}, options: CommandOptions = {}) => {
+  const command = async (name: string, input: unknown = {}, options: LogCommandOptions = {}) => {
     const route = Object.hasOwn(checked.commands, name) ? checked.commands[name] : undefined
     if (route !== undefined) return session.submit({ ...options, updates: [applicationCommand(route, input)] })
     if (session.command === undefined) throw Object.assign(new Error(`UNKNOWN_COMMAND:${name}`), { code: 'UNKNOWN_COMMAND' })
     return session.command(name, input, options)
   }
-  const query = async (name: string, input: unknown = null, options: { readonly provisional?: boolean } = {}) => {
+  const query = async (name: string, input: unknown = null) => {
     const binding = Object.hasOwn(checked.queries, name) ? checked.queries[name] : undefined
-    if (binding === undefined) return session.query(name, input, options)
+    if (binding === undefined) return session.query(name, input)
     const route = applicationQuery(binding, input)
-    const view = await session.readView(options)
+    const view = await session.readView()
     try { return { applicationId: session.applicationId, revision: view.revision, value: await view.query(route.topic, route.input) } }
     finally { await view.release() }
   }
@@ -52,5 +55,5 @@ export function bindApplicationSession<S extends BindableApplicationSession, D e
       methods.set(property, bound)
       return bound
     },
-  }) as S & { readonly definition: D }
+  }) as BoundApplicationSession<S, D>
 }

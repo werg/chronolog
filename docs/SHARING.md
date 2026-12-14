@@ -91,7 +91,7 @@ replay work; the ordinary verifier drives ready continuations to completion.
 
 Authority and other queries use one canonical signed-operation page container. Segmentation removes the former 512-operation native and 1,024-operation
 generic certificate ceilings, and their 16 MiB history-packet limits. It also covers
-Home `$keys.currentEpoch`, receive-bridge queries and outbox query dependencies.
+Home `$keys.currentEpoch` and outbox query dependencies.
 The sequence container and knowledge union have a one-million-ID ceiling; the current exact
 interpretation cut has the stricter `INTERPRETATION_LIMITS.maxFacts` bound of 262,144 facts.
 Memory, computation and transfer quotas also remain explicit availability limits. Cold verification remains linear in disclosed history. Warm verification

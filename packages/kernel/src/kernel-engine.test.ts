@@ -3,13 +3,8 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   computeFactId,
-  computeStatementHash,
   signFact,
-  signStatement,
-  type DomainSettlementStatement,
-  type SettlementStatementBody,
 } from './codec.js'
-import { DomainSettlementTracker, type SettlementContract } from './consensus-state.js'
 import {
   DomainFoldEngine,
   threeWayRowMerge,
@@ -26,149 +21,8 @@ function makeId(tag: string): { seed: Uint8Array; pub: Uint8Array; hex: string }
 }
 
 const LOG_ID = bytesToHex(sha256Sync(utf8('log:main')))
-const CONTRACT_ID = bytesToHex(sha256Sync(utf8('contract:main')))
-const DELTA_1 = bytesToHex(sha256Sync(utf8('delta:1')))
-const DELTA_2 = bytesToHex(sha256Sync(utf8('delta:2')))
-const AUTH_STMT_0 = bytesToHex(sha256Sync(utf8('auth:0')))
 
-describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks, forks, Negentropy', () => {
-  it('enforces monotonic recovery fence (blocking revoked standby self-resurrection), competing takeover halt, committee finality protection, and supersession without false slashing', () => {
-    const primary = makeId('primary')
-    const standby = makeId('standby')
-    const admin1 = makeId('admin1')
-    const admin2 = makeId('admin2')
-
-    const contract: SettlementContract = {
-      contractId: CONTRACT_ID,
-      domain: 'default',
-      epoch: 1,
-      kind: 'sequencer',
-      committee: new Set([primary.hex]),
-      threshold: 1,
-      order: 'authored',
-      authorityMode: 'linked',
-      maxLinkLagMs: 60_000,
-      watermarkLagMs: 5_000,
-      closedEnvironment: true,
-      faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
-      takeoverClause: {
-        governedSigners: new Set([admin1.hex, admin2.hex]),
-        governedThreshold: 2,
-        timedStandbys: new Set([standby.hex]),
-        timedDelayMs: 3_600_000,
-        protectCertifiedPrefix: false,
-      },
-    }
-
-    const tracker = new DomainSettlementTracker(contract)
-
-    // Height 0 & 1 normal progression
-    const b0: SettlementStatementBody = {
-      v: 1, log: LOG_ID, domain: 'default', contract: CONTRACT_ID, epoch: 1,
-      height: 0, predecessor: null, from: 0, to: 1, throughMs: 1000, delta: DELTA_1,
-      time: 2000, links: { authorityHeight: 0, authorityStatementHash: AUTH_STMT_0 }, recoveryFence: 0,
-    }
-    const s0: DomainSettlementStatement = { ...b0, signatures: [signStatement(b0, primary.pub, primary.seed)] }
-    const r0 = tracker.applyStatement(s0, { linkedAuthorityTimeMs: 1900 })
-    expect(r0.status).toBe('accepted')
-
-    const s0Hash = computeStatementHash(b0)
-    const b1: SettlementStatementBody = {
-      ...b0, height: 1, predecessor: s0Hash, from: 1, to: 2, throughMs: 2000, time: 3000, recoveryFence: 1,
-    }
-    const s1: DomainSettlementStatement = { ...b1, signatures: [signStatement(b1, primary.pub, primary.seed)] }
-    expect(tracker.applyStatement(s1, { linkedAuthorityTimeMs: 2900 }).status).toBe('accepted')
-
-    // Revoke compromised standby at height 1 -> advances recovery fence to 1!
-    tracker.revokeRecoveryPrincipal(standby.hex, 1)
-
-    // Standby tries to resurrect itself by anchoring timed takeover at height 0 (< recoveryFence 1) -> REJECTED!
-    const evilTakeoverBody: SettlementStatementBody = {
-      ...b0, epoch: 2, height: 1, predecessor: s0Hash, time: 9_000_000, recoveryFence: 0,
-      takeover: { kind: 'timed', anchorHeight: 0, preTakeoverEpoch: 1 },
-    }
-    const evilTakeover: DomainSettlementStatement = {
-      ...evilTakeoverBody,
-      signatures: [signStatement(evilTakeoverBody, standby.pub, standby.seed)],
-    }
-    const evilRes = tracker.applyStatement(evilTakeover)
-    expect(evilRes.status).toBe('rejected')
-    if (evilRes.status === 'rejected') expect(evilRes.reason).toBe('TAKEOVER_BELOW_RECOVERY_FENCE')
-
-    // Valid governed takeover by 2-of-2 admins anchored at height 1 -> ACCEPTED, bumps epoch to 2!
-    const s1Hash = computeStatementHash(b1)
-    const goodTakeoverBody: SettlementStatementBody = {
-      ...b1, epoch: 2, height: 2, predecessor: s1Hash, time: 4000, delta: DELTA_2, recoveryFence: 2,
-      takeover: { kind: 'governed', anchorHeight: 1, preTakeoverEpoch: 1 },
-    }
-    const goodTakeover: DomainSettlementStatement = {
-      ...goodTakeoverBody,
-      signatures: [
-        signStatement(goodTakeoverBody, admin1.pub, admin1.seed),
-        signStatement(goodTakeoverBody, admin2.pub, admin2.seed),
-      ],
-    }
-    const goodRes = tracker.applyStatement(goodTakeover)
-    expect(goodRes.status).toBe('accepted')
-    expect(tracker.contract.epoch).toBe(2)
-
-    // Returning partitioned primary sends old-epoch statement at height 2 -> SUPERSEDED, NOT slashable equivocation!
-    const oldPrimaryLateBody: SettlementStatementBody = {
-      ...b1, epoch: 1, height: 2, predecessor: s1Hash, time: 4500, delta: DELTA_2, recoveryFence: 1,
-    }
-    const oldPrimaryLate: DomainSettlementStatement = {
-      ...oldPrimaryLateBody,
-      signatures: [signStatement(oldPrimaryLateBody, primary.pub, primary.seed)],
-    }
-    const lateRes = tracker.applyStatement(oldPrimaryLate)
-    expect(lateRes.status).toBe('superseded')
-    expect(tracker.halted).toBe(false)
-
-    // Competing valid takeover at the same (preTakeoverEpoch=1, anchorHeight=1) -> TAKEOVER CONFLICT HALT!
-    const competingBody: SettlementStatementBody = {
-      ...goodTakeoverBody, delta: DELTA_1, time: 4001,
-    }
-    const competingTakeover: DomainSettlementStatement = {
-      ...competingBody,
-      signatures: [
-        signStatement(competingBody, admin1.pub, admin1.seed),
-        signStatement(competingBody, admin2.pub, admin2.seed),
-      ],
-    }
-    const compRes = tracker.applyStatement(competingTakeover)
-    expect(compRes.status).toBe('takeover-conflict')
-    expect(tracker.halted).toBe(true)
-
-    // Committee finality protection: forbid weaker takeover over certified prefix with irreversible effect!
-    const commTracker = new DomainSettlementTracker({
-      ...contract,
-      kind: 'committee-tendermint',
-      faultModel: { kind: 'tendermint-bft', byzantineThreshold: 1 },
-      takeoverClause: {
-        governedSigners: new Set([admin1.hex, admin2.hex]),
-        governedThreshold: 2,
-        timedStandbys: new Set([standby.hex]),
-        protectCertifiedPrefix: true,
-      },
-    })
-    expect(commTracker.applyStatement(s0).status).toBe('accepted')
-    expect(commTracker.applyStatement(s1).status).toBe('accepted')
-    commTracker.markIrreversibleEffectReleased(1)
-    const rollbackBody: SettlementStatementBody = {
-      ...b0, epoch: 2, height: 1, predecessor: s0Hash, time: 5000, recoveryFence: 1,
-      takeover: { kind: 'governed', anchorHeight: 0, preTakeoverEpoch: 1 },
-    }
-    const rollbackRes = commTracker.applyStatement({
-      ...rollbackBody,
-      signatures: [
-        signStatement(rollbackBody, admin1.pub, admin1.seed),
-        signStatement(rollbackBody, admin2.pub, admin2.seed),
-      ],
-    })
-    expect(rollbackRes.status).toBe('rejected')
-    if (rollbackRes.status === 'rejected') expect(rollbackRes.reason).toBe('COMMITTEE_CERTIFIED_PREFIX_PROTECTED')
-  })
-
+describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () => {
   it('executes atomic reducer upgrade + verify rollback, out-of-gas rollback with recorded usage, cross_domain_write isolation, offline local fork, and 3-way row merge', async () => {
     const alice = makeId('fold-alice')
     const v1Hash = bytesToHex(sha256Sync(utf8('prog:v1')))

@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { bindLogEffects } from './effects-program.js'
+import { bindLogEffects } from './log-effects.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
@@ -134,7 +134,7 @@ describe('effects on the page log', () => {
     const other = await open(writer, new MemoryBytesStore())
     await other.sync()
     const refused = await other.effects().request({ ...request, destination: 'ledger' })
-    expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
+    expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required' })
 
     // A retried request (signed again under the same command id) names the same effect
     const retried = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, commandId: 'pay-1' })

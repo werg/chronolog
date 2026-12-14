@@ -857,6 +857,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
               const stop = onChange(done)
               params.signal?.addEventListener('abort', done, { once: true })
               lifetime.signal.addEventListener('abort', done, { once: true })
+              // An abort during the read above has already fired: never wait for it
+              if (lifetime.signal.aborted || params.signal?.aborted === true) done()
             })
           }
         },

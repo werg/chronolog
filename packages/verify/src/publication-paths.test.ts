@@ -1,30 +1,35 @@
 import { expect, it } from 'vitest'
 import fc from 'fast-check'
-import { createApplicationSession, createLogGenesis, MemoryBytesStore, openApplicationDevice, controlFamilyTopic, DEFAULT_KEY_GROUP } from '@chronolog/peer-session'
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
 
-it('applies signed host path reservations to public and private releases at the first component', async () => {
+it('applies signed host path reservations to page-log releases at the first component', async () => {
   for (const reservedPathRoots of [[], ['api', '~*']]) {
-    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const log = await createLogGenesis({
-      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, publisher: true, writer: true, reader: true },
-      privateLog: true, topics: { $publications: { module: 'chronolog/publications', export: 'signedReleases', config: { reservedPathRoots } } },
-    })
-    const session = await createApplicationSession({ device, genesis: log.genesisBytes, casNodes: log.casNodes, epochKeys: new Map([[0, log.epoch0Key!]]) })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['releases'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const sandbox = new QuickJsSandbox()
+    const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
     try {
-      const content = await session.content.put(new Uint8Array([5]), { visibility: 'private', deduplicate: true, releaseKey: '12'.repeat(32), mediaType: 'text/plain' })
+      await session.bootFromHost()
+      const imports = await seedStandardModules(cas)
+      expect((await session.bindTopic({
+        domain: 'app', topic: 'releases', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports, config: { reservedPathRoots }, initialState: null,
+      })).ok).toBe(true)
+      let at = Date.now() + 1
       await fc.assert(fc.asyncProperty(fc.constantFrom('api', 'api-old', 'assets', '~preview', '_tendril'), fc.boolean(), async (root, nested) => {
         const path = nested ? 'assets/' + root + '/page' : root + '/page'
         const reserved = !nested && reservedPathRoots.length > 0 && (root === 'api' || root.startsWith('~'))
-        for (const privateRelease of [true, false]) {
-          const result = await session.simulate({ visibility: privateRelease ? 'encrypted' : 'public', updates: [{
-            topic: privateRelease ? controlFamilyTopic('publications', DEFAULT_KEY_GROUP) : '$publications',
-            input: { action: 'publish', entry: path, treeRoot: 'cas:sha256-' + 'b'.repeat(64),
-              files: [{ path, hash: 'a'.repeat(64), size: 1, type: 'text/plain', ...(privateRelease ? { content: { ...content } } : {}) }] },
-          }] })
-          expect(result.outcome, result.rejectionCode ?? undefined).toBe(reserved ? 'rejected' : 'accepted')
-          if (reserved) expect(result.rejectionCode).toBe('invalid_publication_file')
-        }
-      }), { numRuns: 12, examples: [[ 'api', false ], [ '~preview', false ], [ 'api-old', false ], [ 'api', true ]] })
-    } finally { await session.close() }
+        const res = await session.authorCommand({ domain: 'app', topic: 'releases', command: 'publish', authorTimeMs: at++, input: {
+          action: 'publish', entry: path, treeRoot: 'cas:sha256-' + 'b'.repeat(64),
+          files: [{ path, hash: 'a'.repeat(64), size: 1, type: 'text/plain' }],
+        } })
+        const outcome = res.provisionalOutcome
+        expect(outcome?.status, outcome?.reason).toBe(reserved ? 'rejected' : 'accepted')
+        if (reserved) expect(outcome?.reason).toContain('invalid_publication_file')
+      }), { numRuns: 12, examples: [['api', false], ['~preview', false], ['api-old', false], ['api', true]] })
+    } finally { sandbox.dispose() }
   }
-})
+}, 120_000)

@@ -7,9 +7,8 @@
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
-import { PortableExecutionReader, type ExecutionStateView } from './execution-state.js'
 import { QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
-import { toWireError, type FromWorker, type ToWorker, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics, type WireView } from './reducer-host.js'
+import { toWireError, type FromWorker, type ToWorker, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics } from './reducer-host.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
 export interface ReducerWorkerPort {
@@ -114,10 +113,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(wire.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: wire.nestedQueryMemo }),
   })
 
-  const view = (cas: ContentAddressedStore, wire: WireView | null): ExecutionStateView | null => wire === null ? null : {
-    partitions: wire.partitions.map(item => 'root' in item ? item : { id: item.id, live: new PortableExecutionReader(cas, item.id, item.portable) }),
-  }
-
   const decode = (wire: WireInvocation, mirror: Mirror, cas: WorkerCas, reads: Set<string>): ReducerInvocationInput => {
     if (wire.imports !== undefined) mirror.imports = wire.imports
     if (wire.builtins !== undefined) mirror.builtins = wire.builtins
@@ -128,7 +123,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     if (wire.capabilityView !== undefined) {
       const cap = applyTopics(mirror.capTopics, mirror.capKeys, wire.capabilityView.topics)
       mirror.capKeys = cap.keys
-      capabilityView = { ...wire.capabilityView, topics: cap.record, executionState: view(cas, wire.capabilityView.executionState) }
+      capabilityView = { ...wire.capabilityView, topics: cap.record }
     }
     const state = 'topic' in wire.state ? topics.record[wire.state.topic]! : wire.state.value
     return {
@@ -139,7 +134,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       ...(capabilityView === undefined ? {} : { capabilityView }),
       state,
       topics: topics.record,
-      executionState: view(cas, wire.executionState),
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
     }
@@ -175,7 +169,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs
-        const mirror: Mirror = { topics: new Map(), keys: [], capTopics: new Map(), capKeys: [], imports: {}, builtins: {}, topicBindings: undefined }
+        const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], capTopics: new Map<string, JsonValue>(), capKeys: [], imports: {}, builtins: {}, topicBindings: undefined }
         let sandbox: QuickJsSandbox | Error
         try {
           sandbox = new QuickJsSandbox(await sandboxOptions(message.options))
@@ -198,15 +192,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
           if (entry === undefined) throw new Error('SANDBOX_DISPOSED')
           if (entry.sandbox instanceof Error) throw entry.sandbox
           return entry.sandbox.invoke(decode(message.input, entry.mirror, cas, reads))
-        })
-        return
-      }
-      case 'verify': {
-        if (message.quickjs !== undefined) quickjs = message.quickjs
-        const cas = casFor(message.cid)
-        await run(message.id, cas, async () => {
-          const { verifyReplayStep } = await import('./replay-steps.js')
-          return verifyReplayStep({ cas, proof: message.proof, derivation: message.derivation, fuelBudget: message.fuelBudget, sandboxOptions: await sandboxOptions(message.options) })
         })
         return
       }

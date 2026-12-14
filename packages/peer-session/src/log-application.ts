@@ -655,7 +655,14 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
     ?? outcomes.find(o => o.status !== 'accepted')
   return refused === undefined
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
-    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
+    : { opId, revision, outcome: 'rejected', rejectionCode: rejectionCodeOf(refused.reason) ?? refused.status }
+}
+
+/** The code of a refusal reason: a program's `ctx.reject(code, detail)` is recorded as `code: detail`. */
+export function rejectionCodeOf(reason: string | undefined): string | undefined {
+  if (reason === undefined) return undefined
+  const at = reason.indexOf(': ')
+  return at < 0 ? reason : reason.slice(0, at)
 }
 
 /**

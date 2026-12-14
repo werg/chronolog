@@ -12,7 +12,7 @@
  *   `'sealed'`, or under `'builders'` migratable only after a non-empty faulted challenge on the old engine).
  * - By default, sealing any path on topic `T` ALSO seals `reducers[T]` (preventing
  *   leaky data locks via reducer swap) unless `allowMutableReducer: true` is explicit.
- * - Monotonicity (no removal or weakening) and enforcement are guaranteed by TopicKernel itself.
+ * - Hosts must enforce monotonicity across transitions.
  * - On private logs `$seals.paths` may only name `$*` control topics (the kernel rejects anything
  *   else), so public state never names private paths. Public `$seals.specs` gates public `$reducers`
  *   transitions identically on blind hosts and full replicas.

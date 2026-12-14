@@ -35,6 +35,7 @@ export interface ReducerEvent {
 
 export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue> {
   readonly opId: string
+  readonly factId?: string
   readonly author: string
   readonly authorTimestampMs: number
   readonly operationId: string
@@ -92,10 +93,8 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   authorLastOpTime(author: string): number | null
   /** Derive a deterministic, idempotent effect identifier for `(slot, generation)`. */
   effectId(slot: string, generation?: number): string
-  /** Read a verified cross-log observation value by key. */
-  observe(key: string): ReducerJsonValue
-  /** Read verified key-exposure evidence visible to this invocation. */
-  keyExposures(): ReducerJsonValue
+  /** Read a device-local view from an ephemeral topic. */
+  importLocalView<T extends ReducerJsonValue = ReducerJsonValue>(domain: string, viewName: string, key: string): T | undefined
 }
 
 export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =

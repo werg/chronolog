@@ -1,160 +1,60 @@
 # `@chronolog/peer-session`
 
-The local-first Chronolog session runtime: signed authoring, deterministic replay, key groups, admission, CAS content, replication over WebRTC and HTTP, browser tab owners, a blind-host kernel, and a WinterCG CAS mirror. It has no native C/C++ build step and needs Node.js 22.15 or newer outside the browser.
+Use `createLogIdentity`, `LogService` and `createLog` to create a page log.
+Open it with `LogApplicationSession.open({ identity, host, genesis, store })`.
+A new reader starts at an accepted domain checkpoint and folds the tail. Set
+`checkpoints: { trust: 'none' }` to replay from genesis. A writer can work offline
+and inspect an operation by its original ID after reconnecting.
 
-## Try the installed package
+Use `LogSession` for direct access to domains, program bindings, group keys and
+authority.
 
-With Node.js 22.15 or newer, run:
+## Application reads and writes
 
-```sh
-npm install @chronolog/peer-session
-node node_modules/@chronolog/peer-session/examples/reducer.mjs
+Define named commands and queries with `defineApplication`, `defineCommand` and
+`defineQuery`. Pass the definition and a local session or a connected worker client
+to `bindApplicationSession(session, definition)`. Its commands return operations.
+Its named queries return the value and the revision of the same captured read.
+Use `createApplicationBackend` for bound methods or `createScopedApplicationTools`
+for a restricted command and query list with per-caller operation IDs.
+
+```ts
+const view = await session.readView()
+try {
+  render(view.topic('orders'))
+} finally {
+  view.release()
+}
 ```
 
-The counter prints `Counter: 3`.
+A read view is the device's current fold. `view.revision.basis.state` is
+`provisional` while writes made here or by peers wait for the service. Apps never
+wait for finality. Ask for it only where a decision needs it: `op.finalized()`,
+`LogSession.whenFinal`, `queryFinal` and `factStatus`.
+
+`createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
+snapshot with `stale: true` while the first read is pending. Changes in evidence
+trigger a fresh render even at an unchanged state root. Snapshots preserve bigints
+and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence
+is opt-in through `requestPersistentStorage()`. `wipeBrowserProfile` deletes the
+profile's metadata, data and view databases.
+
+`forwardSessionEvents` reconciles verified captured events against a durable delivery
+checkpoint. Use idempotent receivers because an interrupted delivery can repeat.
+`createSessionEffects` releases an effect only once its sealed release record is in
+its domain's final prefix.
 
 ## Entrypoints
 
-| Import | Environment | Purpose |
-| --- | --- | --- |
-| `@chronolog/peer-session` | Universal (passive) | `createLogGenesis`, `createRegistryGenesis`, `createApplicationSession` (lazy-loads the runtime), `openApplicationDevice`, `createLiveView`, `createViewStore`, `forwardSessionEvents`, `mergeSessionChanges`, `createGuardedTx`, `createScopedApplicationTools`, `createApplicationOwner`, `createApplicationBackend`, `connectHttpSync`, `dryRunReducerUpgrade` (lazy), `queryFederatedSql` (lazy), `attachCasPinner`, device checkpoints, wrap-key helpers, and the `@chronolog/authority` exports. |
-| `@chronolog/peer-session/kernel` | Edge / Workers / Node | `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, `replayBlindHostControl`, `openBlindHostControl` / `BlindHostControl`, `extractControlAdmission`, `collectControlReferencedCasHashes`, `dryRunReducerUpgrade`, `planReducerSync` (template upgrades, see [log templates](../../docs/TEMPLATES.md)), `readSnapshotBundleHeader`, `snapshotEvidence`, `evaluateDerivation`, `createWasiCasRunner`, claims (`signClaim`, `verifyClaim`, `claimId`, `createDerivationChallenge`, `ClaimVerifier`), salted derivation inputs, `ContentAddressedStore`, and the CAS object codecs (`pkg`, `tree`, `blob`, `drv`). No `node:*` imports. |
-| `@chronolog/peer-session/mirror` | Edge / Workers / Node | `createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStoreCasMirrorStore`, `createCasAdapterMirrorStore`, `createHttpSyncHandler`, `createHttpSyncClient`, `BlindSyncStore`. No `node:*`, QuickJS or SQLite imports. |
-| `@chronolog/peer-session/workerd-plugin` | Node build time | `createWorkerdWasmPlugin`, an esbuild plugin for Cloudflare Workers (`workerd`). |
-| `@chronolog/peer-session/native` | Node.js >= 22.15 | `openNativeDevice`, `openDisposableNativeDevice`, `NativeBytesStore`, `openExclusiveSqliteFence`, `startNativeIpcServer`, `connectNativeIpc`, `ensurePrivateDirectory` (built-in `node:sqlite`). |
-| `@chronolog/peer-session/browser` | Browser main thread | `connectApplicationOwner` / `WorkerApplicationSession` (passive RPC facade), `connectTabWorkerOwner`, `createTabWorkerIdentity`, `requestPersistentStorage`, `persistentStorageState`, `wipeBrowserProfile`, `browserProfileDatabases`, `createIndexedDbSnapshotStorage`, `createLiveView`, `createViewStore`, `createScopedApplicationTools`, `createApplicationBackend`. No storage, QuickJS or SQLite imports. |
-| `@chronolog/peer-session/worker` | Browser Worker | `openBrowserDevice`, `requestPersistentStorage`, `persistentStorageState`, `wipeBrowserProfile`, `browserProfileDatabases`, `createApplicationSession`, `createApplicationOwner`, `serveTabWorkerOwner`, `probeBrowserCapabilities`, `openWorkerWebRtcConnection`, `connectHttpSync`, `FACTS_SOURCE_STORE`. |
-| `@chronolog/peer-session/webrtc` | Universal | `openWebRtcConnection`, `connectLogPeer`, `connectWorkerLogPeer`, `serveWorkerWebRtcConnections`, `openWorkerWebRtcConnection`. |
-| `@chronolog/peer-session/webrtc-native` | Node.js | Pure-JS WebRTC via `werift` (`createNativePeerConnection`, `createNativeAudioTrack`, `connectNativeLogPeer`). |
-| `@chronolog/peer-session/testing` | Universal | Consumer reducer & convergence test harness (`createReducerTest`, `createTestLog`, `testReplayDeterminism`) plus snapshot-bundle codecs (`encodeSnapshotBundle`, `openSnapshotBundle`, `snapshotCoverage`). |
-| `@chronolog/peer-session/reducer-types` | TypeScript / Universal | Portable reducer TypeScript interfaces (`ReducerModule`, `ReducerContext`, `ReducerTx`, `ChronologSqliteDb`, etc.) and `typedReducer()`. |
-| `@chronolog/peer-session/reducer-env` | TypeScript ambient | Ambient `declare module` definitions for `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, `chronolog:wasm`, and `chronolog/*` standard modules. |
-| `@chronolog/peer-session/sqlite-cas.wasm` | Static asset | Pre-built SQLite + FTS5 + `sqlite-vec` CAS module (with `sqlite-cas-manifest.json`). |
-
-## Core Session API
-
-- **Authoring and reading:** `submit({ updates })`, `command(name, input)`, `simulate({ updates })`, `topic(name)`, `query(name, input)`, `queryAsOf(...)`, `describe()`, `readView()` (`readView({ settled: false })` captures the last committed revision without waiting for an in-flight pass), `readEvents()`, `inspectOperation(id)`, `waitOperation(...)`, `operations.{get, retry}`, `opOutcome(opId)`, `topicLastOpId(topic)` and `authorLastOpId(author?, options?)`. Inspection, operation lookup and execution-state reads return promises, so a cold CAS page can load before the result is returned. Repeating `submit` with the same `operationId`, privacy scope and semantic input returns the original operation handle; changed semantic input is a conflict. An unqualified request ID that matches different privacy scopes is ambiguous; use its full signed fact ID to inspect one exact attempt. Every rejection except `operation_conflict` consumes the idempotency key.
-- **Dry runs:** `simulate()` runs a submission against current state without signing or storing it and returns `{ ok, outcome, rejectionCode, rejectionDetail?, events, changedTopics, stateRoot }`.
-- **Forks and reviewed merges:** `fork({ origin?, topics?, mode?: 'closed' | 'open', rewrite?, removeTopics?, groupRecipients?, resourceRoots?, execution?: 'project' | 'reset', expectedStateRoot? })`, `forkInfo()`, `initializeForkKeys`, and `followOperations` create and operate independently addressed forks. Every fork starts from a derived checkpoint and unrestricted rewrite; an optional destination `origin` template supplies new controls/reducers, and `topics` selects copied data. Explicit execution-state receipts are projected to that selection by default; `execution: 'reset'` resets guards while retaining applicable source coverage. An explicit mode chooses a standard initial parent-source admission preset; omit it to preserve an origin's own policy. `resourceRoots` declares CAS resources encoded inside opaque selected data, such as attachment references in SQL text cells. `enableForks`, `registerFork`, `setForkStatus` and `setLogTargets` manage cooperative source admission. `exportForkOperations` exports original signatures; `exportForkHistory` exports a selected history and its reachable CAS resources. `previewForkMerge` simulates the exact atomic inclusion; `mergeFork` and `includeHistory` commit it, while `cherryPick` imports a single original operation. `checkpoint()` produces the shared replay derivation. All are available through the owner/worker API with the relevant capability. See [Forking and merging](../../docs/FORKS.md) for identity, source-time versus destination-time execution, private provisioning and examples.
-- **Membership:** `admitMember(...)` updates `$admission` and, in the same operation, grants the new reader one lockbox, for the default group's current epoch: every rotation publishes a backward key chain link (`chronolog-key-chain/v1`), so the reader derives every linked older epoch from independently replayed control state, without a separate lockbox for each epoch. On a TreeKEM group an administrator instead rotates the reader into a linked tree epoch. Under `keysPolicy.history: 'from-join'` (or `admitMember({ history: 'from-join' })`) an administrator rotates into a fresh unlinked epoch, so the reader never reaches older epochs. `removeMember(pk)` puts a rotation of every key group whose latest epoch the member holds (with `rotateOnRemove`, the default) ahead of the removal, and `$admission` rejects a reader removal without them (`rotation_required`). `can(capability, actor?)`, `admission.roster()` (members and permissions), and `backfillMissingEpochBoxes()`.
-- **Admission (`session.admission`):** `status()`, `opStatus(opId)`, `equivocations()`, `schedulePolicy(...)`, `pinCheckpoint(...)`, `pinFrontier(frontier)`, `createCheckpoint({ throughMs })`, `submitEvidence(evidence)`, `bootstrapFromCheckpoint(evidence, snapshot)`. Private-log admission checkpoints cover public control only; full private state uses `session.checkpoint()` and encrypted materialized snapshots. Checkpoint bootstrap requires matching derivation provenance, locally held original coverage and independent replay before using the committed output cache.
-- **Seals:** `seals()` (public `$seals`), `seal({ reducers, paths })`, and `privateSeals(group)`. On private logs, path seals on application topics go to the encrypted `chronolog.seals.<group>` topic of that topic's key group.
-- **Key groups (`session.groups`):** `create({ members, admins?, topics?, distribution?, suite?, policy?, registry? })`, `rotate(group, ...)`, `addMember`, `removeMember`, `seal`, `unseal`, `unsealRows`, `hasKey`, `currentEpoch`, `list`, `get`, `groupOf(topic)`, `key`, `installKey`. Also `rotateEpoch`, `rotateTreeEpoch`, `setKeysPolicy`, `keysPolicy`, `currentEpoch`, `epochKey`, `hasEpochKey` (each takes an optional `group`), `installEpochKey(epoch, key, group?, registry?)`, `keysNeedsRotation()` (with `staleGroups` and per-group `groups`), `rotateWrapKey()`, `sealFor(recipients, payload)` / `unseal(box)`, `partitionRoots()`, and `wipeSecrets({ purgeStore? })`.
-- **Social recovery:** `setupSocialRecovery`, `requestSocialRecovery`, `approveSocialRecovery`, `completeSocialRecovery()` (returns `restoredEpochs` and `restoredGroups`).
-- **Packages, derivations and mounts:** `installPackage(...)`, `updateReducers(...)`, `mountLog(name, source)`, `evaluateDerivation(drvRef)`, `missingCasDependencies()`, and the `casMirrors` session option.
-- **Releases:** `publishRelease(...)` (a `chronolog-tree/v1` `treeRoot` plus public CAS blobs) and `rollbackRelease(...)`.
-- **Replication and GC:** `connectPeer(...)`, `peerLinks()`, `onPeerLink()`, `diagnostics()`, `exportFacts()`, `exportFactsById(scope, ids)`, `factIds(scope)`, `mergeFacts(facts)`, `exportCasNodes(..., { subgraph })`, `retain` / `retainMany`, `syncFromStore()`, `collectGarbage()`.
-- **Snapshots:** `exportMaterializedSnapshot()`, `importMaterializedSnapshot(bytes)` (true when staged), `snapshotProvisional`, `rejectedSnapshots`, `snapshotRejections`, `settleProvisionalSnapshot()`, `auditSnapshot()` and `snapshotDelta(sinceStateRoot)`. Foreign bundles remain pending until independently replayed from original signed facts; they never supply verified state or rights merely because an administrator signed them. Non-paranoid UI views may render candidate application data immediately using verified code and controls; background replay confirms or corrects it. Persisted caches also require independent replay on cold restore. Missing history leaves verification pending while held facts continue to derive normally. Rejected bundles are remembered across reload. History-admission evidence controls operation inclusion, not computation correctness. See [Derivations](../../docs/DERIVATIONS.md#verification-policy).
-- **Content and signals:** `session.content` (chunked `chronolog-blob/v1` / `chronolog-enc-blob/v1` over `session.cas`: one `put(bytes | chunks, { visibility, mediaType, deduplicate, totalBytes })` returning a public or private reference and one `get(hashOrReference, { maxBytes, localOnly, stream })`, plus `has`, `discard`, resumable `stage`/`resumeUpload`, `retain`/`retention`, `pin` and cache pruning) and `session.signals` (the live lane, authorized by `$admission` first-match signal rules resolved per author). `signals.send(topic, payload, { awaitDispatch: true })` preserves immediate local echo and waits for at least one route handoff, including through an owner facade; it does not acknowledge remote receipt or processing. The default promise still completes from local delivery. See [signal dispatch and failure semantics](../signals/README.md).
-
-A private `ContentReference.id` addresses its encrypted manifest in CAS, so the reference and its ciphertext closure transfer together. Inherited attachment reads use immutable fork scope mappings and the original recipient keys; ordinary membership in the child does not grant parent attachment keys. New uploads use the child's application scope. Standalone `ApplicationContent` integrations can supply `ContentAuthority.inheritedScope(applicationId)` returning a `ContentReadScope` only for explicitly retained source scopes.
-
-Private forks select bindings from encrypted `chronolog.reducers.<group>` as well as public `$reducers`, retaining only selected private code and seals under their original group namespace and fresh child keys. A control-only origin can inherit these selected private bindings; explicit encrypted registry rewrites support retaining bindings with empty application state. The standard `mode: 'open'` preset rejects hidden private bindings because its allowlist is public; closed forks and explicit destination target policies preserve their confidentiality. `@chronolog/peer-session/kernel` exports `decodeEncBlobManifest` and `CasEncryptedBlobManifest` so integrations can identify parent-scoped encrypted resources and plan their transfer before switching identities.
-
-Cached content has durable ownership in the shared store, including after its log closes. Uploads and downloads hold their intermediate chunks until the final manifest and cache entry are published together. `discard()` retires this log's cache generation; an older in-flight download cannot restore it, and a later explicit download can create a new generation. Bytes still owned by another log, a captured read, or a publication survive that discard and garbage collection. `pin()` protects the cache entry from `pruneCache()`; neither cache ownership nor pinning grants decryption rights. Incomplete cache generations are removed by `pruneCache()`, and closing content retires its active read holds. See [the shared-store retention tests](src/content-retention.test.ts).
-
-For `LogSession` integrations receiving an untrusted public CAS root, use `fetchContent(hashes, { maxRoots, maxNodes, maxBytes, maxEdges })`. All four limits are nonnegative safe integers: roots count supplied entries before deduplication; nodes count distinct reachable nodes; bytes count their complete canonical CAS encodings; edges count their explicit links. The bounded traversal also follows already-cached roots, so it repairs interrupted transfers with missing descendants and applies the same budget to warm and cold graphs. Each downloaded response is validated and admitted in full before any of its nodes are stored or followed. Oversized graphs fail with `CONTENT_FETCH_LIMIT_EXCEEDED:<roots|nodes|bytes|edges>`; malformed, unsolicited, duplicate or private responses are refused, and an empty response for missing nodes fails with `CONTENT_FETCH_NO_PROGRESS`. Earlier valid batches may remain cached after a later failure. Transport response allocation needs its own transport-level bound. The call does not establish retention ownership or verify a computation; keep a CAS publication/read owner across fetch, verification and adoption. Omitting limits retains the existing fetch behavior. See [retrieval contract tests](src/content-fetch.test.ts) and [generated cache/graph adversaries](../verify/src/content-fetch-bounds.test.ts).
-
-Private CAS reads are scoped to the session's verified `logId`, including reducer/SQL reads, local exports, and authenticated peer pulls. Opening another log over the same device store does not grant access to its private nodes. Fork provisioning grants only the actual private node bytes supplied to the child; a parent checkpoint hash, a CAS link, a retention root, or a shared `applicationId` alias grants no access. Public nodes remain shared, and private nodes keep their canonical wire bytes and hashes. See [the shared-device fork tests](src/private-cas-scopes.test.ts).
-
-Warm opens keep one 32-byte local receipt for the normalized initial input-root set. The session publishes it only after every durable input-ownership union completes, so an unchanged set avoids rereading all ownership buckets. Changed or concurrent initial sets finish their unions before replacing the receipt; replacing this hint never removes previously retained inputs. CAS imports, private grants and snapshot verification are checked independently. See [the initial-input retention tests](src/initial-input-retention.test.ts).
-
-Await `session.inspectOperation(id)`, `operation.inspect()`, `session.operations.get(id)` and the outcome/head methods even when the data is already in memory. A captured read view's `opOutcome` and `topicLastOpId` methods also return promises and read that view's immutable execution roots. Later operations cannot change its answers. These reads hydrate state nodes; they do not require retained signed history. A handle recovered from a checkpoint receipt can have `stored: false`: the applied result exists but this device does not hold the original signed bytes. The handle's `stored` flag records that distinction at creation; `await operation.inspect()` reports its current storage state.
-
-`createGuardedTx(session)` captures asynchronous state reads before submission. Await `requireTopicUnchanged` and `requireOwnHistory` separately, then add synchronous predicates and submit:
-
-```ts
-const guarded = createGuardedTx(session)
-await guarded.requireTopicUnchanged('notes')
-await guarded.requireOwnHistory()
-guarded.requireOp(reviewedOperationId, 'op_accepted')
-const operation = await guarded.submit({ updates })
-const inspection = await operation.inspect()
-```
-
-## HTTP sync
-
-`connectHttpSync(session, { baseUrl, fetch?, headers?, mode?, intervalMs?, pushDelayMs?, signal? })` uses a sync-v3 HTTP endpoint as a fact source. Public facts reconcile over `POST <baseUrl>/sync/control` and encrypted envelopes over `POST <baseUrl>/sync/mailbox` (private logs, readers only). In `mode: 'fallback'` (the default) the link synchronizes on new local facts and every `intervalMs` (default 15 s) only while the session has no peer link; `'always'` ignores peer links. `synchronize()` runs a round on demand. When the host answers 429 or 503, automatic rounds pause until its `Retry-After` (or an exponential delay from 1 s to 60 s), plus jitter, and then retry once; explicit `synchronize()` calls are never delayed, and their `HTTP_SYNC_FAILED:<status>` error carries `status` and `retryAfterMs`.
-
-The wire format is binary CBOR (`application/vnd.chronolog.sync-v3+cbor`) with range-fingerprint reconciliation:
-
-- **Continuation:** a reply that held back facts or ranges is marked `more`, and the client starts another pass from the root.
-- **Rejection reporting:** replies carry `accepted`, `rejected` (fact ids with codes) and `casRejected` (CAS hashes with codes). Retryable refusals are re-sent with backoff (`maxRetries`, `retryDelayMs`); permanent ones are reported in the result.
-- **Optimistic push:** facts authored since the last completed round ride in the first request beside the root summary, the server pushes a sole surplus fact it can name from the fingerprints, and every reply carries the server's root. One new fact on either side settles in one round trip.
-- **Small sets list their ids:** a set of at most 512 ids opens each pass with its id list (a v3 `ids` range at the root) instead of the root summary, so the host answers with everything missing in one round trip; larger sets keep the summary path.
-
-`link.pendingDelivery` counts facts this session authored that the link has not yet delivered to its host. A fact is added when it is authored and removed when a completed round pushed it or the host refused it, so the count stays above zero while the host is unreachable. `link.onPendingDelivery(count => ...)` reports every change; use it to detect the first write the device could not deliver. Facts delivered only to peers count until a round completes.
-
-Own envelopes a round delivered (`HttpSyncReconcileResult.delivered`: pushed and not refused) settle through `session.settleDelivered(envelopeDigests)`: a blind host signs no retention receipts, and without this every own op that only reached the host would be rewrapped, and pushed again, on each key rotation. Noting is free (no write, no queue wait); records are dropped when a rotation would rewrap them. Other transports call `settleDelivered` with the digests their host or peer stored.
-
-Node bodies may travel compressed (`deflate-raw` frames, see `@chronolog/records`). A request lists `casEncodings: ['deflate-raw']` when the client reads them, and the handler then sends public nodes compressed; every handler reply lists it too, and the client compresses its pushes once it has seen that. Each body names its own encoding and is inflated (within 64 MiB a message) and hash-checked on receipt. `compression: 'none'` on the client or handler keeps every body plain.
-
-Received bytes are verified by `mergeFacts`, and only accepted ids count as held. Facts the link delivers are tagged `HTTP_SYNC_SOURCE` and are not pushed back. `httpSyncFactId(scope, bytes)` gives the id a store must index a fact under. On the server, `createHttpSyncHandler({ store })` serves any `BlindSyncStore` (`listIds`, `getFacts`, `putFacts`, optional `getCasNodes` and `getMeta`).
-
-## Browser tab owners
-
-One dedicated Worker per tab owns keys, storage and reducer execution over shared multi-tab IndexedDB ([browser storage](../../docs/browser-storage.md)).
-
-- **Page:** `connectTabWorkerOwner({ profileId, workerUrl, applicationId, onWorker?, pagehide?, signal?, ... })` spawns the Worker, transfers a direct `MessagePort`, and returns `{ session, worker, services, ... }`. It never requests persistent storage. `onWorker(worker, { signal })` starts tab-side services (for example a WebRTC host) before boot. `pagehide: 'retire'` (the default) closes those services and retires the Worker when a non-persisted page goes away. `createTabWorkerIdentity(...)` asks the Worker for the device public key without opening a session.
-- **Worker:** `serveTabWorkerOwner({ profileId, openSession, services?, load?, createIdentity?, ownerOptions? })`. `services` starts Worker-scope services before the session opens and merges their `context` into `openSession`. The handle exposes `wake()` (resync from the store and run `onWake`) and `close()`.
-
-Owner RPC is generated from one internal table, `OWNER_FORWARDED_METHODS` (`owner-methods.ts`). It maps each forwarded method name to the attachment capability it requires and marks the methods that author operations directly. Both the owner dispatcher and the `WorkerApplicationSession` proxy are built from it. It covers `simulate`, the seal and key methods, `admitMember`, `removeMember`, `rotateEpoch`, `updateReducers`, `publishRelease`, `installPackage`, `mountLog`, the dotted `groups.*` and `admission.*` namespaces, `permissions`, `inspectOperation`, `exportFacts` and `mergeFacts`.
-
-## Browser profile storage
-
-A browser profile (the `profileId`, which is also the `openBrowserDevice` name) owns three IndexedDB databases, listed by `browserProfileDatabases(profileId)`: `chronolog-metadata:<profileId>` (device keys), `chronolog-data:<profileId>` (journal, envelopes, key-group keys, CAS and SQLite pages) and `chronolog-views:<profileId>` (persisted live-view snapshots).
-
-- **Persistent storage:** nothing requests it at boot. `persistentStorageState()` resolves `'persisted' | 'best-effort' | 'unsupported'` and never prompts. `requestPersistentStorage()` resolves `true` (persisted), `false` (refused) or `null` (unsupported). Call it when it protects something real: on app install, or on the first write the device could not deliver (`link.onPendingDelivery`).
-- **Live-view snapshots:** `createLiveView(session, derive, { persistKey, profileId })` stores each independently replayed derived snapshot (up to 512 KiB of JSON) in the profile's `chronolog-views` database. The stored read starts when the view is created. Its snapshot is emitted with `stale: true` as soon as it resolves, unless a derivation has already landed. Pass `storage` (any `getItem`/`setItem` store, sync or async) instead of `profileId` to keep snapshots elsewhere. A synchronous store paints before `createLiveView` returns.
-- **Wipe:** `wipeBrowserProfile(profileId, { viewStorage? })` deletes all three databases, with or without a session open. Open Chronolog connections close themselves and fail afterwards, so close sessions and live views first. It rejects `BROWSER_PROFILE_WIPE_BLOCKED` if a foreign connection keeps a database open. Pass `viewStorage` (the storage given to `createViewStore`) to also drop the profile's drafts and retained operation references.
-
-## Heavy builtins
-
-`chronolog:sqlite` (about 1.3 MB of WebAssembly) and the Linux machine's emulator and images load only when a program needs them, through one `BuiltinRuntime` per device (`createBuiltinRuntime({ providers })`, `session.builtins`). Small builtins stay part of the sandbox.
-
-- **Providers:** `sqliteProvider()` reads the installed file in Node, Deno and Bun. `sqliteProvider({ url })` fetches and compiles with byte progress. `sqliteProvider({ module })` wraps a module the host injected (Cloudflare Workers, no fetch). `sqliteProvider({ load })` lets the caller compile it. `machineProvider({ load?, content? })` names the machine's images (`machineImageContent`: the `hotPages` working set first, page by page). Pass the runtime as `builtins` to `createApplicationSession`, `LogApplicationSession.open`, `runEphemeralHostedSession` or `new QuickJsSandbox({ builtins })`.
-- **Loading:** a call that imports a builtin not yet loaded is interrupted, the builtin loads once (single flight, tried again after a failure), and the call runs again from the start with the same result, fuel and usage. A failed load is a fault of the device and never a program outcome.
-- **Progress:** `builtins.state()`, `progress(builtin)` (`idle | fetching | compiling | ready | failed`, loaded and total bytes, code and content together) and `subscribe(listener)` drive a loading indicator.
-- **Hints:** page logs start loads early from declared bindings, the page's `prefetch` option, the service's boot answer (`LogService({ prefetch })`, `BootResponse.prefetch`) and this device's use in the last 14 days. Machine images are prefetched only for a vm topic this device will run. Hints run at low priority and never block boot. They are skipped under `saveData` or `prefetch: false`. The exact rules are in docs/PERFORMANCE.md, "Lazy builtins".
-
-## Blind hosts, mirrors and hosted runs
-
-- **`replayBlindHostControl(...)`** replays only public control facts with zero decryption keys through the same control-plane derivation full replicas use. It returns control topics, the admission decision, `publicPartition` roots (identical to every full replica's `partitionRoots().public`), `mailboxVerifyKeys` per key group and epoch, `executionState`, the normalized `admissionSchedule`, and the referenced public CAS set.
-- **`openBlindHostControl({ genesis, publicCasNodes?, wasmModule? })`** returns a persistent `BlindHostControl` a host keeps per log (e.g. per Worker isolate) instead of replaying the whole control log on every push. `apply({ publicOps, publicCasNodes?, evidence?, pinnedFrontier? })` adds verified public ops and folds only the ops sorting after the earliest new one (a late op rewinds to the nearest kernel snapshot, never to genesis); it returns `{ fingerprint, stateRoot, historyDigest, orderLength, outcomes, pendingDependencies, admission, replayed }`, where `outcomes` maps each passed op id to its accepted/rejected outcome and `fingerprint` is the revision digest (equal fingerprints mean identical admitted control state and history; nothing is re-hashed). `retract(opIds)` drops ops a host refuses (e.g. a push with a rejected op) and refolds; `outcome(opId)` and `fingerprint` read the current state; `canAct({ actor, capability, atMs, attestation? })` answers whether `actor` may act as `capability` at `atMs` (optionally under a host pass) by asking the log's own `$admission` over the admitted control state, exactly as reducers' `ctx.can` would (false for any attestation on a private log); `summary()` computes the full `replayBlindHostControl` result (roster, GC roots, mailbox keys, schedule, `executionState`) on demand. Passes are serialized and yield to the event loop during long replays. `replayBlindHostControl` is `open` + `apply` + `summary` + `dispose`.
-- **`BlindHostControl.exportState()`** returns the replica's state as bytes (the probe kernel's materialized cache, the admitted kernel's when evidence excludes ops, and the execution-state CAS nodes they need), so a host that loses its isolate (a Durable Object after idle) resumes instead of refolding the control log: `openBlindHostControl({ genesis, publicCasNodes, restore: { state, publicOps, evidence?, pinnedFrontier? } })` loads it and folds only the `publicOps` it does not cover. `publicOps` is every held public op, the covered ones included (the cache names them by id and the kernel checks they are all present). An uncovered op sorting before the saved state's last op, a covered op missing, another log's state, unreadable bytes, or a referenced CAS node not in `publicCasNodes` rebuilds from genesis; either way the roots equal a full replay. `restored` reports `{ resumed, replayed }`. At 80 admissions (Node, load 2): a full fold took 508 ms, `exportState` 2 ms (94 KB), and the restoring `open` 40 ms. The state is host-internal (the host computed it), so it is not signed; never accept it from anyone else.
-- **`BlindHostControl.readPublicCas(hash)`** returns one encoded public CAS node or `null`, including execution-state nodes computed by the host itself. A host adapter uses this to satisfy lazy CAS requests and retain the reachable nodes of snapshots it serves. Keep those snapshot roots pinned until the snapshots expire; the current execution root advances as operations arrive. Request authorization and storage quotas remain the adapter's responsibility. The opaque `exportState()` frame is never a CAS-serving protocol.
-- **`createCasMirrorHandler({ store, isServableTree?, authorizeWrite?, ... })`** serves `/cas/:hash` (with `ETag`/`304`, `Range`/`206`, and `?subgraph=1` CBOR bundles), `/derivations/:drvHash`, `/audits/:pkgHash`, and `/trees/:treeHash/*path`. It exposes only the public CAS partition. Tree files render as web content only for trees that `isServableTree(hash, request)` allows; every other tree is served inert as a sandboxed `attachment` with `Content-Security-Policy: sandbox` and `no-store`. Attestations kept per subject are bounded (`maxAttestationsPerSubject`, default 64). A subgraph reply carries up to 2048 nodes and 8 MiB of plain bytes, 8 MiB of 4 KiB pages in one round trip. Node bodies may be compressed: a client sends `Chronolog-Cas-Encoding: deflate-raw` to receive stored `deflate-raw` frames in subgraph replies, and every handler response sends the same header to say it reads compressed pushes, which `createCasMirrorClient` then compresses. Single-node `GET`s stay plain because they serve `Range` requests. Subgraph replies vary on that header. `createBytesStoreCasMirrorStore` holds nodes compressed at rest. Everything received is inflated within bounds and hash-checked; `compression: 'none'` on either side keeps bodies plain.
-- **`createWorkerdWasmPlugin(...)`** locates QuickJS-NG, `sqlite-cas.wasm` and other `.wasm` imports with Node package resolution and emits them beside the Worker bundle under content-hashed names.
-
-## Native ownership
-
-A native device directory has one owner process. `openExclusiveSqliteFence(path)` takes an OS-level exclusive SQLite lock (`OWNER_BUSY` if another process holds it); the OS releases it when the process dies, so there is no stale-lock recovery. `startNativeIpcServer({ socketPath, fence, onConnection })` requires the held fence before it creates or replaces a socket, and `connectNativeIpc(socketPath)` attaches other local processes.
-
-## Retention
-
-Peers send signed, batched retention receipts for facts they received. A replica signs receipts only for operations it holds locally, and ignores receipts from signers that are not members. `admission.opStatus(opId)` reports `synced` once retention evidence exists. An encrypted operation this device authored keeps a `local-pending` record (its signed plaintext, for rewrapping after a rotation) until another member retains it; the record is then dropped.
-
-## Packaging
-
-`pnpm package:session` builds the standalone tarball (`tools/package-peer-session.mjs`). The archive includes this README.
-
-### Responsive snapshot presentation
-
-Browser `WorkerApplicationSession.query()` / `readView()` and `createLiveView` request provisional
-application data by default. A provisional read carries `basis.state: 'provisional'`; control remains
-`'replayed'`. Native `ApplicationSession` reads stay verified unless `{ provisional: true }` is passed.
-Use `{ provisional: false }` for explicit verified reads. Strict/paranoid sessions always use replay.
-
-Browser owners can pass `backgroundReplay: true` to `createApplicationSession` to open a saved or
-received candidate before application replay completes. Original control operations are checked first;
-public logs with held control-changing operations take the full replay path before returning.
-Executable code, permissions, keys, receipts, external messages, exports and checkpoints remain
-verified. Candidate source/publication/reducer registries never install code. State/SQL queries can
-render immediately; covered historical events still require their original operations.
-
-`command()` acknowledges durable local storage and can update the provisional view immediately.
-Keep drafts and operation identities independent of that view; `materialized()` continues to report
-the revisable outcome from original replay. Applications should not await it to unlock an ordinary
-editing form while `status.presentation === 'provisional'`. Newer application-only operations may be
-projected; backdated operations, history inclusions and controls wait for canonical replay. Provisional
-live views are never saved as verified persistent view caches.
+| Subpath | Purpose |
+| --- | --- |
+| `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
+| `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
+| `/native` | Node devices, built-in SQLite storage, IPC, reducer workers and native protocol engines |
+| `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
+| `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
+| `/webrtc`, `/webrtc-native` | Browser and Node transports |
+| `/effects` | Bind the closed effects program and deliver verified releases |
+| `/testing` | Create log session fixtures with `createLogSessionTest` |
+| `/reducer-worker`, `/reducer-types`, `/reducer-env` | Worker entry, reducer types and ambient module declarations |
+| `/workerd-plugin` | Worker bundling |

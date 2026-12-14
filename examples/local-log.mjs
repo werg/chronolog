@@ -1,16 +1,42 @@
-import { createApplicationSession, createLogGenesis, MemoryBytesStore, openApplicationDevice } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
-/** Bootstrap two independent stores. Only genesis and its referenced code are shared. */
-export async function openLocalLog(application, count = 2) {
-  const devices = await Promise.all(Array.from({ length: count }, () =>
-    openApplicationDevice({ store: new MemoryBytesStore(), create: true })))
-  const members = devices.map(device => ({
-    publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true,
-  }))
-  const log = await createLogGenesis({
-    ...application, privateLog: false, creator: { ...members[0], administrator: true }, members: members.slice(1),
+/** One shared log, one independent store per writer. Go offline before experimenting with delivery. */
+export async function openLocalLog({ topics, imports = {}, host = new LogService(), settlement, now }, count = 2) {
+  const identities = Array.from({ length: count }, () => createLogIdentity())
+  const genesis = await createLog(host, {
+    creator: identities[0], settlement,
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: Object.keys(topics) }],
+    initialAuthority: identities.slice(1).map(peer => ({ relation: 'admit', principalHex: peer.publicKeyHex, role: 'writer' })),
   })
-  return Promise.all(devices.map(device => createApplicationSession({
-    device, genesis: log.genesisBytes, casNodes: log.casNodes,
-  })))
+  const peers = []
+  try {
+    for (const identity of identities) {
+      const app = await LogApplicationSession.open({ host, genesis, identity, now, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      peers.push(app)
+      await app.sync()
+      if (identity === identities[0]) {
+        const pins = await seedStandardModules(app.cas)
+        for (const [name, source] of Object.entries(imports)) {
+          pins[name] = 'cas:sha256-' + await app.cas.put(new globalThis.TextEncoder().encode(source), [], 'public')
+        }
+        for (const [topic, binding] of Object.entries(topics)) {
+          await app.bindTopic({ ...binding, topic, module: pins[binding.module], imports: pins })
+        }
+      }
+      app.setOnline(false)
+    }
+    return peers
+  } catch (error) {
+    await Promise.all(peers.map(peer => peer.close()))
+    throw error
+  }
+}
+
+/** Deliver only the requested public facts. The receiving session verifies each signature. */
+export async function deliver(from, to, ...operations) {
+  const ids = operations.map(op => op.id)
+  const { facts } = await from.session.peerFacts('app', ids)
+  const { accepted } = await to.session.ingestPeerFacts('app', facts)
+  if (ids.some(id => !accepted.includes(id))) throw new Error('Incomplete fact exchange')
 }

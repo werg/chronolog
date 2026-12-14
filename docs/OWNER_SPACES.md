@@ -67,10 +67,9 @@ detect regressions and do not justify workload-specific production shortcuts.
 
 ## Verification
 
-`scoped-owner-interpretation.test.ts` checks private-fact permutation independence, blind-host parity,
-private dependency visibility, ambient-CAS isolation and nested public-query context.
-`partition-consensus-and-interpreters.test.ts` and `PartitionConsensusAndFastInterpreters.tla` verify
-partition-scoped consensus isolation, disjoint multi-committee scopes, private key-group scopes, and
-the `order-key` / `append-only` fast-path interpreters. The Lean model (`ChronologCore.lean`) proves
+`page-log-declared-content.property.test.ts` checks that a fold reads only the content a fact declares.
+`PartitionConsensusAndFastInterpreters.tla` models partition-scoped consensus isolation, disjoint
+multi-committee scopes, private key-group scopes and the `order-key` / `append-only` fast-path
+interpreters. The Lean model (`ChronologCore.lean`) proves
 abstract partition disjointness and prefix-stability properties over arbitrary traces. These models
 are selected abstractions; they are not a whole-stack refinement proof of a filesystem or VM.

@@ -16,7 +16,7 @@
 import { execNpmSync } from './lib/npm-cli.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
@@ -67,7 +67,7 @@ try {
     import { parseProgram, analyzeProgram, evaluateProgram, loadAuthorityJetModule } from '@chronolog/datalog'
     import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
     import { createSqliteCasDriver } from 'chronolog-db'
-    import { TopicKernel, QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
+    import { QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
     import { reconstructCleanForkDb } from '@chronolog/derivations'
 
     // Cross-bundle instanceof brand check: error created in @chronolog/records must be recognized
@@ -104,7 +104,6 @@ try {
 
     const sqlite = await createSqliteCasDriver()
     assert.ok(sqlite.builtinId.startsWith('sqlite-cas@'))
-    assert.equal(typeof TopicKernel, 'function')
     assert.equal(typeof QuickJsSandbox, 'function')
     assert.equal(typeof reconstructCleanForkDb, 'function')
   `
@@ -123,6 +122,27 @@ try {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
+    if (template === 'counter') {
+      await copyFile(join(root, 'tools/lib/log-package-probe.mjs'), join(appDir, 'log-probe.mjs'))
+      execFileSync(process.execPath, ['log-probe.mjs'], { cwd: appDir, stdio: 'inherit' })
+      // Exercise the packaged declarations in a strict consumer, including type-only evidence.
+      await writeFile(join(appDir, 'consumer.mts'), `
+        import type { AnchorStatement, LogApplicationSession, LogCheckpointClaim, VerifiedEffectRelease } from '@chronolog/peer-session'
+        import { RegistryClient } from '@chronolog/pack'
+        import { createLiveView, createSessionEffects } from '@chronolog/peer-session'
+        export function observe(session: LogApplicationSession) {
+          const effects = createSessionEffects(session)
+          return createLiveView(session, view => ({ logId: effects.owner.logId, root: view.stateRoot }))
+        }
+        export const registry = (session: LogApplicationSession) => new RegistryClient(session)
+        export interface ReviewedLog {
+          readonly statements: readonly AnchorStatement[]
+          readonly claim: LogCheckpointClaim
+          readonly release: VerifiedEffectRelease
+        }
+      `)
+      execFileSync(tscBin, ['--strict', '--noEmit', '--skipLibCheck', '--target', 'ES2023', '--module', 'NodeNext', 'consumer.mts'], { cwd: appDir, stdio: 'inherit' })
+    }
     const cli = join(appDir, 'node_modules/.bin/chronolog')
     execFileSync(cli, ['init', '.', '--template', template, '--force'], { cwd: appDir, stdio: 'pipe' })
     execFileSync(cli, ['check', '--no-verify'], { cwd: appDir, stdio: 'pipe' })

@@ -176,8 +176,7 @@ declare module 'chronolog/reducer' {
      * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
      * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,
      * `ctx.authorLastOpId`, SQL `chronolog_topic_last_op`, `chronolog_author_last_op`). SQL
-     * `chronolog_tx.fact_id` answers it. Absent on `TopicKernel`, which names writes by operation
-     * id: there `chronolog_tx.fact_id` is the operation id (`opId`).
+     * `chronolog_tx.fact_id` defaults to `opId` when the fact id is absent.
      */
     readonly factId?: string
     readonly author: string
@@ -207,8 +206,6 @@ declare module 'chronolog/reducer' {
     effectId(slot: string, generation?: number): string
     /** A view this device registered locally. Ephemeral topics only: a durable reduce that calls it is rejected. */
     importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
-    observe(key: string): unknown
-    keyExposures(): unknown
   }
   export type ReducerOutcome<TState = unknown> =
     | { readonly ok: true; readonly state: TState; readonly events?: readonly ReducerEvent[] }

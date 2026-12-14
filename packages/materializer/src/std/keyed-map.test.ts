@@ -1,18 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
-import {
-  canonicalJson as canonicalJsonProtocol,
-  generateSigningKeyPair,
-  operationIdDigest,
-  type JsonValue,
-  type LogGenesis,
-  type OperationCore,
-  type TopicUpdate,
-} from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { TopicKernel, type KernelOperationInput } from '../kernel.js'
-import { CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, QUICKJS_RUNTIME_ID } from '../quickjs-sandbox.js'
-import { admissionActorIsTimeIndependent, seedStandardModules } from '../std-modules.js'
+import { canonicalJson as canonicalJsonProtocol, generateSigningKeyPair, type JsonValue } from '@chronolog/protocol'
+import { standardSandbox } from './standard-sandbox.fixture.js'
+import { admissionActorIsTimeIndependent } from '../std-modules.js'
 import { keyedMapDelete, keyedMapFrom, keyedMapGet, keyedMapKeys, keyedMapPut } from '@chronolog/protocol'
 
 // These are topic states with hundreds of full public keys, not 16 KiB event payloads.
@@ -186,56 +176,17 @@ describe('bucketed keyed maps (std keyed-map)', () => {
   })
 })
 
-interface Party { readonly pk: string; readonly bytes: Uint8Array }
+interface Party { readonly pk: string }
 async function party(): Promise<Party> {
   const sig = await generateSigningKeyPair()
-  return { pk: bytesToHex(sig.publicKeyBytes), bytes: sig.publicKeyBytes }
+  return { pk: bytesToHex(sig.publicKeyBytes) }
 }
 const record = (p: Party, administrator = false): JsonValue => ({ publicKey: p.pk, wrapKey: '5a'.repeat(1184), reader: true, writer: true, administrator, publisher: administrator })
 const hex = (byte: number, bytes = 32) => byte.toString(16).padStart(2, '0').repeat(bytes)
 const box = (byte: number) => ({ suite: 'hpke-mlkem768-aes256gcm', encapsulatedKey: hex(byte, 1088), ciphertext: hex(byte, 48) })
 
-async function log(admin: Party, initialMembers: JsonValue, keys: JsonValue = { groups: { default: { currentEpoch: -1, epochs: {} } } }) {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const imports = await seedStandardModules(cas)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: true,
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports,
-        topics: {
-          $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
-          $keys: { module: 'chronolog/groups', export: 'keyGroups' },
-        },
-      },
-      $admission: { members: initialMembers, admission: { hostKey: hex(0) } },
-      $keys: keys,
-    },
-    limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 400_000 },
-    salt: new Uint8Array(16).fill(7),
-  }
-  const kernel = new TopicKernel({ genesis, cas })
-  const ops: KernelOperationInput[] = []
-  let n = 0
-  const submit = async (author: Party, updates: readonly TopicUpdate[]) => {
-    n += 1
-    const core: OperationCore = {
-      version: 1, logId: kernel.logId, author: author.bytes, operationId: `op-${n}`, authorTimestampMs: BigInt(10 * n),
-      nonce: new Uint8Array(16).fill(n), visibility: 'public', updates,
-    }
-    const op = { opId: operationIdDigest(core), core }
-    ops.push(op)
-    const res = await kernel.materialize(ops)
-    const o = res.outcomes.find(x => x.opId === bytesToHex(op.opId))
-    return o?.outcome === 'accepted' ? 'accepted' : `${o?.outcome ?? 'pending'}:${o?.rejectionCode ?? ''}`
-  }
-  return { kernel, submit }
-}
-
 describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
-  it('converge on one members shape apart from explicit membership lifetimes, reading flat and array genesis forms', async () => {
+  it('converge on one members shape apart from explicit membership lifetimes, reading flat and array genesis forms', async context => {
     const admin = await party()
     const others = await Promise.all([party(), party(), party()])
     const [b, c, d] = others
@@ -247,45 +198,47 @@ describe('chronolog/admission and chronolog/groups store bucketed maps', () => {
       [array, [['set', d], ['set', b]]],
       [flat, [['set', c], ['set', d], ['set', b], ['remove', c]]],
     ] as Array<[JsonValue, Array<['set' | 'remove', Party]>]>) {
-      const { kernel, submit } = await log(admin, initial)
+      const vm = await standardSandbox({ $admission: { members: initial, admission: { hostKey: hex(0) } } })
+      context.onTestFinished(vm.dispose)
       // Before any write, the genesis form answers lookups.
-      expect(await kernel.query('$admission', { kind: 'can', capability: 'administrator', actor: admin.pk })).toBe(true)
+      expect(await vm.query('$admission', { kind: 'can', capability: 'administrator', actor: admin.pk })).toBe(true)
       for (const [action, p] of plan) {
         const input = action === 'set' ? { action: 'setMember', member: record(p) } : { action: 'removeMember', publicKey: p.pk }
-        expect(await submit(admin, [{ topic: '$admission', input }])).toBe('accepted')
+        expect(await vm.reduce('$admission', admin.pk, input)).toMatchObject({ ok: true })
       }
-      const members = (kernel.topic('$admission') as { members: Map_ }).members
+      const members = (vm.topic('$admission') as { members: Map_ }).members
       checkShape(members)
-      const roster = await kernel.query('$admission', { kind: 'roster' }) as { members: Array<{ publicKey: string }>; readers: string[] }
+      const roster = await vm.query('$admission', { kind: 'roster' }) as { members: Array<{ publicKey: string }>; readers: string[] }
       expect(roster.members.map(m => m.publicKey)).toEqual([admin.pk, b.pk, d.pk].sort())
       expect(roster.readers).toEqual([admin.pk, b.pk, d.pk].sort())
-      expect(await kernel.query('$admission', { kind: 'members', publicKeys: [c.pk, d.pk] })).toMatchObject({ [c.pk]: { member: null, reader: false }, [d.pk]: { reader: true } })
+      expect(await vm.query('$admission', { kind: 'members', publicKeys: [c.pk, d.pk] })).toMatchObject({ [c.pk]: { member: null, reader: false }, [d.pk]: { reader: true } })
       // Different admission operations deliberately name different membership lifetimes.
       results.push(canonicalJson(JSON.parse(JSON.stringify(members, (key,value:unknown)=>key==='membershipId'?undefined:value)) as JsonValue))
     }
     expect(new Set(results).size).toBe(1)
   })
 
-  it('stores flat-epoch boxes bucketed, grants into a bucket, and reads a flat epoch of an older state', async () => {
+  it('stores flat-epoch boxes bucketed, grants into a bucket, and reads a flat epoch of an older state', async context => {
     const admin = await party(), bob = await party(), carol = await party(), dave = await party()
     const members = { [admin.pk]: record(admin, true), [bob.pk]: record(bob), [carol.pk]: record(carol), [dave.pk]: record(dave) }
     // Epoch 0 in the flat form an older module wrote.
     const older = { groups: { default: { currentEpoch: 0, epochs: { 0: { epoch: 0, suite: 'hpke-mlkem768-aes256gcm', scopeLogId: hex(0x42), keyCommitment: hex(0xc0), boxes: { [admin.pk]: box(1), [bob.pk]: box(2) } } } } } }
-    const { kernel, submit } = await log(admin, members, older)
-    const epochBoxes = (ep: string) => (kernel.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Map_ }> } } }).groups.default.epochs[ep]!.boxes
+    const vm = await standardSandbox({ $admission: { members, admission: { hostKey: hex(0) } }, $keys: older })
+    context.onTestFinished(vm.dispose)
+    const epochBoxes = (ep: string) => (vm.topic('$keys') as { groups: { default: { epochs: Record<string, { boxes: Map_ }> } } }).groups.default.epochs[ep]!.boxes
     // The flat epoch answers write-once checks, then the first grant stores it bucketed.
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: bob.pk, epochBoxes: { 0: box(9) } } }])).toBe('accepted')
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: carol.pk, epochBoxes: { 0: box(3) } } }])).toBe('accepted')
+    expect(await vm.reduce('$keys', admin.pk, { action: 'grantGroupBoxes', member: bob.pk, epochBoxes: { 0: box(9) } })).toMatchObject({ ok: true })
+    expect(await vm.reduce('$keys', admin.pk, { action: 'grantGroupBoxes', member: carol.pk, epochBoxes: { 0: box(3) } })).toMatchObject({ ok: true })
     checkShape(epochBoxes('0'))
     expect(canonicalJson(epochBoxes('0') as JsonValue)).toBe(canonicalJson(km.kmFrom([[admin.pk, box(1)], [bob.pk, box(2)], [carol.pk, box(3)]]) as JsonValue))
     // A new epoch is stored bucketed; a grant lands in its bucket; write-once still holds.
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-mlkem768-aes256gcm', scopeLogId: bytesToHex(kernel.logId), keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } } }])).toBe('accepted')
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(6) } } }])).toBe('accepted')
-    expect(await submit(admin, [{ topic: '$keys', input: { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(7) } } }])).toBe('accepted')
+    expect(await vm.reduce('$keys', admin.pk, { action: 'rotateGroupEpoch', epoch: 1, suite: 'hpke-mlkem768-aes256gcm', scopeLogId: vm.logId, keyCommitment: hex(0xc1), boxes: { [bob.pk]: box(5), [admin.pk]: box(4) } })).toMatchObject({ ok: true })
+    expect(await vm.reduce('$keys', admin.pk, { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(6) } })).toMatchObject({ ok: true })
+    expect(await vm.reduce('$keys', admin.pk, { action: 'grantGroupBoxes', member: dave.pk, epochBoxes: { 1: box(7) } })).toMatchObject({ ok: true })
     checkShape(epochBoxes('1'))
     expect(canonicalJson(epochBoxes('1') as JsonValue)).toBe(canonicalJson(km.kmFrom([[admin.pk, box(4)], [bob.pk, box(5)], [dave.pk, box(6)]]) as JsonValue))
     // Removing a holder of the latest epoch still requires a rotation (epochHolds reads buckets).
-    expect(await submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: bob.pk } }])).toBe('rejected:rotation_required')
-    expect(await submit(admin, [{ topic: '$admission', input: { action: 'removeMember', publicKey: carol.pk } }])).toBe('accepted')
+    expect(await vm.reduce('$admission', admin.pk, { action: 'removeMember', publicKey: bob.pk })).toMatchObject({ ok: false, code: 'rotation_required' })
+    expect(await vm.reduce('$admission', admin.pk, { action: 'removeMember', publicKey: carol.pk })).toMatchObject({ ok: true })
   })
 })
