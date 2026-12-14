@@ -5,7 +5,10 @@
  * A page of `BENCH_LOAD_SIZES` members (default `2,6,12`; add 30 for the large page) with the peer
  * mesh on, the default settlement policy and default sync settings, each member holding one pushed
  * stream (`watchSignals`, a hibernating WebSocket in Tendriller). Simulated time (fake timers):
- *  - idle: `BENCH_LOAD_MINUTES` minutes (default 5) with nothing written or sent,
+ *  - setup (reported, not gated): the minute after opening, then until the setup window closed (the
+ *    owner's closing statement for the setup facts, `slackMs` after them, and each member's one sync
+ *    after it): a one-off cost per page, in requests per member, store reads and writes,
+ *  - idle: `BENCH_LOAD_MINUTES` minutes (default 5) with nothing written or sent, from then on,
  *  - active: as many minutes with one write a minute (round robin) and one signal per member a minute.
  * Per phase it records requests, HTTP-wire bytes (sent, received, pushed), held sockets and held
  * plain calls, service store reads and writes, and link frames and bytes, each per member-minute,
@@ -131,10 +134,12 @@ async function scenario(members: number) {
   const apps: LogApplicationSession[] = []
   for (let i = 0; i < members; i++) apps.push(await open(i, identities[i]!))
   const lastOpened = Date.now()
-  // Formed: connected, and every pair the ring overlay wants linked (when that many links are
-  // wanted; above nine members topic-group links take some slots instead, so connectivity counts)
+  // Formed: connected, and every pair the ring overlay wants linked up to nine members. Above nine
+  // topic-group links take some slots instead and some wanted pairs never link: connectivity counts,
+  // and the loop stops once every member is reached rather than waiting out the five minutes
+  const formed = () => unreached() === 0 && (members > 9 || missing() === 0)
   let connectedAfterMs = -1
-  for (let waited = 0; (missing() > 0 || unreached() > 0) && waited < 300_000; waited += 250) {
+  for (let waited = 0; !formed() && waited < 300_000; waited += 250) {
     await advance(250)
     if (connectedAfterMs < 0 && unreached() === 0) connectedAfterMs = Date.now() - lastOpened
     if (process.env.BENCH_DEBUG === '1' && waited % 30_000 === 0) console.log(`MESH ${members} t=${waited} links=${network.links().length} missing=${missing()} unreached=${unreached()}`)
@@ -147,10 +152,33 @@ async function scenario(members: number) {
   await advance(30_000)
   const linksAfter30s = network.links().length
   const opened = meterTotals(meters)
-  // Let the opening settle (first anchors, presence) before the idle minutes are counted
-  await advance(60_000)
 
   const begin = () => { for (const m of meters) resetMeter(m); store.resetCounts(); resetLinks(links) }
+  // The setup window, measured and reported apart (`setup`): the opening settles (first anchors,
+  // presence), and the owner owes a closing statement `slackMs` after the last fact it holds (the
+  // setup facts, any opening facts). It hands that in, the service pushes a change notice and each
+  // member syncs once (at once, or deferred up to `CHANGE_SYNC_LINKED_MS` while its links carry
+  // news). The window has closed once no signer owes a statement and every member synced after the
+  // last moment one was owed. Capped: a page that never settles goes on to the idle minutes as it is.
+  begin()
+  const setupFrom = Date.now()
+  await advance(60_000)
+  let owedAt = setupFrom
+  let setupSettled = false
+  for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
+    if (apps.some(app => app.session.signsAnchors && app.session.nextAnchorDueAt() !== null)) owedAt = Date.now()
+    else if (apps.every(app => (app.status.lastSyncAtMs ?? Number.NEGATIVE_INFINITY) > owedAt)) { setupSettled = true; break }
+    await advance(1_000)
+  }
+  const setupTotals = meterTotals(meters)
+  const setup = {
+    ms: Date.now() - setupFrom, settled: setupSettled,
+    requestsPerMember: Math.round((setupTotals.requests / members) * 100) / 100,
+    storeReads: store.reads, storeWrites: store.writes, linkFrames: links.frames,
+    byMethod: setupTotals.byMethod,
+  }
+
+  // Idle: a page where nothing changes. It costs no request and no store read (budget 0)
   begin()
   await advance(MINUTES * 60_000)
   const idle = phase(members, MINUTES, meters, store, links)
@@ -182,7 +210,7 @@ async function scenario(members: number) {
   }
   for (const app of apps) { const closing = app.close(); await advance(100); await closing }
   vi.useRealTimers()
-  return { members, formedAfterMs, connectedAfterMs, missingLinks, unreachedMembers, links: linkCount, linksAfter30s, wantedLinks: wanted.size, visibleAfterMs, openRequests: opened.requests, idle, active }
+  return { members, formedAfterMs, connectedAfterMs, missingLinks, unreachedMembers, links: linkCount, linksAfter30s, wantedLinks: wanted.size, visibleAfterMs, openRequests: opened.requests, setup, idle, active }
 }
 
 describe('server cost per page-minute', () => {
@@ -196,6 +224,8 @@ describe('server cost per page-minute', () => {
     // The mesh connects every member within five simulated minutes; the ring overlay's pairs all link up to nine members
     expect(report.unreachedMembers, `${report.unreachedMembers} members unreached after 300 s`).toBe(0)
     if (members <= 9) expect(report.missingLinks, `${report.missingLinks} wanted links missing after 300 s`).toBe(0)
+    // The idle minutes start once the setup window has closed (its cost is `report.setup`)
+    expect(report.setup.settled, `setup window still open after ${report.setup.ms} ms`).toBe(true)
     const budget = BUDGET.serverLoad[String(members)]
     if (budget !== undefined) {
       const over: string[] = []

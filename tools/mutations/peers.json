@@ -534,5 +534,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
+  },
+  {
+    "id": "peers-pushed-session-polls-while-idle",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      } else if (this.#intervalMs > 0 && !this.#pushed) {",
+    "replace": "      } else if (this.#intervalMs > 0) {",
+    "suite": "packages/peer-session/src/log-idle-page.test.ts",
+    "test": "costs no host request and no store read once the setup window has closed; one write does"
   }
 ]
