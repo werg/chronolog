@@ -15,18 +15,20 @@ interface Witness { source: string; label: string; program: string; batches: { f
 async function fixture() {
   const w = JSON.parse(await readFile(new URL('page-tally.json', fixtures), 'utf8')) as Witness
   const facts: PageSequenceReplayFact[] = w.batches[0]!.facts.map(f => ({ payload: Uint8Array.from(f.payload), signature: Uint8Array.from(f.signature) }))
-  const proved = readPageSequenceJournal(new Uint8Array(await readFile(new URL('page-tally.journal', fixtures))))
-  return { source: w.source, label: w.label, program: JSON.parse(w.program) as PageSequenceProgram, facts, proved }
+  return { source: w.source, label: w.label, program: JSON.parse(w.program) as PageSequenceProgram, facts }
 }
+/** What the projection guest proved (only the first test compares against the proved journal). */
+const provedJournal = async () => readPageSequenceJournal(new Uint8Array(await readFile(new URL('page-tally.journal', fixtures))))
 
 describe('page-sequence replay', () => {
   it('states what the projection guest proved over the same facts', async () => {
     const f = await fixture()
     const replayed = await replayPageSequence(f)
+    const proved = await provedJournal()
     expect(replayed.output).toEqual(JSON.parse(await readFile(new URL('page-tally.expected.json', fixtures), 'utf8')))
-    expect(replayed.output).toEqual(f.proved.output)
-    expect(replayed.coverage).toEqual(f.proved.coverage)
-    expect(replayed.program).toEqual(f.proved.program)
+    expect(replayed.output).toEqual(proved.output)
+    expect(replayed.coverage).toEqual(proved.coverage)
+    expect(replayed.program).toEqual(proved.program)
   })
 
   it('checks every signature itself, refusing a changed one', async () => {
@@ -46,7 +48,7 @@ describe('page-sequence replay', () => {
     const f = await fixture()
     await expect(replayPageSequence(f, { wasm: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]) })).rejects.toThrow('PAGE_SEQUENCE_REPLAY_PROGRAM_MISMATCH')
     const pinned = new Uint8Array(await readFile(new URL('../wasm/page-replay.wasm', import.meta.url)))
-    expect((await replayPageSequence(f, { wasm: pinned })).output).toEqual(f.proved.output)
+    expect((await replayPageSequence(f, { wasm: pinned })).output).toEqual(JSON.parse(await readFile(new URL('page-tally.expected.json', fixtures), 'utf8')))
   })
 
   it('takes facts targeting the family this log is the root of, and no other family', async () => {
