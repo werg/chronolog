@@ -9,7 +9,9 @@ import {
   clearPureWasiProcV3Memo,
   executeWasiProcV3,
   lookupPureWasiProcV3Memo,
+  putWasiImage,
   putWasiProcV3Descriptor,
+  readWasiImage,
   readWasiProcV3Descriptor,
   validateWasiProcV3Reads,
   validateWasiProcV3Descriptor,
@@ -459,6 +461,60 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     // Changing the queried log topic INVALIDATES the claim!
     metaValue = 99
     expect(await validateWasiProcV3Reads(cas, 'public', { drive: driveUnrelatedEdit }, res.reads as never, queryTopic)).toBe(false)
+  })
+
+  it('mounts an image\'s packages under the descriptor\'s own, reading the image node alone and no package the run does not use', async () => {
+    clearPureWasiProcV3Memo()
+    const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const child = casRef(await source.put(buildHelloWasm('hello-from-image'), [], 'public'))
+    const data = (await putTreeDag(source, { 'info.txt': utf8('image-data') }, 'public')).ref
+    const unused = (await putTreeDag(source, { 'big.bin': new Uint8Array(4096).fill(7) }, 'public')).ref
+    const main = casRef(await source.put(buildProcHostTestWasm({
+      readPath: '/mnt/hello.txt', writePath: '/mnt/out.txt', writeContent: 'w', queryTopic: 'meta',
+      queryJson: JSON.stringify({ key: 'version' }), spawnJson: JSON.stringify({ package: 'child', args: ['child'] }), hashInput: 'x',
+    }), [], 'public'))
+    const image = await putWasiImage(source, { child, data, unused })
+    expect(await readWasiImage(source, image)).toEqual({ child, data, unused })
+    const limits = { maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 }
+    const base = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: main, queriesLog: true, ...limits } as const
+    // The descriptor names the image and links only its program: its closure stays small
+    const viaImage = await putWasiProcV3Descriptor(source, { ...base, image })
+    expect((await source.get(viaImage.slice('cas:sha256-'.length), 'public'))!.links).toEqual([main.slice('cas:sha256-'.length)])
+    const inline = await putWasiProcV3Descriptor(source, { ...base, packages: { child, data, unused } })
+    const drive = await seedVfsTree(source, { '/hello.txt': 'from-prolly-vfs' })
+    const queryTopic = async (topic: string, q: JsonValue) => ({ value: { topic, q } as JsonValue })
+    const run = async (cas: ContentAddressedStore, ref: string) => executeWasiProcV3({
+      cas, descriptor: await readWasiProcV3Descriptor(source, ref), inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '1'.repeat(64) },
+      context: { drive }, partition: 'public', queryTopic,
+    })
+    const expected = await run(source, inline)
+
+    // A device holding the program, the drive, the image node and the package it spawns, never `unused`
+    const lean = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const copy = async (ref: string, whole = true) => {
+      for (const hash of whole ? await source.reachable([ref.slice('cas:sha256-'.length)]) : [ref.slice('cas:sha256-'.length)]) {
+        await lean.putManyVerified([{ hash, bytes: (await source.getRaw(hash, 'public'))!, partition: 'public' }])
+      }
+    }
+    await copy(main); await copy(child); await copy(data); await copy(drive.treeRoot); await copy(viaImage, false)
+    // Without the image node: the run asks for that node and nothing else
+    await expect(run(lean, viaImage)).rejects.toMatchObject({ code: 'MISSING_DEPENDENCY', hash: image.slice('cas:sha256-'.length) })
+    await copy(image, false)
+    clearPureWasiProcV3Memo()
+    const lazy = await run(lean, viaImage)
+    expect(lazy.output).toEqual(expected.output)
+    expect(await lean.get(unused.slice('cas:sha256-'.length), 'public')).toBeNull()
+
+    // The descriptor's own packages win on a name
+    const other = casRef(await source.put(buildHelloWasm('hello-from-descriptor'), [], 'public'))
+    clearPureWasiProcV3Memo()
+    const own = await run(source, await putWasiProcV3Descriptor(source, { ...base, image, packages: { child: other } }))
+    expect((own.output as unknown as WasiProcV3Output).stdout).toContain(Buffer.from('hello-from-descriptor').toString('base64'))
+
+    // An image node is checked: its links must be exactly its packages
+    const forged = casRef(await source.put(utf8(JSON.stringify({ format: 'chronolog-wasi-image/v1', packages: { child } })), [], 'public'))
+    await expect(readWasiImage(source, forged)).rejects.toThrow('WASI_IMAGE_LINKS_INVALID')
+    expect(() => validateWasiProcV3Descriptor({ ...base, image: 'not-a-ref' })).toThrow('WASI_PROC_V3_DESCRIPTOR_IMAGE_INVALID')
   })
 
   it('memoizes pure tool invocations globally across logs (Fix 2) and dispatches/quarantines jets', async () => {

@@ -726,5 +726,13 @@
     "replace": "    if (typeof hash === 'string' && !held.has(hash) && !added.includes(hash)) added.push(hash)",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a publication takes only what it asked about, and asks again about nodes it lacks below the top"
+  },
+  {
+    "id": "lazy-image-fetched-whole",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    await this.#fetchImage(d)\n    const run = await this.#execute(",
+    "replace": "    const run = await this.#execute(",
+    "suite": "packages/peer-session/src/log-shared-content.test.ts",
+    "test": "fetches the descriptor, its program, the image node and the one package it reads: never another package"
   }
 ]

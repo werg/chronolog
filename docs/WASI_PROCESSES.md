@@ -396,6 +396,24 @@ A `posix/v1` process proof records every write and stream inline, so a run whose
 blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
 runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
 
+## Images: packages many descriptors share
+
+A descriptor may name an **image** (`image: casRef`, stored with `putWasiImage`): one node
+(`chronolog-wasi-image/v1`) naming up to 4096 packages and linking each, so the image is one
+content root. A run mounts the image's packages at `/pkg`, and the descriptor's own `packages` over
+them (`wasiProcV3Packages`); everything after that (spawning, limits, read sets, proofs) sees the
+same package map an inline descriptor would give.
+
+The descriptor names the image without linking it. A descriptor and what it links stay small, so a
+replica that faults a descriptor in fetches its program, not the image. Before it runs or adopts a
+proof, the derivation table fetches the image node by itself (`fetchClaimNodes`), and the run then
+loads only the packages it reads, each as a tree (below). Whoever binds such a descriptor declares
+the image as content (in the binding's config), so the log, or a host's shared store
+([shared content](PERFORMANCE.md#shared-content-one-copy-per-host)), holds it.
+`wasi-proc-v3.test.ts` runs an image descriptor on a store without an unused package and matches
+the inline run; `log-shared-content.test.ts` checks that a cold executing device fetches the image
+node and the one package its run reads, never another.
+
 ## Loading packages and drive files
 
 A run reads its store synchronously and restarts on a node the store does not hold yet. A fault

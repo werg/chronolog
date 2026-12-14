@@ -14,6 +14,7 @@ import {
   executeWasiProcV3,
   isInlineWasiProcV3Output,
   resolveExecutableIdentity,
+  wasiProcV3Packages,
   WASI_PROC_V3_PROFILE,
   type ExecuteWasiProcV3Options,
   type ProcTopicQueryFn,
@@ -490,7 +491,9 @@ export async function runWasiProcessForProof(
   }))
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
   const root = programs.get(`${descriptor.program}\0${args0}`)
-  const invocation = normalizeWasiProcessInvocation(descriptor, inputs, {
+  // The packages the run mounted: an image's under the descriptor's own (`wasiProcV3Packages`)
+  const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
+  const invocation = normalizeWasiProcessInvocation(mounted, inputs, {
     executables, ...(root === undefined ? {} : { toolEnv: root.toolEnv }), ...(options.salt === undefined ? {} : { salt: options.salt }),
     ...(root?.limits === undefined ? {} : { programLimits: root.limits }),
   })
@@ -804,7 +807,8 @@ export async function adoptWasiProcessProof(
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
   const root = executables.find(e => e.package === descriptor.program && e.bin === args0)
   if (root === undefined) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
-  const invocation = normalizeWasiProcessInvocation(descriptor, inputs, {
+  const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
+  const invocation = normalizeWasiProcessInvocation(mounted, inputs, {
     toolEnv: root.env, executables, ...(root.limits === undefined ? {} : { programLimits: root.limits }),
   })
   // Bound first, then verified: the verifier is read only for a proof that names this run

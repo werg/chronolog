@@ -91,6 +91,13 @@ export interface WasiProcV3Descriptor {
   readonly program: string
   /** Immutable CAS packages/trees mounted read-only at `/pkg/<name>` (and spawnable by name). */
   readonly packages?: Readonly<Record<string, string>>
+  /**
+   * An image (`putWasiImage`): more packages, mounted under `packages` (which win on a name). Named
+   * in the descriptor, not linked: a descriptor and what it links stay small, a run reads the image
+   * node by itself (`wasiProcV3Packages`) and each package only when it uses it. Whoever binds the
+   * descriptor declares the image as content.
+   */
+  readonly image?: string
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
   readonly exceptions?: typeof WASI_PROC_V3_EXCEPTIONS_V1
@@ -187,7 +194,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!['format', 'profile', 'program', 'packages', 'image', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -197,6 +204,9 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
   if (!Number.isSafeInteger(value.maxMemoryBytes) || (value.maxMemoryBytes as number) < 65_536 ||
       !Number.isSafeInteger(value.maxFuel) || (value.maxFuel as number) < 1) {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_LIMITS_INVALID')
+  }
+  if (value.image !== undefined && (typeof value.image !== 'string' || !CAS_REF_RE.test(value.image))) {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_IMAGE_INVALID')
   }
   if (value.queriesLog !== undefined && typeof value.queriesLog !== 'boolean') {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
@@ -222,6 +232,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     profile: WASI_PROC_V3_PROFILE,
     program: value.program,
     ...(packages !== undefined ? { packages } : {}),
+    ...(value.image !== undefined ? { image: value.image } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
     ...(value.exceptions !== undefined ? { exceptions: value.exceptions } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
@@ -267,6 +278,73 @@ export async function readWasiProcV3Descriptor(
     throw new Error('WASI_PROC_V3_DESCRIPTOR_LINKS_INVALID')
   }
   return d
+}
+
+// --- Images: packages many descriptors share --------------------------------------------------
+
+export const WASI_IMAGE_FORMAT = 'chronolog-wasi-image/v1' as const
+/** Most packages one image holds. */
+export const WASI_IMAGE_MAX_PACKAGES = 4096
+
+function validWasiImage(value: unknown): Readonly<Record<string, string>> {
+  if (!isRecord(value) || value.format !== WASI_IMAGE_FORMAT || !isRecord(value.packages) || Object.keys(value).length !== 2) {
+    throw new Error('WASI_IMAGE_INVALID')
+  }
+  const entries = Object.entries(value.packages)
+  if (entries.length > WASI_IMAGE_MAX_PACKAGES) throw new Error('WASI_IMAGE_INVALID')
+  const packages: Record<string, string> = {}
+  for (const [name, ref] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (!PKG_NAME_RE.test(name) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) throw new Error('WASI_IMAGE_INVALID')
+    packages[name] = ref
+  }
+  return packages
+}
+
+const imageLinks = (packages: Readonly<Record<string, string>>): string[] => [...new Set(Object.values(packages).map(parseCasRef))].sort()
+
+/**
+ * Store an image: one node naming its packages (`{ name: ref }`) and linking each, so the image
+ * is one content root (publishing or holding it holds every package). A descriptor names it as
+ * `image`.
+ */
+export async function putWasiImage(
+  cas: ContentAddressedStore,
+  packages: Readonly<Record<string, string>>,
+  partition: CasPartition = 'public',
+): Promise<string> {
+  const valid = validWasiImage({ format: WASI_IMAGE_FORMAT, packages })
+  return casRef(await cas.put(utf8(canonicalJson({ format: WASI_IMAGE_FORMAT, packages: valid })), imageLinks(valid), partition))
+}
+
+/** The packages of an image (`putWasiImage`). Throws `MissingDependencyError` while the node is not held. */
+export async function readWasiImage(
+  cas: ContentAddressedStore,
+  ref: string,
+  partition: CasPartition | 'any' = 'public',
+): Promise<Readonly<Record<string, string>>> {
+  const hash = parseCasRef(ref)
+  const node = await cas.get(hash, partition)
+  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  const packages = validWasiImage(JSON.parse(decodeUtf8(node.bytes)))
+  const links = imageLinks(packages)
+  if (!equalBytes(node.bytes, utf8(canonicalJson({ format: WASI_IMAGE_FORMAT, packages }))) ||
+      node.links.length !== links.length || node.links.some((l, i) => l !== links[i])) {
+    throw new Error('WASI_IMAGE_LINKS_INVALID')
+  }
+  return packages
+}
+
+/**
+ * The packages a run of `descriptor` mounts at `/pkg`: its image's, then its own over them. Reads
+ * the image node (only that node); throws `MissingDependencyError` for it while it is not held.
+ */
+export async function wasiProcV3Packages(
+  cas: ContentAddressedStore,
+  descriptor: Pick<WasiProcV3Descriptor, 'packages' | 'image'>,
+  partition: CasPartition | 'any' = 'public',
+): Promise<Readonly<Record<string, string>>> {
+  if (descriptor.image === undefined) return descriptor.packages ?? {}
+  return { ...(await readWasiImage(cas, descriptor.image, partition)), ...(descriptor.packages ?? {}) }
 }
 
 // --- Pure derivation global memoization (Fix 2) --------------------------------------------------
@@ -2074,7 +2152,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   if (!isRecord(inputs)) {
     return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
-  const effectivePackages: Record<string, string> = { ...(descriptor.packages ?? {}) }
+  const effectivePackages: Record<string, string> = { ...(await wasiProcV3Packages(cas, descriptor, partition)) }
   if (isRecord(inputs.packages)) {
     for (const [k, v] of Object.entries(inputs.packages)) {
       if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v

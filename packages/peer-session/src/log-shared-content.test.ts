@@ -1,6 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import {
@@ -118,8 +119,8 @@ describe('an image every page of a host shares', () => {
     const second = await page(host, owner)
     const seenB = traffic()
     const b = await device(host, second, owner, seenB)
-    const boundB = await bindOs(b.session, b.cas, img.root)
-    expect(boundB.bound.ok).toBe(true)
+    const binding = bindOs(b.session, b.cas, img.root)
+    await expect(binding).resolves.toMatchObject({ bound: { ok: true } })
     expect(seenB.putNodes.filter(hash => img.nodes.has(hash))).toEqual([])
     expect(seenB.probes.length).toBe(1)
     expect(seenB.probes[0]).toContain(img.root)
@@ -130,7 +131,7 @@ describe('an image every page of a host shares', () => {
     // A reader of the second page runs nano: it fetches nano's nodes, never bc's
     const seenR = traffic()
     const reader = await device(host, second, owner, seenR)
-    await reader.session.fetchContent([img.nano])
+    await expect(reader.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
     expect(new Set(seenR.gets.filter(hash => img.nodes.has(hash)))).toEqual(img.nanoNodes)
     const sharedCas = new ContentAddressedStore({ store: shared.store })
     for (const hash of img.nanoNodes) expect(await reader.cas.getRaw(hash, 'public')).toEqual(await sharedCas.getRaw(hash, 'public'))
@@ -234,3 +235,93 @@ describe('an image every page of a host shares', () => {
     expect(new Set(sent2)).toEqual(new Set([wide, mid, deep, ...leaves]))
   })
 })
+
+// --- A WASI program that prints one file: `cat <path>` with the path built in ---
+
+const uleb = (n: number): number[] => { const out: number[] = []; let v = n >>> 0; do { let b = v & 0x7f; v >>>= 7; if (v !== 0) b |= 0x80; out.push(b) } while (v !== 0); return out }
+const str = (s: string): number[] => { const b = utf8(s); return [...uleb(b.byteLength), ...b] }
+const section = (id: number, body: number[]): number[] => [id, ...uleb(body.length), ...body]
+const i32 = (n: number): number[] => {
+  const out: number[] = [0x41]
+  let v = n | 0, more = true
+  while (more) { let b = v & 0x7f; v >>= 7; if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) more = false; else b |= 0x80; out.push(b) }
+  return out
+}
+function catWasm(path: string): Uint8Array {
+  const at = 64, name = utf8(path)
+  const data = new Uint8Array(at + name.byteLength)
+  data.set(name, at)
+  const IOV = 0, NREAD = 8, FD = 12, BUF = 512
+  const body = [0,
+    // path_open(3, 0, path, len, 0, 0, 0, 0, &fd)
+    ...i32(3), ...i32(0), ...i32(at), ...i32(name.byteLength), ...i32(0), 0x42, 0, 0x42, 0, ...i32(0), ...i32(FD), 0x10, 2, 0x1a,
+    // fd_read(fd, iov{BUF, 256}, 1, &n)
+    ...i32(IOV), ...i32(BUF), 0x36, 2, 0, ...i32(IOV + 4), ...i32(256), 0x36, 2, 0,
+    ...i32(FD), 0x28, 2, 0, ...i32(IOV), ...i32(1), ...i32(NREAD), 0x10, 1, 0x1a,
+    // fd_write(1, iov{BUF, n}, 1, &n)
+    ...i32(IOV + 4), ...i32(NREAD), 0x28, 2, 0, 0x36, 2, 0,
+    ...i32(1), ...i32(IOV), ...i32(1), ...i32(NREAD), 0x10, 0, 0x1a,
+    0x0b]
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, [3, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0, 0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]),
+    ...section(2, [3, ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0, 0, ...str('wasi_snapshot_preview1'), ...str('fd_read'), 0, 0,
+      ...str('wasi_snapshot_preview1'), ...str('path_open'), 0, 2]),
+    ...section(3, [1, 1]),
+    ...section(5, [1, 0x01, 1, 2]),
+    ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 3]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0x00, ...i32(0), 0x0b, ...uleb(data.byteLength), ...data]),
+  ])
+}
+
+const RUNNER = `import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['cat'], timeMs: tx.authorTimestampMs, intentId: tx.opId }, context: {} });
+    return { ok: true, state: out.rejected ?? out.stdout };
+  },
+  query(state) { return state ?? null; },
+};`
+
+describe('a run of a descriptor that names an image', () => {
+  it('fetches the descriptor, its program, the image node and the one package it reads: never another package', async () => {
+    clearPureWasiProcV3Memo()
+    // The host shares an image of two packages: `data`, which the run reads, and `unused`
+    const store = new MemoryBytesStore()
+    const sharedCas = new ContentAddressedStore({ store })
+    const data = (await putTreeDag(sharedCas, { 'info.txt': utf8('from the image') }, 'public')).ref
+    const unused = (await putTreeDag(sharedCas, Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`f${i}`, new Uint8Array(70_000).fill(i)])), 'public')).ref
+    const imageRef = await putWasiImage(sharedCas, { data, unused })
+    const imageNodes = await sharedCas.reachable([imageRef.slice('cas:sha256-'.length)])
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store, holdsWhole: async h => imageNodes.has(h) } })
+    const owner = createLogIdentity()
+    const genesis = await page(host, owner)
+
+    // The page's owner binds a runner whose descriptor names the image; the binding declares it
+    const seenA = traffic()
+    const a = await device(host, genesis, owner, seenA)
+    const program = casRef(await a.cas.put(catWasm('/pkg/data/info.txt'), [], 'public'))
+    const descriptor = await putWasiProcV3Descriptor(a.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, image: imageRef, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
+    const module = casRef(await a.cas.put(utf8(RUNNER), [], 'public'))
+    // (A device without the image binds it only because the host holds it: a failure here is an assertion)
+    await expect(a.session.bindTopic({ domain: 'os', topic: 'os', module, config: { derive: { descriptors: [descriptor] }, image: imageRef } }))
+      .resolves.toMatchObject({ ok: true })
+    await a.session.syncWithHost()
+    expect(seenA.putNodes.filter(h => imageNodes.has(h))).toEqual([])
+
+    // A device that holds nothing runs it: it fetches the image node alone and the package it reads
+    const seen = traffic()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const session = await LogSession.open({ logId: genesis.logId, identity: owner, host: watched(host, seen), domains: genesis.domains,
+      modules: { cas, sandbox: new QuickJsSandbox(), derive: { policy: { mode: 'execute' } } } })
+    await session.bootFromHost()
+    await session.syncWithHost()
+    await session.authorCommand({ domain: 'os', topic: 'os', command: 'run', input: {} })
+    expect(await session.query('os', 'os', null)).toBe('from the image')
+    const dataNodes = await sharedCas.reachable([data.slice('cas:sha256-'.length)])
+    const fetchedOfImage = new Set(seen.gets.filter(h => imageNodes.has(h)))
+    expect(fetchedOfImage).toEqual(new Set([imageRef.slice('cas:sha256-'.length), ...dataNodes]))
+  }, 120_000)
+})
+

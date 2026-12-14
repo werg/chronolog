@@ -205,7 +205,8 @@ export interface DerivationTableOptions {
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
    * Fetch the named nodes alone, without what they link, from the log host: a descriptor this
-   * table reads, and the claimed-answer JSON nodes (`readsRoot` / `outputRoot`) before giving up on
+   * table reads, the image a `wasi-proc-v3` descriptor names before it runs or adopts a proof
+   * (`#fetchImage`: a run fetches each package only when it reads it), and the claimed-answer JSON nodes (`readsRoot` / `outputRoot`) before giving up on
    * eligible claims in `trust` mode.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
@@ -747,7 +748,9 @@ export class DerivationTable implements DeriveHost {
   async #fromProofs(d: WasiProcV3Descriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView, run?: DeriveScheduling): Promise<DerivationAnswer | null> {
     if (isWasiQuantum(request.inputs)) return null
     const partition = this.#options.partition ?? 'public'
-    for (const proof of this.#options.proofs!(keys.drvHash)) {
+    const proofs = this.#options.proofs!(keys.drvHash)
+    if (proofs.length > 0) await this.#fetchImage(d)
+    for (const proof of proofs) {
       try {
         const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, await this.#proofOptions())
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
@@ -769,6 +772,7 @@ export class DerivationTable implements DeriveHost {
 
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
     view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal, scheduling?: DeriveScheduling): Promise<DerivationAnswer> {
+    await this.#fetchImage(d)
     const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling)
     signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
@@ -792,6 +796,18 @@ export class DerivationTable implements DeriveHost {
     const node = continuationStepNode(run.output as unknown as ContinuationOutput, answer)
     const continuationStepRef = casRef(await this.cas.put(node.bytes, node.links, 'public'))
     return { ...answer, continuationStepRef }
+  }
+
+  /**
+   * The image a `wasi-proc-v3` descriptor names, by itself: a fault on it would fetch it with all
+   * it links (every package of the image). Best effort: a run still faults on it if it is absent.
+   */
+  async #fetchImage(d: DerivationDescriptor): Promise<void> {
+    const fetch = this.#options.fetchClaimNodes
+    if (fetch === undefined || d.profile !== WASI_PROC_V3_PROFILE || d.image === undefined) return
+    const hash = parseCasRef(d.image)
+    if ((await this.#options.cas.get(hash, this.#options.partition ?? 'public')) !== null) return
+    await fetch([hash]).catch(() => {})
   }
 
   /** Whether this replica runs derivations (every policy but `claims-only`). */

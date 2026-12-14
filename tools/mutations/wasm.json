@@ -1550,5 +1550,29 @@
     "replace": "          const id = c.outputRoot\n",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "wasm-image-not-mounted",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  const effectivePackages: Record<string, string> = { ...(await wasiProcV3Packages(cas, descriptor, partition)) }",
+    "replace": "  const effectivePackages: Record<string, string> = { ...(descriptor.packages ?? {}) }",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "mounts an image's packages under the descriptor's own, reading the image node alone and no package the run does not use"
+  },
+  {
+    "id": "wasm-image-over-own-packages",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return { ...(await readWasiImage(cas, descriptor.image, partition)), ...(descriptor.packages ?? {}) }",
+    "replace": "  return { ...(descriptor.packages ?? {}), ...(await readWasiImage(cas, descriptor.image, partition)) }",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "mounts an image's packages under the descriptor's own, reading the image node alone and no package the run does not use"
+  },
+  {
+    "id": "wasm-image-links-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      node.links.length !== links.length || node.links.some((l, i) => l !== links[i])) {\n    throw new Error('WASI_IMAGE_LINKS_INVALID')",
+    "replace": "      false) {\n    throw new Error('WASI_IMAGE_LINKS_INVALID')",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "mounts an image's packages under the descriptor's own, reading the image node alone and no package the run does not use"
   }
 ]
