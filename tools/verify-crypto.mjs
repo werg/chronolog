@@ -16,6 +16,7 @@ if (flags.length > 1 || flags.some(flag => !['--require-tools', '--allow-missing
 // Check both directions. Discovery alone would silently accept a deleted proof file.
 const obligations = {
   'key_chain_and_groups.spthy': 5,
+  'group_lockbox.spthy': 4,
   'treekem_epochs.spthy': 2,
   'branch_scope_isolation.spthy': 2,
   'anonymous_envelopes.pv': 1,
@@ -38,6 +39,11 @@ const controls = {
     replace: 'Out(aenc(<$LChild, ~kChild>, pkC))',
     with: 'Out(aenc(<$LChild, ~kChild>, pkC)), Out(aenc(<$LParent, ~kParent>, pkC))',
     refuted: 'child_grant_never_leaks_parent_content (all-traces)',
+  },
+  'group_lockbox.spthy': {
+    replace: 'OnlySuite(suite), ',
+    with: '',
+    refuted: 'lockbox_sole_post_quantum_suite (all-traces)',
   },
   'opaque_partition_settlement.pv': {
     replace: 'if digest(groupId, ct) = d then',

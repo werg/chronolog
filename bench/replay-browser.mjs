@@ -1,11 +1,13 @@
 import { createBuiltinRuntime, sqliteProvider } from '@chronolog/peer-session'
+import { QuickJsSandbox } from '@chronolog/peer-session/kernel'
 import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 import { replayWorkload } from './replay-workload.mjs'
 
 export async function run(options) {
   async function wasm(path) { return WebAssembly.compileStreaming(fetch(path)) }
   const sqlite = await wasm('/sqlite-cas.wasm')
-  const runtime = { wasmModule: await wasm('/quickjs.wasm'), builtins: createBuiltinRuntime({ providers: [sqliteProvider({ module: sqlite })] }) }
+  const builtins = createBuiltinRuntime({ providers: [sqliteProvider({ module: sqlite })] })
+  const runtime = { sandbox: new QuickJsSandbox({ wasmModule: await wasm('/quickjs.wasm'), builtins }), builtins }
   return replayWorkload({ ...options, runtime, begin: window.startMemory, end: window.stopMemory, async makeStore() {
     const name = crypto.randomUUID()
     const store = await IndexedDbBytesStore.open(name)

@@ -1,0 +1,226 @@
+[
+  {
+    "id": "domains-privacy-without-admin",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const refused = governs(\"changing a domain's privacy\")\n",
+    "replace": "          const refused = null\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_privacy: an admin rotates it from the next author time; a writer, a sealed domain, an unknown domain and a malformed record are refused"
+  },
+  {
+    "id": "domains-registry-ignores-seal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (next.isSealed(`registry:${a.name}`, AUTHORITY_DOMAIN)) return reject('AUTHORITY_SEALED', `registry entry ${a.name} is sealed`)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref"
+  },
+  {
+    "id": "domains-inline-body-unhashed",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    checkInlineProgram(ref, bytes, maxBytes)\n    return null",
+    "replace": "    checkInlineProgram(programRef(bytes), bytes, maxBytes)\n    return null",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref"
+  },
+  {
+    "id": "domains-hook-body-not-inline",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const evaluated = a.registry === 'rules' || a.registry === 'hook'",
+    "replace": "          const evaluated = a.registry === 'rules'",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registry_entry: an admin names a program; rules and hooks carry a body that hashes to their ref"
+  },
+  {
+    "id": "domains-rules-source-not-inline",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (a.source === undefined && !standard) return reject(",
+    "replace": "          if (a.source === undefined && standard) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "authority_rules: a rule set that is not standard carries its source, hooks their wasm, each hashing to its ref"
+  },
+  {
+    "id": "domains-settled-lane-accepted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (unsupported !== null) return reject('DOMAIN_LANE_UNSUPPORTED', unsupported)",
+    "replace": "          if (unsupported !== null && a.lane !== 'settled-sequence') return reject('DOMAIN_LANE_UNSUPPORTED', unsupported)",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_lane: authored order is accepted, the settled-sequence lane is refused as unsupported and an unknown lane as malformed"
+  },
+  {
+    "id": "domains-privacy-rotates-at-its-own-time",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "withSegment(segments, { from: nowMs + 1, privacy: a.privacy })",
+    "replace": "withSegment(segments, { from: nowMs, privacy: a.privacy })",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "privacyAt, finalityAt and laneAt switch at the fact after the rotation, and the view keeps inline bodies"
+  },
+  {
+    "id": "domains-fact-fuel-ignored",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  return record?.factFuel ?? DEFAULT_FACT_FUEL",
+    "replace": "  return DEFAULT_FACT_FUEL",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "folds a fact under its domain's declared budget: a bigger budget accepts what the default refuses as fuel exhausted"
+  },
+  {
+    "id": "domains-wasm-charged-per-instruction",
+    "source": "packages/peer-session/src/log-programs.ts",
+    "find": "kind === 'wasmOps' ? Math.ceil(n / WASM_INSTRUCTIONS_PER_FUEL) : n",
+    "replace": "n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay"
+  },
+  {
+    "id": "domains-binding-equivocators-malformed",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "'intervalMs', 'maxFutureSkewMs', 'equivocators']",
+    "replace": "'intervalMs', 'maxFutureSkewMs']",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "domain_finality: an admin rotates the verifier binding; a writer, a seal and a malformed policy are refused"
+  },
+  {
+    "id": "domains-finality-name-unresolved",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const named = registryNameRefusal(next, a.verifier.verifier, 'finality', nowMs + 1)\n",
+    "replace": "          const named = null\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-finality-name-unlisted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            ?? usesRefusal(domainUsesAt(next, a.domain, nowMs + 1), a.verifier.verifier, a.domain)\n",
+    "replace": "            ?? null\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-finality-name-wrong-kind",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if (entry.registry !== kind) return reject(",
+    "replace": "  if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-uses-name-unknown",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (registryAt(next, name, nowMs + 1) === undefined) return reject(",
+    "replace": "            if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-uses-drops-verifier",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            if (unlisted !== null) return unlisted\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-uses-ignores-seal",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (next.isSealed('uses', a.domain)) return reject(",
+    "replace": "          if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-registry-entry-changes-kind",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (before !== undefined && before.registry !== a.registry) return reject(",
+    "replace": "          if (false) return reject(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-registry-resolves-later-segment",
+    "source": "packages/peer-session/src/program-registry.ts",
+    "find": "    if (s.from > position) break\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-genesis-verifier-unknown",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  if (STANDARD_REGISTRY.get(binding.verifier)?.registry !== 'finality') return",
+    "replace": "  if (false) return",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check"
+  },
+  {
+    "id": "domains-genesis-verifier-unlisted",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "  if (!uses.includes(binding.verifier)) return",
+    "replace": "  if (false) return",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check"
+  },
+  {
+    "id": "domains-uses-unordered",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "    if (!((uses[i - 1] as string) < (uses[i] as string))) return 'uses is ascending and distinct'",
+    "replace": "    if (false) return 'uses is ascending and distinct'",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "registries: a binding names a finality entry the domain lists, resolved where it starts; a rotation keeps the old ref for the old position; seals freeze both"
+  },
+  {
+    "id": "domains-interpreter-unlisted",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(domainUsesAt(regs, domain, position), name, domain)\n",
+    "replace": "  return registryNameRefusal(regs, name, 'interpreter', position)\n",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-interpreter-kind-unchecked",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(",
+    "replace": "  return null ?? usesRefusal(",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-interpreter-ref-not-hashed",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "sorted(b.imports), sorted(b.builtins), b.interpreterRef, ...(config",
+    "replace": "sorted(b.imports), sorted(b.builtins), ...(config",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-bind-compares-unresolved",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''\n          const programHash = bindingProgramHash({ ...a, interpreterRef })\n          if (bound !== undefined) {",
+    "replace": "          const interpreterRef = bound?.interpreterRef ?? registryAt(next, interpreter, nowMs + 1)?.ref ?? ''\n          const programHash = bindingProgramHash({ ...a, interpreterRef })\n          if (bound !== undefined) {",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash"
+  },
+  {
+    "id": "domains-registry-not-seeded",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "    for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "seeds each register at the genesis position"
+  },
+  {
+    "id": "domains-uses-default-incomplete",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "    uses: [...(options.uses ?? STANDARD_USES)],",
+    "replace": "    uses: [...(options.uses ?? STANDARD_USES.filter(name => name !== 'quickjs'))],",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "seeds each register at the genesis position"
+  },
+  {
+    "id": "domains-interpreter-unrunnable-runs",
+    "source": "packages/peer-session/src/log-programs.ts",
+    "find": "  const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null",
+    "replace": "  const unrunnable = true ? null",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "a topic rebound to another interpreter build has its writes refused as vm:module_rejected; rebound to QuickJS it runs again, and a rotated entry leaves the binding on its ref"
+  }
+]

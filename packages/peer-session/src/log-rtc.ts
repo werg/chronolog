@@ -13,7 +13,7 @@
  * With the `peers` option the session's mesh (`app.peers`) dials links itself; use
  * `app.peers.connect(peer)` there rather than a second `connectLogPeer` to the same peer.
  */
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, utf8 } from '@chronolog/canonical'
 import { openWebRtcConnection, validateRtcSignalMessage, type InBandSignalingHandle, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcRoute, type WebRtcSession } from '@chronolog/transport-webrtc'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
@@ -246,7 +246,12 @@ function negotiation(options: ConnectLogPeerOptions | ConnectWorkerLogPeerOption
  * other's key; the lower key offers. Resolves with the connection (its `session` carries
  * `streams` for `app:*` data channels and `media` for tracks) once DTLS/SCTP is up.
  */
+const CONNECT_LOG_PEER_OPTIONS = optionKeys<ConnectLogPeerOptions>()([
+  'peer', 'peerSession', 'signal', 'timeoutMs', 'configuration', 'createPeerConnection', 'gatheringTimeoutMs', 'trickle',
+])
+
 export async function connectLogPeer(app: LogApplicationSession, options: ConnectLogPeerOptions): Promise<LogPeerConnection> {
+  assertKnownOptions(options, CONNECT_LOG_PEER_OPTIONS, 'connectLogPeer')
   // The connection's lifetime (the rendezvous and negotiation are bounded by `timeoutMs` alone)
   const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
   const signaling = logPeerSignaling(app, options.peer, signal, options.peerSession ?? null)

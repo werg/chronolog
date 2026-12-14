@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
+import { computeDerivationHash, type ComputePriority, type DerivationRecordV2 } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 
@@ -111,7 +111,17 @@ export interface DeriveHost {
    * interrupt the fold (`FoldInterruptedError`): `derivation-pending` when this replica leaves an
    * unclaimed step of another device's fact unexecuted for now. The guest never sees either.
    */
-  resolve(request: DeriveRequest, view?: DeriveView, factId?: string): Promise<void>
+  resolve(request: DeriveRequest, view?: DeriveView, factId?: string, scheduling?: DeriveScheduling): Promise<void>
+}
+
+/**
+ * How the runs a resolution starts are scheduled on a pooled reducer host (`WorkerReducerHost`):
+ * the priority of the call that asked, and whether that call waits on them (`nested`: a run its
+ * parent is suspended on never queues). Scheduling only: never part of a key, memo or result.
+ */
+export interface DeriveScheduling {
+  readonly priority?: ComputePriority
+  readonly nested?: boolean
 }
 
 const PENDING_BRAND = Symbol.for('chronolog.derivation-pending')

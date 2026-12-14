@@ -1,3 +1,6 @@
+import { opensWrites } from './datalog-authority.js'
+import { domainLabel } from './domain-records.js'
+import { metadataHiddenAt } from './log-session-genesis.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import type { DomainFoldEngine, FoldInterruptedError } from '@chronolog/kernel'
 import {
@@ -33,7 +36,7 @@ import {
   buildSignedOuterNoticeHeader,
   encryptFactForGroup,
 } from './log-session-identity.js'
-import type { DomainSpec, FoldedCut, PendingOutboxItem } from './log-session-types.js'
+import type { DomainRecord, FoldedCut, PendingOutboxItem } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
@@ -43,12 +46,12 @@ export interface LogSessionAuthoringAccess {
   authorNow(domain: string): number
   /** Throws `AUTHOR_TIME_BEFORE_GENESIS` for an explicit author time before the log's genesis. */
   assertAfterGenesis(authorTimeMs: number): void
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
-  guestCredentialParts(spec: DomainSpec): readonly FactPart[]
+  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
   readonly service: LogServiceApi | null
@@ -81,7 +84,7 @@ export interface LogSessionAuthoringAccess {
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
   notifyAuthored(domain: string, factId: string): void
-  readonly trustAxes: LogSession['trustAxes']
+  readonly privacyAt: LogSession['privacyAt']
   pseudonymFor(group: string, epoch: number): Uint8Array
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
@@ -153,18 +156,18 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   if (params.authorTimeMs !== undefined) session.assertAfterGenesis(params.authorTimeMs)
   const nowMs = params.authorTimeMs ?? session.authorNow(params.domain)
   const currentEpoch =
-    spec.label === 'public'
+    domainLabel(spec) === 'public'
       ? undefined
-      : (params.authoredEpoch ?? session.getGroupKey(spec.label)?.epoch ?? 1)
+      : (params.authoredEpoch ?? session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
 
-  // A device that holds no write here writes as a guest (`guest_writes`): to this log only, with
-  // its sign-in credential when it has one (`writeAsGuest`)
-  const asGuest = spec.label === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
-    session.authorityView.latest().registers.guestWrites !== null
+  // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
+  // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
+  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
+    opensWrites(session.authorityView.latest().registers)
   const credential = session.guestCredentialParts(spec)
   const previewParts = (params.previews ?? []).map(p => {
     // Preview content is public: a private domain's would show what its readers alone may see
-    if (spec.label !== 'public') throw new Error(`PREVIEW_PRIVATE_DOMAIN:${params.domain}`)
+    if (domainLabel(spec) !== 'public') throw new Error(`PREVIEW_PRIVATE_DOMAIN:${params.domain}`)
     if (p.topic !== params.topic && !(params.more ?? []).some(m => m.topic === p.topic)) throw new Error(`PREVIEW_TOPIC_NOT_WRITTEN:${p.topic}`)
     return previewPart(p)
   })
@@ -173,7 +176,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
       author: session.identity.publicKey,
       authorTime: nowMs,
       target: asGuest ? { kind: 'log', logId: session.logId } : (params.target ?? { kind: 'log', logId: session.logId }),
-      label: spec.label,
+      label: domainLabel(spec),
       ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
       parts: [
         {
@@ -253,7 +256,10 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     // before it run now (the user acts on the domain). Claims and other assertions act on nothing.
     if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)
     let separateClaims: FactPart[] | null = null
-    if (options.attest === true && session.canIAttest(fact, options.nowMs)) {
+    // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
+    // command): whether this device may decide is asked of that target, never the command's own
+    const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
+    if (options.attest === true && session.canIAttest(claimSource, options.nowMs)) {
       const executions = await attest(fact)
       if (executions.size > 0) {
         const intentId = computeIntentId(fact)
@@ -357,7 +363,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
           author: session.identity.publicKey,
           authorTime: options.nowMs,
           target: claimTarget,
-          label: spec.label,
+          label: domainLabel(spec),
           ...(options.currentEpoch !== undefined ? { epoch: options.currentEpoch } : {}),
           parts: allParts,
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
@@ -380,9 +386,9 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
   epoch: number,
   epochKey: Uint8Array,
 ): Promise<EncryptedFactEnvelope> {
-  const hideMetadata = session.trustAxes.metadata === 'hardened'
+  const sealMetadata = metadataHiddenAt(session, item.domain, item.fact.authorTime ?? 0)
   const header =
-    !hideMetadata && item.authoredView !== undefined
+    !sealMetadata && item.authoredView !== undefined
       ? buildSignedOuterNoticeHeader({
           fact: item.fact,
           group,
@@ -398,8 +404,8 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
     authorSigningSeed: session.identity.signingSeed,
     groupKey: epochKey,
     epoch,
-    hideMetadata,
-    ...(hideMetadata ? { pseudonymSeed: session.pseudonymFor(group, epoch) } : {}),
+    sealMetadata,
+    ...(sealMetadata ? { pseudonymSeed: session.pseudonymFor(group, epoch) } : {}),
     ...(header !== undefined ? { outerNoticeHeader: header } : {}),
   })
 }

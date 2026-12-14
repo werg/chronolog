@@ -9,7 +9,7 @@ import {
 } from './browser-profile.js'
 import { BrowserMetadataStore } from './browser-metadata.js'
 import { connectTabWorkerOwner, createTabWorkerIdentity } from './browser-tab-owner.js'
-import type { MaterializedRevision, SessionStatus } from './session-types.js'
+import type { LogRevision, LogApplicationStatus } from './log-application.js'
 
 // Minimal in-memory IndexedDB (fake-indexeddb is not a workspace dependency): open with
 // upgrade, readonly/readwrite transactions over get/put, `databases()`, and `deleteDatabase`
@@ -21,7 +21,7 @@ class FakeDatabase {
   onversionchange: (() => void) | null = null
   closed = false
   constructor(readonly name: string, readonly stores: Map<string, Map<string, unknown>>) {}
-  createObjectStore(store: string) { this.stores.set(store, new Map()) }
+  createObjectStore(store: string) { this.stores.set(store, new Map<string, unknown>()) }
   close() { this.closed = true; openConnections.get(this.name)?.delete(this) }
   transaction(store: string) {
     if (this.closed) throw new DOMException('closed', 'InvalidStateError')
@@ -43,7 +43,7 @@ const fakeIndexedDb = {
     setTimeout(() => {
       let stores = fakeDatabases.get(name)
       const created = stores === undefined
-      stores ??= new Map()
+      stores ??= new Map<string, Map<string, unknown>>()
       fakeDatabases.set(name, stores)
       const db = new FakeDatabase(name, stores)
       request.result = db
@@ -73,22 +73,22 @@ const createDatabase = async (name: string): Promise<FakeDatabase> => new Promis
 
 afterEach(() => { vi.unstubAllGlobals() })
 
-const revision = (n: number): MaterializedRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, historyDigest: `h${n}`, view: 'local', orderLength: n, eventsFrom: 0, basis: { state: 'replayed', control: 'replayed' } })
+const revision = (n: number): LogRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, basis: { state: 'settled' } })
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** A reactive session whose first read resolves when the test says so. */
 function fakeSession(value: () => number) {
   let gate: Promise<void> = Promise.resolve(), open: () => void = () => {}
-  const session: ReactiveSession<{ revision: MaterializedRevision; n: number; release(): void }> = {
+  const session: ReactiveSession<{ revision: LogRevision; n: number; release(): void }> = {
     async readView() { await gate; const n = value(); return { revision: revision(n), n, release() {} } },
     onChange: () => () => {},
-    onStatus: (_listener: (status: SessionStatus) => void) => () => {},
+    onStatus: (_listener: (status: LogApplicationStatus) => void) => () => {},
   }
   return { session, hold() { gate = new Promise(resolve => { open = resolve }) }, release() { open() } }
 }
 
 function slowStorage(initial: Record<string, string>, readMs: number): LiveViewSnapshotStorage & { writes: string[] } {
-  const rows = new Map(Object.entries(initial)), writes: string[] = []
+  const rows = new Map<string, string>(Object.entries(initial)), writes: string[] = []
   return {
     writes,
     async getItem(key) { await delay(readMs); return rows.get(key) ?? null },
@@ -130,7 +130,7 @@ describe('createLiveView persisted snapshots', () => {
   })
 
   it('paints a synchronous storage before createLiveView returns and skips snapshots over 512 KiB', async () => {
-    const rows = new Map([['k', persisted(1, 'old')]]), writes: string[] = []
+    const rows = new Map<string, string>([['k', persisted(1, 'old')]]), writes: string[] = []
     const storage = { getItem: (key: string) => rows.get(key) ?? null, setItem: (_key: string, value: string) => { writes.push(value) } }
     const f = fakeSession(() => 2); f.hold()
     const live = createLiveView(f.session, () => 'x'.repeat(600 * 1024), { persistKey: 'k', storage })
@@ -166,7 +166,7 @@ describe('createLiveView under a steady fact stream', () => {
   it('publishes each completed slow derive instead of starving, in revision order', async () => {
     let n = 0
     const changeListeners = new Set<(change: never) => void>()
-    const session: ReactiveSession<{ revision: MaterializedRevision; n: number; release(): void }> = {
+    const session: ReactiveSession<{ revision: LogRevision; n: number; release(): void }> = {
       async readView() { const at = ++n; return { revision: revision(at), n: at, release() {} } },
       onChange: listener => { changeListeners.add(listener); return () => { changeListeners.delete(listener) } },
       onStatus: () => () => {},
@@ -175,7 +175,7 @@ describe('createLiveView under a steady fact stream', () => {
     try {
       const live = createLiveView(session, async view => { await delay(40); return view.n })
       const seen: number[] = []
-      live.subscribe(snap => seen.push(snap.revision.orderLength))
+      live.subscribe(snap => seen.push(Number(snap.revision.digest.slice(1))))
       const started = Date.now()
       const first = await live.ready({ timeoutMs: 2_000 })
       expect(first.value).toBe(1)
@@ -222,7 +222,7 @@ describe('wipeBrowserProfile', () => {
 
   it('removes the profile’s view-store drafts and operation references when given their storage', async () => {
     useFakeIndexedDb()
-    const rows = new Map([
+    const rows = new Map<string, string>([
       ['chronolog:view:app:p1:main:draft:default', '1'],
       ['chronolog:view:app:p1:operation:main:ab', '2'],
       ['chronolog:view:app:p10:main:draft:default', '3'],

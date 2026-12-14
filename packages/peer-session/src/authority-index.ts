@@ -2,13 +2,15 @@
  * A log service's committed authority state, kept in O(changed) per authority fact.
  *
  * The authority index is the prolly tree whose root every authority statement signs
- * (`context.authorityRoot`): one entry per derived `can` tuple (boot proofs), one per key group
+ * (`context.authorityRoot`): one entry per derived `subject_cap` tuple (proofs of what a subject
+ * holds, with its expiry), one per key group
  * epoch (`proveGroupEpoch`), and one per register row, so a successor or a restore rebuilds the
  * same root from the same registers. The service keeps the same rows in its store. Both change by
  * the rows a fact changed: registers are diffed by reference (`clone` shares unchanged values), and
- * the `can` relation by the snapshots of the incremental evaluation, which share unchanged sets.
+ * `subject_cap` by the snapshots of the incremental evaluation, which share unchanged sets.
  */
 import { utf8 } from '@chronolog/canonical'
+import { sv } from '@chronolog/authority'
 import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { buildProllyTree, mutateProllyTree } from '@chronolog/prolly'
@@ -23,28 +25,26 @@ import {
 } from './datalog-authority.js'
 
 /** The prolly domain of the authority index (thin clients check proofs under it). */
-export const AUTHORITY_INDEX_DOMAIN = 'authority:can'
+export const AUTHORITY_INDEX_DOMAIN = 'authority:caps'
 
 /** The derivation function an authority index root is the output of (its entry layout). */
-export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v4'
+export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v6'
 
 /** The index key of a group epoch's on-log keys (`proveGroupEpoch`). */
 export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {
   return utf8(`group_epoch:${group}:${epoch}`)
 }
 
-/** The index key of a derived `can(principal, action, resource)` tuple (boot proofs look it up). */
-export function canLookupKey(principalHex: string, action: string, resource: string): Uint8Array {
-  return utf8(`can:${principalHex}:${action}:${resource}`)
+/** The index key of a derived `subject_cap(subject, cap, target, until)` tuple (its value holds `until`). */
+export function subjectCapLookupKey(subject: string, cap: string, target: string): Uint8Array {
+  return utf8(`cap:${subject}\u0000${cap}\u0000${target}`)
 }
 
-// Every `can` entry holds the same value: the key says all
-const CAN_VALUE = encodeKernelCbor({ allowed: true })
 
 /**
  * One register row: `m` a map entry, `s` a set member, `v` a scalar field, `g` a key group's head
  * (`currentEpoch`, `minWriteEpoch`), `e` one epoch of a group (its key commitment and pseudonyms,
- * null when it lists none), `d` one grant of an import's delegation view cut (`lapsed` once it no
+ * null when it lists none), `d` one entry of an import's delegation view cut
  * longer holds) and `p` one change staged for an import's next cut (`{ set }` or `{ removed }`).
  * An import's `m` row holds the rest of it. `value` undefined: the row is gone.
  */
@@ -110,7 +110,7 @@ function groupRows(prev: ReadonlyMap<string, GroupEpochRegister>, next: Readonly
 }
 
 // An import's row holds all of it but its grants and staged changes, which take a row each
-type ImportHeader = Omit<ImportRegister, 'grants' | 'cut' | 'staged'> & {
+type ImportHeader = Omit<ImportRegister, 'grants' | 'staged'> & {
   readonly hasGrants?: true
   readonly stagedCut?: string
   readonly stagedBy?: string
@@ -119,12 +119,12 @@ const NO_IMPORTS: ReadonlyMap<string, ImportRegister> = new Map()
 const NO_ENTRIES: ReadonlyMap<string, never> = new Map<string, never>()
 
 function importHeader(imp: ImportRegister): ImportHeader {
-  const { grants, cut: _, staged, ...rest } = imp
+  const { grants, staged, ...rest } = imp
   return { ...rest, ...(grants !== undefined ? { hasGrants: true as const } : {}), ...(staged !== undefined ? { stagedCut: staged.viewRoot, stagedBy: staged.author } : {}) }
 }
 
-const grantRow = (g: DelegationGrant, lapsed: boolean): Record<string, unknown> =>
-  ({ role: g.role, ...(g.expiresAtMs !== undefined ? { expiresAtMs: g.expiresAtMs } : {}), ...(lapsed ? { lapsed: true } : {}) })
+const grantRow = (g: DelegationGrant): Record<string, unknown> =>
+  ({ role: g.role, ...(g.expiresAtMs !== undefined ? { expiresAtMs: g.expiresAtMs } : {}) })
 
 function importRows(prev: ReadonlyMap<string, ImportRegister>, next: ReadonlyMap<string, ImportRegister>, out: RegisterRow[]): void {
   const field = 'imports'
@@ -133,22 +133,17 @@ function importRows(prev: ReadonlyMap<string, ImportRegister>, next: ReadonlyMap
     if (p === i) continue
     out.push({ kind: 'm', field, key: alias, value: importHeader(i) })
     // Grant maps are copied on write and share unchanged grants: O(entries) comparisons, O(changed) rows
-    const pc = p?.cut ?? p?.grants ?? NO_ENTRIES
-    const nc = i.cut ?? i.grants ?? NO_ENTRIES
     const pg = p?.grants ?? NO_ENTRIES
     const ng = i.grants ?? NO_ENTRIES
-    if (pc !== nc || pg !== ng) {
-      for (const [entry, g] of nc) {
-        const lapsed = !ng.has(entry)
-        if (pc.get(entry) !== g || !pg.has(entry) !== lapsed) out.push({ kind: 'd', field, key: alias, entry, value: grantRow(g, lapsed) })
-      }
-      for (const entry of pc.keys()) if (!nc.has(entry)) out.push({ kind: 'd', field, key: alias, entry, value: undefined })
+    if (pg !== ng) {
+      for (const [entry, g] of ng) if (pg.get(entry) !== g) out.push({ kind: 'd', field, key: alias, entry, value: grantRow(g) })
+      for (const entry of pg.keys()) if (!ng.has(entry)) out.push({ kind: 'd', field, key: alias, entry, value: undefined })
     }
     const ps = p?.staged?.changes ?? NO_ENTRIES
     const ns = i.staged?.changes ?? NO_ENTRIES
     if (ps !== ns) {
       for (const [entry, g] of ns) {
-        if (ps.get(entry) !== g || !ps.has(entry)) out.push({ kind: 'p', field, key: alias, entry, value: g === null ? { removed: true } : { set: grantRow(g, false) } })
+        if (ps.get(entry) !== g || !ps.has(entry)) out.push({ kind: 'p', field, key: alias, entry, value: g === null ? { removed: true } : { set: grantRow(g) } })
       }
       for (const entry of ps.keys()) if (!ns.has(entry)) out.push({ kind: 'p', field, key: alias, entry, value: undefined })
     }
@@ -156,7 +151,7 @@ function importRows(prev: ReadonlyMap<string, ImportRegister>, next: ReadonlyMap
   for (const [alias, p] of prev) {
     if (next.has(alias)) continue
     out.push({ kind: 'm', field, key: alias, value: undefined })
-    for (const entry of (p.cut ?? p.grants ?? NO_ENTRIES).keys()) out.push({ kind: 'd', field, key: alias, entry, value: undefined })
+    for (const entry of (p.grants ?? NO_ENTRIES).keys()) out.push({ kind: 'd', field, key: alias, entry, value: undefined })
     for (const entry of (p.staged?.changes ?? NO_ENTRIES).keys()) out.push({ kind: 'p', field, key: alias, entry, value: undefined })
   }
 }
@@ -364,7 +359,6 @@ export function registersFromRows(rows: Iterable<StoredRegisterRow>): AuthorityR
 
 function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: readonly RegisterRow[]): Map<string, ImportRegister> {
   const cuts = new Map<string, Map<string, DelegationGrant>>()
-  const lapsed = new Map<string, Set<string>>()
   const staged = new Map<string, Map<string, DelegationGrant | null>>()
   const grantOf = (entry: string, v: { role: DelegationGrant['role']; expiresAtMs?: number }): DelegationGrant => ({
     ...(entry.startsWith('account:') ? { accountId: entry.slice('account:'.length) } : { deviceHex: entry }),
@@ -379,9 +373,8 @@ function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: re
   // Grant order means nothing: read back in key order
   for (const row of [...entries].sort((x, y) => (x.entry! < y.entry! ? -1 : x.entry! > y.entry! ? 1 : 0))) {
     if (row.kind === 'd') {
-      const v = row.value as { role: DelegationGrant['role']; expiresAtMs?: number; lapsed?: true }
+      const v = row.value as { role: DelegationGrant['role']; expiresAtMs?: number }
       of(cuts, row.key!, () => new Map()).set(row.entry!, grantOf(row.entry!, v))
-      if (v.lapsed === true) of(lapsed, row.key!, () => new Set()).add(row.entry!)
     } else {
       const v = row.value as { set?: { role: DelegationGrant['role']; expiresAtMs?: number }; removed?: true }
       of(staged, row.key!, () => new Map()).set(row.entry!, v.set !== undefined ? grantOf(row.entry!, v.set) : null)
@@ -390,12 +383,10 @@ function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: re
   const out = new Map<string, ImportRegister>()
   for (const [alias, h] of headers) {
     const { hasGrants, stagedCut, stagedBy, ...rest } = h
-    const cut = cuts.get(alias) ?? new Map<string, DelegationGrant>()
-    const gone = lapsed.get(alias)
-    const grants = gone === undefined ? cut : new Map([...cut].filter(([entry]) => !gone.has(entry)))
+    const grants = cuts.get(alias) ?? new Map<string, DelegationGrant>()
     out.set(alias, {
       ...rest,
-      ...(hasGrants === true ? { grants, ...(gone !== undefined ? { cut } : {}) } : {}),
+      ...(hasGrants === true ? { grants } : {}),
       ...(stagedCut !== undefined ? { staged: { viewRoot: stagedCut, author: stagedBy!, changes: staged.get(alias) ?? new Map() } } : {}),
     })
   }
@@ -409,16 +400,22 @@ export interface AuthorityIndexState {
   readonly evaluation: ReferenceResult
 }
 
-const canKey = (t: DatalogTuple): Uint8Array => {
-  const str = (i: number): string => (t[i]?.kind === 'string' ? (t[i] as { readonly value: string }).value : '')
-  return canLookupKey(str(0), str(1), str(2))
-}
+const str = (t: DatalogTuple, i: number): string => (t[i]?.kind === 'string' ? (t[i] as { readonly value: string }).value : '')
+const utf8Key = (t: DatalogTuple): string => `${str(t, 0)}\u0000${str(t, 1)}\u0000${str(t, 2)}`
+// One subject, capability and target may hold under several grants: the entry lists each expiry
+const untilOf = (t: DatalogTuple): number => (t[3]?.kind === 'int' ? Number(t[3].value) : -1)
 
 function indexMutations(base: AuthorityIndexState | null, registers: AuthorityRegisters, evaluation: ReferenceResult): ProllyMutation[] {
   const out: ProllyMutation[] = []
-  const can = base === null ? { added: evaluation.query('can'), removed: [] } : evaluation.relationChanges('can', base.evaluation)
-  for (const t of can.removed) out.push({ type: 'delete', key: canKey(t) })
-  for (const t of can.added) out.push({ type: 'set', key: canKey(t), value: CAN_VALUE })
+  const caps = base === null ? { added: evaluation.query('subject_cap'), removed: [] } : evaluation.relationChanges('subject_cap', base.evaluation)
+  // An entry is rewritten whole from the evaluation whenever any of its tuples changed
+  const touched = new Map<string, readonly [string, string, string]>()
+  for (const t of [...caps.removed, ...caps.added]) touched.set(utf8Key(t), [str(t, 0), str(t, 1), str(t, 2)])
+  for (const [, [subject, cap, target]] of touched) {
+    const key = subjectCapLookupKey(subject, cap, target)
+    const untils = evaluation.lookup('subject_cap', 4, [0, 1, 2], [sv(subject), sv(cap), sv(target)]).map(untilOf).sort((a, b) => a - b)
+    out.push(untils.length === 0 ? { type: 'delete', key } : { type: 'set', key, value: encodeKernelCbor({ until: untils }) })
+  }
   for (const row of registerRowChanges(base?.registers ?? null, registers)) {
     const key = row.kind === 'e' ? groupEpochLookupKey(row.key!, row.epoch!) : utf8(`reg:${registerRowPath(row)}`)
     if (row.value === undefined) {

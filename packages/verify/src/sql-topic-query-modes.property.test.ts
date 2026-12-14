@@ -9,12 +9,8 @@ import {
   LogService,
   LogSession,
   admitPrincipal,
-  createApplicationSession,
   createLog,
-  createLogGenesis,
   createLogIdentity,
-  openApplicationDevice,
-  type ApplicationSession,
 } from '@chronolog/peer-session'
 
 /**
@@ -24,14 +20,11 @@ import {
  * in the VM (`ctx.query`, `ctx.topicLastOpId`, `ctx.authorLastOpId`, `ctx.authorLastOpTime`)
  * stores the answers in a write. Inside the write they are the answers of a read just before it
  * (the state before the write); a read after it differs only where the write itself moved them
- * (its topic's last write, and its author's), which name the write: on the page log its
- * `tx.factId` (shared by every part of a multi-part write), on `TopicKernel` its `tx.opId`, and
- * `chronolog_tx` answers as `tx`: its `fact_id` is `tx.factId` on the page log and the operation id
- * on `TopicKernel` (which has no `tx.factId`), the id the topic's last write names after it.
- * Checked for random inputs on
- * both engines: the page log (`LogSession`, whose reads once ran nested queries with no topic
- * programs, so `chronolog_topic_query` ignored its input, and whose programs once got NULL for
- * every last write) and `TopicKernel`.
+ * (its topic's last write, and its author's), which name the write: its `tx.factId` (shared by
+ * every part of a multi-part write), and `chronolog_tx` answers as `tx`: its `fact_id` is
+ * `tx.factId`, the id the topic's last write names after it. Checked for random inputs on the page
+ * log (`LogSession`, whose reads once ran nested queries with no topic programs, so
+ * `chronolog_topic_query` ignored its input, and whose programs once got NULL for every last write).
  */
 const COUNTER = `export default {
   reduce(state) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } }; },
@@ -107,7 +100,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     const writer = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -163,46 +156,6 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       const now = afterWrite(stored.asked, stored.tx.factId!, who === 0, timeMs)
       expect(await session.query('app', 'probe', input)).toEqual({ stored, now })
       expect(await session.queryAtSnapshot(session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored, now })
-    }), { numRuns: 20 })
-  }, 240_000)
-
-  it.each([false, true])('TopicKernel (ApplicationSession, privateLog=%s): a write answers as a read just before it', async privateLog => {
-    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const created = await createLogGenesis({
-      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey },
-      privateLog,
-      imports: { 'app/counter': COUNTER, 'app/probe': PROBE },
-      topics: { counter: { module: 'app/counter', initialState: null }, probe: { module: 'app/probe', initialState: null } },
-    })
-    const session: ApplicationSession = await createApplicationSession({
-      device, genesis: created.genesisBytes, casNodes: created.casNodes,
-      ...(created.epoch0Key === undefined ? {} : { epochKeys: new Map([[0, created.epoch0Key]]) }),
-    })
-    sessions.push(session)
-    const actors = [device.identity.publicKey, createLogIdentity().publicKeyHex]
-    const visibility = privateLog ? 'encrypted' : 'public'
-    let at = 1_000n
-
-    await fc.assert(fc.asyncProperty(jsonArb, fc.nat(1), fc.boolean(), async (q, who, tick) => {
-      if (tick) {
-        const t = await session.submit({ visibility, operationId: `tick-${at}`, authorTimestampMs: at++, updates: [{ topic: 'counter', input: null }] })
-        expect((await t.materialized()).outcome).toBe('accepted')
-      }
-      const input = { who: actors[who]!, q }
-      const before = ((await session.query('probe', input)).value as Answers).now
-      const timeMs = at++
-      const op = await session.submit({ visibility, operationId: `ask-${timeMs}`, authorTimestampMs: timeMs, updates: [{ topic: 'probe', input }] })
-      expect((await op.materialized()).outcome).toBe('accepted')
-      const answer = (await session.query('probe', input)).value as Answers
-      expect(answer.stored.asked).toEqual(before)
-      // TopicKernel names writes by operation id: tx.opId, as chronolog_tx answers it, and its
-      // fact_id is that id too (there is no tx.factId): what the topic's last write names after it
-      expect(answer.stored.tx.factId).toBeNull()
-      expect(answer.stored.tx.sql).toEqual([op.id, answer.stored.tx.operationId, op.id])
-      expect(answer.now.probeLastOp).toBe(answer.stored.tx.sql[2])
-      expect(answer.stored.tx.opId).toBe(op.id)
-      expect(answer.now).toEqual(afterWrite(answer.stored.asked, op.id, who === 0, Number(timeMs)))
-      expect((answer.stored.asked.topicQuery as { echo: unknown }).echo).toEqual(input)
     }), { numRuns: 20 })
   }, 240_000)
 })

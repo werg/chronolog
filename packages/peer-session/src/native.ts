@@ -9,8 +9,8 @@ import { NativeBytesStore, type NativeBytesStoreOptions } from '@chronolog/recor
 import { openApplicationDevice, type ApplicationDevice, type DeviceWrapKey } from './device.js'
 import { registerExitCleanup } from './exit-cleanup.js'
 export { createNodeReducerHostAt, createNodeWasiRunLane, nodeReducerEndpoint, type NodeReducerHostOptions, type NodeReducerWorker } from './reducer-host-node.js'
-export { createApplicationSession } from './index.js'
-export type { CreateApplicationSessionOptions } from './runtime.js'
+export { LogApplicationSession, LogSession, LogService, createLog, createLogIdentity } from './runtime.js'
+export { ContentAddressedStore } from '@chronolog/records'
 export { NativeBytesStore } from '@chronolog/records/native'
 export {
   ensurePrivateDirectory,
@@ -135,19 +135,4 @@ export async function openDisposableNativeDevice(options: {
   }
 }
 
-
-
-// These execution capabilities and verifiers share one bundle owner. Cross-package callers
-// transfer original computation inputs; serialized or foreign verified tokens confer no authority.
-export { ContentAddressedStore } from '@chronolog/records'
-export {
-  PreparedInterpretation, prepareInterpretationProposal, preparePublishedInterpretationProposal, restorePreparedInterpretation,
-  type InterpretationKernelOptions, type InterpretationProposal, type InterpretationStorageBudget,
-} from '@chronolog/materializer'
-export { verifyReplayedRevision, isVerifiedRevision, type VerifiedRevision,
-} from '@chronolog/protocol'
-
-export { createNativeProtocolEngine } from '@chronolog/materializer/native-protocol'
-
-export { attachConsensusDriver, SessionConsensusDriver, type AttachConsensusDriverOptions, type ConsensusDriverStatus } from './consensus-driver.js'
 export { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'

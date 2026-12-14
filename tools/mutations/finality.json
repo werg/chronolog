@@ -24,6 +24,46 @@
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
   },
   {
+    "id": "finality-refused-listing-holds-cut",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was"
+  },
+  {
+    "id": "finality-hidden-listing-holds-everything",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "cut = Math.min(cut, refusedThrough(id))",
+    "replace": "cut = Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time"
+  },
+  {
+    "id": "finality-refusal-ignores-equivocators",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)",
+    "replace": "return n - quorumOf(policy.quorum, n) + 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided"
+  },
+  {
+    "id": "finality-before-genesis-voted",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (beforeGenesis(f.t)) { decisions.set(f.id, 'refused'); continue }",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a fact dated before the genesis is refused whatever its votes, and a listing of one holds nothing; the nearest fact at the genesis is voted on"
+  },
+  {
+    "id": "finality-cut-moves-back",
+    "source": "packages/peer-session/src/finality-anchor-quorum.ts",
+    "find": "  const finalThroughMs = before !== null && !(r.finalThroughMs !== null && r.finalThroughMs >= before) ? before : r.finalThroughMs\n",
+    "replace": "  const finalThroughMs = r.finalThroughMs\n",
+    "suite": "packages/peer-session/src/finality-verifiers.test.ts",
+    "test": "the cut ratchets on the state: a fork that shortens the sealing chain leaves it, and the undo restores both"
+  },
+  {
     "id": "finality-unsigned-statement-taken",
     "source": "packages/peer-session/src/log-anchors.ts",
     "find": "if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'",
@@ -34,8 +74,8 @@
   {
     "id": "finality-late-write-folded",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": ".filter(r => decisions?.get(r.id) !== 'refused' && !(base && r.t <= base.throughMs))",
-    "replace": ".filter(r => !(base && r.t <= base.throughMs))",
+    "find": ".filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))",
+    "replace": ".filter(r => !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "refuses a fact backdated behind a closed window, the same way on every replica"
   },
@@ -80,44 +120,12 @@
     "test": "a signing device that lost its store signs nothing before it read its statements back"
   },
   {
-    "id": "finality-family-admission-authored-now",
-    "source": "packages/peer-session/src/log-session-foreign.ts",
-    "find": "[{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })",
-    "replace": "[{ relation: 'admit', principalHex, role }], {})",
-    "suite": "packages/peer-session/src/family-imports.test.ts",
-    "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
-  },
-  {
-    "id": "finality-refused-listing-holds-cut",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
-    "replace": "",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was"
-  },
-  {
-    "id": "finality-hidden-listing-holds-everything",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "cut = Math.min(cut, refusedThrough(id))",
-    "replace": "cut = Number.NEGATIVE_INFINITY",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time"
-  },
-  {
-    "id": "finality-refusal-ignores-equivocators",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)",
-    "replace": "return n - quorumOf(policy.quorum, n) + 1",
-    "suite": "packages/peer-session/src/log-anchors.test.ts",
-    "test": "one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided"
-  },
-  {
-    "id": "finality-before-genesis-voted",
-    "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (beforeGenesis(f.t)) { decisions.set(f.id, 'refused'); continue }",
-    "replace": "",
-    "suite": "packages/peer-session/src/log-finality.test.ts",
-    "test": "are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen"
+    "id": "finality-provisional-waits-for-final",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      materialized: () => this.#folded(operationId, first),",
+    "replace": "      materialized: () => this.#settled(operationId, first),",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "fences HTTP deliveries across a fork, preserves queued inputs and resumes with only the recorded bytes"
   },
   {
     "id": "finality-before-genesis-stored",
@@ -126,6 +134,14 @@
     "replace": "if (shown === -1) {",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis"
+  },
+  {
+    "id": "finality-copy-genesis-at-base",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "if (through !== null && !(genesis.createdAtMs > through)) {",
+    "replace": "if (through !== null && !(genesis.createdAtMs >= through)) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a base fact dated at or after the copy's creation (the same millisecond) is applied once"
   },
   {
     "id": "finality-shared-branch-submit-waits-final",
@@ -150,5 +166,197 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "never joins a branch from a base it cannot replay: a forged tail, another log's child or a child bound at another state is refused"
+  },
+  {
+    "id": "finality-program-body-unchecked",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "      if (programRef(b) !== program.ref) throw new Error(",
+    "replace": "      if (false) throw new Error(",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a body that does not stand for the ref is reported and decides nothing; the body that does decides"
+  },
+  {
+    "id": "finality-unavailable-program-unreported",
+    "source": "packages/peer-session/src/finality-runtime.ts",
+    "find": "          this.#report({ code: 'FINALITY_PROGRAM_UNAVAILABLE',",
+    "replace": "          void ({ code: 'FINALITY_PROGRAM_UNAVAILABLE',",
+    "suite": "packages/peer-session/src/finality-runtime.test.ts",
+    "test": "a body that does not stand for the ref is reported and decides nothing; the body that does decides"
+  },
+  {
+    "id": "finality-segment-resolves-latest-entry",
+    "source": "packages/peer-session/src/log-session-finality.ts",
+    "find": "input.resolve(b.verifier.verifier, b.from))",
+    "replace": "input.resolve(b.verifier.verifier, Number.POSITIVE_INFINITY))",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a binding to another build of the verifier, inline in its registry entry, decides from its segment on; one whose body is not to be had decides nothing and holds no write"
+  },
+  {
+    "id": "finality-certificate-quota-commitment-unchecked",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "    if (finalityExclusionCommitment(outcome.excluded) !== c.quota.excluded) fail('quota-mismatch')",
+    "replace": "    if (finalityExclusionCommitment(outcome.excluded) !== c.quota.excluded) void 0",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-certificate-quota-facts-partial",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "      if (facts.length !== map.size || facts.some(",
+    "replace": "      if (facts.some(",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-certificate-quota-optional",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "  if (quotaApplies(base) !== (c.quota !== null)) fail('quota')",
+    "replace": "  if (c.quota !== null && !quotaApplies(base)) fail('quota')",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate counts the guest limits again from the held facts and commits only to what they exclude"
+  },
+  {
+    "id": "finality-certificate-quota-past-cut",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "[...provisional].filter(id => (timeOf.get(id) ?? Number.POSITIVE_INFINITY) <= window)",
+    "replace": "[...provisional]",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a finality certificate excludes guest facts only up to the shared cut of the public domains and agrees with the session's committed decisions while one domain lags"
+  },
+  {
+    "id": "finality-peer-body-not-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (cas !== undefined) await putBlobDag(cas, bytes, 'public')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write"
+  },
+  {
+    "id": "finality-body-sources-in-turn",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const sources: Promise<Uint8Array | null>[] = [...this.#bodyPeers].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))",
+    "replace": "    const sources: Promise<Uint8Array | null>[] = [[...this.#bodyPeers].reduce<Promise<Uint8Array | null>>((prev, peer) => prev.then(b => b ?? peer.fetchBody(ref, { signal: cancel.signal })), Promise.resolve(null))]",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a body only a linked peer holds is fetched from it, checked, kept and served on, while a silent peer is not waited for; one nobody holds is unavailable at once and holds no write"
+  },
+  {
+    "id": "finality-before-genesis-past-ceiling",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const authorityFinal = Math.max(authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY, genesisFloor)",
+    "replace": "    const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "are refused as before_genesis at once on every replica, never fold, never hold the cut, and stay refused after a reopen"
+  },
+  {
+    "id": "finality-bench-wait-check-blind",
+    "source": "packages/verify/src/bench-finality-waits.ts",
+    "find": "  return source.match(/\\bwhenFinal\\(/gu)?.length ?? 0\n",
+    "replace": "  return source.length < 0 ? 1 : 0\n",
+    "suite": "packages/verify/src/bench-finality-waits.test.ts",
+    "test": "finds no whenFinal( call in bench/*.ts or check-bench-regression.ts beyond the allowlist"
+  },
+  {
+    "id": "finality-family-import-dated-original",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "      authorTime: session.authorNow(domain),\n      target: { kind: 'log', logId: session.logId },\n      label: 'public',\n      parts: [{ kind: 'import', fact }],",
+    "replace": "      authorTime: fact.authorTime,\n      target: { kind: 'log', logId: session.logId },\n      label: 'public',\n      parts: [{ kind: 'import', fact }],",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a final parent write enters a copy that wrote after it, on every replica"
+  },
+  {
+    "id": "finality-family-admission-backdated",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "    const res = await session.submitAuthority(admitAs(principalHex, role))",
+    "replace": "    const res = await session.submitAuthority(admitAs(principalHex, role), { authorTimeMs: Math.max(0, Math.min(...facts.filter(f => indexes.includes(f.index)).map(f => f.fact.authorTime ?? 0)) - 1) })",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an admission and the imports it lets in hold whatever the copy's signer closes between them"
+  },
+  {
+    "id": "finality-family-refusal-reported-imported",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "      if (refused !== undefined) {",
+    "replace": "      if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a command this log refuses is never reported imported"
+  },
+  {
+    "id": "finality-family-import-folded-twice",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {",
+    "replace": "        } else if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "finality-family-import-unremembered",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "          if (importedId !== null) this.#imported.add(importedId)",
+    "replace": "          void importedId",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "finality-family-held-then-imported",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "        } else if (imported !== null && imported.target.kind === 'family' && (imported.target.logId ?? imported.target.rootLogId) === this.logId) {",
+    "replace": "        } else if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a hand-signed import of a command the fold holds as itself is refused, also from a checkpoint"
+  },
+  {
+    "id": "finality-family-fold-not-home",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "        } else if (imported === null && fact.target.kind === 'family' && !this.#isHome(fact.target)) {",
+    "replace": "        } else if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a hand-signed import of a command the fold holds as itself is refused, also from a checkpoint"
+  },
+  {
+    "id": "finality-family-importer-unchecked",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "            if (standing !== undefined || !params.authority.can(importerHex, 'write', part.topic, params.authorityPosition)) {",
+    "replace": "            if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "only a member writing the topic imports, and only a command its author may write here"
+  },
+  {
+    "id": "finality-family-import-guest-judged-as-importer",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "        const standingOf: SignedFact = imported === null ? fact : { ...imported, target: fact.target }",
+    "replace": "        const standingOf: SignedFact = fact",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "an imported guest command counts toward the guest limits in the import's window"
+  },
+  {
+    "id": "finality-family-import-author-unchecked-at-service",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (imported !== null) {\n      const authorHex = bytesToHex(imported.author)",
+    "replace": "    if (false) {\n      const authorHex = bytesToHex(imported!.author)",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "only a member writing the topic imports, and only a command its author may write here"
+  },
+  {
+    "id": "finality-family-raw-outside-home",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  return familyHomeOf(target) === genesis.logId\n",
+    "replace": "  return true\n",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a base fact dated at or after the copy's creation (the same millisecond) is applied once"
+  },
+  {
+    "id": "finality-family-own-imported",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  if (familyHomeOf(inner.target) === genesis.logId) {",
+    "replace": "  if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "only a member writing the topic imports, and only a command its author may write here"
+  },
+  {
+    "id": "finality-family-import-before-genesis",
+    "source": "packages/peer-session/src/log-session-genesis.ts",
+    "find": "  if ((inner.authorTime ?? 0) < genesis.createdAtMs) {",
+    "replace": "  if (false) {",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a base fact dated at or after the copy's creation (the same millisecond) is applied once"
   }
 ]

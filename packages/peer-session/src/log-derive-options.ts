@@ -1,6 +1,14 @@
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log-session.js'
 
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
+type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
+const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['verifierWasm', 'loadVerifier', 'precompiledModules', 'trustedJetImages', 'fuel'])
+
+/** Refuse `derive.processProofs` with a key it does not know (`OPTION_UNKNOWN:<key>`): the capture below copies known keys only. */
+export function assertProcessProofOptions(proofs: ProcessProofs | undefined, where: string): void {
+  assertKnownOptions(proofs, PROCESS_PROOF_OPTIONS, where)
+}
 
 /** Capture local policy before open() awaits any imports or a later log binding creates its table. */
 export function captureLogDeriveOptions(options: Options): Options {

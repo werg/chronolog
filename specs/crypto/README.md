@@ -60,11 +60,14 @@ Extend the parser and its tests before introducing additional syntax.
 
 The pinned native tools verified all nine Tamarin lemmas and eight ProVerif
 obligations on 2026-12-11. Both negative controls produced the expected
-refutations. The CI log records the results for each revision.
+refutations. `group_lockbox.spthy` (four lemmas, with its own negative control)
+was added afterwards and awaits its first native run. The CI log records the
+results for each revision.
 
 | Model | Verified obligations | Scope |
 | --- | --- | --- |
 | `key_chain_and_groups.spthy` | Five: removal secrecy, from-join secrecy, mandatory ML-KEM-768, two decryption witnesses | Initial epoch, linked removal rotation and unlinked newcomer admission; registered devices and rule instances are unbounded, but epoch labels are abstract fixed cases |
+| `group_lockbox.spthy` | Four: epoch-key secrecy, only the committed key opens, sole ML-KEM-768 suite, and a recipient decryption witness | Page-log lockboxes (`chronolog/lockbox/v4`): suite, log, group, epoch, recipient and key commitment bound into the box; any number of devices, epochs and re-seals; a compromised member may build boxes. Keyrings are ordinary recipients (who receives a lockbox is an authority rule). The pseudonym seed is not modelled |
 | `treekem_epochs.spthy` | Two: epoch secrecy and a recipient decryption witness | One abstract updater/sibling path-secret distribution, using ideal ML-KEM-768 boxes |
 | `branch_scope_isolation.spthy` | Two: parent-content secrecy and child-epoch decryption witness | Distinct parent-member and child-only key roles; compromising child-only members does not reveal parent content while parent members remain uncompromised |
 | `anonymous_envelopes.pv` | Observational equivalence | One padded envelope, two possible authors and an honest-but-curious observer without the epoch key; the content the envelope declares in clear is the same in both worlds (it is what the observer learns) |
@@ -81,10 +84,12 @@ of an actual holder of the relevant key to explain its disclosure.
 
 ## Negative controls
 
-Every native run also checks two temporary copies. One grants the parent epoch
+Every native run also checks three temporary copies. One grants the parent epoch
 to a child-only member. Tamarin must refute
-`child_grant_never_leaks_parent_content`. The other omits the settlement digest
-comparison. ProVerif must refute the `DigestAccepted` correspondence while the
+`child_grant_never_leaks_parent_content`. One drops the lockbox suite check
+(`LOCKBOX_SUITE_UNSUPPORTED`). Tamarin must refute
+`lockbox_sole_post_quantum_suite` while the other lockbox lemmas still hold. The
+other omits the settlement digest comparison. ProVerif must refute the `DigestAccepted` correspondence while the
 payload secrecy and origin queries remain true. A process error, inconclusive
 answer or unrelated refutation fails the control.
 

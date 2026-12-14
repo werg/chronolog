@@ -1,5 +1,5 @@
 /**
- * One-time npm bootstrap helper for Chronolog's 14 publishable packages.
+ * One-time npm bootstrap helper for Chronolog's 12 publishable packages.
  *
  * npm OIDC Trusted Publishing can only be attached after a package name exists on
  * npmjs.com. Run this script once from a logged-in `npm login` session (after
@@ -30,11 +30,9 @@ const { values } = parseArgs({
 
 const buildFlags = values['allow-dirty'] ? ['--allow-dirty'] : ['--release']
 if (!values['skip-build']) {
-  process.stdout.write('Building all 13 package archives...\n')
+  process.stdout.write('Building all 11 package archives...\n')
   execFileSync(process.execPath, ['tools/package-peer-session.mjs', ...buildFlags, '--output', 'artifacts/peer-session'], { cwd: root, stdio: 'inherit' })
   execFileSync(process.execPath, ['tools/package-pack.mjs', ...buildFlags, '--output', 'artifacts/pack'], { cwd: root, stdio: 'inherit' })
-  execFileSync(process.execPath, ['tools/package-signals.mjs', ...buildFlags, '--output', 'artifacts/signals'], { cwd: root, stdio: 'inherit' })
-  execFileSync(process.execPath, ['tools/package-consensus-engines.mjs', ...buildFlags, '--output', 'artifacts/consensus-engines'], { cwd: root, stdio: 'inherit' })
   execFileSync(process.execPath, ['tools/package-standalone.mjs', '--all', ...buildFlags, '--output', 'artifacts/standalone'], { cwd: root, stdio: 'inherit' })
 }
 
@@ -46,8 +44,6 @@ const dirs = [
   'artifacts/standalone/prolly',
   'artifacts/standalone/datalog',
   'artifacts/standalone/kernel',
-  'artifacts/signals',
-  'artifacts/consensus-engines',
   'artifacts/standalone/sqlite-cas',
   'artifacts/standalone/materializer',
   'artifacts/standalone/derivations',
@@ -90,5 +86,5 @@ if (newlyPublished.length > 0) {
     process.stdout.write(`  https://www.npmjs.com/package/${name}/access\n`)
   }
 } else {
-  process.stdout.write('\nAll 14 packages are already published at their current manifest versions.\n')
+  process.stdout.write('\nAll 12 packages are already published at their current manifest versions.\n')
 }

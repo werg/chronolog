@@ -1,66 +1,97 @@
 /* global self, WebAssembly, fetch */
-import { createApplicationSession, createBuiltinRuntime, createLogGenesis, openApplicationDevice, MemoryBytesStore, sqliteProvider } from '@chronolog/peer-session'
-import { seatTopics, seatHolder } from '../seat-log.mjs'
-import { initializePolicy, requestSeat, admissionQuery } from './policies.mjs'
+import {
+  AUTHORITY_DOMAIN, computeFactId, createBuiltinRuntime, createLog, createLogIdentity,
+  LogApplicationSession, LogService, MemoryBytesStore, sqliteProvider,
+  admitAs,
+} from '@chronolog/peer-session'
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/peer-session/kernel'
+import { reserveSeat } from '../seat-log.mjs'
+import { admissionQuery, initializePolicy, reservationView, start } from './policies.mjs'
 
-const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-const member = { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true }
+const identity = createLogIdentity()
+let clock = 1_000
+const now = () => clock
+const host = new LogService({ now })
 const wasmModule = await WebAssembly.compile(await (await fetch('quickjs.wasm')).arrayBuffer())
-// SQLite-CAS loads when a policy's reducers first need it
 const builtins = createBuiltinRuntime({ providers: [sqliteProvider({ url: 'sqlite-cas.wasm' })] })
-const sessions = {}, arrivals = new Map()
+const sessions = {}, views = {}
+const arrivals = []
 const policies = Object.keys(admissionQuery)
-async function receive({ id, name, time, facts }) {
-  if (arrivals.has(id)) return
-  for (const policy of policies) await sessions[policy].mergeFacts(facts)
-  arrivals.set(id, { id, name, time })
+
+async function factsOf(app, domain, ids) {
+  return (await app.session.peerFacts(domain, ids)).facts
 }
+async function ingest(app, domain, facts) {
+  const { rejected } = await app.session.ingestPeerFacts(domain, facts)
+  if (rejected) throw new Error('Invalid signed facts')
+}
+
+async function open(genesis, policy, authority) {
+  const sandbox = new QuickJsSandbox({ wasmModule, builtins })
+  const app = await LogApplicationSession.open({
+    identity, genesis, host, now, store: new MemoryBytesStore(), sandbox, builtins, syncIntervalMs: 0,
+  })
+  sessions[policy] = app
+  const imports = await seedStandardModules(app.cas)
+  await app.sync()
+  if (!authority && policy === 'strict') {
+    await app.bindTopic({ topic: 'seats', module: imports['chronolog/sql'], imports })
+  }
+  app.setOnline(false)
+  if (authority) await ingest(app, AUTHORITY_DOMAIN, authority)
+  return app
+}
+
+async function exchange(facts) {
+  for (const app of Object.values(sessions)) await ingest(app, 'app', facts)
+  for (const fact of facts) {
+    const id = computeFactId(fact)
+    if (!arrivals.includes(id)) arrivals.push(id)
+  }
+}
+
 async function handle({ action, input }) {
   switch (action) {
-    case 'identity': return member
-    case 'genesis': {
-      const log = await createLogGenesis({ creator: { ...member, administrator: true }, members: [input], privateLog: false, topics: seatTopics })
-      return { genesis: log.genesisBytes, casNodes: log.casNodes }
-    }
-    case 'open':
+    case 'identity': return identity.publicKeyHex
+    case 'create': {
+      const genesis = await createLog(host, {
+        creator: identity, finality: 'none',
+        domains: [{ domain: 'app', isDefaultDomain: true, topics: ['seats'] }],
+        initialAuthority: admitAs(input, 'writer'),
+      })
+      const schemas = {}
       for (const policy of policies) {
-        const replica = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
-          managedSigner: device.identity, managedWrapKey: device.wrapKey })
-        sessions[policy] = await createApplicationSession({ device: replica, ...input, wasmModule, builtins })
+        const app = await open(genesis, policy)
+        const schema = await initializePolicy(app, policy)
+        schemas[policy] = await factsOf(app, 'app', [schema.id])
+        views[policy] = reservationView(app)
+        await views[policy].ready()
+      }
+      const ids = sessions.strict.session.peerItems(AUTHORITY_DOMAIN).map(item => item.id)
+      clock = start + 10_000_000
+      return { genesis, schemas, authority: await factsOf(sessions.strict, AUTHORITY_DOMAIN, ids) }
+    }
+    case 'bootstrap': {
+      await host.openLog({ genesis: input.genesis })
+      clock = start + 10_000_000
+      for (const policy of policies) {
+        const app = await open(input.genesis, policy, input.authority)
+        await ingest(app, 'app', input.schemas[policy])
+        views[policy] = reservationView(app)
+        await views[policy].ready()
       }
       return
-    case 'schema': {
-      const facts = {}
-      for (const policy of policies) {
-        await initializePolicy(sessions[policy], policy)
-        facts[policy] = await sessions[policy].exportFacts()
-      }
-      return facts
     }
-    case 'bootstrap':
-      for (const policy of policies) await sessions[policy].mergeFacts(input[policy])
-      return
     case 'reserve': {
-      const op = await requestSeat(sessions.strict, input.name, input.time)
-      const facts = await sessions.strict.exportFactsById('public', [op.id])
-      await receive({ id: op.id, ...input, facts })
-      return
+      const op = await reserveSeat(sessions.strict, input.name, start + input.time)
+      return exchange(await factsOf(sessions.strict, 'app', [op.id]))
     }
-    case 'export': return Promise.all([...arrivals.values()].map(async entry => ({
-      ...entry, facts: await sessions.strict.exportFactsById('public', [entry.id]),
-    })))
-    case 'merge':
-      for (const entry of input) await receive(entry)
-      return
+    case 'export': return factsOf(sessions.strict, 'app', arrivals)
+    case 'merge': return exchange(input)
     case 'view': {
-      const session = sessions[input]
-      const history = await Promise.all([...arrivals.values()].map(async ({ id, name }) => {
-        const op = await session.inspectOperation(id)
-        return { id, name, time: String(op.authorTimestampMs), outcome: op.materialized.rejectionCode ?? op.materialized.outcome }
-      }))
-      const waitlist = await session.query('seats.sql', { sql: 'SELECT name FROM waitlist ORDER BY name', format: 'objects' })
-      return { holder: await seatHolder(session), waitlist: waitlist.value.rows.map(row => row.name),
-        history, root: session.partitionRoots().public.stateRoot, rule: admissionQuery[input] }
+      const { value: { holder, waitlist, root, requests } } = await views[input].refresh()
+      const history = arrivals.map(id => requests.find(event => event.id === id))
+      return { holder, waitlist, history, root, rule: admissionQuery[input] }
     }
     default: throw new Error('Unknown action')
   }

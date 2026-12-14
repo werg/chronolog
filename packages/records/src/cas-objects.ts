@@ -9,7 +9,7 @@ import {
   compareEntryKeys,
 } from '@chronolog/canonical'
 import { computeCasHash, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
-import { CasMissingNodeError } from './cas-map.js'
+import { CasMissingNodeError } from './cas-errors.js'
 import { derivationNodeShapeError, type DERIVATION_PROFILES } from './derivation-shape.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
@@ -1313,7 +1313,7 @@ export function assertValidDerivationNode(drv: ChronologDerivationNode): Chronol
 }
 
 /**
- * Canonical CBOR. `chronolog/builders` and `chronolog/publications` decode it in consensus
+ * Canonical CBOR. `chronolog/publications` decodes it in consensus
  * (`std/programs/shared/drv-node.mjs`) and validate it with the same `derivationNodeShapeError`.
  */
 export function encodeDerivationNode(drv: ChronologDerivationNode): {

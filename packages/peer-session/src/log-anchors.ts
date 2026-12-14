@@ -10,14 +10,14 @@
  * no fact is both on two replicas even when `e` signers show them different chains, and every
  * replica holding the same statements decides the same. Nothing here reads a clock.
  */
-import { bytesToHex, concatBytes, equalBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
 
-/** Who anchors a log or domain, and how its windows close (genesis `settlement`, `DomainSpec.settlement`). */
+/** Who anchors a log or domain, and how its windows close (genesis `settlement`, `DomainRecord.settlement`). */
 export type SettlementPolicy =
   | 'none'
   | {
@@ -41,6 +41,17 @@ export type SettlementPolicy =
       readonly equivocators?: number
     }
 
+type SettlementPolicyBag = Exclude<SettlementPolicy, 'none'>
+const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])
+const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'keys'])
+
+/** Refuse a finality policy given as an option with a key it does not know (`OPTION_UNKNOWN:<key>`), its signers included. */
+export function assertSettlementOptions(policy: SettlementPolicy | undefined, where: string): void {
+  if (policy === undefined || policy === 'none') return
+  assertKnownOptions(policy, SETTLEMENT_POLICY_OPTIONS, where)
+  assertKnownOptions(policy.signers, SETTLEMENT_SIGNER_OPTIONS, `${where} signers`)
+}
+
 export interface ResolvedSettlement {
   readonly roles: readonly SettlementSignerRole[]
   readonly keys: readonly string[]
@@ -60,8 +71,13 @@ export const DEFAULT_SETTLEMENT = Object.freeze({
   maxFutureSkewMs: 60_000,
 }) satisfies SettlementPolicy
 
+/** The timing options of `notaryPolicy` and `committeePolicy`: the policy less its signers and quorum. */
+export type SettlementTimingOptions = Omit<SettlementPolicyBag, 'signers' | 'quorum'>
+const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])
+
 /** A policy where one key (typically a service's `anchorKeyHex`) anchors alone. */
-export function notaryPolicy(keyHex: string, options: Omit<Exclude<SettlementPolicy, 'none'>, 'signers' | 'quorum'> = {}): SettlementPolicy {
+export function notaryPolicy(keyHex: string, options: SettlementTimingOptions = {}): SettlementPolicy {
+  assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'notaryPolicy')
   return { ...options, signers: { keys: [keyHex] }, quorum: 1 }
 }
 
@@ -70,7 +86,8 @@ export function notaryPolicy(keyHex: string, options: Omit<Exclude<SettlementPol
  * members unless `options.equivocators` says otherwise (as a consensus engine's validators do;
  * capped at `q - 1` by `equivocatorsOf`).
  */
-export function committeePolicy(keys: readonly string[], quorum: SettlementQuorum, options: Omit<Exclude<SettlementPolicy, 'none'>, 'signers' | 'quorum'> = {}): SettlementPolicy {
+export function committeePolicy(keys: readonly string[], quorum: SettlementQuorum, options: SettlementTimingOptions = {}): SettlementPolicy {
+  assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'committeePolicy')
   return { equivocators: Math.floor((keys.length - 1) / 3), ...options, signers: { keys: [...keys] }, quorum }
 }
 
@@ -204,6 +221,15 @@ export function signAnchorStatement(signer: { readonly publicKey: Uint8Array; re
   return statement
 }
 
+/** The statement's signature as a compute pool check (`prewarmSignatures`), or null when it is malformed. */
+export function anchorSignatureCheck(s: AnchorStatement): { readonly mldsa: { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array } } | null {
+  try {
+    return anchorStatementProblem(s) === null ? { mldsa: { publicKey: hexToBytes(s.signer), message: statementBytes(s), signature: s.signature } } : null
+  } catch {
+    return null
+  }
+}
+
 export function verifyAnchorStatement(s: AnchorStatement): boolean {
   try {
     return anchorStatementProblem(s) === null && verifyMLDSA65Sync(hexToBytes(s.signer), statementBytes(s), s.signature)
@@ -243,9 +269,13 @@ export class AnchorBook {
   readonly #equivocations: AnchorEquivocation[] = []
   #version = 0
 
-  constructor(logId: string, domain: string) {
+  /** Called with each item the book links (a statement appended to its chain, a fork found). */
+  readonly #onEvidence: ((e: AnchorEvidence) => void) | undefined
+
+  constructor(logId: string, domain: string, onEvidence?: (e: AnchorEvidence) => void) {
     this.logId = logId
     this.domain = domain
+    this.#onEvidence = onEvidence
   }
 
   /** Changes whenever a statement is taken (callers cache decisions on it). */
@@ -311,11 +341,14 @@ export class AnchorBook {
     c.hashes.push(hash)
     for (const [id, t] of s.covers) if (!c.listed.has(id)) c.listed.set(id, { seq: s.seq, t })
     this.#version++
+    this.#onEvidence?.({ kind: 'statement', signer: s.signer, seq: s.seq, atMs: s.atMs, covers: s.covers })
     return 'added'
   }
 
   #fork(c: Chain, seq: number, a: AnchorStatement, b: AnchorStatement): void {
+    const before = c.forkedAt
     c.forkedAt = Math.min(seq, c.forkedAt ?? seq)
+    if (c.forkedAt !== before) this.#onEvidence?.({ kind: 'fork', signer: a.signer, seq: c.forkedAt })
     if (this.#equivocations.some(e => e.signer === a.signer && e.seq === seq)) return
     this.#equivocations.push({ domain: this.domain, signer: a.signer, seq, a, b })
     this.#version++
@@ -418,6 +451,166 @@ export class AnchorBook {
     }
     return out
   }
+
+  /**
+   * What the finality verifier is fed (docs/SOVEREIGN_DOMAINS.md §3): every linked statement in seq
+   * order per signer, then each signer's fork position. A verifier fed this evidence holds the same
+   * state as one fed it statement by statement through `onEvidence`.
+   */
+  evidence(): AnchorEvidence[] {
+    const out: AnchorEvidence[] = []
+    for (const [signer, c] of this.#chains) {
+      for (const st of c.statements) out.push({ kind: 'statement', signer, seq: st.seq, atMs: st.atMs, covers: st.covers })
+    }
+    for (const [signer, c] of this.#chains) if (c.forkedAt !== null) out.push({ kind: 'fork', signer, seq: c.forkedAt })
+    return out
+  }
+}
+
+// --- The anchor-quorum verifier: its state, its rules and the final cut ---
+
+/**
+ * One item of anchor evidence a finality verifier absorbs (docs/SOVEREIGN_DOMAINS.md §3): a
+ * statement linked to its signer's chain (signature and link checked by `AnchorBook`), or the seq
+ * from which a signer's chain is forked (its two statements there prove it equivocated).
+ */
+export type AnchorEvidence =
+  | { readonly kind: 'statement'; readonly signer: string; readonly seq: number; readonly atMs: number; readonly covers: readonly AnchorCover[] }
+  | { readonly kind: 'fork'; readonly signer: string; readonly seq: number }
+
+interface VoteChain {
+  readonly atMs: number[]
+  readonly covers: (readonly AnchorCover[])[]
+  /** First seq listing each id, with the listed time. */
+  readonly listed: Map<string, { readonly seq: number; readonly t: number | null }>
+  forkedAt: number | null
+}
+
+/**
+ * The anchor-quorum verifier's state: per signer the chain of statement times and listings it was
+ * fed, its fork position, and the final cut it last decided (the verifier's cut ratchets on it).
+ * It answers `decideDomain` as an `AnchorBook` does, from the evidence alone. The pinned program
+ * (`rust/finality-verifiers`) keeps the same state in bytes; `encodeAnchorQuorumState` writes both.
+ */
+export class AnchorChains {
+  readonly #chains = new Map<string, VoteChain>()
+  /** The last final cut decided (null: none yet). A cut never moves back. */
+  cut: number | null = null
+
+  static of(evidence: Iterable<AnchorEvidence>): AnchorChains {
+    const chains = new AnchorChains()
+    for (const e of evidence) chains.absorb(e)
+    return chains
+  }
+
+  /**
+   * Take one item: a statement extends its signer's chain only at the next seq (the book links
+   * them in order); a fork only ever moves earlier. Returns an undo for the change, or null.
+   */
+  absorb(e: AnchorEvidence): (() => void) | null {
+    let c = this.#chains.get(e.signer)
+    const created = c === undefined
+    if (c === undefined) c = { atMs: [], covers: [], listed: new Map(), forkedAt: null }
+    if (e.kind === 'fork') {
+      if (c.forkedAt !== null && c.forkedAt <= e.seq) return null
+      const before = c.forkedAt
+      c.forkedAt = e.seq
+      if (created) this.#chains.set(e.signer, c)
+      const chain = c
+      return () => { chain.forkedAt = before; if (created) this.#chains.delete(e.signer) }
+    }
+    if (e.seq !== c.atMs.length) return null
+    if (created) this.#chains.set(e.signer, c)
+    c.atMs.push(e.atMs)
+    c.covers.push(e.covers)
+    const added: string[] = []
+    for (const [id, t] of e.covers) if (!c.listed.has(id)) { c.listed.set(id, { seq: e.seq, t }); added.push(id) }
+    const chain = c
+    return () => {
+      chain.atMs.pop()
+      chain.covers.pop()
+      for (const id of added) chain.listed.delete(id)
+      if (created) this.#chains.delete(e.signer)
+    }
+  }
+
+  /** Every signer fed, ascending. */
+  signers(): string[] { return [...this.#chains.keys()].sort() }
+
+  /** A signer's chain as fed: statement times and listings in seq order, and its fork position. */
+  chain(signer: string): { readonly atMs: readonly number[]; readonly covers: readonly (readonly AnchorCover[])[]; readonly forkedAt: number | null } | undefined {
+    return this.#chains.get(signer)
+  }
+
+  #usable(signer: string): number {
+    const c = this.#chains.get(signer)
+    if (c === undefined) return 0
+    return c.forkedAt === null ? c.atMs.length : Math.min(c.forkedAt, c.atMs.length)
+  }
+
+  /** The time of the signer's last usable statement, or -Infinity. */
+  latestAtMs(signer: string): number {
+    const length = this.#usable(signer)
+    return length === 0 ? Number.NEGATIVE_INFINITY : this.#chains.get(signer)!.atMs[length - 1]!
+  }
+
+  /**
+   * `signer`'s vote on a fact with author time `t` known by `aliases`: `accept` when it listed it
+   * (with a matching time) no later than its first statement dated `t + slackMs`, `veto` when that
+   * statement exists and it had not, else null.
+   */
+  vote(signer: string, aliases: readonly string[], t: number, slackMs: number): 'accept' | 'veto' | null {
+    const length = this.#usable(signer)
+    if (length === 0) return null
+    const c = this.#chains.get(signer)!
+    let cover = Number.POSITIVE_INFINITY
+    for (const id of aliases) {
+      const at = c.listed.get(id)
+      if (at !== undefined && at.seq < length && (at.t === null || at.t === t)) cover = Math.min(cover, at.seq)
+    }
+    const deadline = deadlineOf(c.atMs, length, t + slackMs)
+    if (deadline === null) return cover < Number.POSITIVE_INFINITY ? 'accept' : null
+    return deadline >= cover ? 'accept' : 'veto'
+  }
+
+  /** As `AnchorBook.vetoesThrough`, over the chain as fed. */
+  vetoesThrough(signer: string, id: string, slackMs: number): number {
+    const length = this.#usable(signer)
+    if (length === 0) return Number.NEGATIVE_INFINITY
+    const c = this.#chains.get(signer)!
+    const at = c.listed.get(id)
+    const before = at !== undefined && at.seq < length ? at.seq - 1 : length - 1
+    return before < 0 ? Number.NEGATIVE_INFINITY : c.atMs[before]! - slackMs
+  }
+
+  /** Every id any usable chain lists, with the times listed for it. */
+  listed(): Map<string, Set<number | null>> {
+    const out = new Map<string, Set<number | null>>()
+    for (const [signer, c] of this.#chains) {
+      const length = this.#usable(signer)
+      for (const [id, at] of c.listed) {
+        if (at.seq >= length) continue
+        let times = out.get(id)
+        if (times === undefined) out.set(id, times = new Set())
+        times.add(at.t)
+      }
+    }
+    return out
+  }
+}
+
+/** What `decideDomain` reads of the statements: an `AnchorBook`, or the verifier's `AnchorChains`. */
+export type AnchorVotes = Pick<AnchorBook, 'latestAtMs' | 'vote' | 'listed' | 'vetoesThrough'>
+
+/** The first seq below `length` with `atMs >= at` (a chain's times never decrease), or null. */
+function deadlineOf(atMs: readonly number[], length: number, at: number): number | null {
+  let lo = 0, hi = length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (atMs[mid]! >= at) hi = mid
+    else lo = mid + 1
+  }
+  return lo < length ? lo : null
 }
 
 // --- Decisions and the final cut ---
@@ -479,8 +672,8 @@ export interface DomainDecisions {
  * final cut, for an application domain).
  */
 export function decideDomain(input: {
-  readonly book: AnchorBook
-  readonly policy: ResolvedSettlement
+  readonly book: AnchorVotes
+  readonly policy: Pick<ResolvedSettlement, 'quorum' | 'slackMs' | 'equivocators'>
   readonly facts: readonly HeldFact[]
   readonly segments: readonly SignerSegment[]
   readonly signersKnownThrough: number

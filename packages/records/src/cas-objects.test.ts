@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { Buffer } from 'node:buffer'
 import {
   casRef,
   computeBlobDagHash,
@@ -44,12 +45,12 @@ describe('Unified CAS Merkle-DAG objects', () => {
     }
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
     const stored = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(program.hash),
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
       inputs: [{ name: 'files', ref: tree.ref }], params,
       limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
     })
     const decoded = decodeDerivationNode((await cas.get(stored.hash))!.bytes)
-    expect(decoded.profile).toBe('wasi-proc-v1')
+    expect(decoded.profile).toBe('wasi-proc-v2')
     expect(decoded.params).toEqual(params)
     expect(Object.getPrototypeOf(decoded.params.env)).toBe(Object.prototype)
     expect(Object.hasOwn(decoded.params.env as object, '__proto__')).toBe(true)
@@ -63,6 +64,24 @@ describe('Unified CAS Merkle-DAG objects', () => {
     expect(Object.keys(namedInputs)).toEqual(names)
     expect(Object.hasOwn(namedInputs, '__proto__')).toBe(true)
     expect(namedInputs.__proto__).toBe(tree.ref)
+  })
+
+  it('refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
+    const node = { format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash), inputs: [], params: {},
+      limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true } as const
+    const refused = await putDerivationNode(cas, { ...node, profile: 'wasi-proc-v1' } as unknown as typeof node).then(() => null, (e: unknown) => e)
+    expect(String(refused)).toContain('DRV_PROFILE_INVALID:wasi-proc-v1')
+    // The same canonical bytes with the profile spelled v1 (same length, so still canonical CBOR)
+    const stored = await putDerivationNode(cas, node)
+    const bytes = (await cas.get(stored.hash))!.bytes
+    const v2 = new TextEncoder().encode('wasi-proc-v2')
+    const at = Buffer.from(bytes).indexOf(Buffer.from(v2))
+    expect(at).toBeGreaterThan(0)
+    const v1 = Uint8Array.from(bytes)
+    v1.set(new TextEncoder().encode('wasi-proc-v1'), at)
+    expect(() => decodeDerivationNode(v1)).toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
   })
 
   it('pins portable tool schemas without changing the hash of packages that omit them', async () => {

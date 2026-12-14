@@ -9,15 +9,16 @@ export {
   WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
   PAGES_IMPORT_MODULE, ALLOWED_PAGES_IMPORTS,
 } from './wasm-instrumentation.js'
-export type { InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
+export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 
-import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   isJetOutcome,
   USAGE_COUNTER_KINDS,
   validateCostSchedule,
+  WASM_INSTRUCTIONS_PER_FUEL,
   type ChronologJet,
   type JetOutcome,
   type CostSchedule,
@@ -32,7 +33,7 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, isHostAllocationFailure, OperationalTimeoutError } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 
 export const WASM_BUILTIN_ID = 'wasm@1'
 
@@ -275,8 +276,8 @@ export function isHostStackOverflow(err: unknown): boolean {
 export const HOST_CALL_FUEL = 1
 /** Bytes processed by a host bridge (hashing, CAS, JSON transfer) per fuel unit. */
 export const HOST_BYTES_PER_FUEL = 32 * 1024
-/** Metered WASM instructions per fuel unit (one QuickJS interrupt tick is ~10k bytecodes). */
-export const WASM_INSTRUCTIONS_PER_FUEL = 10_000
+/** Metered WASM instructions per fuel unit: the kernel's constant, shared with the fold's meter. */
+export { WASM_INSTRUCTIONS_PER_FUEL }
 
 /** Deterministic fuel cost of one host bridge call that processes `bytes` bytes. */
 export function hostBytesFuel(bytes: number): number {
@@ -290,7 +291,12 @@ interface CompiledWasmEntry {
   readonly maxMemoryBytes: number
 }
 
-export interface WasmCallHostContext {
+export interface WasmPolicy {
+  /** A call may tighten the sandbox policy, never relax it. */
+  readonly forbidFloats?: boolean
+}
+
+export interface WasmCallHostContext extends WasmPolicy {
   readonly cas: ContentAddressedStore
   readonly readPartition: CasPartition | 'any'
   readonly writePartition: CasPartition
@@ -303,7 +309,7 @@ export interface WasmCallHostContext {
 
 export interface WasmReducerInvocationInput {
   readonly wasmHash: string
-  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict' | 'admit' | 'authorize' | 'authorizeLogTarget' | 'verify'
+  readonly method: 'reduce' | 'query' | 'describe' | 'onConflict'
   /** Lowercase-hex log id (envelope `logId`). */
   readonly logId: string
   readonly state: JsonValue
@@ -433,7 +439,7 @@ export function chargeWasmJetOutcome(fuel: FuelMeter, outcome: JetOutcome): void
  * - Strictly rejects any non-'chronolog' host imports (zero WASI, clock, network, or host FS).
  * - Instantiates fresh linear memory per invocation with memory & mandatory fuel enforcement.
  */
-export interface WasmSandboxOptions {
+export interface WasmSandboxOptions extends WasmPolicy {
   readonly maxCachedModules?: number
   /** Optional conforming JetRegistry for accelerated execution (bypassed when `auditMode: true`). */
   readonly jetRegistry?: JetRegistry
@@ -448,11 +454,13 @@ export class WasmSandbox {
   readonly #maxCachedModules: number
   readonly #jetRegistry: JetRegistry | undefined
   readonly #auditMode: boolean
+  readonly #forbidFloats: boolean
   readonly hostCapabilities: HostCapabilityProfile | undefined
 
   constructor(options: WasmSandboxOptions = {}) {
     this.#maxCachedModules = options.maxCachedModules ?? 128
     this.#jetRegistry = options.jetRegistry
+    this.#forbidFloats = options.forbidFloats === true
     this.#auditMode = options.auditMode === true
     this.hostCapabilities = options.hostCapabilities
   }
@@ -463,33 +471,65 @@ export class WasmSandbox {
 
   clearCache(): void {
     this.#moduleCache.clear()
+    this.#compileSync.clear()
   }
 
-  #compileOrGet(wasmHash: string, host: WasmCallHostContext): CompiledWasmEntry {
-    const existing = this.#moduleCache.get(wasmHash)
-    if (existing !== undefined) {
-      if (host.readPartition === 'public' && !host.cas.hasSync(wasmHash, 'public')) {
-        host.onMissingCas(wasmHash)
-      }
-      this.#moduleCache.delete(wasmHash)
-      this.#moduleCache.set(wasmHash, existing)
-      return existing
-    }
-    const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
-    const instrumented = instrumentWasmModule(bytes)
-    let mod: WebAssembly.Module
-    try {
-      mod = new WebAssembly.Module(instrumented.bytes)
-    } catch (err) {
-      throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
-    }
-    const entry: CompiledWasmEntry = { module: mod, byteLength: bytes.byteLength, maxMemoryBytes: instrumented.maxMemoryBytes }
-    this.#moduleCache.set(wasmHash, entry)
+  /** Keys whose asynchronous compile failed: compiled synchronously, so the refusal reads the same. */
+  readonly #compileSync = new Set<string>()
+
+  #remember(key: string, entry: CompiledWasmEntry): void {
+    this.#moduleCache.set(key, entry)
     while (this.#moduleCache.size > this.#maxCachedModules) {
       const oldest = this.#moduleCache.keys().next().value
       if (oldest === undefined) break
       this.#moduleCache.delete(oldest)
     }
+  }
+
+  #compileOrGet(wasmHash: string, host: WasmCallHostContext): CompiledWasmEntry {
+    const forbidFloats = this.#forbidFloats || host.forbidFloats === true
+    const key = `wasm-meter/v1:${WASM_MAX_CALL_DEPTH}:${host.maxMemoryBytes}:${forbidFloats ? 'strict' : 'default'}:${wasmHash}`
+    const existing = this.#moduleCache.get(key)
+    if (existing !== undefined) {
+      if (host.readPartition === 'public' && !host.cas.hasSync(wasmHash, 'public')) {
+        host.onMissingCas(wasmHash)
+      }
+      this.#moduleCache.delete(key)
+      this.#moduleCache.set(key, existing)
+      return existing
+    }
+    const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
+    const instrumented = instrumentWasmModule(bytes, { forbidFloats })
+    if (compileAsyncFirst(instrumented.bytes) && !this.#compileSync.has(key)) {
+      // Never compiled in the call: a `PendingWasmCompileError`, whose `compile()` the caller awaits
+      // before running the call again (which finds the entry here)
+      const byteLength = bytes.byteLength
+      const pending = new PendingWasmCompileError(async () => {
+        try {
+          const module = await compileWasm(instrumented.bytes, 'wasm-sandbox')
+          this.#remember(key, { module, byteLength, maxMemoryBytes: instrumented.maxMemoryBytes })
+        } catch {
+          this.#compileSync.add(key)
+        }
+      }, () => {
+        // Past the caller's restarts: compiled here, cached as after `compile()`; a module that does
+        // not compile is refused in the call, as on the sync-only path
+        try {
+          this.#remember(key, { module: compileWasmSync(instrumented.bytes, 'wasm-sandbox'), byteLength, maxMemoryBytes: instrumented.maxMemoryBytes })
+        } catch {
+          this.#compileSync.add(key)
+        }
+      })
+      throw pending
+    }
+    let mod: WebAssembly.Module
+    try {
+      mod = compileWasmSync(instrumented.bytes, 'wasm-sandbox')
+    } catch (err) {
+      throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
+    }
+    const entry: CompiledWasmEntry = { module: mod, byteLength: bytes.byteLength, maxMemoryBytes: instrumented.maxMemoryBytes }
+    this.#remember(key, entry)
     return entry
   }
 
@@ -563,7 +603,7 @@ export class WasmSandbox {
       },
     }
 
-    const instance = new WebAssembly.Instance(compiled.module, imports)
+    const instance = instantiateWasm(compiled.module, imports)
     const exportedMem = instance.exports.memory
     if (exportedMem instanceof WebAssembly.Memory) mem = exportedMem
     const g = instance.exports[WASM_FUEL_GLOBAL_EXPORT]
@@ -604,7 +644,7 @@ export class WasmSandbox {
     args: readonly number[],
     host: WasmCallHostContext,
   ): number {
-    if (!this.#auditMode && this.#jetRegistry !== undefined) {
+    if (!this.#auditMode && !this.#forbidFloats && !host.forbidFloats && this.#jetRegistry !== undefined) {
       const jet = this.#jetRegistry.resolve(wasmHash, { profileId: 'wasm-pure' })
       if (jet !== null) {
         const outcome = jet.invoke({ exportName, args }, host)
@@ -701,6 +741,8 @@ export class WasmSandbox {
       if (err !== null && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'MISSING_DEPENDENCY') {
         throw err
       }
+      // A module to compile asynchronously first: the call runs again after it
+      if (err instanceof PendingWasmCompileError) throw err
       // The device failed (storage, or memory the host could not allocate): never the program's outcome
       if (err instanceof HostFaultError) throw err
       if (isHostAllocationFailure(err)) throw new HostFaultError(`wasm: ${(err as Error).message}`, { cause: err })

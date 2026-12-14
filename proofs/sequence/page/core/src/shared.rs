@@ -1,10 +1,11 @@
-//! The pinned CBOR and expression rules of the v2 sequence core (`proofs/sequence/core/src/lib.rs`),
-//! copied verbatim: editing that file, even behind a feature, changes the pinned v2 images, so the
-//! page guests carry their own copy. `tools/sequence-proof-inputs.ts` hashes both; keep them equal
-//! (`packages/verify/src/sequence-proof-pins.test.ts` compares the function bodies).
-use chronolog_sequence_core::Expr;
+//! The CBOR, expression, hash and snapshot rules page guests share with the page replay: what the
+//! v2 sequence core defined (`hash`, `snapshot_commitment`, `Expr` and the CBOR helpers), moved
+//! here byte for byte so the page core stands alone. The vectors in `lib.rs`
+//! (`shared_rules_keep_the_v2_bytes`) pin the outputs the v2 core produced.
+use serde::{Deserialize, Serialize};
 use serde_cbor::Value as Cbor;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub type Result<T> = std::result::Result<T, String>;
 const MAX_BYTES: usize = 131072;
@@ -191,4 +192,56 @@ pub fn eval(e: &Expr, row: &Value, budget: &mut usize) -> Result<Value> {
                 .contains(b.as_str().ok_or("text_required")?))
         }
     })
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "op", deny_unknown_fields)]
+pub enum Expr {
+    #[serde(rename = "literal")]
+    Literal { value: Value },
+    #[serde(rename = "field")]
+    Field { path: Vec<String> },
+    #[serde(rename = "eq")]
+    Eq { left: Box<Expr>, right: Box<Expr> },
+    #[serde(rename = "lt")]
+    Lt { left: Box<Expr>, right: Box<Expr> },
+    #[serde(rename = "le")]
+    Le { left: Box<Expr>, right: Box<Expr> },
+    #[serde(rename = "add")]
+    Add { left: Box<Expr>, right: Box<Expr> },
+    #[serde(rename = "sub")]
+    Sub { left: Box<Expr>, right: Box<Expr> },
+    #[serde(rename = "mul")]
+    Mul { left: Box<Expr>, right: Box<Expr> },
+    #[serde(rename = "and")]
+    And { args: Vec<Expr> },
+    #[serde(rename = "or")]
+    Or { args: Vec<Expr> },
+    #[serde(rename = "not")]
+    Not { arg: Box<Expr> },
+    #[serde(rename = "contains")]
+    Contains { text: Box<Expr>, part: Box<Expr> },
+    #[serde(rename = "exists")]
+    Exists { path: Vec<String> },
+}
+pub fn hash(domain: &str, b: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update((domain.len() as u32).to_be_bytes());
+    h.update(domain);
+    h.update([0]);
+    h.update(b);
+    hex::encode(h.finalize())
+}
+/// Public snapshot opening: canonical JSON uses lexicographic object keys and safe integers.
+/// The snapshot is a records-topic projection, not a resumable TopicKernel execution checkpoint.
+pub fn snapshot_commitment(
+    source: &str,
+    coverage: &[String],
+    state: &Value,
+    salt: &[u8],
+) -> Result<String> {
+    need(salt.len() == 32, "snapshot_salt_length")?;
+    Ok(hash(
+        "chronolog/sequence-snapshot/v1",
+        &serde_json::to_vec(&(source, coverage, salt, state)).map_err(|_| "snapshot_encoding")?,
+    ))
 }

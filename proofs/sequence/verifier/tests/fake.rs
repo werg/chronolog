@@ -1,10 +1,10 @@
 #[test]
-fn fake_receipts_cannot_satisfy_either_recognized_sequence_image() {
+fn fake_receipts_cannot_satisfy_either_page_image() {
     for (image, journal) in [
-        (chronolog_sequence_verifier::AUTH_IMAGE_ID,
-            include_bytes!("../../fixtures/authenticate.journal").as_slice()),
-        (chronolog_sequence_verifier::IMAGE_ID,
-            include_bytes!("../../fixtures/attribute.journal").as_slice()),
+        (chronolog_sequence_verifier::PAGE_AUTH_IMAGE_ID,
+            include_bytes!("../../page/fixtures/page-authenticate.journal").as_slice()),
+        (chronolog_sequence_verifier::PAGE_IMAGE_ID,
+            include_bytes!("../../page/fixtures/page-tally.journal").as_slice()),
     ] {
         let claim = risc0_zkvm::ReceiptClaim::ok(image, journal.to_vec());
         let fake = risc0_zkvm::Receipt::new(

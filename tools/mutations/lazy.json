@@ -378,8 +378,8 @@
   {
     "id": "lazy-process-fuel-uncounted",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')\n      const usage = (output as { usage?: UsageVector } | null)?.usage\n      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)\n",
-    "replace": "      const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')\n",
+    "find": "      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)\n      const usage = (res.output as { usage?: UsageVector } | null)?.usage\n      if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)\n",
+    "replace": "      const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)\n",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
   }

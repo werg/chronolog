@@ -96,8 +96,8 @@ async function teamLog() {
   const genesis = await createLog(host, {
     creator: owner,
     // The service anchors alone with a short window: keys go out once admissions are final
-    settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
-    domains: [{ domain: 'notes', label: GROUP, isDefaultDomain: true, topics: ['notes'] }],
+    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
+    domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -141,7 +141,7 @@ describe('concurrent key delivery (Layer 3)', () => {
               await devices[act.by].sync()
               await devices[act.by].admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             } else if (act.kind === 'enroll') {
-              if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring, 'keyring:recovery')
+              if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring, { scope: 'recovery' })
             } else {
               // A sync keeps a failed delivery as its error rather than throwing it
               await devices[act.by].sync()

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
-import { utf8, compareEntryKeys } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, utf8, compareEntryKeys } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -16,7 +16,6 @@ import {
   type VerifyResultNode,
 } from '@chronolog/records'
 import type { verifyReducerPackage } from '@chronolog/materializer'
-import type { GenesisCasNode } from '@chronolog/peer-session'
 import { lintDeterminism, type DeterminismDiagnostic } from './linter.js'
 import { createLockfile, type ChronologLockEntry, type ChronologLockfile } from './lockfile.js'
 import { parseCanonicalTarball } from './tarball.js'
@@ -25,6 +24,11 @@ import {
   type PackBuildLock, type PackBuildParams,
 } from './pinned-build.js'
 
+export interface PackedCasNode {
+  readonly hash: string
+  readonly partition: CasPartition
+  readonly bytes: Uint8Array
+}
 
 export interface PackEntryInput {
   /** Absolute or cwd-relative path to an entry .ts/.js file on disk. */
@@ -89,7 +93,7 @@ export interface PackedEntryResult {
 
 export interface PackedBundleResult {
   readonly imports: Readonly<Record<string, string>>
-  readonly casNodes: readonly GenesisCasNode[]
+  readonly casNodes: readonly PackedCasNode[]
   readonly entries: Readonly<Record<string, PackedEntryResult>>
   readonly lockfile: ChronologLockfile
   readonly diagnostics: readonly DeterminismDiagnostic[]
@@ -141,7 +145,21 @@ async function gatherInputs(
  * Deterministically compile, lint, and pack TypeScript/JS reducers (including real npm dependencies)
  * into capability-attenuated `chronolog-pkg/v1` + `chronolog-drv/v2` CAS Merkle-DAGs and a lockfile.
  */
+const PACK_REDUCERS_OPTIONS = optionKeys<PackReducersOptions>()(['entries', 'cwd', 'cas', 'lint', 'includeDerivation', 'verify', 'external'])
+const PACK_ENTRY_OPTIONS = optionKeys<PackEntryInput>()([
+  'path', 'source', 'files', 'name', 'version', 'bundle', 'dependencies', 'builtins', 'verifySuiteRef', 'verifyExportName', 'partition',
+])
+const PACK_VERIFY_OPTIONS = optionKeys<PackVerifyOptions>()(['seeds', 'runsPerSeed', 'maxSteps', 'maxFuel', 'failOnRefuted'])
+
+/** Refuse `packReducers` options with a key they do not know (`OPTION_UNKNOWN:<key>`): the bag, each entry and `verify`. */
+function assertPackReducersOptions(options: PackReducersOptions): void {
+  assertKnownOptions(options, PACK_REDUCERS_OPTIONS, 'packReducers')
+  for (const [alias, entry] of Object.entries(options.entries ?? {})) assertKnownOptions(entry, PACK_ENTRY_OPTIONS, `packReducers entry ${alias}`)
+  assertKnownOptions(options.verify, PACK_VERIFY_OPTIONS, 'packReducers verify')
+}
+
 export async function packReducers(options: PackReducersOptions): Promise<PackedBundleResult> {
+  assertPackReducersOptions(options)
   const cwd = options.cwd ?? process.cwd()
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   const lintMode = options.lint ?? 'error'
@@ -152,7 +170,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
   const entriesOut: Record<string, PackedEntryResult> = {}
   const lockEntries: Record<string, ChronologLockEntry> = {}
   const allDiagnostics: DeterminismDiagnostic[] = []
-  const collectedNodes = new Map<string, GenesisCasNode>()
+  const collectedNodes = new Map<string, PackedCasNode>()
 
   for (const [alias, rawEntry] of Object.entries(options.entries).sort(compareEntryKeys)) {
     const entry: PackEntryInput = typeof rawEntry === 'string' ? { path: rawEntry } : rawEntry
@@ -289,11 +307,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
   }
 }
 
-/**
- * Ingest a canonical npm/JSR tarball into CAS (verifying optional integrity), deterministically
- * bundle its entry point into a clean tree-shaken ESM `chronolog-pkg/v1`, and record its `chronolog-drv/v2`.
- */
-export async function packNpmTarball(options: {
+export interface PackNpmTarballOptions {
   readonly tarball: Uint8Array
   readonly integrity?: string
   readonly entry?: string
@@ -301,7 +315,15 @@ export async function packNpmTarball(options: {
   readonly version?: string
   readonly cas?: ContentAddressedStore
   readonly lint?: 'error' | 'warn' | 'off'
-}): Promise<PackedEntryResult & { readonly casNodes: readonly GenesisCasNode[]; readonly sourceTreeRef: string }> {
+}
+const PACK_NPM_TARBALL_OPTIONS = optionKeys<PackNpmTarballOptions>()(['tarball', 'integrity', 'entry', 'name', 'version', 'cas', 'lint'])
+
+/**
+ * Ingest a canonical npm/JSR tarball into CAS (verifying optional integrity), deterministically
+ * bundle its entry point into a clean tree-shaken ESM `chronolog-pkg/v1`, and record its `chronolog-drv/v2`.
+ */
+export async function packNpmTarball(options: PackNpmTarballOptions): Promise<PackedEntryResult & { readonly casNodes: readonly PackedCasNode[]; readonly sourceTreeRef: string }> {
+  assertKnownOptions(options, PACK_NPM_TARBALL_OPTIONS, 'packNpmTarball')
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   const tarEntries = parseCanonicalTarball(options.tarball, {
     ...(options.integrity === undefined ? {} : { integrity: options.integrity }),

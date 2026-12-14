@@ -1,4 +1,4 @@
-import { utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -13,7 +13,6 @@ import {
 } from '@chronolog/records'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { ReducerSandbox } from './reducer-host.js'
-import type { ReplayDerivationOptions } from './replay-derivation.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
 import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
 
@@ -30,8 +29,8 @@ export type DerivationRunner = (
   partition: CasPartition,
 ) => Promise<string>
 
-/** Built-in QuickJS and replay profiles cannot be replaced by a host registration. */
-export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v1' | 'wasi-proc-v2'>
+/** The built-in QuickJS profile cannot be replaced by a host registration. */
+export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v2'>
 
 /** A wildcard applies within a WASI profile. */
 export type DerivationRunnerRegistry = Readonly<Partial<Record<RegisteredDerivationProfile, Readonly<Record<string, DerivationRunner>>>>>
@@ -71,8 +70,6 @@ export interface EvaluateDerivationOptions {
   readonly skipMemo?: boolean
   readonly runners?: DerivationRunnerRegistry
   readonly imports?: Readonly<Record<string, string>>
-  /** Runtime dependencies for the pinned Chronolog replay engine (e.g. SQLite's deterministic driver). */
-  readonly replayOptions?: ReplayDerivationOptions
   /** Epoch keys that open salted private inputs. */
   readonly saltKeys?: DerivationSaltKeys
 }
@@ -91,9 +88,13 @@ export interface DerivationEvalResult {
  * - WASI derivations execute via a deterministic CAS-backed runner registered for their profile.
  * Results are permanently memoizable by drvHash because execution is pure and deterministic.
  */
-const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }>>()
+type VerifiedOutput = { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }
+const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, VerifiedOutput>>()
+
+const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])
 
 export async function evaluateDerivation(options: EvaluateDerivationOptions): Promise<DerivationEvalResult> {
+  assertKnownOptions(options, EVALUATE_DERIVATION_OPTIONS, 'evaluateDerivation')
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
   if (!/^[0-9a-f]{64}$/u.test(drvHash)) throw new Error(`DRV_HASH_INVALID:${options.drvRefOrHash}`)
   const partition: CasPartition = options.partition ?? 'public'
@@ -101,11 +102,11 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
   const drv = decodeDerivationNode(drvNode.bytes, drvNode.links)
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
-  const registrations = drv.profile === 'wasi-cas-v1' || drv.profile === 'wasi-proc-v1' || drv.profile === 'wasi-proc-v2'
+  const registrations = drv.profile === 'wasi-cas-v1' || drv.profile === 'wasi-proc-v2'
     ? options.runners?.[drv.profile] : undefined
   const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
-  const memoEligible = !hasCustomImports && options.replayOptions === undefined
+  const memoEligible = !hasCustomImports
   const local = options.memo === undefined ? undefined : verifiedMemo.get(options.memo)?.get(drvHash)
   if (memoEligible && !options.skipMemo && local !== undefined && local.sandbox === options.sandbox && local.runner === runner && await options.cas.ensureLoaded(local.output, partition)) {
     return { drvHash, drvRef: casRef(drvHash), outputHash: local.output, outputRef: casRef(local.output), fromCache: true }
@@ -176,9 +177,6 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
       options.cas.rollbackBatch(batch)
       throw err
     }
-  } else if (drv.profile === 'chronolog-replay-v1') {
-    const { runReplayDerivation } = await import('./replay-derivation.js')
-    outputHash = await runReplayDerivation(drv, options.cas, partition, options.replayOptions)
   } else {
     if (runner === undefined) {
       throw new Error(`DERIVATION_RUNNER_MISSING:${drv.profile}:${drv.fn}`)
@@ -194,7 +192,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   if (memoEligible && options.memo !== undefined) {
     await options.memo.set(drvHash, outputHash)
     let verified = verifiedMemo.get(options.memo)
-    if (verified === undefined) { verified = new Map(); verifiedMemo.set(options.memo, verified) }
+    if (verified === undefined) { verified = new Map<string, VerifiedOutput>(); verifiedMemo.set(options.memo, verified) }
     verified.set(drvHash, { output: outputHash, sandbox: options.sandbox, runner })
   }
   return {
@@ -210,8 +208,9 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
 export async function verifyDerivationOutput(
   options: EvaluateDerivationOptions & { readonly expectedOutputRef: string },
 ): Promise<{ readonly valid: boolean; readonly expectedOutputRef: string; readonly actualOutputRef: string }> {
-  const expectedHash = tryParseCasRef(options.expectedOutputRef) ?? options.expectedOutputRef
-  const evaluated = await evaluateDerivation({ ...options, skipMemo: true })
+  const { expectedOutputRef, ...evaluate } = options
+  const expectedHash = tryParseCasRef(expectedOutputRef) ?? expectedOutputRef
+  const evaluated = await evaluateDerivation({ ...evaluate, skipMemo: true })
   return {
     valid: evaluated.outputHash === expectedHash,
     expectedOutputRef: casRef(expectedHash),

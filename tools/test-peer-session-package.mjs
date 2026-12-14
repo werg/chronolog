@@ -18,7 +18,7 @@ const artifact = resolve(values.artifact), output = resolve(values.output), cons
 await mkdir(output, { recursive: true });
 await mkdir(consumer, { recursive: true });
 await writeFile(join(consumer, 'package.json'), JSON.stringify({
-  name: 'chronolog-v2-package-consumer',
+  name: 'chronolog-log-package-consumer',
   private: true,
   type: 'module',
   dependencies: { '@chronolog/peer-session': `file:${artifact}` },
@@ -27,11 +27,12 @@ await writeFile(join(consumer, 'package.json'), JSON.stringify({
 execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: consumer, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] });
 const packageRoot = join(consumer, 'node_modules/@chronolog/peer-session');
 const metadata = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'));
-assert.equal(metadata.dependencies['better-sqlite3'], undefined, 'v2 package must have zero better-sqlite3 native dependency');
+assert.equal(metadata.dependencies['better-sqlite3'], undefined, 'package must have zero better-sqlite3 native dependency');
 assert.equal(metadata.dependencies['quickjs-emscripten-core'], '0.32.0');
 assert.equal(metadata.dependencies['@jitl/quickjs-ng-wasmfile-release-sync'], '0.32.0');
 assert.ok(metadata.exports['./sqlite-cas.wasm']);
-assert.ok(metadata.exports['./testing']);
+assert.ok(metadata.exports['./log-service']);
+assert.ok(metadata.exports['./effects']);
 assert.ok(metadata.exports['./reducer-types']);
 assert.ok(metadata.exports['./reducer-env']);
 const proof = JSON.parse(await readFile(join(packageRoot, 'provenance.json'), 'utf8'));
@@ -44,7 +45,7 @@ for (const [file, digest] of Object.entries(proof.sha256)) {
 // Verify browser bundling of passive browser/worker/index entrypoints
 const bundle = await build({
   absWorkingDir: consumer,
-  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'testing', 'reducer-types'].map(name => join(packageRoot, name + '.mjs')),
+  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'log-service', 'effects', 'reducer-types'].map(name => join(packageRoot, name + '.mjs')),
   outdir: join(output, 'browser'),
   platform: 'browser',
   bundle: true,
@@ -56,53 +57,7 @@ const bundle = await build({
 });
 assert.ok(!Object.keys(bundle.metafile.inputs).some(path => /werift|transport-webrtc\/src\/native/u.test(path)));
 
-// Verify clean consumer offline reopen with node:sqlite + SQLite-CAS + chronolog/rls!
-const v2Probe = `
-import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { createLogGenesis, createApplicationSession } from '@chronolog/peer-session';
-import { openNativeDevice } from '@chronolog/peer-session/native';
-
-const dbPath = join(process.cwd(), 'offline.sqlite');
-const dev = await openNativeDevice({ path: dbPath, create: true });
-const reducer = \`
-import { openDb } from 'chronolog:sqlite';
-export default {
-  reduce(state, tx) {
-    const db = openDb(state);
-    db.exec('CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, val TEXT)', [], { mode: 'admin' });
-    db.exec('INSERT INTO items VALUES (?, ?)', [tx.payload.id, tx.payload.val], { mode: 'user' });
-    return { ok: true, state: db.commit() };
-  },
-  query(state) {
-    const db = openDb(state);
-    return db.query('SELECT id, val FROM items ORDER BY id').rows;
-  },
-};
-\`;
-const created = await createLogGenesis({
-  creator: { publicKey: dev.identity.publicKey, wrapKey: dev.wrapKey.publicKey, reader: true, writer: true, administrator: true },
-  imports: { 'app/items': reducer },
-  topics: { items: { module: 'app/items', initialState: null } },
-});
-const sess = await createApplicationSession({
-  device: dev,
-  genesis: created.genesisBytes,
-  casNodes: created.casNodes,
-  epochKeys: new Map([[0, created.epoch0Key]]),
-});
-await (await sess.submit({ updates: [{ topic: 'items', input: { id: 'a', val: 'packaged-v2' } }] })).materialized();
-await sess.close();
-
-// Offline reopen from disk (zero node-gyp, node:sqlite + sqlite-cas.wasm!)
-const dev2 = await openNativeDevice({ path: dbPath });
-const sess2 = await createApplicationSession({ device: dev2, logId: created.logId });
-const rows = (await sess2.query('items')).value;
-assert.deepEqual(rows, [['a', 'packaged-v2']]);
-await sess2.close();
-console.log(JSON.stringify({ passed: true, rows }));
-`;
-await writeFile(join(consumer, 'v2-probe.mjs'), v2Probe);
+await copyFile(new URL('./lib/log-package-probe.mjs', import.meta.url), join(consumer, 'log-probe.mjs'));
 
 const runProbe = (file, args = []) => new Promise((resolveResult, reject) => {
   const child = spawn(process.execPath, [file, ...args], { cwd: consumer, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -114,18 +69,24 @@ const runProbe = (file, args = []) => new Promise((resolveResult, reject) => {
   child.once('close', (code, signal) => { clearTimeout(timer); resolveResult({ code, signal, timedOut, stdout, stderr }); });
 });
 
-const v2Result = await runProbe('v2-probe.mjs');
-assert.equal(v2Result.timedOut, false, 'v2 offline probe timed out');
-assert.equal(v2Result.code, 0, v2Result.stderr);
-const v2Out = JSON.parse(v2Result.stdout.trim());
-assert.equal(v2Out.passed, true);
+const logResult = await runProbe('log-probe.mjs');
+assert.equal(logResult.timedOut, false, 'log offline probe timed out');
+assert.equal(logResult.code, 0, logResult.stderr);
+const logOut = JSON.parse(logResult.stdout.trim());
+assert.equal(logOut.passed, true);
+assert.equal(logOut.effects, true);
+assert.equal(logOut.checkpoints, true);
+assert.equal(logOut.isolatedLogs, true);
 
 const reducer = await runProbe(join(packageRoot, 'examples/reducer.mjs'));
 assert.equal(reducer.code, 0, reducer.stderr);
 assert.match(reducer.stdout, /Counter: 3/u);
+const interpretation = await runProbe(join(packageRoot, 'examples/interpretation.mjs'));
+assert.equal(interpretation.code, 0, interpretation.stderr);
+assert.deepEqual(JSON.parse(interpretation.stdout).value, { total: 3, deltas: [1, 2] });
 const trace = await runProbe(join(packageRoot, 'examples/admission-trace.mjs'));
 assert.equal(trace.code, 0, trace.stderr || trace.stdout);
-assert.match(trace.stdout, /frontier .*"excluded":true/u);
+assert.match(trace.stdout, /final .*"status":"refused"/u);
 
 let nativeRtcOut = null;
 if (proof.nativeRtc) {
@@ -138,13 +99,13 @@ if (proof.nativeRtc) {
 }
 
 const report = {
-  format: 'chronolog-v2-peer-session-package-check/v1',
+  format: 'chronolog-log-peer-session-package-check/v1',
   passed: true,
   zeroNativeBuild: true,
   source: proof.source,
   dirty: proof.dirty,
   artifact: { path: artifact, sha256: hash(await readFile(artifact)) },
-  v2OfflineSqliteCas: v2Out,
+  offlineSqliteCas: logOut,
   standaloneReducer: true,
   nativeRtc: nativeRtcOut,
 };

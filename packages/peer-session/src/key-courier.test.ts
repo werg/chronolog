@@ -33,7 +33,7 @@ export default {
 };
 `
 
-describe('Milestone 3: narrow key-courier role', () => {
+describe('Milestone 3: narrow courier role', () => {
   it('lets an always-on agent deliver encrypted group keys without granting admin, bind, or admit powers', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const issuer = createLogIdentity({ accountId: 'issuer' })
@@ -41,10 +41,10 @@ describe('Milestone 3: narrow key-courier role', () => {
     const agent = createLogIdentity({ accountId: 'agent:helper' })
     const newcomer = createLogIdentity({ accountId: 'bob' })
 
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -69,11 +69,9 @@ describe('Milestone 3: narrow key-courier role', () => {
     })
     await ownerApp.sync()
 
-    // Owner assigns `agent:helper` the narrow `key-courier` role (NOT `admin`!)
-    const roleRes = await ownerApp.session.submitAuthority([
-      { relation: 'account_role', accountId: 'agent:helper', role: 'key-courier' },
-    ])
-    expect(roleRes.ok).toBe(true)
+    // Owner grants `agent:helper` the narrow `courier` role (NOT `admin`!). It writes as every
+    // signed-in account does here (the page's default `@signed-in` writer grant): a courier alone does not
+    await ownerApp.grant({ subject: 'acct:agent:helper', role: 'courier' })
 
     // Agent joins via issuer attestation
     const agentApp = await LogApplicationSession.open({
@@ -108,9 +106,9 @@ describe('Milestone 3: narrow key-courier role', () => {
     expect(agentApp.can('bind')).toBe(false)
     expect(agentApp.can('admit')).toBe(false)
 
-    // Governance escalation is rejected by Datalog authority
+    // Governance escalation is rejected: granting needs admit and every capability of the role
     const escalate = await agentApp.session.submitAuthority([
-      { relation: 'account_role', accountId: 'bob', role: 'admin' },
+      { relation: 'grant', subject: 'acct:bob', role: 'admin', target: 'page' },
     ])
     expect(escalate.ok).toBe(false)
 
@@ -152,12 +150,12 @@ describe('Milestone 3: narrow key-courier role', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const issuer = createLogIdentity({ accountId: 'issuer' })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const keyring = createLogIdentity({ accountId: 'keyring:home' })
+    const keyring = createLogIdentity()
     const newcomer = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
@@ -170,7 +168,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
-    await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'key-courier', accountId: 'keyring:home', wrapKeyHex })
+    await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'courier', keyringScope: 'home', wrapKeyHex })
     expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])

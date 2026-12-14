@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   decryptEpochPayload,
   encryptEpochPayload,
@@ -159,8 +159,9 @@ export async function sealGroupLockbox(params: {
 }): Promise<GroupLockbox> {
   const commitment = epochKeyCommitment(params.epochKey)
   if (params.pseudonymSeed !== undefined && params.pseudonymSeed.length !== 32) throw new Error('PSEUDONYM_SEED_INVALID')
-  const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.group}:${params.epoch}`)
+  const info = utf8(`chronolog/lockbox/v4:${KEY_BOX_SUITE_MLKEM}:${params.logId}:${params.group}:${params.epoch}`)
   const aad = encodeKernelCbor({
+    suite: KEY_BOX_SUITE_MLKEM,
     logId: params.logId,
     group: params.group,
     epoch: params.epoch,
@@ -190,21 +191,24 @@ export async function openGroupLockbox(params: {
   if (params.lockbox.recipientHex !== params.identity.publicKeyHex) {
     throw new Error('LOCKBOX_RECIPIENT_MISMATCH')
   }
-  const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
+  // The suite is bound into the sealed box: a box relabelled to another suite opens under none
+  if (params.lockbox.suite !== KEY_BOX_SUITE_MLKEM) throw new Error('LOCKBOX_SUITE_UNSUPPORTED')
+  const info = utf8(`chronolog/lockbox/v4:${params.lockbox.suite}:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
   const aad = encodeKernelCbor({
+    suite: params.lockbox.suite,
     logId: params.logId,
     group: params.lockbox.group,
     epoch: params.lockbox.epoch,
     recipientHex: params.lockbox.recipientHex,
     keyCommitment: params.lockbox.keyCommitment,
   })
-  const opened = await mlkemOpenBase(
+  const opened = await perfTimeAsync('decrypt.lockbox', () => mlkemOpenBase(
     params.identity.wrapSecretKey,
     params.lockbox.encapsulatedKey,
     params.lockbox.ciphertext,
     info,
     aad,
-  )
+  ))
   if (opened.length !== 32 && opened.length !== 64) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
   const epochKey = opened.slice(0, 32)
   if (epochKeyCommitment(epochKey) !== params.lockbox.keyCommitment) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
@@ -285,7 +289,11 @@ export async function encryptFactForGroup(params: {
   readonly authorSigningSeed?: Uint8Array
   readonly groupKey: Uint8Array
   readonly epoch: number
-  readonly hideMetadata?: boolean
+  /**
+   * Seal the author time and the author (signed by the sender's pseudonym instead): what a domain
+   * whose privacy seals author times (`metadataHiddenAt`) sends.
+   */
+  readonly sealMetadata?: boolean
   /** The sender's pseudonym seed for this epoch; signs a hidden-author envelope. */
   readonly pseudonymSeed?: Uint8Array
   readonly paddingBucketBytes?: number
@@ -309,7 +317,7 @@ export async function encryptFactForGroup(params: {
     nonce: enc.nonce,
     ciphertext: enc.ciphertext,
   })
-  const hide = params.hideMetadata === true
+  const hide = params.sealMetadata === true
   const unsigned: EncryptedFactEnvelope = {
     v: 1,
     format: 'chronolog-enc-fact/v1',
@@ -361,11 +369,11 @@ export async function decryptFactFromGroup(
     label: envelope.label,
     epoch: envelope.epoch,
   })
-  const plaintext = await decryptEpochPayload(
+  const plaintext = await perfTimeAsync('decrypt.fact', () => decryptEpochPayload(
     groupKey,
     { epoch: BigInt(envelope.epoch), nonce, ciphertext },
     aad,
-  )
+  ))
   const fact = decodeSignedFact(plaintext)
   if (options.signatureChecked !== true && !verifySignedFact(fact)) {
     throw new Error('DECRYPTED_FACT_INVALID_SIGNATURE')

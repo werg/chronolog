@@ -56,7 +56,7 @@ describe('reading the machine at a past moment', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
+    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
@@ -169,7 +169,7 @@ describe('reading the machine at a past moment', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', label: group, isDefaultDomain: false, topics: ['notes'] }],
+      domains: [{ domain: 'pub', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', privacy: { content: { group } }, isDefaultDomain: false, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -249,7 +249,7 @@ describe('reading the machine at a past moment', () => {
     })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
-    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
     const session = new LogSession({ logId: genesis.logId, identity: alice, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
     await session.bootFromHost()
     expect((await session.bindTopic({ domain: 'd', topic: 'kv', module: await pkg('test/kv', COUNTER, []), imports: {} })).ok).toBe(true)

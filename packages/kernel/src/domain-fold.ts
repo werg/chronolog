@@ -1,6 +1,6 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hashDomainSync, hexToBytes, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
-import { computeFactId, computeIntentId, type FactLabel, type SignedFact } from './codec.js'
+import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
 import {
   DEFAULT_COST_SCHEDULE,
@@ -10,6 +10,57 @@ import {
   type CostSchedule,
   type UsageVector,
 } from './fuel.js'
+
+/**
+ * One domain's execution commitment, the nine-slot array of chronolog-ledger spec 02 §2.3. Each
+ * root is 32 bytes, or null for an empty register.
+ */
+export interface DomainHeader {
+  readonly logId: Uint8Array
+  readonly domainId: string
+  readonly paramsRoot: Uint8Array | null
+  readonly topicsRoot: Uint8Array | null
+  readonly prefixBindingsRoot: Uint8Array | null
+  readonly headsRoot: Uint8Array | null
+  readonly sealsRoot: Uint8Array | null
+  readonly requestRoot: Uint8Array | null
+  readonly receiptsRoot: Uint8Array | null
+}
+
+const MAX_DOMAIN_ID_BYTES = 256
+const DOMAIN_HEADER_ROOTS = ['paramsRoot', 'topicsRoot', 'prefixBindingsRoot', 'headsRoot', 'sealsRoot', 'requestRoot', 'receiptsRoot'] as const
+
+/** A header's canonical bytes: `[logId, domainId, params, topics, prefixBindings, heads, seals, request, receipts]`. */
+export function encodeDomainHeader(header: DomainHeader): Uint8Array {
+  if (!(header.logId instanceof Uint8Array) || header.logId.length !== 32) throw new RangeError('DOMAIN_HEADER_INVALID:logId')
+  if (typeof header.domainId !== 'string' || header.domainId.length === 0 ||
+      new TextEncoder().encode(header.domainId).length > MAX_DOMAIN_ID_BYTES) throw new RangeError('DOMAIN_HEADER_INVALID:domainId')
+  const roots = DOMAIN_HEADER_ROOTS.map(field => {
+    const root = header[field]
+    if (root !== null && (!(root instanceof Uint8Array) || root.length !== 32)) throw new RangeError(`DOMAIN_HEADER_INVALID:${field}`)
+    return root
+  })
+  return encodeCanonicalCbor([header.logId, header.domainId, ...roots])
+}
+
+/** `hashDomain('domainHeader', encodeDomainHeader(header))`: what a checkpoint commits a domain's state as. */
+export function computeDomainStateRoot(header: DomainHeader): Uint8Array {
+  return hashDomainSync('domainHeader', encodeDomainHeader(header))
+}
+
+const HEX64 = /^[0-9a-f]{64}$/u
+const HEX_KEY = /^[0-9a-f]{3904}$/u
+
+/**
+ * The key an author's head is kept under: its 32-byte principal id (`principalIdHexSync`), as
+ * lowercase hex. A program may ask by ML-DSA-65 public key (hex) or by principal id; anything else
+ * names no author.
+ */
+export function authorHeadKey(author: string): string | null {
+  if (HEX64.test(author)) return author
+  if (HEX_KEY.test(author)) return principalIdHexSync(hexToBytes(author))
+  return null
+}
 
 export interface PathSealRule {
   readonly topic: string
@@ -40,7 +91,6 @@ export interface DomainProgram {
     ctx: DomainFoldContext,
   ): MaybePromise<{
     readonly state: unknown
-    readonly effects?: readonly DomainEffect[]
     readonly continuation?: DurableContinuation
   }>
   migrate?(
@@ -51,14 +101,7 @@ export interface DomainProgram {
   verify?(before: unknown, after: unknown, ctx: DomainFoldContext): MaybePromise<boolean>
 }
 
-export interface DomainEffect {
-  readonly effectId: string
-  readonly kind: string
-  readonly targetLogId?: string
-  readonly payload: unknown
-}
-
-/** An author's last accepted write in a domain fold: its fact id and effective time. */
+/** An author's last accepted write in a domain fold: its fact id and effective time. Kept by principal id (`authorHeadKey`). */
 export interface DomainAuthorHead {
   readonly opId: string
   readonly authorTimestampMs: number
@@ -74,6 +117,7 @@ export interface DomainAuthorHead {
  */
 export interface DomainFoldHeads {
   readonly topics: ReadonlyMap<string, string>
+  /** By principal id (lowercase hex); look up with `authorHeadKey`. */
   readonly authors: ReadonlyMap<string, DomainAuthorHead>
   readonly known: boolean
 }
@@ -88,6 +132,8 @@ export const UNKNOWN_FOLD_HEADS: DomainFoldHeads = Object.freeze({
 export interface DomainFoldContext {
   readonly author: Uint8Array
   readonly authorHex: string
+  /** `principalIdHexSync(author)`: the key of the author's head. */
+  readonly authorPrincipalIdHex: string
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
   readonly intentId: string
@@ -122,7 +168,7 @@ export interface DomainFoldContext {
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
   foldHeads(): DomainFoldHeads
   can(action: string, resource: string, principalHex?: string): boolean
-  /** Present when the author wrote as a guest (`guest_writes`): it holds no role on the log. */
+  /** Present when the author wrote as a guest: a key that has not joined the log. */
   readonly guest?: GuestStanding
   /**
    * The account the author signed in as (`tx.account`): a member device's account, or a signed-in
@@ -167,9 +213,11 @@ export interface AuthorityOracle {
   /** Each principal's capabilities at `position`, as data for sandboxed programs (`ctx.can`). */
   grants?(position: number): Readonly<Record<string, readonly string[]>>
   /**
-   * Whether `fact`'s author, holding no `write` itself, may still write a command to `topic` as a
-   * guest at `position` (the log's `guest_writes`): its sign-in account when its fact carries a valid
-   * credential, `null` when the log takes anyone's writes. `undefined`: no guest write.
+   * The standing of `fact`'s author, a key that has not joined, writing a command to `topic` at
+   * `position`: its sign-in account when its fact carries a valid credential (`null` without one),
+   * and `joins` where the page is open to it (its write joins the page: a member's write). Without
+   * `joins` it is a guest: a grant to `@anyone`, `@signed-in` or its key gives `write` on the topic.
+   * `undefined`: neither, and always for a joined device.
    */
   guest?(fact: SignedFact, topic: string, position: number, timeMs: number): GuestStanding | undefined
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
@@ -183,6 +231,12 @@ export interface GuestStanding {
   readonly account: string | null
   /** The name a signed-in guest writes under (`guest_name`); absent when it stays anonymous. */
   readonly displayName?: string
+  /**
+   * Present where the page is open to this key (a grant to `@anyone` or `@signed-in` on the page
+   * gives it `write` there): its write joins the page, so it writes as a member under its role,
+   * never as a guest, and programs see the words that role gives it (`ctx.can`).
+   */
+  readonly joins?: { readonly words: readonly string[] }
 }
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
@@ -249,7 +303,6 @@ export interface FoldInterruption {
   readonly message: string
 }
 
-const HEX64 = /^[0-9a-f]{64}$/u
 
 /** The part of a batch `applyBatch` folded before an interruption. */
 export interface FoldedPrefix {
@@ -334,7 +387,8 @@ function isDeterministicOutcome(err: unknown): boolean {
 /**
  * The interruption an error that is not a deterministic outcome stands for. A missing content
  * node is recognized by its code (`MISSING_DEPENDENCY` from the reducer sandbox, `CAS_MISSING_NODE`
- * from a content store) and hash, since the kernel depends on neither package.
+ * from a content store, `PROLLY_NODE_MISSING` from a prolly tree) and hash, since the kernel
+ * depends on none of those packages.
  */
 function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
   const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
@@ -342,7 +396,7 @@ function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedErr
     return new FoldInterruptedError({ reason: err.reason, missing: err.missing, trees: err.trees, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
   }
   const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown } : {}
-  if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
+  if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE' || rec.code === 'PROLLY_NODE_MISSING') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
     // A node of a tree read whole (`MissingContentTreeError`) names its tree, fetched at once.
     const trees = typeof rec.treeRoot === 'string' && HEX64.test(rec.treeRoot) ? [rec.treeRoot] : []
     return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], trees, ...at })
@@ -460,8 +514,13 @@ export interface DomainFoldState {
   readonly settledHeight: number
   /** `[topic, factId]`: each written topic's last accepted write (what `UnsignedFact.assumes` names), by topic. */
   readonly lastOps: readonly (readonly [string, string])[]
-  /** `[author, factId, effectiveTimeMs]`: each author's last accepted write, by author. */
+  /** `[principalId, factId, effectiveTimeMs]`: each author's last accepted write, by principal id. */
   readonly authorLastOps: readonly (readonly [string, string, number])[]
+  /**
+   * The ids of the family facts this log folded as imports (ascending; absent when none): each one
+   * folds once, however many imports carry it and whichever replica, checkpoint or reopen folds them.
+   */
+  readonly imported?: readonly string[]
 }
 
 export class DomainFoldEngine {
@@ -469,15 +528,23 @@ export class DomainFoldEngine {
   readonly label: FactLabel
   readonly isDefaultDomain: boolean
   readonly topics: ReadonlySet<string>
+  /**
+   * The log this fold belongs to: a family command enters it as itself only when it is the
+   * command's home (the copy its target names, else the root), and an import never carries one of
+   * its own commands, so no command reaches the fold both ways.
+   */
+  readonly logId: string
+  /** The log's fork family root (`familyRootOf` its genesis), when known: family facts of another family are refused. */
+  readonly familyRootLogId: string | undefined
   readonly #programs = new Map<string, DomainProgram>()
   readonly #bindings = new Map<string, string>() // topic -> programHash
   readonly #prefixBindings = new Map<string, string>() // topicPrefix -> default programHash for dynamic topics
   readonly #state = new Map<string, unknown>()   // topic -> current topic state
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
-  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // author hex -> its last accepted write
+  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
+  readonly #imported = new Set<string>() // ids of the family facts folded as imports (`DomainFoldState.imported`)
   readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
-  readonly #effects: DomainEffect[] = []
   readonly #pathSeals: PathSealRule[] = []
   #costSchedule: CostSchedule
   #verificationMaxFuel: number | undefined
@@ -488,6 +555,8 @@ export class DomainFoldEngine {
     readonly label: FactLabel
     readonly isDefaultDomain: boolean
     readonly topics: readonly string[]
+    readonly logId: string
+    readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
     readonly verificationMaxFuel?: number
   }) {
@@ -495,6 +564,8 @@ export class DomainFoldEngine {
     this.label = options.label
     this.isDefaultDomain = options.isDefaultDomain
     this.topics = new Set(options.topics)
+    this.logId = options.logId
+    this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
     this.#verificationMaxFuel = options.verificationMaxFuel
   }
@@ -597,13 +668,9 @@ export class DomainFoldEngine {
     return [...this.#outcomes.values()]
   }
 
-  listEffects(): readonly DomainEffect[] {
-    return [...this.#effects]
-  }
-
   /**
    * The domain's settled state as data: each topic's binding and state, and the settled height.
-   * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes and effects of
+   * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes of
    * the facts before it are history, not state, and stay out.
    */
   exportState(): DomainFoldState {
@@ -616,7 +683,13 @@ export class DomainFoldEngine {
       settledHeight: this.#settledHeight,
       lastOps: [...this.#lastOps].sort(byKey),
       authorLastOps: this.#authorHeadEntries(),
+      ...(this.#imported.size > 0 ? { imported: [...this.#imported].sort() } : {}),
     }
+  }
+
+  /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
+  hasImported(factId: string): boolean {
+    return this.#imported.has(factId)
   }
 
   #authorHeadEntries(): (readonly [string, string, number])[] {
@@ -627,12 +700,11 @@ export class DomainFoldEngine {
   }
 
   /**
-   * Put back the outcomes and effects recorded with an exported state: a device keeping its own
-   * fold across reopen (after `importState`), so the facts before it read as folded here.
+   * Put back the outcomes recorded with an exported state: a device keeping its own fold across
+   * reopen (after `importState`), so the facts before it read as folded here.
    */
-  restoreHistory(history: { readonly outcomes: readonly CommandOutcomeRecord[]; readonly effects: readonly DomainEffect[] }): void {
+  restoreHistory(history: { readonly outcomes: readonly CommandOutcomeRecord[] }): void {
     for (const r of history.outcomes) this.#outcomes.set(`${r.factId}:${r.partIndex}`, r)
-    this.#effects.push(...history.effects)
   }
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */
@@ -641,9 +713,16 @@ export class DomainFoldEngine {
     this.#outcomes.clear()
     this.#lastOps.clear()
     this.#authorLastOps.clear()
-    this.#effects.length = 0
+    this.#imported.clear()
+    for (const id of state.imported ?? []) {
+      if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
+      this.#imported.add(id)
+    }
     for (const [topic, factId] of state.lastOps) this.#lastOps.set(topic, factId)
-    for (const [author, opId, authorTimestampMs] of state.authorLastOps) this.#authorLastOps.set(author, { opId, authorTimestampMs })
+    for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
+      if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')
+      this.#authorLastOps.set(principal, { opId, authorTimestampMs })
+    }
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
       if (binding !== null) this.#bindings.set(topic, binding)
@@ -663,7 +742,9 @@ export class DomainFoldEngine {
     }
     // Author heads decide outcomes too (`ctx.authorLastOpId`): committed once any author wrote
     const authors = this.#authorHeadEntries()
-    return bytesToHex(sha256Sync(encodeKernelCbor(authors.length === 0 ? entries : [entries, authors])))
+    // So do the family facts folded as imports: each folds once (committed once any was)
+    const imported = [...this.#imported].sort()
+    return bytesToHex(sha256Sync(encodeKernelCbor(imported.length > 0 ? [entries, authors, imported] : authors.length === 0 ? entries : [entries, authors])))
   }
 
   /**
@@ -685,6 +766,11 @@ export class DomainFoldEngine {
 
   #batches: Promise<void> = Promise.resolve()
 
+  /** Whether this log is the home of a family target: the copy it names, else its root, in this log's family. */
+  #isHome(target: { readonly rootLogId: string; readonly logId?: string }): boolean {
+    return (target.logId ?? target.rootLogId) === this.logId && (this.familyRootLogId === undefined || target.rootLogId === this.familyRootLogId)
+  }
+
   /** Why `assumes` fails here (`ASSUMPTION_FAILED:<topic>`), or null when every assumption holds. */
   #failedAssumption(assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[]): string | null {
     for (const a of assumes) {
@@ -698,11 +784,16 @@ export class DomainFoldEngine {
     let statementFuelUsed = params.statementFuelUsed ?? 0
     let lastAuthor: Uint8Array | null = null
     let lastAuthorHex = ''
+    let lastPrincipalHex = ''
     const hasPathSeals = this.#pathSeals.length > 0
 
     for (let factIndex = 0; factIndex < params.facts.length; factIndex++) {
       const fact = params.facts[factIndex]!
       const factId = computeFactId(fact)
+      // An import folds the family command it carries, as its author's, at the import's own place
+      const imported = importedFactOf(fact)
+      const writing = imported ?? fact
+      const importedId = imported === null ? null : computeFactId(imported)
       const outcomesBefore = outcomes.length
       const fuelBefore = statementFuelUsed
       // Only a deterministic outcome of the fact is committed. Anything else that goes wrong while
@@ -716,20 +807,44 @@ export class DomainFoldEngine {
         let refusal: string | null = null
         if (fact.label !== this.label) {
           refusal = `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
-        } else if (fact.parts.length > 1) {
+        } else if (imported === null && fact.target.kind === 'family' && !this.#isHome(fact.target)) {
+          // A family command enters as itself only its home; every other log imports it
+          refusal = `FAMILY_NOT_HOME:${factId}`
+        } else if (imported !== null && imported.target.kind === 'family' && this.familyRootLogId !== undefined && imported.target.rootLogId !== this.familyRootLogId) {
+          refusal = `FAMILY_IMPORT_TARGET:${importedId}`
+        } else if (imported !== null && imported.target.kind === 'family' && (imported.target.logId ?? imported.target.rootLogId) === this.logId) {
+          // A log's own command is never imported into it: held as itself, it never applies twice
+          refusal = `FAMILY_IMPORT_OWN:${importedId}`
+        } else if (this.#imported.has(importedId ?? (fact.target.kind === 'family' ? factId : ''))) {
+          // A family fact folds once here: as the first import of it, never again by another
+          // import of it or as itself (a checkpoint carries which were imported)
+          refusal = `FAMILY_IMPORT_DUPLICATE:${importedId ?? factId}`
+        } else if (writing.parts.length > 1) {
           // Single-domain write isolation (`cross_domain_write`, §3.4)
           const touchedDomains = new Set<string>()
-          for (const part of fact.parts) {
+          for (const part of writing.parts) {
             if (part.kind === 'command' || part.kind === 'upgrade') {
               touchedDomains.add(params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain)
             }
           }
           if (touchedDomains.size > 1) refusal = `CROSS_DOMAIN_WRITE:${[...touchedDomains].sort().join(',')}`
         }
+        if (refusal === null && imported !== null) {
+          // Importing is writing: the importer writes each topic as a joined member, never as a guest
+          const importerHex = bytesToHex(fact.author)
+          for (const part of imported.parts) {
+            if (part.kind !== 'command') continue
+            const standing = params.authority.guest?.(fact, part.topic, params.authorityPosition, fact.authorTime ?? params.statementTimeMs)
+            if (standing !== undefined || !params.authority.can(importerHex, 'write', part.topic, params.authorityPosition)) {
+              refusal = `UNAUTHORIZED_IMPORT:${part.topic}`
+              break
+            }
+          }
+        }
         if (refusal !== null) {
-          for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
-            const part = fact.parts[partIndex]!
-            if (part.kind === 'assertion') continue
+          for (let partIndex = 0; partIndex < writing.parts.length; partIndex++) {
+            const part = writing.parts[partIndex]!
+            if (part.kind === 'assertion' || part.kind === 'import') continue
             const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 }
             this.#outcomes.set(`${factId}:${partIndex}`, rec)
             outcomes.push(rec)
@@ -739,23 +854,22 @@ export class DomainFoldEngine {
 
         // A withdrawn fact folds as if it was never sent: no outcome, no state
         if (params.authority.withdrawn?.(factId, params.authorityPosition) === true) continue
-        const intentId = computeIntentId(fact)
-        let authorHex: string
-        if (fact.author === lastAuthor) {
-          authorHex = lastAuthorHex
-        } else {
-          authorHex = bytesToHex(fact.author)
-          lastAuthor = fact.author
-          lastAuthorHex = authorHex
+        const intentId = computeIntentId(writing)
+        if (writing.author !== lastAuthor) {
+          lastAuthorHex = bytesToHex(writing.author)
+          lastPrincipalHex = principalIdHexSync(writing.author)
+          lastAuthor = writing.author
         }
+        const authorHex = lastAuthorHex
+        const authorPrincipalIdHex = lastPrincipalHex
         const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
 
         // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
-        const failedAssumption = fact.assumes === undefined ? null : this.#failedAssumption(fact.assumes)
+        const failedAssumption = writing.assumes === undefined ? null : this.#failedAssumption(writing.assumes)
         if (failedAssumption !== null) {
-          for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
-            const part = fact.parts[partIndex]!
-            if (part.kind === 'assertion') continue
+          for (let partIndex = 0; partIndex < writing.parts.length; partIndex++) {
+            const part = writing.parts[partIndex]!
+            if (part.kind === 'assertion' || part.kind === 'import') continue
             const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: failedAssumption, usage: ZERO_USAGE, totalFuel: 0 }
             this.#outcomes.set(`${factId}:${partIndex}`, rec)
             outcomes.push(rec)
@@ -764,11 +878,10 @@ export class DomainFoldEngine {
         }
 
         // Stage all parts of a multi-part SignedFact before committing so failure in any later part
-        // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
+        // rolls back earlier parts atomically (zero partial state or binding commits).
         const stagedState = new Map<string, unknown>()
         const stagedBindings = new Map<string, string>()
         const stagedDynamicTopics = new Set<string>()
-        const stagedEffects: DomainEffect[] = []
         const stagedOutcomes: CommandOutcomeRecord[] = []
         let factFailed = false
 
@@ -777,10 +890,12 @@ export class DomainFoldEngine {
         const getStagedBinding = (topic: string): string | undefined =>
           stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
 
+        // The command's author is judged as if it wrote to this log, here (an import's guest counts as one)
+        const standingOf: SignedFact = imported === null ? fact : { ...imported, target: fact.target }
         let updates: DomainFoldContext['updates'] | undefined
-        for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
-          const part = fact.parts[partIndex]!
-          if (part.kind === 'assertion') continue
+        for (let partIndex = 0; partIndex < writing.parts.length; partIndex++) {
+          const part = writing.parts[partIndex]!
+          if (part.kind === 'assertion' || part.kind === 'import') continue
 
           if (factFailed) {
             stagedOutcomes.push({
@@ -831,10 +946,15 @@ export class DomainFoldEngine {
 
           // Every replica checks the writer against the log's authority at the fact's position: a
           // sequencer (which cannot read an encrypted fact's inner author) is never what decides. A
-          // guest (`guest_writes`) writes commands only: never an upgrade, never a binding
-          const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)
-          const guest = writer ? undefined : params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs)
-          const account = guest !== undefined ? (guest.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
+          // key that has not joined (the oracle's `guest` answers nothing for a joined device) writes
+          // as a member only where the page is open to it (`joins`: its write joins the page), else
+          // only as a guest, even where `@anyone` holds `write` on the topic; a guest writes commands
+          // only: never an upgrade, never a binding
+          const standing = part.kind === 'command' ? params.authority.guest?.(standingOf, part.topic, params.authorityPosition, effectiveTimeMs) : undefined
+          const joins = standing?.joins
+          const guest = joins !== undefined ? undefined : standing
+          const writer = joins !== undefined || (guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)))
+          const account = standing !== undefined ? (standing.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -880,23 +1000,28 @@ export class DomainFoldEngine {
             ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
           })
 
-          updates ??= fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
+          updates ??= writing.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
           const ctx: DomainFoldContext = {
-            author: fact.author,
+            author: writing.author,
             authorHex,
+            authorPrincipalIdHex,
             factId,
             intentId,
-            commandId: fact.commandId ?? intentId,
+            commandId: writing.commandId ?? intentId,
             updates,
-            updateIndex: fact.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
-            content: fact.content ?? [],
+            updateIndex: writing.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
+            content: writing.content ?? [],
             effectiveTimeMs,
             domain: this.domain,
             label: this.label,
             topic: part.topic,
             settled: params.isSettled,
             meter,
-            authorityGrants: () => params.authority.grants?.(params.authorityPosition),
+            authorityGrants: () => {
+              const table = params.authority.grants?.(params.authorityPosition)
+              // A key whose write joins an open page holds its role's words from this write on
+              return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
+            },
             foldHeads: () => this.foldHeads(),
             topicPrograms: () => {
               if (stagedBindings.size === 0) return this.#bindings
@@ -987,9 +1112,6 @@ export class DomainFoldEngine {
                 throw new ProgramRejectedError(`POSTCONDITION_FAILED:${part.topic}`)
               }
               stagedState.set(part.topic, res.state)
-              if (res.effects) {
-                for (const eff of res.effects) stagedEffects.push(eff)
-              }
               outcome = {
                 factId,
                 partIndex,
@@ -1032,14 +1154,14 @@ export class DomainFoldEngine {
         }
 
         if (!factFailed) {
-          // Commit all staged dynamic topics, topic states, bindings, and emitted effects atomically
+          // Commit all staged dynamic topics, topic states and bindings atomically
           for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
           for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
           for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
-          for (const eff of stagedEffects) this.#effects.push(eff)
           let wrote = false
-          for (const part of fact.parts) if (part.kind !== 'assertion') { this.#lastOps.set(part.topic, factId); wrote = true }
-          if (wrote) this.#authorLastOps.set(authorHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+          for (const part of writing.parts) if (part.kind !== 'assertion' && part.kind !== 'import') { this.#lastOps.set(part.topic, factId); wrote = true }
+          if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+          if (importedId !== null) this.#imported.add(importedId)
         }
 
         for (const rec of stagedOutcomes) {
@@ -1086,6 +1208,8 @@ export class DomainFoldEngine {
       label: this.label,
       isDefaultDomain: this.isDefaultDomain,
       topics: [...this.topics],
+      logId: this.logId,
+      ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
       ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
     })
@@ -1096,7 +1220,7 @@ export class DomainFoldEngine {
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
     for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
-    copy.#effects.push(...this.#effects)
+    for (const id of this.#imported) copy.#imported.add(id)
     copy.#pathSeals.push(...this.#pathSeals)
     copy.#settledHeight = this.#settledHeight
     return copy
@@ -1118,6 +1242,8 @@ export class DomainFoldEngine {
       label: this.label,
       isDefaultDomain: this.isDefaultDomain,
       topics: selectedTopics,
+      logId: this.logId,
+      ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
       ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
     })
@@ -1132,6 +1258,7 @@ export class DomainFoldEngine {
       if (lastOp !== undefined) child.#lastOps.set(t, lastOp)
     }
     for (const [author, head] of this.#authorLastOps) child.#authorLastOps.set(author, head)
+    for (const id of this.#imported) child.#imported.add(id)
     for (const s of this.#pathSeals) {
       if (selectedTopics.includes(s.topic)) child.addPathSeal(s)
     }

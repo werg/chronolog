@@ -9,7 +9,6 @@
     "tools/**/*.ts",
     "bench/**/*.ts",
     "vitest.config.ts",
-    "vitest.protocols.config.ts",
     "vitest.bench.config.ts"
   ]
 }

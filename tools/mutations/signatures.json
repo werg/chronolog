@@ -13,7 +13,7 @@
     "find": "return m.exports.verify_mu() === 1",
     "replace": "return m.exports.verify_mu() !== 2",
     "suite": "packages/protocol/src/mldsa65-noble.test.ts",
-    "test": "verifies an external µ as noble does"
+    "test": "verifies an external \u00b5 as noble does"
   },
   {
     "id": "signatures-wasm-sign-context-dropped",
@@ -38,5 +38,61 @@
     "replace": "",
     "suite": "packages/protocol/src/mldsa65-noble.test.ts",
     "test": "destroying a key handle drops its expanded key from the module; signing again with the seed expands it anew"
+  },
+  {
+    "id": "signatures-page-plan-off-by-one",
+    "source": "packages/materializer/src/page-signature-rows.ts",
+    "find": "      if (open.len === caps.distinct) flush()",
+    "replace": "      if (open.len > caps.distinct) flush()",
+    "suite": "packages/verify/src/page-signature-rows.test.ts",
+    "test": "cuts checks as the ML-DSA circuit plan does (chronolog-mldsa-plan vectors)"
+  },
+  {
+    "id": "signatures-page-rows-digest-unchecked",
+    "source": "packages/materializer/src/page-signature-rows.ts",
+    "find": "rebuilt.digests.some((d, i) => d !== statement.digests[i])) throw new Error('PAGE_SIGNATURE_DIGEST_MISMATCH')",
+    "replace": "rebuilt.digests.some((d, i) => d !== statement.digests[i])) void 0",
+    "suite": "packages/verify/src/page-signature-rows.test.ts",
+    "test": "refuses altered, missing or repeated rows"
+  },
+  {
+    "id": "signatures-page-rows-count-unchecked",
+    "source": "packages/materializer/src/page-signature-rows.ts",
+    "find": "  if (rows.length !== statement.count) throw new Error('PAGE_SIGNATURE_COVERAGE_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/verify/src/page-signature-rows.test.ts",
+    "test": "refuses altered, missing or repeated rows"
+  },
+  {
+    "id": "signatures-page-rows-duplicate-accepted",
+    "source": "packages/materializer/src/page-signature-rows.ts",
+    "find": "    if (seen.has(key)) throw new Error('PAGE_SIGNATURE_TABLE_INVALID')\n",
+    "replace": "",
+    "suite": "packages/verify/src/page-signature-rows.test.ts",
+    "test": "refuses altered, missing or repeated rows"
+  },
+  {
+    "id": "signatures-page-rows-fuel-uncharged",
+    "source": "packages/materializer/src/page-signature-rows.ts",
+    "find": "    fuel.charge(20)",
+    "replace": "    fuel.charge(19)",
+    "suite": "packages/verify/src/page-signature-rows.test.ts",
+    "test": "rebuilds the signature statement the page core commits, at 20 fuel per row"
+  },
+  {
+    "id": "signatures-page-rows-native-unchecked",
+    "source": "packages/materializer/src/page-signature-rows.ts",
+    "find": "    if (!verifyMLDSA65Representative(hexToBytes(r.publicKey), hexToBytes(r.mu), hexToBytes(r.signature))) throw new Error('PAGE_SIGNATURE_INVALID')",
+    "replace": "    if (!verifyMLDSA65Representative(hexToBytes(r.publicKey), hexToBytes(r.mu), hexToBytes(r.signature))) void 0",
+    "suite": "packages/verify/src/page-signature-rows.test.ts",
+    "test": "checks every disclosed signature itself, even when the statement matches the rows"
+  },
+  {
+    "id": "signatures-receipt-for-rejected-signature",
+    "source": "packages/protocol/src/primitives.ts",
+    "find": "  if (ok) receipts?.push(key)\n  verifyMemo.set(key, ok)",
+    "replace": "  receipts?.push(key)\n  verifyMemo.set(key, ok)",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "gives the same receipts in process, on one worker and on two, none for a forgery, without loading QuickJS or SQLite"
   }
 ]

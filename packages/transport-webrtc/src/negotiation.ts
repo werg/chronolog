@@ -12,6 +12,12 @@ import type {
 
 const PROTOCOL = 'chronolog.peer.v2'
 const MAX_INITIAL_TRICKLE_CANDIDATES = 32
+/**
+ * How long closing a connection waits for its channels to send what they hold (a leaving
+ * session's offline presence): closing an RTCPeerConnection drops it.
+ */
+export const WEBRTC_CLOSE_FLUSH_MS = 250
+const FLUSH_POLL_MS = 5
 
 function isDescription(value: unknown): value is PeerDescription {
   return typeof value === 'object' && value !== null && 'type' in value && 'sdp' in value
@@ -51,6 +57,7 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
   const bufferedLocalCandidates: Array<PeerIceCandidate | null> = []
   let remoteDescriptionSet = false
   const bufferedRemoteCandidates: Array<PeerIceCandidate | null> = []
+  let fixedChannels: WebRtcChannels | undefined
 
   const mediaAndStreams = createPeerMediaAndStreams(connection, signal, {
     onUnexpectedPreAuthChannel(unexpected) {
@@ -68,7 +75,9 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
     connection.removeEventListener('connectionstatechange', failed)
     connection.removeEventListener('icecandidate', onBootstrapCandidate)
     mediaAndStreams.close()
-    closing = Promise.resolve().then(() => connection.close())
+    // What the channels hold goes before the connection closes (closing a channel sends it; closing
+    // the connection drops it), for at most WEBRTC_CLOSE_FLUSH_MS, so a stuck link never holds it up
+    closing = flushed(connection, fixedChannels, WEBRTC_CLOSE_FLUSH_MS).then(() => connection.close())
     return closing
   }
   const abort = (): void => { controller.abort(options.signal?.reason); void close().catch(() => undefined) }
@@ -169,6 +178,7 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
       live: connection.createDataChannel('chronolog.live', { negotiated: true, id: 1, ordered: false, maxRetransmits: 0, protocol: PROTOCOL }),
       data: connection.createDataChannel('chronolog.data', { negotiated: true, id: 2, ordered: true, protocol: PROTOCOL }),
     }
+    fixedChannels = channels
     const returned: unknown = options.onDataChannels(channels)
     if (typeof returned === 'object' && returned !== null && 'then' in returned) {
       void Promise.resolve(returned).catch(() => undefined)
@@ -275,6 +285,19 @@ export async function openWebRtcConnection(options: WebRtcOptions): Promise<WebR
     frames: frameSignal => selected.frames(frameSignal),
     close: closeAll,
   }
+}
+
+/** Resolves once a connected connection's channels hold nothing unsent, or `timeoutMs` passed. */
+function flushed(connection: RtcPeerConnection, channels: WebRtcChannels | undefined, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  return new Promise(resolve => {
+    const check = (): void => {
+      if (channels === undefined || connection.connectionState !== 'connected' || Date.now() >= deadline ||
+        ![channels.reliable, channels.live, channels.data].some(c => c.bufferedAmount > 0)) resolve()
+      else setTimeout(check, Math.min(FLUSH_POLL_MS, Math.max(1, deadline - Date.now())))
+    }
+    check()
+  })
 }
 
 function interruptible<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {

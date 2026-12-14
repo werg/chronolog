@@ -1,10 +1,10 @@
+import { domainLabel } from './domain-records.js'
 import { validLogEntry } from './log-entries.js'
 import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { decryptFactFromGroup } from './log-session-identity.js'
-import { targetMatchesLog, computeGenesisLogId, AUTHORITY_SPEC } from './log-session-genesis.js'
+import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
 import { errorMessage } from './log-session-wire-limits.js'
 
@@ -144,7 +144,7 @@ export async function verifyLogHistory(
   const entryAt = new Map<string, VerifiedLogEntry>()
   for (const run of h.runs) {
     const {domain} = run
-    const spec = domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : genesis.domains.find(d=>d.domain===domain)
+    const spec = genesisRecordOf(genesis, domain)
     if (!spec || runs.has(domain) || !isList(run.entries)) throw historyFailure('format','invalid domain run')
     runs.set(domain,run)
     for (const e of run.entries) {
@@ -169,7 +169,7 @@ export async function verifyLogHistory(
           } catch (err) {
             throw historyFailure('entries', `${at}: the sealed entry does not open to its author's fact (${errorMessage(err)})`)
           }
-          if (!targetMatchesLog(fact.target, genesis)) throw historyFailure('entries', `${at}: the sealed fact is not for this log`)
+          if (!admitsFact(fact, genesis)) throw historyFailure('entries', `${at}: the sealed fact is not for this log`)
         }
       } else {
         throw historyFailure('entries', `${at}: the entry has no body`)
@@ -204,7 +204,7 @@ export async function verifyLogHistory(
     let factId: string
     try {
       factId = computeFactId(fact)
-      if (spec === undefined || fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || !verifySignedFact(fact)) throw new Error('invalid')
+      if (spec === undefined || fact.label !== domainLabel(spec) || !admitsFact(fact, genesis) || !verifySignedFact(fact)) throw new Error('invalid')
     } catch {
       throw historyFailure('fact', `a named fact of ${f.domain} is not one its author signed for this log`)
     }

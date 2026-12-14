@@ -18,13 +18,19 @@ it('public guest signal writes, but not watches, follow policy changes made over
   })
   const owner = createLogIdentity()
   const guest = createLogIdentity()
-  const { logId } = await createLog(client, { creator: owner })
+  const { logId } = await createLog(client, { creator: owner, grants: [] })
   let seq = 0
-  for (const [who, allowed] of [['anyone', true], ['signed-in', false], ['anyone', true], [null, false]] as const) {
+  // Who writes without joining is a grant of `write` to `@anyone` or `@signed-in`; one replaces the last
+  let held: string | null = null
+  for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
     const result = await client.submitAuthorityFact(logId, createAuthorityFact({
       logId, author: owner, authorTimeMs: Date.now(),
-      assertions: [{ relation: 'guest_writes', guestWrites: who === null ? null : { who, topics: null } }],
+      assertions: [
+        ...(held !== null ? [{ relation: 'revoke_grant' as const, subject: held, role: 'writer', target: 'page' }] : []),
+        ...(who !== null ? [{ relation: 'grant' as const, subject: who, role: 'writer', target: 'page' }] : []),
+      ],
     }))
+    held = who
     expect(result.ok).toBe(true)
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const cold = openLogServiceHost(options).service
@@ -54,7 +60,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   const now = () => clock.t
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), stranger = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
+  const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId, identity: owner, host, now, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -68,7 +74,8 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
     return app
   }
   const owned = await open(owner)
-  await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+  // Guest writes: `write` on the topic for keys that have not joined (the page itself stays closed)
+  await owned.grant({ subject: '@signed-in', role: 'writer', target: 'topic:book' })
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
@@ -108,7 +115,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   await guest.write('book', 'sign', { hi: 2 })
   await guest.sync()
   await expect(relay(visitor)).resolves.toHaveProperty('seq')
-  await owned.setGuestWrites(null)
+  await owned.revokeGrant({ subject: '@signed-in', role: 'writer', target: 'topic:book' })
   await guest.sync()
   expect(guest.signals.canSend).toBe(false)
   await expect(relay(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
@@ -117,7 +124,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
 it('a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member\'s device drops its presence', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), other = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
+  const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -126,7 +133,7 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
     return app
   }
   const owned = await open(owner)
-  await owned.setGuestWrites({ who: 'anyone', topics: ['book'] })
+  await owned.grant({ subject: '@anyone', role: 'writer', target: 'topic:book' })
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {

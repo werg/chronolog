@@ -22,7 +22,6 @@ export const ALL_MANIFESTS = {
   'peer-session': 'packages/peer-session/package.json',
   pack: 'packages/pack/package.json',
   authority: 'packages/authority/package.json',
-  signals: 'packages/signals/package.json',
   protocol: 'packages/protocol/package.json',
   crypto: 'packages/crypto/package.json',
   records: 'packages/records/package.json',

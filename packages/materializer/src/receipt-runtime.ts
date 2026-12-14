@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, compileWasm, instantiateWasm } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { HostFaultError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { FuelMeter, FuelExhaustedError, hostBytesFuel, instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
@@ -34,7 +34,7 @@ export async function createPinnedReceiptVerifier(wasm: Uint8Array | undefined, 
     try {
       const instrumented = instrumentWasmModule(wasm)
       if (bytesToHex(sha256Sync(instrumented.bytes)) !== profile.meteredSha256) throw new Error(`${profile.errorPrefix}_INSTRUMENTATION_MISMATCH`)
-      module = await WebAssembly.compile(instrumented.bytes)
+      module = await compileWasm(instrumented.bytes, 'receipt-verifier')
     } catch (error) {
       const failure = new UnsupportedReducerRuntimeError(`${profile.builtin} verifier compilation unavailable`, {
         ...DEFAULT_RUNTIME_MANIFEST,
@@ -59,7 +59,7 @@ export async function createPinnedReceiptVerifier(wasm: Uint8Array | undefined, 
       // buffer that another worker can change during verification.
       const proof = { receipt: Uint8Array.from(receiptInput), journal: Uint8Array.from(journalInput) }
       // Each verification gets isolated bounded memory; a trap cannot poison the next verification.
-      const exports = new WebAssembly.Instance(compiled).exports as VerifierExports
+      const exports = instantiateWasm(compiled).exports as unknown as VerifierExports
       const counter = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
       const depth = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
       fuel.charge(hostBytesFuel(proof.receipt.length + proof.journal.length))

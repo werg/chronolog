@@ -3,6 +3,7 @@ import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 
 /** Internal transform policy. Only the pinned offline experiment selects native admission. */
 export interface InstrumentationPolicy {
+  readonly forbidFloats?: boolean
   readonly native: boolean
   readonly poll?: NativeWasmPollHook | undefined
 }
@@ -90,6 +91,8 @@ export class WasmModuleRejectedError extends Error {
 //   `memory.grow` is followed by a check that, when the grow failed although the new size was within
 //   the maximum, sets the exported `__chronolog_grow_refused` flag and traps, so the program never
 //   sees that `-1` and the call ends as a fault of the host, not as the program's outcome.
+// - forbidFloats rejects float types and operations before rewriting and verifies the emitted
+//   module with the same decoder. The default profile instead normalizes NaNs as follows.
 // - Floats: every arithmetic op that may produce a NaN with a platform-dependent payload
 //   (add/sub/mul/div/sqrt/min/max/ceil/floor/trunc/nearest/demote/promote) is followed by a
 //   select that replaces any NaN with the canonical quiet NaN, making results bit-identical.
@@ -225,6 +228,7 @@ const SIMD_LANE = new Set([0x16, 0x17, 0x1b, 0x1c, 0x1d, 0x1e])
 
 function readValType(r: WasmReader, policy: InstrumentationPolicy): number {
   const t = r.byte()
+  if (policy.forbidFloats && (t === 0x7d || t === 0x7c || t === 0x7b)) throw new WasmModuleRejectedError('float_forbidden')
   if (policy.native && REF_VALTYPES.has(t)) throw new WasmModuleRejectedError('native_reference_value')
   if (!NUM_VALTYPES.has(t) && !isRefValType(t) && !(policy.native && t === 0x7b)) {
     throw new WasmModuleRejectedError(t === 0x7b ? 'simd' : `valtype_0x${t.toString(16)}`)
@@ -285,10 +289,21 @@ function readLimits(r: WasmReader, kind: 'memory' | 'table', policy: Instrumenta
   return { min, max, shared: (flags & 2) !== 0 }
 }
 
+// Decode instructions, never scan bytes. For example, 0x7d is also i64.sub.
+function rejectFloatOpcode(op: number): void {
+  if (op === 0x2a || op === 0x2b || op === 0x38 || op === 0x39 || op === 0x43 || op === 0x44 ||
+      (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xa6) || (op >= 0xa8 && op <= 0xab) ||
+      (op >= 0xae && op <= 0xbf) || op === 0xfd) throw new WasmModuleRejectedError('float_forbidden')
+}
+
 /** Skip a constant expression (global/data/elem initializer) up to and including its `end`. */
 function skipConstExpr(r: WasmReader, policy: InstrumentationPolicy, onFunctionRef?: (index: number) => void): void {
   for (;;) {
     const op = r.byte()
+    if (policy.forbidFloats) {
+      rejectFloatOpcode(op)
+      if (op === 0xfc && r.u32() <= 7) throw new WasmModuleRejectedError('float_forbidden')
+    }
     if (op === 0x0b) return
     if (op === 0x41) r.skipSleb(5)
     else if (op === 0x42) r.skipSleb(10)
@@ -297,7 +312,7 @@ function skipConstExpr(r: WasmReader, policy: InstrumentationPolicy, onFunctionR
     else if (op === 0x23) r.u32()
     else if (op === 0xd2) { const index = r.u32(); onFunctionRef?.(index) }
     else if (op === 0xd0) r.byte()
-    else if (policy.native && (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e)) { /* extended constants */ }
+    else if ((policy.native || policy.forbidFloats) && (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e)) { /* extended constants */ }
     else if (policy.native && op === 0xfd && r.u32() === 12) r.skip(16)
     else throw new WasmModuleRejectedError(`const_expr_0x${op.toString(16)}`)
   }
@@ -348,8 +363,10 @@ function canonicalizeF64(scratch: number): number[] {
 
 /** Skip the immediates of opcode `op` (already consumed). Returns the 0xFC sub-opcode, else -1. */
 export function skipImmediates(r: WasmReader, op: number, policy: InstrumentationPolicy): number {
+  if (policy.forbidFloats) rejectFloatOpcode(op)
   if (op === 0x02 || op === 0x03 || op === 0x04) {
     const b = r.peek()
+    if (policy.forbidFloats && (b === 0x7d || b === 0x7c || b === 0x7b)) throw new WasmModuleRejectedError('float_forbidden')
     if (b === 0x40 || (b !== undefined && (NUM_VALTYPES.has(b) || isRefValType(b)))) r.pos++
     else if (b === 0x7b) {
       if (!policy.native) throw new WasmModuleRejectedError('simd')
@@ -404,6 +421,7 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op === 0xfc) {
     const sub = r.u32()
+    if (sub <= 7 && policy.forbidFloats) throw new WasmModuleRejectedError('float_forbidden')
     if (sub <= 7) return sub
     if (sub === 8) {
       r.u32()
@@ -519,15 +537,18 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
     if (localCount > 50_000) throw new WasmModuleRejectedError('too_many_locals')
     locals.push(...encodeU32(n), t)
   }
-  // Four scratch locals appended after all existing ones: i32 (bulk length, grow delta), f32, f64
-  // (NaN checks), i32 (grow result). The frame weight counts three, as it did before the fourth.
+  // Scratch locals appended after all existing ones: i32 (bulk length, grow delta), f32, f64 (NaN
+  // checks; none in the float-free profile), i32 (grow result). The default profile's frame weight
+  // counts three, as its pinned module hashes fix; a strict (float-free) frame counts the locals emitted.
   const scratchI32 = localCount
   const scratchF32 = localCount + 1
   const scratchF64 = localCount + 2
-  const scratchGrow = localCount + 3
-  const out: number[] = [...encodeU32(localGroups + 4), ...locals,
-    0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]
-  const weight = 1 + Math.floor((localWeight + 3) / WASM_LOCALS_PER_DEPTH_UNIT)
+  const scratchGrow = localCount + (policy.forbidFloats ? 1 : 3)
+  const added = scratchGrow + 1 - localCount
+  const out: number[] = [...encodeU32(localGroups + added), ...locals, 0x01, 0x7f]
+  if (!policy.forbidFloats) out.push(0x01, 0x7d, 0x01, 0x7c)
+  out.push(0x01, 0x7f)
+  const weight = 1 + Math.floor((localWeight + (policy.forbidFloats ? added : 3)) / WASM_LOCALS_PER_DEPTH_UNIT)
   const exit = depthExitSequence(depthGlobal, weight)
   out.push(...depthEnterSequence(depthGlobal, weight))
   out.push(0x02, ...metering.resultBlockType)
@@ -593,7 +614,9 @@ export interface InstrumentedWasm {
  * NaN canonicalization (see the profile description above). Pure function of `bytes`; throws
  * `WasmModuleRejectedError` for anything outside the profile.
  */
-export interface InstrumentWasmOptions {
+export interface WasmInstrumentationOptions {
+  /** Reject floating-point types and instructions, including unreachable code. */
+  readonly forbidFloats?: boolean
   /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` / `wasi-proc-v2`). */
   readonly allowWasiImports?: boolean
   /** Allow `chronolog_pages` Merkle-paged file host imports. */
@@ -619,8 +642,12 @@ export interface InstrumentWasmOptions {
 
 const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0]])
 
+export type InstrumentWasmOptions = WasmInstrumentationOptions
+
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
-  const result = rewriteWasm(bytes, options, PRODUCTION_ADMISSION)
+  const policy: InstrumentationPolicy = options.forbidFloats === true ? { native: false, forbidFloats: true } : PRODUCTION_ADMISSION
+  const result = rewriteWasm(bytes, options, policy)
+  if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, true)
   return { bytes: result.bytes, maxMemoryBytes: result.maxMemoryBytes }
 }
 
@@ -668,7 +695,11 @@ function shiftExports(body: Uint8Array, globalIndex: (index: number) => number):
   return new Uint8Array(out)
 }
 
-function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy): NativeInstrumentedWasm {
+function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy): NativeInstrumentedWasm
+function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput: true): void
+function rewriteWasm(
+  bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput = false,
+): NativeInstrumentedWasm | void {
   const allowWasiImports = options.allowWasiImports === true
   const allowPagesImports = options.allowPagesImports === true
   const allowProcImports = options.allowProcImports === true
@@ -752,6 +783,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const mod = s.name()
         const field = s.name()
         const kind = s.byte()
+        if (kind === 3 && policy.forbidFloats) readValType(s, policy)
         if (kind === 4) throw new WasmModuleRejectedError('tag_import_forbidden')
         const headerEnd = s.pos
         if (side && mod === 'env' && kind === 0x02 && field === 'memory') {
@@ -853,6 +885,25 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
     } else if (id === 8) {
       if (!policy.native) throw new WasmModuleRejectedError('start_function')
       startFunction = s.u32()
+    } else if (policy.forbidFloats && (id === 9 || id === 11)) {
+      // Inspect active segment offsets and element expressions, skipping opaque data bytes.
+      const count = s.u32()
+      for (let i = 0; i < count; i++) {
+        const flags = s.u32()
+        if (flags > (id === 9 ? 7 : 2)) throw new WasmModuleRejectedError('segment_flags')
+        if ((flags & 3) === 2) s.u32()
+        if ((flags & 1) === 0) skipConstExpr(s, policy)
+        if (id === 11) { s.skip(s.u32()); continue }
+        if ((flags & 3) !== 0) {
+          const type = s.byte()
+          if ((flags & 4) === 0 ? type !== 0 : !isRefValType(type)) throw new WasmModuleRejectedError('element_type')
+        }
+        const elements = s.u32()
+        for (let j = 0; j < elements; j++) {
+          if ((flags & 4) === 0) s.u32()
+          else skipConstExpr(s, policy)
+        }
+      }
     } else if (id === 10) {
       const n = s.u32()
       codeBodies = []
@@ -868,6 +919,16 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
     } else if (id !== 9 && id !== 11 && id !== 12) {
       throw new WasmModuleRejectedError(`section_${id}`)
     }
+  }
+  if (validateOutput) {
+    // Reparse the actual emitted bodies, including synthetic locals and control flow.
+    for (const body of codeBodies ?? []) {
+      const r = new WasmReader(body)
+      const groups = r.u32()
+      for (let i = 0; i < groups; i++) { r.u32(); readValType(r, policy) }
+      while (!r.done) skipImmediates(r, r.byte(), policy)
+    }
+    return
   }
   if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT) || exportNames.has(WASM_GROW_REFUSED_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
   if ((codeBodies?.length ?? 0) !== funcTypes.length - importedFuncs) throw new WasmModuleRejectedError('function_code_mismatch')
@@ -938,7 +999,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         if ((flags & 3) !== 0) {
           const elementType = reader.byte()
           // Explicit typed references can use a prefix plus a multi-byte heap type. This small
-          // isolation proof only understands legacy one-byte types; retain polls otherwise.
+          // isolation proof only understands the MVP one-byte types; retain polls otherwise.
           if ((flags & 4) === 0 ? elementType !== 0 : !REF_VALTYPES.has(elementType)) return null
         }
         const elements = reader.u32()

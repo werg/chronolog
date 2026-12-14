@@ -11,43 +11,16 @@ const PROGRAMS = 'packages/materializer/src/std/programs';
 const constants = await sourceConstants(`
 export { computeCasHash } from './packages/records/src/cas.ts';
 export { domainSeparatedBytes } from './packages/canonical/src/hash.ts';
-export { OUTBOX_MAX_CIPHERTEXT_BYTES } from './packages/protocol/src/outbox-model.ts';
 export { EFFECT_CANONICAL_LIMITS } from './packages/protocol/src/effect-primitives.ts';
 `);
 
 // Host primitives a program bundles get these QuickJS implementations over `chronolog:crypto`.
-const authorityPrefix = Array.from(constants.domainSeparatedBytes('authorityCommand', new Uint8Array()));
 const overrides = {
-  'packages/protocol/src/authority-primitives.ts': `
-import { canonicalJson, sha256 } from 'chronolog:crypto';
-export { canonicalJson };
-export function utf8(text) {
-  const bytes = [];
-  for (const character of text) {
-    const code = character.codePointAt(0);
-    if (code < 128) bytes.push(code);
-    else if (code < 2048) bytes.push(192 | code >> 6, 128 | code & 63);
-    else if (code < 65536) bytes.push(224 | code >> 12, 128 | code >> 6 & 63, 128 | code & 63);
-    else bytes.push(240 | code >> 18, 128 | code >> 12 & 63, 128 | code >> 6 & 63, 128 | code & 63);
-  }
-  return new Uint8Array(bytes);
-}
-export function authorityHash(value) {
-  const body = utf8(canonicalJson(value)), prefix = new Uint8Array(${JSON.stringify(authorityPrefix)});
-  const bytes = new Uint8Array(prefix.length + body.length);
-  bytes.set(prefix); bytes.set(body, prefix.length);
-  return sha256(bytes);
-}
-`,
   'packages/protocol/src/effect-primitives.ts': [
     "import { canonicalJson, sha256 } from 'chronolog:crypto';",
     'export function effectCanonical(value) { return canonicalJson(value, ' + JSON.stringify(constants.EFFECT_CANONICAL_LIMITS) + '); }',
     "export function effectHash(domain, value) { return sha256('chronolog/effects/v1/' + domain + ':' + effectCanonical(value)); }",
   ].join('\n'),
-};
-// Build-time values a program imports as a virtual `chronolog/*` module.
-const virtual = {
-  'chronolog/outbox-values': `export const MESSAGE_PREFIX = ${JSON.stringify(Array.from(constants.domainSeparatedBytes('outboxMessage', new Uint8Array())))}; export const MAX_MESSAGE_BYTES = ${constants.OUTBOX_MAX_CIPHERTEXT_BYTES - 48};`,
 };
 
 const RELATIVE_IMPORT = /^\s*(?:import|export)\b[^'"]*from\s+['"]\.{1,2}\//mu;
@@ -57,7 +30,7 @@ for (const program of STANDARD_PROGRAMS) {
   const text = await readFile(resolve(repositoryRoot, entryPoint), 'utf8');
   let source;
   if (program.closed) {
-    source = await bundlePinnedSource({ entryPoint, modules: { ...Object.fromEntries(sources), ...virtual }, overrides });
+    source = await bundlePinnedSource({ entryPoint, modules: Object.fromEntries(sources), overrides });
   } else if (RELATIVE_IMPORT.test(text)) {
     source = await bundlePinnedSource({ entryPoint, overrides, external: true });
   } else {

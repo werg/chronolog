@@ -1,11 +1,11 @@
 import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
 import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
-import type { TrustAxesConfig, DomainSpec, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
+import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
@@ -26,7 +26,7 @@ export interface LogSessionAuthorityAccess {
   logGenesis(): Promise<DomainLogGenesis>
   readonly logId: LogSession['logId']
   readonly authorityView: LogAuthorityView | null
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly checkpointBases: Map<string, LogCheckpointBase>
@@ -38,7 +38,6 @@ export interface LogSessionAuthorityAccess {
   hostNow(): number
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   lastBootResponse: BootResponse | null
-  genesisAxes: TrustAxesConfig | null
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
   pullAuthority(): Promise<number>
@@ -138,7 +137,6 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   }
   const response = await session.withHostClock(bootOnce)
   session.lastBootResponse = response
-  if (response.genesis.logId === session.logId && computeGenesisLogId(response.genesis) === session.logId) session.genesisAxes = response.genesis.trustAxes
   if (Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
     if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
@@ -180,8 +178,8 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
       readonly accountId?: string
       readonly attestation?: JoinAttestation
     }
-  /** Join an open log with one of its open roles. */
-  | { readonly openRole: AuthorityRole }
+  /** Join an open page (one that grants `@anyone` read): the device makes its key known. */
+  | { readonly open: true }
 ) & {
   readonly lockboxes?: readonly GroupLockbox[]
   /** The name the device's person confirmed (`validDisplayName`): it rides with the join (`display_name`). */
@@ -218,7 +216,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
         const redeem: AuthorityAssertion = { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
         return params.accountId !== undefined && params.attestation !== undefined ? [join(params.accountId, params.attestation), redeem, ...tail] : [redeem, ...tail]
       }
-      if ('openRole' in params) return [{ relation: 'open_join', role: params.openRole }, ...tail]
+      if ('open' in params) return [{ relation: 'open_join' }, ...tail]
       return [join(params.accountId, params.attestation), ...tail]
     })(),
   })

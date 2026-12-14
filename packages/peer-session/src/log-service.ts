@@ -4,6 +4,7 @@
  * handler that exposes `LOG_SERVICE_METHODS`; and a client that speaks to it. There is no second
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
@@ -15,11 +16,13 @@ import {
   type RelayedSignal,
   type LogServiceApi,
   type LogServiceMethod,
+  type LogServiceOptions,
 } from './log-session.js'
 
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 
+export type { LogServiceOptions }
 export {
   LOG_SERVICE_METHODS,
   LogService,
@@ -77,40 +80,34 @@ export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
-  effectiveRole,
-  defaultJoinRoleOf,
-  // Delegated roles: a Home's delegation view, and who it gives a role on a log
+  // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
+  capable,
+  membersOf,
+  isMember,
+  deviceSubjectOf,
+  opensWrites,
+  // Delegated grants: a Home's delegation view, and what it gives on a log
   delegationViewEntries,
   delegationViewRoot,
   parseDelegationViewEntries,
-  delegatedMembers,
-  type DelegatedMember,
+  delegatedGrants,
   type DelegationGrant,
   groupAdmits,
   keyFingerprint,
-  parseGroupPolicy,
   parseBranchPolicy,
-  type GroupPolicy,
   type BranchPolicy,
   type AuthorityAssertion,
   // Writes without joining, bans and withdrawals
   DEFAULT_GUEST_LIMITS,
-  DEFAULT_DERIVATION_DECIDERS,
   MAX_WITHDRAW_FACTS,
   accountBanSubject,
   canDecideDerivation,
   credentialOf,
   credentialPart,
-  derivationDecidersOf,
   guestLimitsOf,
   guestStanding,
-  parseDerivationDeciders,
-  parseGuestWrites,
-  type DerivationDeciderGuests,
-  type DerivationDecidersInput,
-  type DerivationDecidersRegister,
+  parseGuestLimits,
   type GuestLimits,
-  type GuestWritesRegister,
   // How much settled history the service keeps
   DEFAULT_HISTORY_RETENTION,
   historyRetentionOf,
@@ -141,6 +138,10 @@ export interface LogServiceHost extends LogServiceApi {
   readonly watchSignals: NonNullable<LogServiceApi['watchSignals']>
 }
 
+const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
+  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor',
+])
+
 /**
  * Host a log service over `store`, optionally keeping CAS content in `casStore`. A host
  * opened again over the same stores (a Durable Object woken from storage or a
@@ -161,6 +162,7 @@ export function openLogServiceHost(options: {
   /** Sign anchors for logs whose settlement policy names this service's key, as they change (default true). */
   readonly autoAnchor?: boolean
 }): LogServiceHost {
+  assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')
   const service = new LogService({
     identity: options.identity,
     store: options.store,
@@ -399,6 +401,16 @@ function reply(status: number, body: unknown, cache = 'no-store'): Response {
   return new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
 }
 
+/** `createLogServiceHandler(host, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
+export interface LogServiceHandlerOptions {
+  readonly prefix?: string
+  /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
+  readonly methods?: readonly LogServiceMethod[]
+  readonly maxBodyBytes?: number
+}
+
+const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes'])
+
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
  * JSON, the answer `{ result }` or `{ error }`. Public pulls and content also accept GET.
@@ -406,13 +418,9 @@ function reply(status: number, body: unknown, cache = 'no-store'): Response {
  */
 export function createLogServiceHandler(
   host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> },
-  options?: {
-    readonly prefix?: string
-    /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
-    readonly methods?: readonly LogServiceMethod[]
-    readonly maxBodyBytes?: number
-  },
+  options?: LogServiceHandlerOptions,
 ): (request: Request) => Promise<Response | null> {
+  assertKnownOptions(options, LOG_SERVICE_HANDLER_OPTIONS, 'createLogServiceHandler')
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
   const allowed = new Set<string>(options?.methods ?? LOG_SERVICE_METHODS)
   return async request => {
@@ -420,6 +428,9 @@ export function createLogServiceHandler(
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
+    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {
+      return reply(406, { error: 'LOG_CONTENT_CBOR_REQUIRED: getContent answers in CBOR only; send Accept: application/cbor' })
+    }
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
     if (request.method === 'GET' && method === 'getContent') return contentByGet(host, request)
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
@@ -442,7 +453,7 @@ export function createLogServiceHandler(
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
       const result = await host.call(method as LogServiceMethod, args)
-      return method === 'getContent' ? contentReply(request, result) : reply(200, { result })
+      return method === 'getContent' ? contentReply(result) : reply(200, { result })
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -477,10 +488,10 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
     (options.closure === undefined || typeof options.closure === 'boolean')
 }
 
-function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
-  const binary = request.headers.get('accept')?.includes('application/cbor')
-  return new Response(binary ? encodeKernelCbor({ result }) as BodyInit : encodeLogWire({ result }), {
-    headers: { 'content-type': binary ? 'application/cbor' : 'application/json', 'cache-control': cache, vary: 'Accept' },
+/** A `getContent` answer: CBOR, the only encoding it has (a request without `Accept: application/cbor` is refused first). */
+function contentReply(result: unknown, cache = 'no-store'): Response {
+  return new Response(encodeKernelCbor({ result }) as BodyInit, {
+    headers: { 'content-type': 'application/cbor', 'cache-control': cache, vary: 'Accept' },
   })
 }
 
@@ -492,7 +503,7 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
-    return contentReply(request, result, cache)
+    return contentReply(result, cache)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -544,33 +555,39 @@ async function readBody(response: Response, alive: () => void): Promise<Uint8Arr
   return out
 }
 
+/** `connectLogService(baseUrl, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
+export interface ConnectLogServiceOptions {
+  readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
+  /**
+   * Signals: a stream at `<base>/signals` (a WebSocket: the realm's, or this constructor) that a
+   * session hears its signals on and sends its frames over. `false`, or a realm without
+   * WebSockets: no signals at all, a session that syncs facts only (no stream, no relay).
+   */
+  readonly signals?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
+  /**
+   * How long one call may wait in silence (for the answer to start, then between parts of its
+   * body) before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A dropped connection then
+   * fails the sync that made it, and the next sync tries again, instead of stalling every later
+   * one behind it; a large answer on a slow link finishes while it keeps arriving.
+   */
+  readonly timeoutMs?: number
+  /**
+   * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
+   * and short unsigned `getContent` and `getStatement` requests as GETs. Only for a base serving
+   * these GETs (`createLogServiceHandler` does): a proxy in front
+   * of another service may take POSTs only.
+   */
+  readonly pullByGet?: boolean
+}
+
+const CONNECT_LOG_SERVICE_OPTIONS = optionKeys<ConnectLogServiceOptions>()(['fetch', 'signals', 'timeoutMs', 'pullByGet'])
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
-  options?: {
-    readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
-    /**
-     * Signals: a stream at `<base>/signals` (a WebSocket: the realm's, or this constructor) that a
-     * session hears its signals on and sends its frames over. `false`, or a realm without
-     * WebSockets: no signals at all, a session that syncs facts only (no stream, no relay).
-     */
-    readonly signals?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
-    /**
-     * How long one call may wait in silence (for the answer to start, then between parts of its
-     * body) before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A dropped connection then
-     * fails the sync that made it, and the next sync tries again, instead of stalling every later
-     * one behind it; a large answer on a slow link finishes while it keeps arriving.
-     */
-    readonly timeoutMs?: number
-    /**
-     * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
-     * and short unsigned `getContent` and `getStatement` requests as GETs. Only for a base serving
-     * these GETs (`createLogServiceHandler` does): a proxy in front
-     * of another service may take POSTs only.
-     */
-    readonly pullByGet?: boolean
-  },
+  options?: ConnectLogServiceOptions,
 ): LogServiceApi {
+  assertKnownOptions(options, CONNECT_LOG_SERVICE_OPTIONS, 'connectLogService')
   const base = baseUrl.replace(/\/$/u, '')
   const doFetch = options?.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
   const timeoutMs = options?.timeoutMs ?? 60_000
@@ -606,7 +623,7 @@ export function connectLogService(
       const encoded = encodeLogWire(wireArgs)
       const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
       const headers: Record<string, string> = {}
-      if (method === 'getContent') headers.accept = 'application/cbor, application/json'
+      if (method === 'getContent') headers.accept = 'application/cbor'
       response = options?.pullByGet === true && (publicPull || publicContent) && encoded.length <= 2048
         ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', headers, signal: controller.signal })
         : await doFetch(`${base}/${method}`, {
@@ -766,7 +783,7 @@ const SIGNAL_STREAM_WAIT_MS = 5_000
 
 /** The WebSocket subprotocol of a log service's pushed signal stream (`<base>/signals`). */
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
-export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
+export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type ConnectLogApplicationOptions, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
 export { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -778,5 +795,5 @@ export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvi
 export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
 export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, DEFAULT_SETTLEMENT, notaryPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
-export { verifyPageObservation, createPageObservation, createPageProofObservation, pageProofWitnesses, decodePageProofBundle, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, normalizeExportProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
-  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type PageProofCertificate, type PageObservationProjection, type PageExportProjection, type PageSequenceProjection, type PageConsent, type PageProofWitnesses, type VerifyPageObservationOptions } from './page-observation.js'
+export { verifyPageObservation, createPageObservation, createPageProofObservation, createPageSequenceReplayObservation, createPageAttestedObservation, attestPageSequence, pageAttestationStatement, holdersAt, pageProofWitnesses, decodePageProofBundle, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, normalizeExportProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
+  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type PageProofCertificate, type PageSequenceReplayCertificate, type PageAttestedCertificate, type PageAttestationStatement, type PageObservationProjection, type PageExportProjection, type PageSequenceProjection, type PageConsent, type PageProofWitnesses, type VerifyPageObservationOptions } from './page-observation.js'

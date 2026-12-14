@@ -1,4 +1,4 @@
-import { DEFAULT_RUNTIME_MANIFEST, type RuntimeManifest } from './v2.js'
+import { DEFAULT_RUNTIME_MANIFEST, type RuntimeManifest } from './reducers.js'
 
 /**
  * Outer-shell SemVer of this Chronolog release.

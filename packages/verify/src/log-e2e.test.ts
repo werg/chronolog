@@ -13,6 +13,7 @@ import {
   signJoinAttestation,
   activateForeignImport,
   admitPrincipal,
+  createAuthorityFact,
   createLog,
   removeMemberAndRotateGroup,
   rotateGroupEpoch,
@@ -86,11 +87,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_000_000)
     const genesis = await createLog(host, {
       creator: owner,
-      admissionPreset: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       domains: [
-        { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'private', label: groupId, isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
+        { domain: 'private', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] },
       ],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
@@ -257,21 +257,21 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.publicKeyHex, role: 'writer' })
 
-    const makePeer = (id: ReturnType<typeof createLogIdentity>, hideMetadata = false) =>
+    // `sealTimes`: a device holding records that seal author times (before it reads the log's authority)
+    const makePeer = (id: ReturnType<typeof createLogIdentity>, sealTimes = false) =>
       new LogSession({
         now: clock.now,
         logId: genesis.logId,
         identity: id,
         host,
-        domains: genesis.domains,
+        domains: sealTimes ? genesis.domains.map(d => ({ ...d, privacy: { ...d.privacy, authorTime: 'sealed' as const, author: 'pseudonym' as const } })) : genesis.domains,
         programs: [notesProg],
         initialBindings: [{ domain: 'app', topic: 'notes', programHash: notesProg.hash, initialState: [] }],
-        hideMetadata,
       })
 
     const peerA = makePeer(alice)
@@ -312,7 +312,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(p2p.b.factsReceived).toBe(p2p.a.factsSent)
     expect(peerB.getEngine('app').computeStateRoot()).toBe(peerC.getEngine('app').computeStateRoot())
 
-    // Verify Hardened Metadata Negentropy strictly keys by (0, factId)
+    // Sealed author times: Negentropy strictly keys by (0, factId)
     const hiddenPeer = makePeer(carol, true)
     await hiddenPeer.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'hidden-t' }, authorTimeMs: 999999 })
     expect(hiddenPeer.exportNegentropyItems('app').every(it => it.timestamp === 0)).toBe(true)
@@ -354,7 +354,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
@@ -471,11 +471,21 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const genesis = await createLog(host, {
       creator: alice,
       badNoticeThreshold: 2, // K = 2 confirmed bad notices revokes `notify`
-      domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'] }],
+      domains: [{ domain: 'chat', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['messages'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'writer' })
+    // Confirming a bad notice is moderation (`moderate`, which only owners hold by default): the
+    // captain moderates as well as writes
+    const moderator = createAuthorityFact({
+      logId: genesis.logId, author: alice, authorTimeMs: clock.now(),
+      assertions: [{ relation: 'role', name: 'moderator', label: 'Moderator', caps: ['read', 'write', 'decide', 'moderate'] }],
+    })
+    expect((await host.submitAuthorityFact(genesis.logId, moderator)).ok).toBe(true)
+    // Authored after the role it names: authority facts fold in authored order, and facts of one
+    // time in fact-id order, so an admit dated with the role could fold first and name no role
+    // (sessions author after the newest authority fact; this clock stands still)
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'moderator', authorTimeMs: clock.now() + 1 })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: spammer.publicKeyHex, role: 'writer' })
 
     const makeChatPeer = (id: ReturnType<typeof createLogIdentity>) => {
@@ -651,8 +661,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Hardened Metadata (Paranoid) disables Layer-2 opaque tags completely (Layer-1 wakeups only)
     const paranoidGenesis = await createLog(host, {
       creator: alice,
-      trustAxes: { admission: 'hardened', dataPath: 'hardened', metadata: 'hardened' },
-      domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'] }],
+      domains: [{ domain: 'chat', privacy: { content: { group: groupId }, authorTime: 'sealed', author: 'pseudonym', hostView: 'opaque' }, isDefaultDomain: true, topics: ['messages'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await admitPrincipal(host, paranoidGenesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
@@ -679,14 +688,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Source log: TeamHome exporting `members` lookup view
     const teamHomeGenesis = await createLog(host, {
       creator: orgAdmin,
-      domains: [{ domain: 'directory', label: 'public', isDefaultDomain: true, topics: ['members'] }],
+      domains: [{ domain: 'directory', isDefaultDomain: true, topics: ['members'] }],
     })
 
     // Target log: ProjectLog whose write authority depends on imported `team` view at exact committed cut
     const projectGenesis = await createLog(host, {
       creator: orgAdmin,
-      settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 100, intervalMs: 0 }),
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+      finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 100, intervalMs: 0 }),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.publicKeyHex, role: 'writer' })
 
@@ -793,7 +802,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const parentGenesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'repo', label: groupId, isDefaultDomain: true, topics: ['commits'] }],
+      domains: [{ domain: 'repo', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['commits'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     const parentSession = new LogSession({
@@ -873,7 +882,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const cleanHost = new LogService({ now: clock.now })
     const cleanParentGenesis = await createLog(cleanHost, {
       creator: alice,
-      domains: [{ domain: 'repo', label: 'public', isDefaultDomain: true, topics: ['commits'] }],
+      domains: [{ domain: 'repo', isDefaultDomain: true, topics: ['commits'] }],
     })
     const cleanParentSession = new LogSession({
       now: clock.now,
@@ -933,7 +942,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const genesis = await createLog(host, {
       creator: alice,
       ingressRateLimit: { maxPerWindow: 5 },
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['quotas'] }],
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['quotas'] }],
     })
 
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

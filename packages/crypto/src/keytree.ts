@@ -1,4 +1,5 @@
 import { hkdf } from '@noble/hashes/hkdf'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex, canonicalJson, concatBytes, hexToBytes, isSigningPublicKeyHex, protocolInvariant, utf8, type JsonValue } from '@chronolog/protocol'
 import { epochKeyCommitment } from './epoch.js'
@@ -43,6 +44,35 @@ export interface TreeMemberLeafInput {
   readonly publicKey: string
   readonly wrapKey?: string
 }
+
+export interface BuildTreeEpochUpdateOptions {
+  readonly scope: string
+  readonly epoch: number
+  readonly updaterPublicKey: string
+  readonly activeMembers: readonly TreeMemberLeafInput[]
+  readonly previousTree?: KeyTreeEpochPayload | null
+  readonly suite?: KeyTreeSuite
+  readonly updaterLeafSeed?: Uint8Array
+}
+
+export interface OpenTreeEpochOptions {
+  readonly scope: string
+  readonly payload: KeyTreeEpochPayload
+  /** `$keys` epoch `keyCommitment` (`epochKeyCommitment(epochKey)`). */
+  readonly keyCommitment: string
+  readonly wrapPrivateKey: Uint8Array
+  readonly wrapPublicKeyHex: string
+  readonly cachedNodeSeeds?: ReadonlyMap<string, Uint8Array>
+}
+
+export interface OpenTreeEpochFromCasOptions extends Omit<OpenTreeEpochOptions, 'payload'> {
+  readonly rootHash: string
+  readonly getCas: (hash: string) => Promise<Uint8Array | null>
+}
+
+const BUILD_TREE_EPOCH_UPDATE_OPTIONS = optionKeys<BuildTreeEpochUpdateOptions>()(['scope', 'epoch', 'updaterPublicKey', 'activeMembers', 'previousTree', 'suite', 'updaterLeafSeed'])
+const OPEN_TREE_EPOCH_OPTIONS = optionKeys<OpenTreeEpochOptions>()(['scope', 'payload', 'keyCommitment', 'wrapPrivateKey', 'wrapPublicKeyHex', 'cachedNodeSeeds'])
+const OPEN_TREE_EPOCH_FROM_CAS_OPTIONS = optionKeys<OpenTreeEpochFromCasOptions>()(['rootHash', 'getCas', 'scope', 'keyCommitment', 'wrapPrivateKey', 'wrapPublicKeyHex', 'cachedNodeSeeds'])
 
 export interface KeyTreeNodePublic {
   /** Heap index (1 = root, 2i/2i+1 = children, leafCount + k = leaf k). */
@@ -280,19 +310,12 @@ function blankAncestors(nodes: Record<string, KeyTreeNodePublic>, heapIndex: num
  * Returns the new 32-byte `epochKey`, the public `KeyTreeEpochPayload`,
  * and the newly derived internal node secrets (`derivedSeeds: pubKeyHash -> seed32`).
  */
-export async function buildTreeEpochUpdate(options: {
-  readonly scope: string
-  readonly epoch: number
-  readonly updaterPublicKey: string
-  readonly activeMembers: readonly TreeMemberLeafInput[]
-  readonly previousTree?: KeyTreeEpochPayload | null
-  readonly suite?: KeyTreeSuite
-  readonly updaterLeafSeed?: Uint8Array
-}): Promise<{
+export async function buildTreeEpochUpdate(options: BuildTreeEpochUpdateOptions): Promise<{
   readonly epochKey: Uint8Array
   readonly payload: KeyTreeEpochPayload
   readonly derivedSeeds: ReadonlyMap<string, Uint8Array>
 }> {
+  assertKnownOptions(options, BUILD_TREE_EPOCH_UPDATE_OPTIONS, 'buildTreeEpochUpdate')
   protocolInvariant(Number.isSafeInteger(options.epoch) && options.epoch >= 0, 'INVALID_KEY', 'Tree epoch must be a non-negative safe integer')
   const treeSuite: KeyTreeSuite = options.suite ?? KEY_TREE_SUITE_MLKEM
   protocolInvariant(treeSuite === KEY_TREE_SUITE_MLKEM, 'INVALID_KEY', 'Unknown key tree suite')
@@ -808,18 +831,11 @@ export async function readKeyTreeFromCas(
  *
  * Returns `{ epochKey, derivedSeeds }` or `null` if no candidate verifies.
  */
-export async function openTreeEpoch(options: {
-  readonly scope: string
-  readonly payload: KeyTreeEpochPayload
-  /** `$keys` epoch `keyCommitment` (`epochKeyCommitment(epochKey)`). */
-  readonly keyCommitment: string
-  readonly wrapPrivateKey: Uint8Array
-  readonly wrapPublicKeyHex: string
-  readonly cachedNodeSeeds?: ReadonlyMap<string, Uint8Array>
-}): Promise<{
+export async function openTreeEpoch(options: OpenTreeEpochOptions): Promise<{
   readonly epochKey: Uint8Array
   readonly derivedSeeds: ReadonlyMap<string, Uint8Array>
 } | null> {
+  assertKnownOptions(options, OPEN_TREE_EPOCH_OPTIONS, 'openTreeEpoch')
   const { payload, scope } = options
   if (payload.format !== 'chronolog-keytree/v1' || payload.suite !== KEY_TREE_SUITE_MLKEM || !isPowerOfTwoLeafCount(payload.leafCount)) return null
   const internalSuite = keyTreeInternalSuite(payload.suite)
@@ -898,18 +914,11 @@ export async function openTreeEpoch(options: {
  *   pages/chunks are scanned before matching a recipient, so total reads need not be O(log N).
  * - Missing dependencies include unavailable box pages/chunks and this device's subtree path.
  */
-export async function openTreeEpochFromCas(options: {
-  readonly rootHash: string
-  readonly getCas: (hash: string) => Promise<Uint8Array | null>
-  readonly scope: string
-  readonly keyCommitment: string
-  readonly wrapPrivateKey: Uint8Array
-  readonly wrapPublicKeyHex: string
-  readonly cachedNodeSeeds?: ReadonlyMap<string, Uint8Array>
-}): Promise<
+export async function openTreeEpochFromCas(options: OpenTreeEpochFromCasOptions): Promise<
   | { readonly ok: true; readonly epochKey: Uint8Array; readonly derivedSeeds: ReadonlyMap<string, Uint8Array> }
   | { readonly ok: false; readonly missingHashes: readonly string[]; readonly corrupt?: true }
 > {
+  assertKnownOptions(options, OPEN_TREE_EPOCH_FROM_CAS_OPTIONS, 'openTreeEpochFromCas')
   const corrupt = { ok: false, missingHashes: [], corrupt: true } as const
   const rootBytes = await options.getCas(options.rootHash)
   if (rootBytes === null) return { ok: false, missingHashes: [options.rootHash] }

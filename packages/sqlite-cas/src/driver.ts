@@ -1,3 +1,4 @@
+import { compileWasm, instantiateWasm } from '@chronolog/canonical'
 import createSqliteCasWasm from '../wasm/sqlite-cas.mjs'
 import { FuelExhaustedError, HOST_BYTES_PER_FUEL, type FuelMeter } from '@chronolog/materializer'
 import type {
@@ -130,7 +131,7 @@ async function fileWasmModule(): Promise<WebAssembly.Module | undefined> {
   try { url = new URL('../wasm/sqlite-cas.wasm', import.meta.url) } catch { return undefined }
   if (url.protocol !== 'file:') return undefined
   const { readFile } = await import(['node:fs', 'promises'].join('/')) as { readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>> }
-  return WebAssembly.compile(await readFile(url))
+  return compileWasm(await readFile(url), 'sqlite-cas')
 }
 
 export async function createSqliteCasDriver(options: CreateSqliteCasDriverOptions = {}): Promise<SqliteBuiltinDriver> {
@@ -145,7 +146,9 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     const staticMod = options.wasmModule ?? await fileWasmModule()
     if (staticMod !== undefined) {
       wasmConfig.instantiateWasm = (imports: WebAssembly.Imports, receiveInstance: (inst: WebAssembly.Instance) => void) => {
-        const instance = new WebAssembly.Instance(staticMod, imports)
+        // Stays synchronous: the module is already compiled (no compile here), and an async callback
+        // that failed would leave the driver promise hanging without an error
+        const instance = instantiateWasm(staticMod, imports)
         receiveInstance(instance)
         return instance.exports
       }

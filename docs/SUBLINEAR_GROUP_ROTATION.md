@@ -1,6 +1,6 @@
 # CRDT-Native Sub-Linear Group Key Rotation (`chronolog-keytree-dag/v1`)
 
-> **Status:** Implemented for every envelope key group (`chronolog-keytree-dag/v1` / `chronolog-keytree-subtree/v1` via `@chronolog/crypto`, `chronolog/groups` `rotateGroupEpoch` / `createGroup` with a `treeRef`, per-group `distribution: 'tree'`, and `session.rotateTreeEpoch({ group })`).
+> **Status:** The tree codec (`chronolog-keytree-dag/v1` / `chronolog-keytree-subtree/v1`, `writeKeyTreeToCas` / `readKeyTreeFromCas` in `@chronolog/crypto`) and its validation in the `chronolog/groups` program (`rotateGroupEpoch` / `createGroup` with a `treeRef`, per-group `distribution: 'tree'`) are implemented. Page-log sessions have no tree rotation API: a page log's domain key groups rotate by authority facts with flat lockboxes ([CRDT contract §7](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals)).
 > **Goal:** Reduce steady-state member-removal / epoch-rotation overhead from $O(N)$ HPKE lockboxes per rotation to $O(\log N)$ while preserving Chronolog's leaderless flat-CRDT convergence, blind-host verifiability, and post-quantum (`ML-KEM-768`) security. Initial and blank-heavy trees can still require $O(N)$ boxes.
 
 ---
@@ -18,7 +18,7 @@ Sessions move flat lockbox sets to CAS above the 32 KiB serialized inline budget
 Standard MLS (RFC 9420) assumes a **totally ordered Delivery Service (DS)** that linearizes `Commit` messages into a single chain of epochs $0 \to 1 \to 2 \to \dots$. If two admins concurrently commit removals while offline:
 
 1. In MLS, one commit wins and the other is **discarded and retried** against the winner's new ratchet tree.
-2. Chronolog has **no central ordering server**: every replica independently orders operations by `(authorTimestampMs, author, opId)` and must deterministically converge on the exact same `$keys` state without discarding offline edits.
+2. Chronolog has **no central ordering server**: every replica independently orders operations by `(authorTimestampMs, author, opId)` and must deterministically converge on the exact same key-group state without discarding offline edits.
 
 Therefore, sub-linear rotation in Chronolog must be **CRDT-native**, **deterministic under replay**, and **100% blind-host verifiable** without trusting any relay or delivery service.
 
@@ -26,14 +26,14 @@ Therefore, sub-linear rotation in Chronolog must be **CRDT-native**, **determini
 
 ## 3. Architecture: Key-Tagged TreeKEM over Structural-Sharing CAS Merkle-DAG
 
-`EncryptedOperationEnvelope` and `TopicKernel` are completely decoupled from how epoch keys are distributed:
+Encrypted payloads and the fold are completely decoupled from how epoch keys are distributed:
 
 - Envelopes only reference `(group, epoch)` (the opaque key-group id is bound in the AEAD AAD) and authenticate against the group epoch's `mailboxVerifyKey`.
-- `$keys` is a normal reducer topic (`chronolog/groups:keyGroups`) whose state, `$keys.groups[groupId]`, is plain JSON referencing content-addressed CAS nodes. Each group has its own epochs, policy and tree; the tree's HPKE scope and epoch-key derivation are bound to the group.
+- The key-group topic is a normal reducer topic (`chronolog/groups:keyGroups`) whose state, `groups[groupId]`, is plain JSON referencing content-addressed CAS nodes. Each group has its own epochs, policy and tree; the tree's HPKE scope and epoch-key derivation are bound to the group.
 
 ### 3.1 Core Data Structure: Structural-Sharing Binary Ratchet Tree (`chronolog-keytree-dag/v1`)
 
-Instead of storing an inline `boxes: { [pk]: Box }` map of size $O(N)$ in `$keys.groups[groupId].epochs`, a tree epoch stores:
+Instead of storing an inline `boxes: { [pk]: Box }` map of size $O(N)$ in `groups[groupId].epochs`, a tree epoch stores:
 
 ```json
 {
@@ -63,7 +63,7 @@ When an admin removes member at leaf $\ell$:
 2. Pick a fresh random `pathSeed` for the updater's own leaf.
 3. Walk up the direct path, deriving each parent's `(seed, pubKey)` via `HKDF(childSeed, "chronolog/tree-parent/v1")` and HPKE-sealing each new parent seed **strictly to the copath resolution**. There are at most $\log_2 N$ sibling subtrees, but a blank sibling can resolve to many descendant keys. Include one self-box for the updater's leaf.
 4. Derive `epochKey = HKDF(rootSeed, "chronolog/tree-epoch-key/v1:" + scope + ":" + epoch)` and `mailboxVerifyKey = deriveEpochMailboxKeyPair(epochKey).publicKey`.
-5. Publish the changed path nodes, directory pages and required box chunks, plus one compact `$keys` `rotateGroupEpoch` op carrying the `treeRef`.
+5. Publish the changed path nodes, directory pages and required box chunks, plus one compact `rotateGroupEpoch` command carrying the `treeRef`.
 
 Every remaining member holds the private seed for at least one node in the copath resolution, decrypts the single box for their ancestor, verifies each derived intermediate `pubKeyHash` against the tree up to `rootSeed`, and obtains `epochKey` in $O(\log N)$ symmetric operations.
 

@@ -1,0 +1,19 @@
+{
+  "format": "chronolog-finality-verifiers/v1",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "sources": [
+    "rust/finality-verifiers/Cargo.lock",
+    "rust/finality-verifiers/Cargo.toml",
+    "rust/finality-verifiers/src/lib.rs"
+  ],
+  "sourceSha256": "89fcbe9d5ccf60682602695ef00f5773781bc232fdcc2e8b27c5e159365dbc42",
+  "programs": {
+    "chronolog/finality/anchor-quorum": {
+      "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
+      "bytes": 89642,
+      "wasmSha256": "57b393f4073200918e06471b54af7e6b19715661cc8635a74a1ac110eda5b37f",
+      "ref": "cas:sha256-8c80b2d96b1e5966de0932dc378a953a2133f1eb7e8e7872045105d8120c07f8"
+    }
+  }
+}

@@ -53,7 +53,7 @@ const logId = bytesToHex(sha256Sync(utf8('verify:page-log-assumptions')))
 const author = createLogIdentity()
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: [...TOPICS] })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: [...TOPICS], logId })
   e.registerProgram(program)
   for (const t of TOPICS) e.bindInitial(t, program.hash, [])
   return e

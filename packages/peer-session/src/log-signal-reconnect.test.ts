@@ -36,7 +36,7 @@ describe('the pushed signal stream', () => {
       },
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { settlement: 'none', creator: owner, domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
     try {
       await expect.poll(() => opened.length, { timeout: 5_000 }).toBeGreaterThan(0)

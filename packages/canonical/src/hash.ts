@@ -1,5 +1,6 @@
-import { concatBytes, utf8 } from './bytes.js'
+import { bytesToHex, concatBytes, utf8 } from './bytes.js'
 import { sha256TwoSync } from './sync-hash.js'
+import { finePerfTimers, perfCount, perfNow } from './perf.js'
 
 export const HASH_DOMAINS = Object.freeze({
   transaction: 'chronolog/transaction',
@@ -17,14 +18,14 @@ export const HASH_DOMAINS = Object.freeze({
   envelope: 'chronolog/envelope/v1',
   state: 'chronolog/state/v4',
   partitionState: 'chronolog/partition-state/v1',
+  domainHeader: 'chronolog/domain-header/v1',
+  executionFrontier: 'chronolog/execution-frontier/v1',
+  inputFrontier: 'chronolog/input-frontier/v1',
   topic: 'chronolog/topic/v2',
   cas: 'chronolog/cas/v1',
   history: 'chronolog/history/v2',
   partitionHistory: 'chronolog/partition-history/v1',
   revision: 'chronolog/revision/v1',
-  outboxMessage: 'chronolog/outbox/message/v1',
-  outboxRecipient: 'chronolog/outbox/recipient/v1',
-  authorityCommand: 'chronolog/authority/command/v1',
   interpretation: 'chronolog/interpretation/v1',
 } as const)
 
@@ -55,9 +56,24 @@ export function domainSeparatedBytes(domain: HashDomainKey, payload: Uint8Array)
 }
 
 export async function sha256(payload: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bufferSource(payload)))
+  perfCount('sha256Async')
+  perfCount('sha256Async.bytes', payload.length)
+  const start = finePerfTimers() ? perfNow() : -1
+  try { return new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bufferSource(payload))) }
+  finally { if (start >= 0) perfCount('sha256Async.ms', perfNow() - start) }
 }
 
 export function hashDomainSync(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
   return sha256TwoSync(DOMAIN_PREFIXES[domain], payload)
+}
+
+// Principal IDs use a raw ASCII prefix, without hashDomain's length and separator.
+const PRINCIPAL_PREFIX = utf8('chronolog/principal/v1')
+
+export function principalIdSync(pubKeyBytes: Uint8Array): Uint8Array {
+  return sha256TwoSync(PRINCIPAL_PREFIX, pubKeyBytes)
+}
+
+export function principalIdHexSync(pubKeyBytes: Uint8Array): string {
+  return bytesToHex(principalIdSync(pubKeyBytes))
 }

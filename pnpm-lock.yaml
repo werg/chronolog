@@ -41,9 +41,6 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:packages/records
-      '@chronolog/signals':
-        specifier: workspace:*
-        version: link:packages/signals
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:packages/transport-webrtc
@@ -98,6 +95,9 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
+      '@chronolog/datalog':
+        specifier: workspace:*
+        version: link:../datalog
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -113,6 +113,9 @@ importers:
 
   packages/crypto:
     dependencies:
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -251,9 +254,6 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
-      '@chronolog/signals':
-        specifier: workspace:*
-        version: link:../signals
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:../transport-webrtc
@@ -291,15 +291,6 @@ importers:
       fflate:
         specifier: 0.8.3
         version: 0.8.3
-
-  packages/signals:
-    dependencies:
-      '@chronolog/canonical':
-        specifier: workspace:*
-        version: link:../canonical
-      '@chronolog/protocol':
-        specifier: workspace:*
-        version: link:../protocol
 
   packages/sqlite-cas:
     dependencies:

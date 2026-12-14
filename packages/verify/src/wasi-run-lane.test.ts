@@ -66,8 +66,8 @@ async function fixture(context: TestContext) {
   clearPureWasiProcV3Memo()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['tool'] }],
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
   })
   // Count the runs on the lane, and the workers it starts and terminates.
   let started = 0, ended = 0, spawned = 0, terminated = 0

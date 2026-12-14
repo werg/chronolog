@@ -87,7 +87,7 @@ afterEach(() => { vi.useRealTimers() })
 async function census(members: number) {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => Date.now() })
   const identities = Array.from({ length: members }, () => createLogIdentity())
-  const genesis = await createLog(service, { creator: identities[0]!, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+  const genesis = await createLog(service, { creator: identities[0]!, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()

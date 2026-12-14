@@ -1047,6 +1047,29 @@ export function analyzeProgram(
     }
   }
 
+  // Bounded recursion: a recursive rule (one reading its own SCC) derives only values already in
+  // the active domain. Each head argument is a literal or a variable some positive body atom binds
+  // as a plain argument, so arithmetic, constructors, hashes and bindings can never feed a cycle
+  // (`n(Y) :- n(X), Y = X + 1` would otherwise grow without end).
+  for (let ruleIndex = 0; ruleIndex < program.rules.length; ruleIndex += 1) {
+    const rule = program.rules[ruleIndex]!
+    const headScc = sccOf.get(rule.head.predicate)
+    if (!edges.some(e => e.ruleIndex === ruleIndex && sccOf.get(e.from) === headScc)) continue
+    const atomVars = new Set<string>()
+    for (const lit of rule.body) {
+      if (lit.kind !== 'atom') continue
+      for (const arg of lit.atom.args) if (arg.kind === 'var') atomVars.add(arg.name)
+    }
+    for (const arg of rule.head.args) {
+      if (arg.kind === 'literal' || (arg.kind === 'var' && atomVars.has(arg.name))) continue
+      throw new SafetyError(
+        'UNBOUNDED_RECURSION',
+        `Recursive rule '${rule.head.predicate}(...)' derives a value no positive body atom binds: recursion could grow without bound`,
+        rule.head.span,
+      )
+    }
+  }
+
   // Compute minimal stratum index for each SCC (Bellman-Ford over DAG).
   const sccStratum = new Array<number>(sccs.length).fill(0)
   for (let iter = 0; iter < sccs.length; iter += 1) {

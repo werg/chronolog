@@ -2,6 +2,10 @@
 \* Formal TLA+ specification of Chronolog's Key-Group Lifecycle, Backward Key Chain
 \* (chronolog-key-chain/v1), history: 'from-join', rotateOnRemove, and Offline Envelope Rewrap
 \* (docs/CRDT_CONTRACT.md §5).
+\*
+\* historyPolicy "direct" is the page log's: there is no key chain. Every epoch's key is sealed to
+\* each member the group admits (a newcomer gets a lockbox for every epoch held so far), and a
+\* removal rotates to a fresh epoch sealed only to the survivors (removeMemberAndRotateGroup).
 
 EXTENDS Naturals, FiniteSets
 
@@ -10,7 +14,7 @@ CONSTANTS
   MaxEpoch      \* e.g. 3
 
 VARIABLES
-  historyPolicy,    \* "visible" | "from-join"
+  historyPolicy,    \* "visible" | "from-join" | "direct"
   activeMembers,    \* Current readers in group
   removedAtEpoch,   \* Function Members -> 0..MaxEpoch (0 = never removed)
   joinedAtEpoch,    \* Function Members -> 0..MaxEpoch (0 = not yet joined)
@@ -34,7 +38,7 @@ CanReach(m, e) ==
     /\ \A j \in (e + 1)..k : prevLink[j] = TRUE
 
 TypeOK ==
-  /\ historyPolicy \in {"visible", "from-join"}
+  /\ historyPolicy \in {"visible", "from-join", "direct"}
   /\ activeMembers \subseteq Members
   /\ removedAtEpoch \in [Members -> Epochs]
   /\ joinedAtEpoch \in [Members -> Epochs]
@@ -45,7 +49,7 @@ TypeOK ==
   /\ offlineApplied \in 0..2
 
 Init ==
-  /\ historyPolicy \in {"visible", "from-join"}
+  /\ historyPolicy \in {"visible", "from-join", "direct"}
   /\ activeMembers = {"a", "b"}
   /\ removedAtEpoch = [m \in Members |-> 0]
   /\ joinedAtEpoch = [m \in Members |-> IF m \in {"a", "b"} THEN 0 ELSE 0]
@@ -61,12 +65,13 @@ RotateLinked ==
   /\ LET nextE == currentEpoch + 1
      IN /\ currentEpoch' = nextE
         /\ epochHolders' = [epochHolders EXCEPT ![nextE] = activeMembers]
-        /\ prevLink' = [prevLink EXCEPT ![nextE] = TRUE]
+        /\ prevLink' = [prevLink EXCEPT ![nextE] = historyPolicy # "direct"]
   /\ UNCHANGED <<historyPolicy, activeMembers, removedAtEpoch, joinedAtEpoch, offlineOpEpoch, offlineApplied>>
 
 \* Admit newcomer m:
 \* - Under "visible": grant box for current epoch (chain opens older epochs)
 \* - Under "from-join": MUST rotate into an UNLINKED fresh epoch (prevLink = FALSE!)
+\* - Under "direct": seal every epoch held so far to the newcomer; no rotation, no chain
 AdmitMember(m) ==
   /\ m \in Members
   /\ m \notin activeMembers
@@ -75,6 +80,11 @@ AdmitMember(m) ==
      THEN /\ activeMembers' = activeMembers \cup {m}
           /\ joinedAtEpoch' = [joinedAtEpoch EXCEPT ![m] = currentEpoch]
           /\ epochHolders' = [epochHolders EXCEPT ![currentEpoch] = @ \cup {m}]
+          /\ UNCHANGED <<currentEpoch, prevLink>>
+     ELSE IF historyPolicy = "direct"
+     THEN /\ activeMembers' = activeMembers \cup {m}
+          /\ joinedAtEpoch' = [joinedAtEpoch EXCEPT ![m] = currentEpoch]
+          /\ epochHolders' = [e \in Epochs |-> IF e <= currentEpoch THEN epochHolders[e] \cup {m} ELSE epochHolders[e]]
           /\ UNCHANGED <<currentEpoch, prevLink>>
      ELSE /\ currentEpoch < MaxEpoch
           /\ LET nextE == currentEpoch + 1
@@ -96,7 +106,7 @@ RemoveMember(m) ==
         /\ activeMembers' = remaining
         /\ removedAtEpoch' = [removedAtEpoch EXCEPT ![m] = nextE]
         /\ epochHolders' = [epochHolders EXCEPT ![nextE] = remaining]
-        /\ prevLink' = [prevLink EXCEPT ![nextE] = TRUE]
+        /\ prevLink' = [prevLink EXCEPT ![nextE] = historyPolicy # "direct"]
   /\ UNCHANGED <<historyPolicy, joinedAtEpoch, offlineOpEpoch, offlineApplied>>
 
 \* Author an offline op under currentEpoch, later rewrap under newest epoch without double-applying

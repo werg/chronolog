@@ -20,6 +20,7 @@ import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
 import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
+import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
@@ -59,10 +60,14 @@ async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
   const genesis = await createLog(service, {
     creator: owner,
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
     ],
-    initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+    // The secret group is the writer's (1): a cut keeps page readers out of its keys
+    initialAuthority: [
+      { relation: 'target_policy', target: `keys:${SECRET}`, inherit: false },
+      { relation: 'grant', subject: deviceSubjectOf(identities[1]!.publicKeyHex), role: 'writer', target: `keys:${SECRET}` },
+    ],
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

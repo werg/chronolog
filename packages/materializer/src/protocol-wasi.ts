@@ -1,3 +1,4 @@
+import { compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
 import { immutableProtocolEngineManifest, protocolEngineId, qualifyProtocolEngineArtifact, decodeProtocolStep, encodeProtocolStep, PROTOCOL_ENGINE_MAX_BYTES,
   type ProtocolStepEngine, type ProtocolStepInput, type ProtocolStepOutput, type ProtocolEngineFactory, type ProtocolEngineManifest, type ProtocolEngineProfile } from './protocol-engine.js'
 
@@ -42,7 +43,7 @@ class WasiProtocolStep implements ProtocolStepEngine {
     }
     const allowed = new Set(Object.keys(wasi))
     for (const entry of WebAssembly.Module.imports(module)) if (entry.module !== 'wasi_snapshot_preview1' || entry.kind !== 'function' || !allowed.has(entry.name)) throw new Error('PROTOCOL_WASI_IMPORT')
-    const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: wasi })
+    const instance = await instantiateWasmAsync(module, { wasi_snapshot_preview1: wasi })
     host.#exports = instance.exports as StepExports
     for (const key of ['chronolog_init', 'chronolog_input', 'chronolog_step', 'chronolog_output', 'chronolog_output_len']) {
       if (typeof host.#exports[key] !== 'function') throw new Error('PROTOCOL_WASI_ABI')
@@ -79,6 +80,6 @@ class WasiProtocolStep implements ProtocolStepEngine {
 export async function createWasiProtocolEngine(options: { readonly bytes: Uint8Array; readonly manifest: ProtocolEngineManifest }): Promise<ProtocolEngineFactory> {
   const bytes = options.bytes.slice(), manifest = immutableProtocolEngineManifest(options.manifest)
   const artifact = qualifyProtocolEngineArtifact(manifest, PROTOCOL_WASI_TARGET, bytes)
-  const module = await WebAssembly.compile(bytes)
+  const module = await compileWasm(bytes, 'protocol-wasi')
   return Object.freeze({ manifest, artifact, id: protocolEngineId(manifest), open: () => WasiProtocolStep.open(module, manifest.profile) } satisfies ProtocolEngineFactory)
 }

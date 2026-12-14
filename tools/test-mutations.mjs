@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { applyMutation, evaluateProof, evaluateTests, inventory, mutationCapMs, spawnFailure, theoremLines } from './lib/mutations.mjs'
+import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 const { values } = parseArgs({ options: { json: { type: 'string' }, group: { type: 'string' } } })
 const root = resolve(import.meta.dirname, '..')
@@ -46,6 +46,39 @@ function vitest(suite, mutation) {
   }
 }
 
+// Rust cases run in one copy of protocols/ under the temporary directory: the checkout is
+// never edited. Each run first restores the file the previous run changed. Build output
+// goes to protocols/target/mutations, so dependencies compile once across runs.
+let crateCopy = null, changedSource = null
+function cargo(suite, mutation) {
+  if (crateCopy === null) {
+    crateCopy = join(dir, 'protocols')
+    const target = join(root, 'protocols/target')
+    cpSync(join(root, 'protocols'), crateCopy, { recursive: true, filter: path => path !== target && !path.startsWith(target + '/') })
+  }
+  if (changedSource !== null) {
+    writeFileSync(join(dir, changedSource), readFileSync(join(root, changedSource)))
+    changedSource = null
+  }
+  if (mutation) {
+    const original = readFileSync(join(root, mutation.source), 'utf8').replaceAll('\r\n', '\n')
+    writeFileSync(join(dir, mutation.source), applyMutation(original, mutation))
+    changedSource = mutation.source
+  }
+  const result = spawnSync(process.execPath, ['tools/protocol-cargo.mjs', 'test', '--locked', '--manifest-path',
+    join(crateCopy, 'Cargo.toml'), '--test', basename(suite, '.rs')], {
+    cwd: root, encoding: 'utf8', timeout: 1_800_000, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024,
+    env: { ...process.env, CARGO_TARGET_DIR: join(root, 'protocols/target/mutations'), RUST_BACKTRACE: '0' },
+  })
+  if (result.error) throw result.error
+  if (result.signal || ![0, 101].includes(result.status)) throw new Error('Abnormal exit: ' + (result.signal ?? result.status))
+  try {
+    return evaluateCargo({ exit: result.status, stdout: result.stdout, applied: mutation ? 1 : 0 }, suite, mutation, baselines.get(suite))
+  } catch (error) {
+    throw new Error(error.message + '\n' + (result.stderr || result.stdout).slice(-700), { cause: error })
+  }
+}
+
 function lean(source, mutation) {
   const original = readFileSync(join(root, source), 'utf8').replaceAll('\r\n', '\n')
   const range = mutation && theoremLines(original, mutation)
@@ -66,7 +99,7 @@ try {
     const key = proof ? c.source : c.suite
     if (!baselines.has(key)) {
       console.log('Checking original', key)
-      baselines.set(key, proof ? lean(key) : vitest(key))
+      baselines.set(key, proof ? lean(key) : isCargoCase(c) ? cargo(key) : vitest(key))
       summary.baselines[key] = last
     }
   }
@@ -74,7 +107,7 @@ try {
     const row = { id: c.id, source: c.source, suite: c.suite, test: c.test }
     last = { capMs: 0, ms: 0 }
     try {
-      row.status = c.group === 'proofs' ? lean(c.source, c) : vitest(c.suite, c)
+      row.status = c.group === 'proofs' ? lean(c.source, c) : isCargoCase(c) ? cargo(c.suite, c) : vitest(c.suite, c)
     } catch (error) {
       row.status = 'invalid'
       row.error = error.message

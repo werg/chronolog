@@ -13,9 +13,13 @@
 
 declare module 'chronolog:crypto' {
   export function sha256(input: string | Uint8Array): string
-  export function hmacSha256(keyHex: string, message: string): string
-  export function verifyMLDSA65(pubKeyHex: string, message: string, sigHex: string): boolean
-  export function verifyP256(pubKeyHex: string, message: string, sigHex: string, format?: 'der' | 'compact'): boolean
+  /**
+   * A crypto `message` is its UTF-8 bytes when a string, its bytes when a Uint8Array; any other type
+   * throws `crypto:message_invalid`.
+   */
+  export function hmacSha256(keyHex: string, message: string | Uint8Array): string
+  export function verifyMLDSA65(pubKeyHex: string, message: string | Uint8Array, sigHex: string): boolean
+  export function verifyP256(pubKeyHex: string, message: string | Uint8Array, sigHex: string, format?: 'der' | 'compact'): boolean
   export function canonicalJson(value: unknown, limits?: { readonly maxDepth?: number; readonly maxBytes?: number }): string
   export function applicationEffectId(
     request: {
@@ -176,8 +180,7 @@ declare module 'chronolog/reducer' {
      * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
      * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,
      * `ctx.authorLastOpId`, SQL `chronolog_topic_last_op`, `chronolog_author_last_op`). SQL
-     * `chronolog_tx.fact_id` answers it. Absent on `TopicKernel`, which names writes by operation
-     * id: there `chronolog_tx.fact_id` is the operation id (`opId`).
+     * `chronolog_tx.fact_id` defaults to `opId` when the fact id is absent.
      */
     readonly factId?: string
     readonly author: string
@@ -196,8 +199,6 @@ declare module 'chronolog/reducer' {
     query<T = unknown>(topic: string, input?: unknown): T
     can(capability: string, actor?: string): boolean
     reject(code: string, detail?: string): never
-    mount(name: string): unknown
-    mountQuery<T = unknown>(name: string, topic: string, input?: unknown): T
     /** A page log keeps no outcome per fact: there it throws `op_outcome:unavailable`. */
     opOutcome(opId: string): 'accepted' | 'rejected' | null
     /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
@@ -207,8 +208,6 @@ declare module 'chronolog/reducer' {
     effectId(slot: string, generation?: number): string
     /** A view this device registered locally. Ephemeral topics only: a durable reduce that calls it is rejected. */
     importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
-    observe(key: string): unknown
-    keyExposures(): unknown
   }
   export type ReducerOutcome<TState = unknown> =
     | { readonly ok: true; readonly state: TState; readonly events?: readonly ReducerEvent[] }
@@ -263,33 +262,6 @@ declare module 'chronolog/schema' {
   export default validate
 }
 
-declare module 'chronolog/admission' {
-  import type { BuiltReducer, ReducerContext, ReducerTx } from 'chronolog/reducer'
-  export interface StandardAdmissionModule extends BuiltReducer {
-    authorize(state: unknown, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-    authorizeLogTarget?(state: unknown, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-    verify?(before: Readonly<Record<string, unknown>>, after: Readonly<Record<string, unknown>>, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-    admit?(state: unknown, input: Record<string, unknown>, ctx: ReducerContext): unknown
-  }
-  export function authorizeLogTarget(state: unknown, tx: ReducerTx, ctx: ReducerContext): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  export function parseCapability(capability: string): { readonly kind: 'role' | 'scope'; readonly value: string } | null
-  export function defineAdmission(options?: Record<string, unknown>): StandardAdmissionModule
-  export const attestedAdmission: StandardAdmissionModule
-  export const openAdmission: StandardAdmissionModule
-  export const multisigAdmission: StandardAdmissionModule
-  export const createAdmission: typeof defineAdmission
-  export const adminOnlyReducers: BuiltReducer
-  export const privateReducers: BuiltReducer
-  export default attestedAdmission
-}
-
-declare module 'chronolog/forks' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const registeredForksComponent: BuiltReducer
-  export const registeredForks: BuiltReducer
-  export default registeredForks
-}
-
 declare module 'chronolog/groups' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const DEFAULT_GROUP: 'default'
@@ -339,13 +311,6 @@ declare module 'chronolog/retention' {
   export function reduce(state: unknown, tx: ReducerTx, ctx: ReducerContext): ReducerOutcome
   const retentionModule: { readonly reduce: typeof reduce }
   export default retentionModule
-}
-
-declare module 'chronolog/seals' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const monotonicSeals: BuiltReducer
-  export const privateSeals: BuiltReducer
-  export default monotonicSeals
 }
 
 declare module 'chronolog/rls' {
@@ -433,11 +398,6 @@ declare module 'chronolog/source' {
   export const sourceRepo: BuiltReducer
 }
 
-declare module 'chronolog/mounts' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const verifiedMounts: BuiltReducer
-}
-
 declare module 'chronolog/observations' {
   import type { BuiltReducer } from 'chronolog/reducer'
   const observationsModule: BuiltReducer
@@ -453,7 +413,6 @@ declare module 'chronolog/exports' {
 declare module 'chronolog/builders' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const attestedBuilders: BuiltReducer
-  export const attestedReducers: BuiltReducer
 }
 
 declare module 'chronolog/registry' {
@@ -471,46 +430,10 @@ declare module 'chronolog/quotas' {
   export default tokenBucketQuotas
 }
 
-declare module 'chronolog/authority' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  import type { StandardAdmissionModule } from 'chronolog/admission'
-  export const authorityComponent: BuiltReducer
-  export const authority: BuiltReducer
-  export function withAuthorityAdmission(base: StandardAdmissionModule, options?: Record<string, unknown>): StandardAdmissionModule
-  export const admission: StandardAdmissionModule
-  export default authority
-}
-
-declare module 'chronolog/interpretation' {
-  export const chronological: { readonly orderKey: (fact: unknown, ctx: unknown) => readonly unknown[] | null }
-  export const settlementOrder: { readonly orderBatch: (facts: readonly unknown[], ctx: unknown) => readonly string[] }
-  export const authorityChronological: { readonly orderKey: (fact: unknown, ctx: unknown) => readonly unknown[] | null }
-  export const proposalOrder: { readonly derive: (input: unknown, ctx: unknown) => { readonly order: readonly string[]; readonly context?: unknown } }
-  export default chronological
-}
-
-declare module 'chronolog/outbox' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  import type { StandardAdmissionModule } from 'chronolog/admission'
-  export const sender: BuiltReducer
-  export function withOutboxAdmission(base: StandardAdmissionModule, options?: Record<string, unknown>): StandardAdmissionModule
-  export const admission: StandardAdmissionModule
-  export function verifyMessage(message: unknown, ctx: unknown): { readonly ok: boolean; readonly code?: string }
-  export const inboxComponent: BuiltReducer
-  export const inbox: BuiltReducer
-  export default sender
-}
-
 declare module 'chronolog/effects' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const effects: BuiltReducer
   export default effects
-}
-
-declare module 'chronolog/sequence-records' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const governance: BuiltReducer
-  export const records: BuiltReducer
 }
 
 declare module 'chronolog/vfs' {

@@ -4,6 +4,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
+import { deviceSubjectOf } from './datalog-authority.js'
+import { PAGE } from '@chronolog/authority'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 
 // The live (provisional) fold goes on from itself (log-session.ts `#appendLive`, `#resumeLive`): a
@@ -35,8 +37,8 @@ async function page() {
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    settlement: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['ledger', 'extra'] }],
+    finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['ledger', 'extra'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -70,9 +72,13 @@ async function page() {
   }
   const third = createLogIdentity()
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: third.publicKeyHex, role: 'writer' })
+  // A bound topic changes its program with `rebindTopic` (binding it again is refused); an unbound one is bound
   const rebind = async (source: string, topic = 'ledger') => {
     const hash = `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic, module: hash, initialState: { n: 0, h: 0 } })).ok).toBe(true)
+    const res = topic === 'ledger'
+      ? await setup.rebindTopic({ topic, module: hash })
+      : await setup.bindTopic({ domain: 'app', topic, module: hash, initialState: { n: 0, h: 0 } })
+    expect(res.ok).toBe(true)
   }
   return { open, settle, writes, owner, writer, third, setup, rebind, clock }
 }
@@ -84,11 +90,11 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
   return copy
 }
 
-/** Everything a fold leaves that a reader can see: state root and state, outcomes, effects. */
+/** Everything a fold leaves that a reader can see: state root and state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
   const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes, effects: engine.listEffects() }
+  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes }
 }
 
 async function allHistory(app: LogApplicationSession) {
@@ -227,7 +233,11 @@ describe('the live fold goes on from itself', () => {
 
     // The third member reads only from a time between its 60th and 61st writes: those after it
     // are still held, but no longer its to make, wherever they were folded
-    const demoted = await setup.submitAuthority([{ relation: 'admit', principalHex: third.publicKeyHex, role: 'reader' }], { authorTimeMs: times[59]! + STEP_MS / 2 })
+    const subject = deviceSubjectOf(third.publicKeyHex)
+    const demoted = await setup.submitAuthority([
+      { relation: 'revoke_grant', subject, role: 'writer', target: PAGE },
+      { relation: 'grant', subject, role: 'reader', target: PAGE },
+    ], { authorTimeMs: times[59]! + STEP_MS / 2 })
     expect(demoted.ok).toBe(true)
     const r = reduces()
     await app.sync()

@@ -330,8 +330,7 @@ per key, as the cached verifier does today).
   context, hedged signing (32 fresh random bytes from `crypto.getRandomValues` per signature,
   written into the module before each call). Verification is deterministic and fully specified by
   FIPS 204, but implementations can still differ on malformed inputs, so acceptance must be one
-  implementation everywhere: the WASM module is the acceptance rule, its hash is pinned like
-  `authority-jet.wasm`, and the existing differential tests (`mldsa65-differential.test.ts` against
+  implementation everywhere: the WASM module is the acceptance rule, its hash is pinned, and the existing differential tests (`mldsa65-differential.test.ts` against
   OpenSSL, `mldsa65-verify.test.ts` against noble on altered and malformed inputs) run against it,
   plus the Wycheproof ML-DSA vectors the crate already passes. Native `node:crypto` and WebCrypto
   are not acceptance paths (WebCrypto is async and missing in Firefox and Safari; a second
@@ -368,7 +367,8 @@ per key, as the cached verifier does today).
    each direction (181 receptions per presence frame at 30 members, 105 links); a forwarder can
    skip neighbours that the author's or the previous hop's declared links already reach (presence
    carries those link digests), and an older presence frame of a device than the one held need not
-   be forwarded at all.
+   be forwarded at all. A declared link may have just closed: the forwarder holds the skipped frame
+   back and sends it once the neighbour's presence no longer declares that link.
 5. **Lazy verification only where validity does not reach the fold.** A fact's validity changes
    the fold, so folded facts are verified before folding. A device that does not read a domain
    need not fetch it at all; one that forwards facts must verify them first, because a peer that

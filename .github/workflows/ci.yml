@@ -40,7 +40,7 @@ jobs:
       - run: pnpm test:strict
 
   protocols:
-    name: Consensus engines (Rust + native gate)
+    name: Consensus engines (Rust)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -99,14 +99,11 @@ jobs:
             execFileSync(rustup, ["toolchain", "install", m[1], "--profile", "minimal", "--no-self-update"], { stdio: "inherit" });
           '
           node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
-      - name: Verify public signal, pack, standalone, and session artifacts
+      - name: Verify public pack, standalone, and session artifacts
         run: |
-          pnpm package:signals
-          pnpm test:signals-package
           pnpm package:session
           node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
           pnpm package:pack
-          pnpm package:consensus-engines
           node tools/package-standalone.mjs --all --output artifacts/standalone
           node tools/test-external-dx.mjs --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
       - uses: actions/upload-artifact@v6
@@ -115,8 +112,6 @@ jobs:
           name: quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             coverage/coverage-summary.json
-            artifacts/signals/*.tgz
-            artifacts/signals/*.consumer.json
             artifacts/peer-session/*.tgz
             artifacts/peer-session/package/provenance.json
             artifacts/peer-session-relay/*.tgz

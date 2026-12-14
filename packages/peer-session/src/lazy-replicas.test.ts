@@ -54,8 +54,8 @@ export default {
 async function pageLog(context: TestContext, reducer: string, descriptorOf: (app: LogApplicationSession) => Promise<string>, ownerSandbox?: QuickJsSandbox) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-    { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'] },
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    { domain: 'os', isDefaultDomain: true, topics: ['process'] },
   ] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
     derive: { ...EXECUTE, attest: true }, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
@@ -210,8 +210,8 @@ describe('lazy against eager replicas', () => {
   it('a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['files'] },
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['files'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
@@ -248,9 +248,9 @@ describe('lazy against eager replicas', () => {
   it('a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['chat', 'pipe'] },
-      { domain: 'misc', label: 'public', isDefaultDomain: false, topics: ['other'] },
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['chat', 'pipe'] },
+      { domain: 'misc', isDefaultDomain: false, topics: ['other'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
@@ -329,8 +329,8 @@ describe('lazy against eager replicas', () => {
   it('a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['windows'] },
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())

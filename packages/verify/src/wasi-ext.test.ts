@@ -205,8 +205,8 @@ it('replicates identical wasi_ext outputs, fuel and state roots on independent e
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity({ accountId: 'alice' }), bob = createLogIdentity({ accountId: 'bob' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, domains: [
-    { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] },
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, domains: [
+    { domain: 'd', isDefaultDomain: true, topics: ['tool'] },
   ] })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, accountId: 'bob', role: 'writer' })
   const open = async (identity: typeof alice) => {

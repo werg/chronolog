@@ -44,13 +44,15 @@ const GUARDED_BASE = Symbol('chronolog.guardedCasBase')
  * One view per store and sink (`guardedCasOf`), so caches keyed by store identity stay warm.
  */
 function createGuard(base: ContentAddressedStore, sink: () => HostFaultSink | null): ContentAddressedStore {
-  const wrapped = new Map<PropertyKey, unknown>()
+  // Keyed by the method the store holds now, not the first one seen: a guard outlives callers
+  // (a per-thread runner keeps it), so a method replaced on the store later is the one it calls
+  const wrapped = new WeakMap<object, unknown>()
   return new Proxy(base, {
     get(target, prop) {
       if (prop === GUARDED_BASE) return target
       const value: unknown = Reflect.get(target, prop, target)
       if (typeof value !== 'function') return value
-      let fn = wrapped.get(prop)
+      let fn = wrapped.get(value)
       if (fn === undefined) {
         const method = value as (...args: unknown[]) => unknown
         fn = (...args: unknown[]): unknown => {
@@ -62,7 +64,7 @@ function createGuard(base: ContentAddressedStore, sink: () => HostFaultSink | nu
           }
           return out instanceof Promise ? out.catch((err: unknown) => { throw storageFault(err, null) }) : out
         }
-        wrapped.set(prop, fn)
+        wrapped.set(value, fn)
       }
       return fn
     },

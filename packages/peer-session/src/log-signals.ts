@@ -51,6 +51,12 @@ const MAX_ADDRESSED_RELAY_COPIES = 16
 const MAX_REMEMBERED_FRAMES = 100_000
 const LINK_DIGEST_CHARS = 16
 const MAX_PARKED_FRAMES = 256
+/**
+ * Frames a forwarder held back from one neighbour because that neighbour's presence declared a link
+ * covering it (`#route`), kept until the declaration changes; and how long one is kept at most.
+ */
+const MAX_HELD_BACK_PER_LINK = 64
+const HELD_BACK_MS = 60_000
 
 export interface LogSignal {
   readonly topic: string
@@ -177,6 +183,11 @@ export class LogSignals {
   readonly #joins = new Map<string, number>()
   readonly #routes = new Map<string, LogSignalRoute>()
   readonly #routeDigests = new Map<string, string>()
+  /**
+   * Per neighbour (`signalMember`): frames skipped for it on the strength of links its presence
+   * declared (`claimed`: the declared link digests that covered it), until its presence drops them.
+   */
+  readonly #heldBack = new Map<string, { readonly bytes: Uint8Array; readonly claimed: readonly string[]; readonly untilMs: number }[]>()
   readonly #diag: Mutable<LogSignalDiagnostics> = {
     sent: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, forwarded: 0, relayed: 0,
     dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
@@ -251,6 +262,7 @@ export class LogSignals {
       if (this.#routes.get(member) !== route) return
       this.#routes.delete(member)
       this.#routeDigests.delete(digest)
+      this.#heldBack.delete(member)
       this.presence.linksChanged()
     }
   }
@@ -318,6 +330,10 @@ export class LogSignals {
         if (await route.trySend(frame.bytes).catch(() => false)) sent.add(member)
       }))
       if (sent.size > 0 && this.presence.members().every(e => e.device !== toKey || !e.online || sent.has(signalMember(e.device, e.session)))) return
+      // A link took it: the device has the frame, and the relay copy for its other sessions is
+      // best effort. A relay that is down (the host stopped) does not fail the send, since one of
+      // those sessions may be presence that has not lapsed yet (a session that closed with its links)
+      if (sent.size > 0) { await this.#relay(frame, toKey).catch(() => undefined); return }
       await this.#relay(frame, toKey)
       return
     }
@@ -326,11 +342,14 @@ export class LogSignals {
     // A frame from a link skips a neighbour linked to its author's session or to the link it came
     // over (per that neighbour's presence): the author sends its own frame to every link, and a
     // forwarder to every link this rule leaves it, so the neighbour hears it from them instead.
+    // That presence may declare a link that has just closed: the frame is held back, and sent once
+    // the neighbour's presence no longer declares it (`presenceUpdated`).
     // Never to the author's own device: its sessions do not take each other's frames
     const covered = from === null ? null : new Set([memberDigest(frame.author, frame.session), ...memberDigests(from)])
     for (const [member, route] of this.#routes) {
       if (member === from || route.peer === frame.author || (!presence && !recipients.has(member))) continue
-      if (covered !== null && (this.presence.member(route.peer, route.session)?.links ?? []).some(d => covered.has(d))) continue
+      const claimed = covered === null ? [] : (this.presence.member(route.peer, route.session)?.links ?? []).filter(d => covered.has(d))
+      if (claimed.length > 0) { this.#holdBack(member, frame, claimed); continue }
       if (from !== null) this.#diag.forwarded += 1
       void route.trySend(frame.bytes).catch(() => false)
     }
@@ -355,6 +374,35 @@ export class LogSignals {
       return
     }
     await Promise.all(unreachable.map(device => this.#relay(frame, device)))
+  }
+
+  #holdBack(member: string, frame: LogSignalFrame, claimed: readonly string[]): void {
+    const now = this.#host.now()
+    const held = (this.#heldBack.get(member) ?? []).filter(h => h.untilMs > now)
+    if (held.length >= MAX_HELD_BACK_PER_LINK) held.shift()
+    held.push({ bytes: frame.bytes, claimed, untilMs: Math.min(frame.expiresAtMs, now + HELD_BACK_MS) })
+    this.#heldBack.set(member, held)
+  }
+
+  /**
+   * A neighbour's presence changed (`LogPresence.ingest`): the frames held back from it on account
+   * of a link it no longer declares go to it now (it drops any it heard meanwhile as duplicates).
+   */
+  presenceUpdated(member: string): void {
+    const held = this.#heldBack.get(member)
+    if (held === undefined) return
+    const route = this.#routes.get(member)
+    if (route === undefined) { this.#heldBack.delete(member); return }
+    const links = new Set(this.presence.member(route.peer, route.session)?.links ?? [])
+    const now = this.#host.now()
+    const kept = held.filter(h => h.untilMs > now && h.claimed.some(d => links.has(d)))
+    for (const h of held) {
+      if (h.untilMs <= now || kept.includes(h)) continue
+      this.#diag.forwarded += 1
+      void route.trySend(h.bytes).catch(() => false)
+    }
+    if (kept.length > 0) this.#heldBack.set(member, kept)
+    else this.#heldBack.delete(member)
   }
 
   async #relay(frame: LogSignalFrame, to: string | null): Promise<void> {
@@ -730,6 +778,7 @@ export class LogPresence {
     if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq))) return false
     const fresh = held === undefined || (!held.entry.online && entry.online) || held.entry.expiresAtMs <= this.#host.now()
     this.#held.set(member, { entry, frame })
+    this.#signals.presenceUpdated(member)
     if (held === undefined) this.#bound(frame.author)
     this.#scheduleExpiry()
     this.#emit()

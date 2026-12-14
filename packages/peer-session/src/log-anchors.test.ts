@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, anchorStatementHash, committeePolicy, decideDomain, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorStatementHash, committeePolicy, decideDomain as decideBook, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -25,6 +25,17 @@ function chain(signer: typeof alice) {
 const policy = (quorum: 'majority' | 'all' | 'any' | number, slackMs = 100) => resolveSettlement({ signers: { roles: ['admin'] }, quorum, slackMs })!
 const fact = (n: number, t: number): HeldFact => ({ id: id(n), aliases: [id(n)], t })
 const one = (signers: readonly string[]) => [{ from: Number.NEGATIVE_INFINITY, signers }]
+
+/**
+ * `decideDomain` over a book, checked against the same call over the finality verifier's state fed
+ * the book's evidence (`AnchorChains`, what the anchor-quorum jet decides on): both answer alike.
+ */
+function decideDomain(input: Parameters<typeof decideBook>[0] & { readonly book: AnchorBook }): ReturnType<typeof decideBook> {
+  const r = decideBook(input)
+  const chains = decideBook({ ...input, book: AnchorChains.of(input.book.evidence()) })
+  expect({ ...chains, decisions: [...chains.decisions] }).toEqual({ ...r, decisions: [...r.decisions] })
+  return r
+}
 
 describe('anchor statements', () => {
   it('sign and verify, and reject altered fields', () => {
@@ -219,6 +230,30 @@ describe('decisions and the final cut', () => {
     const other = new AnchorBook(logId, domain)
     for (const st of [...a.out, b2.next(60, [[id(1), 10]]), b2.next(300), b2.next(510, [[id(8), null]])]) other.add(st)
     expect(decideDomain({ ...base, book: other }).finalThroughMs).toBe(200)
+  })
+
+  it('an entry listed in its window and not held still blocks the cut after the window closes', () => {
+    const book = new AnchorBook(logId, domain)
+    const a = chain(alice)
+    for (const s of [a.next(50, [[id(1), 10]]), a.next(500, [[id(9), 450]]), a.next(600)]) book.add(s)
+    const base = { policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY }
+    expect(decideDomain({ ...base, book, facts: [fact(1, 10)] }).finalThroughMs).toBe(449)
+    expect(decideDomain({ ...base, book, facts: [fact(1, 10), fact(9, 450)] }).finalThroughMs).toBe(500)
+  })
+
+  it('a fact dated before the genesis is refused whatever its votes, and a listing of one holds nothing; the nearest fact at the genesis is voted on', () => {
+    const book = new AnchorBook(logId, domain)
+    const a = chain(alice)
+    // Alice lists both in their windows: by votes alone both would be accepted
+    for (const s of [a.next(1_050, [[id(1), 999], [id(2), 1_000]]), a.next(1_500, [[id(9), 998]])]) book.add(s)
+    const base = { book, policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, genesisMs: 1_000 }
+    const r = decideDomain({ ...base, facts: [fact(1, 999), fact(2, 1_000)] })
+    expect([...r.decisions]).toEqual([[id(1), 'refused'], [id(2), 'accepted']])
+    // Fact 9, listed (and accepted by its votes) but dated before the genesis and not held, holds nothing
+    expect(r.finalThroughMs).toBe(1_400)
+    const { genesisMs: _, ...noGenesis } = base
+    expect(decideDomain({ ...noGenesis, facts: [fact(1, 999), fact(2, 1_000)] }).decisions.get(id(1))).toBe('accepted')
+    expect(decideDomain({ ...noGenesis, facts: [fact(1, 999), fact(2, 1_000)] }).finalThroughMs).toBe(997)
   })
 
   it('signer sets change by segment, and an application domain decides only where its signer sets are known', () => {

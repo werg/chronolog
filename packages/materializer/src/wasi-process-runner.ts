@@ -1,6 +1,6 @@
 import {
-  assertCanonicalCbor, bytesToHex, CanonicalError, compareEntryKeys, DEFAULT_DECODE_LIMITS,
-  encodeCanonicalCbor, equalBytes, sha256Sync, utf8, type CborMapKey, type CborValue,
+  assertCanonicalCbor, assertKnownOptions, bytesToHex, CanonicalError, compareEntryKeys, DEFAULT_DECODE_LIMITS,
+  encodeCanonicalCbor, equalBytes, optionKeys, sha256Sync, utf8, type CborMapKey, type CborValue,
 } from '@chronolog/canonical'
 import { USAGE_COUNTER_KINDS, type UsageVector } from '@chronolog/kernel'
 import {
@@ -136,6 +136,12 @@ export async function readWasiProcessResultNode(
   return result
 }
 
+export interface WasiProcessRunnerOptions {
+  /** Optional consumer envelope check, after encoding but before publishing any staged artifacts. */
+  readonly validateResult?: (result: WasiProcessResultNode) => void
+}
+const WASI_PROCESS_RUNNER_OPTIONS = optionKeys<WasiProcessRunnerOptions>()(['validateResult'])
+
 /**
  * Canonical CAS -> CAS process runner. Register under `runners['wasi-proc-v2']`.
  *
@@ -147,10 +153,8 @@ export async function readWasiProcessResultNode(
  * the same limit independently clamps guest linear memory. Fuel exhaustion is an atomic
  * failed computation, never a successful continuation or an authorization to advance state.
  */
-export function createWasiProcessRunner(options: {
-  /** Optional consumer envelope check, after encoding but before publishing any staged artifacts. */
-  readonly validateResult?: (result: WasiProcessResultNode) => void
-} = {}): DerivationRunner {
+export function createWasiProcessRunner(options: WasiProcessRunnerOptions = {}): DerivationRunner {
+  assertKnownOptions(options, WASI_PROCESS_RUNNER_OPTIONS, 'createWasiProcessRunner')
   const { validateResult } = options
   // Only modules compiled here enter this cache. Source identity, the memory clamp and this
   // factory's fixed profile identify a module; every execution still creates a fresh instance.

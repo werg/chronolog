@@ -59,7 +59,7 @@ function swappable(initial: LogService): { api: LogServiceApi; use(service: LogS
 async function served(service: LogService, genesis: DomainLogGenesis, reader: LogPrincipalIdentity, now: () => number) {
   const pages: Record<string, string[]> = {}
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
-    const privateDomain = genesis.domains.some(d => d.domain === domain && d.label !== 'public')
+    const privateDomain = genesis.domains.some(d => d.domain === domain && d.privacy.content !== 'public')
     const entries: StoredLogEntry[] = []
     let cursor = '', anchorsAfter = ''
     const anchors: string[] = []
@@ -95,8 +95,8 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const genesis = await createLog(original, {
           creator: owner,
           domains: [
-            { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-            { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
+            { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+            { domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] },
           ],
           initialGroups: [groupEpoch(group, keys[0]!)],
         })

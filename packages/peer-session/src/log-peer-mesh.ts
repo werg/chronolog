@@ -569,13 +569,16 @@ export class LogPeerMesh {
 
   async close(): Promise<void> {
     if (this.#stop.signal.aborted) return
+    // Taken before stopping, which ends each link (`#closed`): the close waits for every connection
+    // to close, which first sends what it holds (this session's offline presence; bounded by the
+    // transport, `WEBRTC_CLOSE_FLUSH_MS`)
+    const links = [...this.#links]
     this.#stop.abort(new Error('LOG_PEERS_CLOSED'))
     for (const off of this.#unsubscribe) off()
     if (this.#recheck !== null) clearTimeout(this.#recheck)
     for (const timer of this.#holds.values()) clearTimeout(timer)
     this.#holds.clear()
     this.#answeredInHold.clear()
-    const links = [...this.#links]
     this.#links.clear()
     for (const [, link] of links) { link.detach(); link.stop.abort() }
     await Promise.all(links.map(([, link]) => link.connection.close().catch(() => undefined)))

@@ -1,29 +1,5 @@
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
-export { normalizeInterpretationBinding } from '@chronolog/protocol'
 export {
-  TopicKernel,
-  createObservationCertificate,
-  createSequenceObservation,
-  type CreateSequenceObservationOptions,
-  verifyObservationCertificate,
-  verifyPublicObservation,
-  observationVerificationBudget,
-  VerifiedObservationContext,
-  createAuthorityObservation,
-  reconcileAuthorityObservations,
-  signKeyExposure,
-  verifiedKeyExposures,
-  type KeyExposure,
-  type KeyExposureRecipient,
-  putObservationCertificate,
-  readObservationCertificate,
-  ObservationEvidence,
-  observationCoverageRelation,
-  joinObservationCoverage,
-  resolveObservationCoverage,
-  type ObservationCertificate,
-  type ObservationProjection,
-  type VerifiedObservation,
   QuickJsSandbox,
   WasmSandbox,
   instrumentWasmModule,
@@ -60,7 +36,6 @@ export {
   type ContinuationProfile,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
-  ClaimVerifier,
   DerivationNotVerifiableError,
   saltDerivationInput,
   openSaltedDerivationInput,
@@ -69,29 +44,17 @@ export {
   setVmImageBudget,
   vmImageBudget,
   DEFAULT_VM_IMAGE_BUDGET_BYTES,
-  type TopicKernelOptions,
-  type KernelOperationInput,
-  type KernelOperationOutcome,
-  type KernelRevision,
-  type KernelSnapshot,
-  type KernelMaterializeResult,
   type QuickJsSandboxOptions,
   type SqliteBuiltinDriver,
   type DerivationEvalResult,
   type DerivationMemoCache,
-  type ClaimVerifierOptions,
-  type ClaimMismatch,
-  type ResolvedDerivation,
-  type ClaimVerification,
   type DerivationSaltKeys,
   type DerivationInputSpec,
 } from '@chronolog/materializer'
 export { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmission, type ResolvedBranch, type BranchReadPrincipal, type BranchPolicyRead, type BranchPolicyLike, type BranchStateLike, type BranchAdmissionMemberLike } from '@chronolog/protocol'
-// Keyed control maps ($admission members, $keys epoch boxes) in every stored form: flat, one
+// Keyed control maps ($keys epoch boxes) in every stored form: flat, one
 // bucket level, or two levels beyond 128 buckets. Hosts read control state with these.
 export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
-export { DerivationVerification, putPublicationDerivation, publicationProvenance, type DerivationSanction, type DerivationVerificationOptions, type PublicationDerivationInput } from './derivation-verification.js'
-export { authorityPolicyOf, outboxPolicyOf } from '@chronolog/protocol'
 export {
   ContentAddressedStore,
   MemoryBytesStore,
@@ -140,22 +103,6 @@ export {
   type GitCommitHashInput,
 } from '@chronolog/records'
 export {
-  decodeLogGenesis,
-  encodeLogGenesis,
-  genesisLogId,
-  decodeSignedOperation,
-  encodeSignedOperation,
-  decodeOperationCore,
-  signOperationCore,
-  verifySignedOperation,
-  decodeEncryptedEnvelope,
-  encodeEncryptedEnvelope,
-  encryptedEnvelopeDigest,
-  envelopeMailboxSigningBytes,
-  ANONYMOUS_AUTHOR,
-  operationIdDigest,
-  isControlTopic,
-  MAX_CONTROL_OP_BYTES,
   signClaim,
   verifyClaim,
   replayClaimKind,
@@ -172,86 +119,17 @@ export {
   type ChronologRuntimeInfo,
   type ParsedSemver,
   type RuntimeCompatibilityResult,
-  type TopicUpgradePolicy,
   type SignedClaim,
   type ClaimPayload,
   type ClaimKind,
   type DerivationChallenge,
-  type LogGenesis,
-  type OperationCore,
-  type SignedOperation,
-  type EncryptedOperationEnvelope,
   type JsonValue,
 } from '@chronolog/protocol'
 export {
   verifyMLDSA65Sync,
   deriveEpochMailboxKeyPair,
 } from '@chronolog/crypto'
-export {
-  collectControlReferencedCasHashes,
-  extractControlAdmission,
-  controlCan,
-  type ControlRole,
-  replayBlindHostControl,
-  openBlindHostControl,
-  BlindHostControl,
-  dryRunReducerUpgrade,
-  type BlindHostCasNode,
-  type ControlAdmissionSummary,
-  type ReplayBlindHostOptions,
-  type BlindHostControlOptions,
-  type BlindHostApplyResult,
-  type BlindHostControlResult,
-  type DryRunReducerUpgradeOptions,
-  type DryRunReducerUpgradeResult,
-} from './blind-host.js'
-export {
-  planReducerSync,
-  planPrivateReducerSync,
-  type PlanReducerSyncOptions,
-  type ReducerSyncPlan,
-  type PrivateReducerSyncPlan,
-  type ReducersStateLike,
-  type SealsStateLike,
-} from './reducer-sync.js'
-export {
-  readSnapshotBundleHeader,
-  snapshotEvidence,
-  SNAPSHOT_BUNDLE_VERSION,
-  type SnapshotBundleHeader,
-  type SnapshotCoverage,
-  type SnapshotPartition,
-} from './snapshot-codec.js'
-export {
-  createReplayCheckpoint,
-  readReplayCheckpoint,
-  readCheckpointCoverage,
-  readReplayHistory,
-  resolveHistoryInclusion,
-  type ReplayCheckpoint,
-  type ReplayCheckpointBase,
-  type ReplayCheckpointCompiler,
-  type ReplayCheckpointOptions,
-  type ReplayCheckpointRequest,
-  putCoverage,
-  createReplaySteps,
-  replayStepProof,
-  findFirstDivergence,
-  verifyReplayStep,
-  readReplaySteps,
-  type ReplayStepProof,
-  type ReplayStepVerdict,
-  type ReplayStepsRecord,
-  readCoverageIds,
-  COVERAGE_FORMAT,
-  type ReplayDerivationOptions,
-  type ReplayHistoryEntry,
-  type ResolvedHistoryNode,
-  collectReducerModuleImports,
-  interpretationBinding,
-  UnsupportedReducerRuntimeError,
-  type ReducerModuleImports,
-} from '@chronolog/materializer'
+export { UnsupportedReducerRuntimeError } from '@chronolog/materializer'
 
 /** Load a replay-capable SQLite driver through the existing platform loader, or use a supplied static WASM module. */
 export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) {
@@ -259,14 +137,6 @@ export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) 
   return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
 }
 
-
-// Optional fixed proof profile. Importing the ordinary page facade does not load its WASM.
-export {
-  type ProofObservationCertificate,
-} from '@chronolog/materializer'
-
-export { createSequenceProofVerifier, sequenceSnapshotCommitment, createSequenceRecordsGenesis, SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, SEQUENCE_IMAGE_ID, SEQUENCE_AUTH_IMAGE_ID } from '@chronolog/materializer'
-export type { SequenceScalar, SequenceExpression, SequenceProgram, SequenceProof, SequenceProofBundle, SequenceProofLimits, SequenceAuthentication, SequenceProjection, SequenceRequirement } from '@chronolog/materializer'
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
 
 export {
@@ -286,3 +156,7 @@ export {
   type QuarantinedJetInfo,
 } from '@chronolog/materializer'
 export { contentResourceHashes } from '@chronolog/records'
+export { collectControlReferencedCasHashes } from './control-cas-refs.js'
+export { collectReducerModuleImports, type ReducerModuleImports } from '@chronolog/materializer'
+export { SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, verifyPageSequenceProof, readPageSequenceJournal, pageSnapshotCommitment } from '@chronolog/materializer'
+export type { SequenceScalar, SequenceExpression, SequenceProof, SequenceProofLimits, PageSequenceProgram, PageSequenceProofBundle, PageBatchAuthentication } from '@chronolog/materializer'

@@ -1,38 +1,45 @@
 import console from 'node:console'
 import assert from 'node:assert/strict'
-import { createApplicationSession, createLogGenesis, openApplicationDevice, MemoryBytesStore } from '@chronolog/peer-session'
+import {
+  createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, reconcilePeerSessions,
+  admitAs,
+} from '@chronolog/peer-session'
 
 // Change this function body and run the file again to create a fresh log.
 const reducer = `export default {
-  reduce(total, tx) { return { ok: true, state: total + tx.payload }; },
-  query(total) { return total; }
+  reduce(total, tx) { return { ok: true, state: total + tx.payload } },
+  query(total) { return total }
 }`
 
-const devices = await Promise.all([0, 1].map(() =>
-  openApplicationDevice({ create: true, store: new MemoryBytesStore() })))
-const members = devices.map(({ identity, wrapKey }) => ({
-  publicKey: identity.publicKey, wrapKey: wrapKey.publicKey, reader: true, writer: true,
-}))
-const log = await createLogGenesis({
-  privateLog: false, creator: { ...members[0], administrator: true }, members: [members[1]],
-  imports: { 'app/score': reducer }, topics: { score: { module: 'app/score', initialState: 0 } },
+const host = new LogService()
+const alice = createLogIdentity()
+const bob = createLogIdentity()
+const genesis = await createLog(host, {
+  creator: alice,
+  domains: [{ domain: 'app', topics: ['score'], isDefaultDomain: true }],
+  initialAuthority: admitAs(bob.publicKeyHex, 'writer'),
 })
-const peers = await Promise.all(devices.map(device => createApplicationSession({
-  device, genesis: log.genesisBytes, casNodes: log.casNodes,
-})))
+const peers = []
 try {
+  for (const identity of [alice, bob]) {
+    const peer = await LogApplicationSession.open({ identity, genesis, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    peers.push(peer)
+    await peer.sync()
+    if (identity === alice) {
+      const hash = await peer.cas.put(new globalThis.TextEncoder().encode(reducer), [], 'public')
+      await peer.bindTopic({ topic: 'score', module: 'cas:sha256-' + hash, initialState: 0 })
+    }
+    peer.setOnline(false)
+  }
   for (const [i, peer] of peers.entries()) {
-    const op = await peer.submit({ authorTimestampMs: BigInt(i + 10), updates: [{ topic: 'score', input: i + 2 }] })
+    const op = await peer.write('score', 'add', i + 2)
     assert.equal((await op.materialized()).outcome, 'accepted')
   }
-  const scores = () => Promise.all(peers.map(async peer => (await peer.query('score', null)).value))
+  const scores = () => Promise.all(peers.map(peer => peer.query('score', null)))
   console.log('Offline scores', await scores())
-  const [a, b] = await Promise.all(peers.map(peer => peer.exportFacts()))
-  await peers[0].mergeFacts(b)
-  await peers[1].mergeFacts(a)
-  assert.deepEqual(peers[0].partitionRoots(), peers[1].partitionRoots())
+  await reconcilePeerSessions(peers[0].session, peers[1].session)
+  assert.equal(peers[0].session.computeStateRoot(), peers[1].session.computeStateRoot())
   console.log('After exchange', await scores())
 } finally {
   await Promise.all(peers.map(peer => peer.close()))
-  await Promise.all(devices.map(device => device.close()))
 }

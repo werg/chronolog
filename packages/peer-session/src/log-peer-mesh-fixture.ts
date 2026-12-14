@@ -5,7 +5,7 @@
  * through the relay, pushed as a deployed service pushes them), negotiation, lanes and fact
  * protocol run on it.
  */
-import { utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
@@ -134,19 +134,37 @@ export function closePagesAfterEach(): void {
  * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
  * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
  */
-export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number; readonly unlinkable?: readonly number[] } = {}): Promise<Page> {
+/** `meshPage(n, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`), as the entry points it opens refuse theirs. */
+export interface MeshPageOptions {
+  readonly writers?: number
+  readonly mesh?: boolean
+  readonly presenceTtlMs?: number
+  readonly lingerMs?: number
+  readonly workers?: readonly number[]
+  readonly iceProvider?: boolean
+  readonly finality?: (service: LogService) => SettlementPolicy
+  readonly retry?: { readonly baseMs: number; readonly maxMs: number }
+  readonly timeoutMs?: number
+  readonly unlinkable?: readonly number[]
+}
+
+const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'retry', 'timeoutMs', 'unlinkable'])
+
+export async function meshPage(n: number, options: MeshPageOptions = {}): Promise<Page> {
+  assertKnownOptions(options, MESH_PAGE_OPTIONS, 'meshPage')
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
-    ...(options.settlement !== undefined ? { settlement: options.settlement(service) } : {}),
+    ...(options.finality !== undefined ? { finality: options.finality(service) } : {}),
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
+      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
     ],
-    initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+    // Only the writers hold the secret group's keys: its inheritance cut limits read, and each writer is granted it
+    initialAuthority: [{ relation: 'target_policy', target: `keys:${SECRET}`, inherit: false }],
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -159,7 +177,11 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   }
   const writers = options.writers ?? n - 1
   for (let i = 1; i < n; i++) {
-    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i <= writers ? 'writer' : 'reader' })
+    const writer = i <= writers
+    await admitPrincipal(service, genesis.logId, {
+      admitter: owner, principalHex: identities[i]!.publicKeyHex, role: writer ? 'writer' : 'reader',
+      ...(writer ? { also: [{ role: 'reader', target: `keys:${SECRET}` }] } : {}),
+    })
   }
   const network = createMemoryRtcNetwork()
   const watchers = pushHub(service)

@@ -1,3 +1,4 @@
+import { domainLabel } from './domain-records.js'
 import type { ForeignImportCut, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainFoldEngine, FoldInterruption } from '@chronolog/kernel'
@@ -20,7 +21,7 @@ import type {
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
 import type { NotificationViewSpec } from './log-session-identity.js'
-import type { DomainSpec } from './log-session-types.js'
+import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
 /**
@@ -58,9 +59,9 @@ export interface LogSessionDerivationsAccess {
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly getGroupKey: LogSession['getGroupKey']
-  guestCredentialParts(spec: DomainSpec): readonly FactPart[]
+  guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   readonly logId: LogSession['logId']
   commitAuthored(domain: string, unsigned: UnsignedFact, options: {
     readonly nowMs: number
@@ -98,7 +99,7 @@ export function ingestClaims(session: LogSessionDerivationsAccess, fact: SignedF
   else session.claimBacklog?.push(fact)
 }
 
-/** Whether an indexed claim is authorized by the log's per-log `derivation_deciders` policy. */
+/** Whether an indexed claim's signer held `decide` on the page (`canDecideDerivation`). */
 export function claimAllowed(session: LogSessionDerivationsAccess, claim: { readonly signerHex: string; readonly factId: string }): boolean {
   if (session.authorityView === null) return true
   if (session.authorityView.withdrawn(claim.factId, Number.MAX_SAFE_INTEGER)) return false
@@ -110,7 +111,7 @@ export function claimAllowed(session: LogSessionDerivationsAccess, claim: { read
   )
 }
 
-/** Whether this session's signer is permitted by the log's `derivation_deciders` policy to publish execution claims. */
+/** Whether this session's signer holds `decide` on the page, so it may publish execution claims. */
 export function canIAttest(session: LogSessionDerivationsAccess, fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean {
   if (session.authorityView === null) return true
   return session.authorityView.canDecideDerivation(bytesToHex(session.identity.publicKey), Number.MAX_SAFE_INTEGER, { fact, timeMs })
@@ -202,7 +203,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
   for (const [domain, parts] of byDomain) {
     const spec = session.domainSpecs.get(domain)!
     const nowMs = session.now()
-    const currentEpoch = spec.label === 'public' ? undefined : (session.getGroupKey(spec.label)?.epoch ?? 1)
+    const currentEpoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
     const credential = session.guestCredentialParts(spec)
     const allParts = credential.length > 0 ? [...parts, ...credential] : parts
     const target = { kind: 'log' as const, logId: session.logId }
@@ -212,7 +213,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
       author: session.identity.publicKey,
       authorTime: nowMs,
       target,
-      label: spec.label,
+      label: domainLabel(spec),
       ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
       parts: allParts,
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),

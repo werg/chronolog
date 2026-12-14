@@ -5,6 +5,7 @@ import {
   equalBytes,
 } from '@chronolog/canonical'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+import { ProllyMissingNodeError } from './errors.js'
 import {
   chunkItems,
   computeCasHashPure,
@@ -181,7 +182,7 @@ async function loadLeafOrBranch(
   partition: CasPartition | 'any',
 ): Promise<ProllyLeafNode | ProllyBranchNode> {
   const casNode = await store.get(hash, partition)
-  if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${hash}`)
+  if (casNode === null) throw new ProllyMissingNodeError(hash, 'node')
   const decoded = decodeProllyNodeCached(store, hash, casNode.bytes)
   if (decoded.kind === 'root') throw new Error(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
   return decoded
@@ -264,7 +265,7 @@ export async function getProllyRootInfo(
 ): Promise<ProllyRootHeader> {
   if (!isHex32(root)) throw new Error(`PROLLY_ROOT_HASH_INVALID: ${root}`)
   const casNode = await store.get(root, options.partition ?? 'any')
-  if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${root}`)
+  if (casNode === null) throw new ProllyMissingNodeError(root, 'node')
   const decoded = decodeProllyNodeCached(store, root, casNode.bytes)
   if (decoded.kind !== 'root') throw new Error(`PROLLY_ROOT_INVALID: ${root}`)
   return {
@@ -403,7 +404,7 @@ export async function getProllyEntry(
   const valueHash = await getProllyValueHash(store, root, key, { partition })
   if (valueHash === null) return null
   const valueNode = await store.get(valueHash, partition)
-  if (valueNode === null) throw new Error(`PROLLY_VALUE_MISSING: ${valueHash}`)
+  if (valueNode === null) throw new ProllyMissingNodeError(valueHash, 'value')
   return copyBytes(valueNode.bytes)
 }
 
@@ -870,7 +871,7 @@ export async function rangeProllyEntries(
           if (endInclusive ? cmpEnd > 0 : cmpEnd >= 0) return false
         }
         const valueNode = await store.get(entry.valueHash, partition)
-        if (valueNode === null) throw new Error(`PROLLY_VALUE_MISSING: ${entry.valueHash}`)
+        if (valueNode === null) throw new ProllyMissingNodeError(entry.valueHash, 'value')
         results.push({
           key: copyBytes(entry.storageKey),
           valueHash: entry.valueHash,
@@ -1145,7 +1146,7 @@ export async function diffProllyTrees(
 
   const loadValue = async (valueHash: string): Promise<Uint8Array> => {
     const node = await store.get(valueHash, partition)
-    if (node === null) throw new Error(`PROLLY_VALUE_MISSING: ${valueHash}`)
+    if (node === null) throw new ProllyMissingNodeError(valueHash, 'value')
     return copyBytes(node.bytes)
   }
 

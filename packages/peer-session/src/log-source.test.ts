@@ -13,7 +13,7 @@ function anchoringService() {
   const identity = createLogIdentity()
   return {
     host: new LogService({ identity, store: new MemoryBytesStore() }),
-    settlement: notaryPolicy(identity.publicKeyHex, { slackMs: 500, intervalMs: 0 }),
+    finality: notaryPolicy(identity.publicKeyHex, { slackMs: 500, intervalMs: 0 }),
   }
 }
 
@@ -38,11 +38,11 @@ async function commit(cas: ContentAddressedStore, parents: readonly string[], ti
 
 describe('chronolog/source on the page log', () => {
   it('writers push, binders administer, and a request keeps its caller-chosen id across retries signed anywhere', async () => {
-    const { host, settlement } = anchoringService()
+    const { host, finality } = anchoringService()
     const owner = createLogIdentity()
     const admin = createLogIdentity()
     const writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, settlement, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source'] }] })
+    const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const setupStore = new MemoryBytesStore()
@@ -117,12 +117,12 @@ describe('chronolog/source on the page log', () => {
   }, 120_000)
 
   it('applyFrom applies staged source pushes from another topic in the same fact, all or none', async () => {
-    const { host, settlement } = anchoringService()
+    const { host, finality } = anchoringService()
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      settlement,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['stage', 'source'] }],
+      finality,
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['stage', 'source'] }],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()

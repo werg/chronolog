@@ -1,4 +1,5 @@
 import { useDeviceStore } from './checkpoint-lifecycle.js'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { readBytesMany, type BytesStore } from '@chronolog/records'
 import { createSigningIdentity, type SigningIdentity } from '@chronolog/authority'
 import { assertCanonicalCbor, encodeCanonicalCbor, exportSigningPrivateKey, bytesToHex, importSigningPrivateKey, isSigningPublicKeyHex, signingPublicKey, destroySigningPrivateKey, type SigningPrivateKey } from '@chronolog/protocol'
@@ -35,8 +36,7 @@ const STORAGE_BINDING = 'peer-session/storage-binding/v1'
 const STORAGE_OPENED = 'peer-session/storage-opened/v1'
 const claimed = new WeakSet<ApplicationDevice>()
 
-/** Explicit setup can create once. Resume never replaces a missing or inconsistent signer. */
-export async function openApplicationDevice(options: {
+export interface OpenApplicationDeviceOptions {
   readonly store: DeviceMetadataStore
   readonly create?: true
   /** A host-managed signer is resolved on every activation and never serialized. */
@@ -45,7 +45,13 @@ export async function openApplicationDevice(options: {
   readonly managedWrapKey?: DeviceWrapKey
   readonly openStorage?: () => ApplicationStorage | Promise<ApplicationStorage>
   readonly close?: () => void | Promise<void>
-}): Promise<ApplicationDevice> {
+}
+
+const OPEN_APPLICATION_DEVICE_OPTIONS = optionKeys<OpenApplicationDeviceOptions>()(['store', 'create', 'managedSigner', 'managedWrapKey', 'openStorage', 'close'])
+
+/** Explicit setup can create once. Resume never replaces a missing or inconsistent signer. */
+export async function openApplicationDevice(options: OpenApplicationDeviceOptions): Promise<ApplicationDevice> {
+  assertKnownOptions(options, OPEN_APPLICATION_DEVICE_OPTIONS, 'openApplicationDevice')
   const releaseOpening = useDeviceStore(options.store)
   let ownedSigner: SigningPrivateKey | undefined
   let opened = false

@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type CommandOutcomeRecord, type DomainEffect, type DomainFoldState, type SignedFact } from '@chronolog/kernel'
+import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState, type SignedFact } from '@chronolog/kernel'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 
 /**
@@ -18,7 +18,7 @@ export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v1'
 /** Below this many folded facts a domain is folded again on reopen rather than kept. */
 export const FOLD_SNAPSHOT_MIN_FACTS = 32
 
-/** One engine's fold: the state after `count` facts, and the outcomes and effects of those facts. */
+/** One engine's fold: the state after `count` facts, and the outcomes of those facts. */
 export interface FoldSnapshotPart {
   readonly count: number
   /** `foldDigest` of what went into the fold. */
@@ -27,7 +27,6 @@ export interface FoldSnapshotPart {
   /** SHA-256 of the state's encoding, checked before the state is used (a damaged record is discarded). */
   readonly stateDigest: string
   readonly outcomes: readonly CommandOutcomeRecord[]
-  readonly effects: readonly DomainEffect[]
 }
 
 export interface LogFoldSnapshot {
@@ -88,7 +87,7 @@ export function readableFoldSnapshot(snapshot: LogFoldSnapshot, logId: string, d
     if (snapshot.format !== LOG_FOLD_SNAPSHOT_FORMAT || snapshot.logId !== logId || snapshot.domain !== domain) return false
     for (const part of [snapshot.settled, ...(snapshot.live === undefined ? [] : [snapshot.live])]) {
       if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part.state) !== part.stateDigest) return false
-      if (!Array.isArray(part.outcomes) || !Array.isArray(part.effects)) return false
+      if (!Array.isArray(part.outcomes)) return false
     }
     return true
   } catch { return false }

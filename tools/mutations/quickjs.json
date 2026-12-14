@@ -54,5 +54,77 @@
     "replace": "          const code = /out of memory|memory limit/i.test(detail)\n",
     "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
     "test": "takes a limit code only from QuickJS's own limit errors, never from an error the program words alike"
+  },
+  {
+    "id": "quickjs-mldsa-message-untyped",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "              else throw new Error('crypto:message_invalid')\n",
+    "replace": "              else msgBytes = utf8(JSON.stringify(msgRaw))\n",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-mldsa-bytes-as-json",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "msgBytes = Uint8Array.from(msgRaw as number[])\n              else if (!binary",
+    "replace": "msgBytes = utf8(JSON.stringify(msgRaw))\n              else if (!binary",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "verifies a Uint8Array message as its bytes, and throws crypto:message_invalid for a message that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-nested-stack-fixed-8k",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "        stackBytes = quickjsNestedStackBytes(sourceChars, stack.stackBytes)\n",
+    "replace": "        stackBytes = QUICKJS_NESTED_STACK_BYTES\n",
+    "suite": "packages/materializer/src/quickjs-stack.test.ts",
+    "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
+  },
+  {
+    "id": "quickjs-nested-stack-ignores-chain",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "  return Math.max(0, Math.min(wanted, QUICKJS_CHAIN_STACK_BYTES - enclosingBytes))",
+    "replace": "  return wanted",
+    "suite": "packages/materializer/src/quickjs-stack.test.ts",
+    "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
+  },
+  {
+    "id": "quickjs-nested-stack-refusal-skipped",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "        if (stackBytes < QUICKJS_NESTED_STACK_BYTES) throw new Error('TOPIC_QUERY_STACK_EXCEEDED')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/quickjs-stack.test.ts",
+    "test": "sizes a nested runtime's stack from its module's source: a large module's initialisers run, past the cap they fail alike on every run"
+  },
+  {
+    "id": "quickjs-hmac-bytes-as-object",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "return message instanceof Uint8Array ? _hmacSha256(keyHex, Array.from(message), true) : _hmacSha256(keyHex, message);",
+    "replace": "return _hmacSha256(keyHex, message);",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-p256-message-untyped",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "              const msgBytes = cryptoMessage(exactDump(msgH), p256Binary)\n",
+    "replace": "              const p256Raw = exactDump(msgH)\n              const msgBytes = typeof p256Raw === 'string' ? utf8(p256Raw) : utf8(JSON.stringify(p256Raw))\n",
+    "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
+    "test": "takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-image-bypasses-machine-provider",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "      if (name === 'chronolog:machine' && builtins.provider('chronolog:machine') !== undefined && builtins.ready('chronolog:machine') === undefined) return false\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-bridge.test.ts",
+    "test": "a sandbox whose runtime cannot load the machine never runs it from an image another sandbox built"
+  },
+  {
+    "id": "quickjs-image-use-unrecorded",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "    for (const name of installed) if (name === 'chronolog:machine' || name === 'chronolog:sqlite') builtins.noteUse(name, logId)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-bridge.test.ts",
+    "test": "every sandbox with a machine provider loads the machine through its own runtime, also after another sandbox ran it"
   }
 ]

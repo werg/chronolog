@@ -54,9 +54,11 @@ async function teamLog() {
   const host = new LogService()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: GROUPS.map((label, i) => ({ domain: `d${i}`, label, isDefaultDomain: i === 0, topics: [`t${i}`] })),
+    // Each domain's content is sealed under its own key group, whose epochs the lockboxes carry
+    domains: GROUPS.map((group, i) => ({ domain: `d${i}`, privacy: { content: { group } }, isDefaultDomain: i === 0, topics: [`t${i}`] })),
     initialGroups: [groupEpoch(GROUPS[0], keys.a1), groupEpoch(GROUPS[1], keys.b1)],
   })
+  expect(genesis.domains.map(d => d.privacy.content)).toEqual(GROUPS.map(group => ({ group })))
   const rotate = createAuthorityFact({
     logId: genesis.logId, author: owner, authorTimeMs: Date.now(),
     assertions: [{ relation: 'group_epoch', group: GROUPS[0], epoch: 2, keyCommitment: epochKeyCommitment(keys.a2), pseudonyms: [] }],

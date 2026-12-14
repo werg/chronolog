@@ -6,6 +6,7 @@ import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { domainOptionsOf } from './domain-records.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -50,14 +51,14 @@ export default {
 };
 `
 
-async function setupCounter(context: TestContext, options: { readonly settlement?: 'none' | 'host-notary' } = {}) {
+async function setupCounter(context: TestContext, options: { readonly finality?: 'none' | 'host-notary' } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
   // `host-notary`: a deployed page's notary window, so a write stays provisional for minutes
-  const settlement = options.settlement === 'none' ? 'none' : options.settlement === 'host-notary' ? notaryPolicy(host.info().anchorKeyHex, { slackMs: 300_000 }) : quickFinality(host)
-  const genesis = await createLog(host, { settlement,
+  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().anchorKeyHex, { slackMs: 300_000 }) : quickFinality(host)
+  const genesis = await createLog(host, { finality,
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const app = await LogApplicationSession.open({
     genesis,
@@ -136,9 +137,9 @@ describe('LogApplicationSession.branch', () => {
   it('runs real chronolog:derive on a local branch without leaking attestations onto the parent log', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc'] }],
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,
@@ -245,7 +246,7 @@ describe('LogApplicationSession.branch', () => {
   it('answers a shared-branch submit from the branch fold, on a log whose writes never become final', async context => {
     // Finality is opt-in: a shared branch inherits the parent's settlement, and with no signers
     // (or a notary's minutes-long window) a submit that waited for it would never return
-    const { app } = await setupCounter(context, { settlement: 'none' })
+    const { app } = await setupCounter(context, { finality: 'none' })
     const shared = await app.branch({ domain: 'app', shared: true })
     context.onTestFinished(() => shared.close())
     // Resolves from the fold, well inside the deadline; a submit that waits for finality is still pending
@@ -270,7 +271,7 @@ describe('LogApplicationSession.branch', () => {
   }, 30_000)
 
   it('starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base', async context => {
-    const { host, owner, genesis, app: alice } = await setupCounter(context, { settlement: 'host-notary' })
+    const { host, owner, genesis, app: alice } = await setupCounter(context, { finality: 'host-notary' })
     const bobId = createLogIdentity({ accountId: 'bob' })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
     // Bob's page gets no pushed notices, so it holds only what it pulled
@@ -305,7 +306,7 @@ describe('LogApplicationSession.branch', () => {
   }, 30_000)
 
   it('starts a shared branch on a log whose writes never become final from everything its creator holds', async context => {
-    const { app } = await setupCounter(context, { settlement: 'none' })
+    const { app } = await setupCounter(context, { finality: 'none' })
     await app.write('counter', 'add', { delta: 2, tag: 'one' })
     await app.write('counter', 'add', { delta: 3, tag: 'two' })
     const shared = await app.branch({ domain: 'app', shared: true })
@@ -316,12 +317,12 @@ describe('LogApplicationSession.branch', () => {
   }, 30_000)
 
   it('never joins a branch from a base it cannot replay: a forged tail, another log\'s child or a child bound at another state is refused', async context => {
-    const { host, owner, genesis, app } = await setupCounter(context, { settlement: 'none' })
+    const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
     await app.write('counter', 'add', { delta: 4, tag: 'base' })
     const shared = await app.branch({ domain: 'app', shared: true })
     context.onTestFinished(() => shared.close())
     const origin = shared.genesis!.origin!
-    const child = (o: typeof origin) => createLog(host, { creator: owner, settlement: 'none', domains: genesis.domains, origin: o })
+    const child = (o: typeof origin) => createLog(host, { creator: owner, finality: 'none', domains: genesis.domains.map(domainOptionsOf), origin: o })
 
     await expect(app.joinBranch(await child({ ...origin, base: { ...origin.base!, tailDigest: 'f'.repeat(64) } }))).rejects.toThrow('BRANCH_BASE_UNAVAILABLE')
     await expect(app.joinBranch(await child({ ...origin, parentLogId: 'a'.repeat(64) }))).rejects.toThrow('BRANCH_BASE_MISSING')

@@ -2,17 +2,15 @@
 
 Chronolog has one model for every derived value: reducer packages built from source, page publications built from a source commit, state and control snapshots, and notary checkpoints. Each is a **derivation** (a pinned function applied to pinned inputs). A signer vouches for its result with a **claim**. Anyone who re-derives it can **challenge** the claim, and a dishonest signer is **sanctioned**. Signatures authenticate provenance, not computation. A claimed output is usable as verified state only after independent recomputation or a qualified proof of the pinned computation.
 
-This document describes computationally verified derivations, including the separate `TopicKernel` replay profile. Page-log reader bootstrap (`LogSession` / `LogApplicationSession`) has an explicit trust policy: readers start from acceptable owner/admin-claimed checkpoints by default and fetch/fold only the needed tail. Full genesis replay is opt-in through `checkpoints: { trust: 'none' }` (Paranoid pages), or the fallback when no acceptable checkpoint exists. Accepting that authorized trusted seed does not assert independently verified ancestry, and the computation-verification rules below do not override the page-log policy. See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
+This document describes computationally verified derivations on page logs. Page-log reader bootstrap (`LogSession` / `LogApplicationSession`) has an explicit trust policy: readers start from acceptable owner/admin-claimed checkpoints by default and fetch/fold only the needed tail. Full genesis replay is opt-in through `checkpoints: { trust: 'none' }` (Paranoid pages), or the fallback when no acceptable checkpoint exists. Accepting that authorized trusted seed does not assert independently verified ancestry, and the computation-verification rules below do not override the page-log policy. See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
 
 ## The model in brief
 
 1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v2` (bounded deterministic processes), `wasi-proc-v3` (Chronolog-native Wasm OS & resumable process trees over demand-paged `/mnt`, immutable CAS `/pkg`, and `chronolog_proc` imports), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
 2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an ML-DSA-65 signature. Sealed snapshots carry their sealer's claim in the bundle header.
-3. **Use.** Every client independently verifies the computation. `ClaimVerifier` recomputes; a signer or quorum cannot substitute for that result.
+3. **Use.** Every client independently verifies the computation. A client that verifies recomputes (`evaluateClaimFacts` with `{ mode: 'replay' }`); a signer or quorum cannot substitute for that result.
 4. **Replay ancestry.** A previous computation (`base`) is independently replayed before its suffix. State-only asserted ancestry is rejected. Coverage identifies operations; it does not certify their computed state.
-5. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` in one of two ways:
-   - **Proof:** a replay claim with `steps` is settled by one non-interactive step proof, which the kernel verifies before the reducer runs.
-   - **Quorum:** any other claim is settled by at least two independent verifiers, excluding both parties.
+5. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` (`chronolog/builders:attestedBuilders`). At least two independent verifiers, excluding both parties, settle it.
 6. **Sanction.** Whoever the verdict shows wrong is distrusted or loses roles. Sanctions are reversible state.
 7. **Reopen.** No verdict is final. New verifiers, versions, evidence or proofs reopen it, and a reversal swaps the sanctions. A known-bug `fault` declaration pardons everyone a verdict sanctioned and forces re-derivation of everything that used the buggy function.
 
@@ -27,7 +25,7 @@ This document describes computationally verified derivations, including the sepa
 - [Challenges](#challenges)
 - [Sanctions](#sanctions)
 - [Reopening verdicts and known bugs](#reopening-verdicts-and-known-bugs)
-- [Step commitments and one-step proofs](#step-commitments-and-one-step-proofs)
+- [Step commitments](#step-commitments)
 - [Non-reproducible derivations](#non-reproducible-derivations)
 - [Design notes and trade-offs](#design-notes-and-trade-offs)
 
@@ -38,7 +36,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 | Field | Meaning |
 |---|---|
 | `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
-| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3`, legacy `wasi-proc-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
 | `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
 | `params` | Canonical JSON parameters. |
 | `limits` | `maxMemoryBytes`, `maxFuel`. |
@@ -65,9 +63,10 @@ It stages a JSON `{ command, arguments }` in `output.writes[topic]`, returning `
 request or `-3` for a topic not named by `inputs.writes`. Staging neither folds the command nor grants
 standing to write: the reducer and the target's `applyFrom` still authorize the resulting update.
 
-On page logs, `guest_writes` admits commands, not capabilities. Standard data commands accept the
-kernel-supplied `tx.guest`; `ctx.can('writer')`, explicit role/scope checks, administrative SQL and
-key/dispute governance retain their meaning. `derivation_deciders` controls which claims count;
+On page logs, a guest's write (`write` on topics granted to `@anyone` or `@signed-in`) admits
+commands, not capabilities. Standard data commands accept the kernel-supplied `tx.guest`;
+`ctx.can('writer')`, explicit role/scope checks, administrative SQL and key/dispute governance
+retain their meaning. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
@@ -144,10 +143,9 @@ edge before using its stored step reference as a predecessor.
 
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
-The current process runner accepts `wasi-proc-v2` only. Legacy v1 records remain
-inspectable and can be dispatched to an explicitly supplied pinned legacy
-runtime. Their profile, derivation hash, claims and memo results are never
-silently upgraded to v2. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
+The current process runner accepts `wasi-proc-v2` only. A `wasi-proc-v1` node is
+refused at encode and decode (`DRV_PROFILE_INVALID:wasi-proc-v1`), and a v1 claim or
+memo result never stands for a v2 computation. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
 
 ## Process derivations and views
 
@@ -193,30 +191,23 @@ Build receipts, audit receipts and checkpoint signatures are all claims: there i
 
 ## Where derivations appear
 
-- **`$reducers`:** a binding references `{ module (the outputRef), derivation? }`. The package itself carries no provenance. Under `chronolog/builders:attestedReducers`, build claims must name the binding's derivation.
-- **`$publications`:** a release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. `putPublicationDerivation()` builds the node: the input is the source commit tree, salted when the source is private. `publicationProvenance()` signs the claim.
-- **State and control snapshots:** a bundle that carries a derivation also carries the sealer's signed `state` / `control` claim in its header (`header.claim`, verified on read). When replay disproves the bundle, its rejection (`session.snapshotRejections`) includes that claim, so the client can challenge the sealer on-log. Replay derivations are incremental. Their inputs are the previous checkpoint (`base`, an exact prior computation) plus the delta (`operations`), with the cumulative `history`, `genesis`, admission `context` and pinned `resources` (the reducer packages and state pages the replay reads). Re-deriving a challenged step re-runs only that step. A bundle sealed by its `sealer` is a `state` or `control` claim.
-- **State-only assertions:** rejected as computation ancestry. A `chronolog-replay-state/v2` cut can describe a conditional step input, but cannot bootstrap a live log or establish an ancestor's correctness.
-- **Coverage:** one representation end to end, used by snapshot headers, replay steps, the server archive manifest and the frontier's covered set. It is either a `chronolog-history/v4` root (ops with their signed bodies) or a `chronolog-coverage/v1` blob (sorted op ids with their `computeIncludedSetDigest`, for compact coverage metadata; the IDs do not replace original signed bodies for replay). `readCoverageIds(cas, ref)` reads either; `replayHistoryHas` / `replayHistoryIds` read a history root from its map headers alone.
-- **Notary checkpoints:** a `checkpoint` claim whose `context` is the checkpoint payload (`signAdmissionCheckpoint`). `$admission` verifies it as history-admission evidence.
+- **Bindings and packages:** a `bind` fact names a module ref (a package's outputRef). The package itself carries no provenance; a `chronolog/registry` release names its `derivation`, and builder claims bind that derivation to the package.
+- **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. The input is the source commit tree, salted when the source is private.
+- **Checkpoints:** an owner or admin device signs a checkpoint claim over a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
+- **Claim facts:** `@chronolog/derivations` carries claims, audits and challenges as signed facts on a page log (`signClaimFact`, `signAuditFact`, `signChallengeFact`) for every claim kind (`build`, `publication`, `state`, `control`, `checkpoint`, `verify`, `execution`).
 
 ## Verification policy
 
-Computation verification is mandatory. `new ClaimVerifier({ recompute })` always derives its own result and records signed claims only as matching provenance or mismatch evidence. `session.derivations` exposes `DerivationVerification` diagnostics, not trust or sampling modes. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
+`evaluateClaimFacts(derivation, claimFacts, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
 
-Foreign snapshots are staged until original signed facts can be replayed. A sealer's role, a signature quorum, local serialization, or history-admission evidence cannot authorize the supplied state. Missing history leaves verification pending; admitted local operations continue to derive independently. A mismatched bundle is rejected and recorded in `session.snapshotRejections`.
+- `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'replay'`). Signed claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
+- `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers claim (`basis: 'quorum-trust'`): an explicit trust choice, not independent verification.
 
-`evaluateDerivation()` and `runReplayDerivation()` independently replay every ancestor from the root genesis. State-only bases and caller trust declarations are not supported. Fork origin signatures do not establish the source computation; this replay profile rejects fork ancestry until an independent source-provenance verifier is available. The protocol identity pins this ancestry requirement.
-
-A compiler accepts `base: { computation }`, recursively verifies it, then derives the suffix. Late earlier facts, changed inclusion decisions and unusable local frontier receipts trigger full replay when originals are available. An arbitrary persisted memo cannot bypass this check. Only results independently computed in the same process and execution context qualify for memo reuse. Recursive ancestry is bounded to 64 levels; exceeding it requires complete replay, not an asserted checkpoint boundary.
-
-History-admission policy remains separate: it selects which signed operations participate in replay. Correct replay over a named history does not prove that the history contains every operation in existence. Independent evidence and later earlier operations may still revise provisional outcomes.
-
-`TopicKernel.evaluateTransition()` and replay step proofs verify only the conditional relation from an explicitly supplied pre-state to a post-state. The sandbox cannot install live state or mint a verified frontier receipt, so a valid step is never a certificate of its input state's legitimacy.
+The evaluator drops every claim of a signer that signed two outputs for one derivation (`equivocators`), refuses ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order, and separates claims signed against an earlier derivation hash (`staleClaims`, never treated as fraud) from conflicting ones. `evaluateDerivation()` and `verifyDerivationOutput()` in `@chronolog/materializer` recompute a derivation with durable `drvHash -> outputHash` memoization. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
 
 ## Challenges
 
-A challenge is a signed control op on `$builders`:
+A challenge is a command on `$builders`:
 
 ```ts
 { action: 'challenge', drvRef, claimedOutput, recomputedOutput, challenger, claim }
@@ -238,13 +229,13 @@ Anyone may relay these claims, because each one carries its verifier's signature
 
 A verifier who voted for a different output is sanctioned as well. Every replica folds the same ops in canonical order, so all peers agree once they hold the refutation and its evidence.
 
-**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a snapshot step they are the step's `operations`, `history` and `base`. Recent operations come from peers over sync. Folded or old operations come from a history archive (the host's cold archive or any peer that retained them). Receivers using this independent derivation-replay profile need these original inputs; a signed state claim does not replace them.
+**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a state or checkpoint claim they are the domain's signed facts up to its cut, from peers or the service. A signed state claim does not replace them.
 
 ## Sanctions
 
 The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.onFalseChallenge`, each `'distrust'` (default) or `'revoke-role'`.
 
-- A sanctioned key is recorded in `$builders.distrusted` and emitted as `$builders.sanctioned`. Its future claims are ignored on the page: by `attestedReducers` (build and audit claims), by `$publications` (as publisher or claim signer), by challenges and votes, by `session.evaluateDerivation()`'s mirror shortcut, and by every client's `session.derivations`.
+- A sanctioned key is recorded in `$builders.distrusted` and emitted as `$builders.sanctioned`. Its future claims are ignored on the page: by `chronolog/publications` (as publisher or claim signer), by challenges and votes, and by clients that pass the distrusted keys to `evaluateClaimFacts` (`sanctionedSigners`).
 - Signer sanctions affect whether its claims count under the relevant governance policy. They do not create a weaker computation-verification mode: every ordinary session snapshot candidate requires independent original-fact replay, regardless of the sealer's status.
 - `revoke-role` also removes the key from `builders`, `auditors` and `verifiers`.
 - A refuted host notary (`kind: 'checkpoint'`) is distrusted like any signer. `session.derivations.sanctions()` lists it with its kind so owner UIs can surface it.
@@ -256,52 +247,27 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 A bug in a reducer, the replay engine, the bundler or a verifier can make honest parties disagree, so no verdict is final.
 
 - **Reopen:** `{ action: 'reopen', challenge, claims, evidence? }` reopens a settled or faulted verdict. It must bring something new: a claim from a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
-- **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their mode (`ClaimVerifier({ reverify })`, `session.derivations.verifier({ fnOf })`), under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
+- **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their policy, under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
 - Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
 
-## Step commitments and one-step proofs
+## Step commitments
 
-A quorum is a fallback. A replay claim can also be proven wrong by anyone, without interaction or deadlines, by checking a single step.
-
-- **Commitment:** the claimer splits the ops the derivation replays into chunks of `every` ops (canonical order, at most 4,096) and commits to the state after each chunk. `createReplaySteps({ cas, derivation, every })` writes one `chronolog-replay-step/v1` leaf per chunk: cumulative op count, the last op's order key, the state root, the state as a `chronolog-replay-state/v2` cut (the record a replay output names, so the last leaf and the output share one format), and the chunk as a history root. Leaf 0 is the derivation's pre-state. It also writes a `chronolog-replay-steps/v1` record: a binary Merkle root over the leaves' CAS hashes plus a leaf list. The claim names it (`payload.steps`). A claim without `steps` can only be challenged by quorum; policy can refuse such claims (`requireVerifiable`).
-- **First divergence:** a false final state means some step `i` does not follow from step `i - 1`. A challenger makes its own steps with the same `every`, finds `i` with `findFirstDivergence`, and builds the proof with `replayStepProof(cas, steps, i)`: both leaves and their Merkle paths.
-- **Verification:** `verifyReplayStep({ cas, derivation, proof })` checks the following:
-  - both leaves are in the committed tree;
-  - leaf `i`'s chunk is the next ops of the derivation, ascending, after leaf `i - 1`'s last op and ending at its own;
-  - re-executing that chunk from leaf `i - 1`'s state gives leaf `i`'s root.
-  
-  Leaf 0 must be the derivation's pre-state. The last leaf must be its output, with the derivation's op count.
-  - An `omitted` op id proves that a chunk skipped an op inside its range.
-  - Verdicts: `step-invalid` (the claim is false), `step-valid` (the proof refutes nothing), or `proof-invalid` (the proof does not match the claim).
-- **Cost:** the verifier reads two leaves, the pre-state, the chunk's signed ops and one history bucket per op. It reads no other step's ops or states. It is a pure function of content-addressed inputs, so every peer reaches the same verdict.
-- Supported for replay derivations with an open admission context (no evidence, no pinned frontier, no fork origin). Other derivations fall back to the quorum.
-- **On-log:** `$builders` `{ action: 'prove', claim, verify: { kind: 'replay-step', proof, derivation } }`. The kernel's verifier binding runs `verifyReplayStep` before the reducer and passes its verdict as `verified`. Any `verified` an author supplies is discarded, so reducers can rely on it. The verdict is a pure function of content-addressed inputs, so every replica agrees, and it is memoized. A missing input suspends the op like any CAS dependency.
-  - `step-invalid`: the claim is refuted and its signer sanctioned.
-  - `step-valid`: the claim is upheld and the prover sanctioned (a false challenge).
-  - `proof-invalid`: the op is rejected (`proof_invalid`, with the reason as detail).
-  
-  A new proof replaces an earlier round of the same claim, lifting that round's sanctions. The same proof again is rejected (`reopen_not_new`). A proven refutation is final except through a known-bug `fault` declaration.
-- **Verifier fuel:** `$reducers.verifierFuel` is the verifier binding's fuel policy. Its budget is counted as the step's op count times the verified log's per-call `maxFuel`. `'inherit'` (or absent) means any valid step: 4,096 ops (`MAX_STEP_OPS`) times this log's `limits.maxFuel`; `{ mode: 'metered', max }` and `{ mode: 'unmetered' }` work as for bindings. A step over budget gets `proof-invalid` / `verifier_fuel_exceeded` and falls back to the quorum. It is never a judgment of the claim.
-- Private logs refuse in-kernel verification (`private_log_unsupported`), because the blind host could not reach the same verdict. Their claims use the quorum.
+A replay claim may name a step commitment (`payload.steps`, a `chronolog-replay-steps/v1` record: the state after each chunk of facts and a Merkle root over those leaves), so a challenger can point at the first diverging step. Page logs do not verify step proofs on-log: no binding runs a verifier before `$builders` folds a command, so `attestedBuilders` has no `prove` action and a replay-claim dispute settles by the verifier quorum like any other.
 
 ## Non-reproducible derivations
 
-`packReducers` builds are verifiable. The `fn` is a pinned `esbuild-wasm` (its exact version and the SHA-256 of its WebAssembly binary and JS glue, `ESBUILD_BUILDER_REF`). The inputs are `src` (a tree of every file the bundler reads: workspace files relative to the pack root, npm files by their path under `node_modules/`), `lock` (`chronolog-pack-lock/v1`: the entry and every import's resolved file, or `null` for an external) and `dep:<name>` (Chronolog dependencies). The params are every bundler option. The build runs over a virtual file system that serves only those inputs, so output never depends on the host's path, environment or clock. Verifiers register `createPinnedBuildRunner()` for `ESBUILD_BUILDER_REF` and re-derive the package byte for byte. Only a tool Chronolog genuinely cannot pin or re-run is `profile: 'external'`, `verifiable: false`. `evaluateDerivation` refuses it (`DerivationNotVerifiableError`), so verifiers accept it only on an authorized claim. Policy can require verifiable builds: `$builders.requireVerifiable = { reducers, publications }`. In consensus, the reducer reads the node from public CAS, decodes it fully and validates its shape exactly as `assertValidDerivationNode` does (`std/programs/shared/drv-node.mjs`), then requires `verifiable: true`.
+`packReducers` builds are verifiable. The `fn` is a pinned `esbuild-wasm` (its exact version and the SHA-256 of its WebAssembly binary and JS glue, `ESBUILD_BUILDER_REF`). The inputs are `src` (a tree of every file the bundler reads: workspace files relative to the pack root, npm files by their path under `node_modules/`), `lock` (`chronolog-pack-lock/v1`: the entry and every import's resolved file, or `null` for an external) and `dep:<name>` (Chronolog dependencies). The params are every bundler option. The build runs over a virtual file system that serves only those inputs, so output never depends on the host's path, environment or clock. Verifiers register `createPinnedBuildRunner()` for `ESBUILD_BUILDER_REF` and re-derive the package byte for byte. Only a tool Chronolog genuinely cannot pin or re-run is `profile: 'external'`, `verifiable: false`. `evaluateDerivation` refuses it (`DerivationNotVerifiableError`), so verifiers accept it only on an authorized claim. Policy can require verifiable publication builds: `$builders.requireVerifiable = { publications: true }`. In consensus, the reducer reads the node from public CAS, decodes it fully and validates its shape exactly as `assertValidDerivationNode` does (`std/programs/shared/drv-node.mjs`), then requires `verifiable: true`.
 
 ## Design notes and trade-offs
 
-- **Why consensus verifies at most one step.** Re-running a whole build or snapshot inside consensus would cost unbounded fuel, and every peer, including the blind host, would have to fetch every input before folding the op. A step proof reduces any dispute about a replay claim to one bounded step: two leaves, the pre-state and at most 4,096 ops, budgeted by `$reducers.verifierFuel`. Everything else is settled by signatures and independent recomputation, which is objective because `fn` and inputs are pinned.
-- **Why private logs use the quorum.** `$builders` is a control topic, which the blind host replays too. On a private log the host cannot read the private derivation inputs, so it could not reproduce an in-kernel verdict, and replicas would diverge. The kernel therefore answers `private_log_unsupported`, and private-log claims are settled by quorum.
-- **Why there are no deadlines.** A step proof needs no answer from the claimer, so nothing waits on a timeout. Author time is self-asserted and could be backdated anyway. An open quorum challenge simply stays open, and every verdict can be reopened.
-- **No single party flips state.** The quorum is at least 2 and excludes both parties, and one administrator vote counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A `sample` client still re-derives a challenged claim, and a `trust` client keeps the fast path: a lone false challenger cannot degrade it.
+- **Why there are no deadlines.** Nothing waits on a timeout. Author time is self-asserted and could be backdated anyway. An open quorum challenge simply stays open, and every verdict can be reopened.
+- **No single party flips state.** The quorum is at least 2 and excludes both parties, and one administrator vote counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A client with a quorum-trust policy keeps its fast path: a lone false challenger cannot degrade it.
 - **Local before global.** Each client acts on its own recomputation at once (it uses its own output and distrusts the signer locally). The on-log sanction comes later and applies to everyone.
 - **Rejected alternatives.** Administrator-only confirmation lets one key flip a verdict. In-consensus re-derivation for small derivations would split the fuel and dependency model into two cases. Timeouts that settle unanswered challenges are not objective.
-- **Future work: proofs for builds.** Build claims (`wasi-cas-v1`, including the pinned packer) are settled by quorum plus reopen. Builds are made by builders and administrators, and cautious clients re-derive them locally. Two options would bring step proofs to builds:
+- **Future work: proofs for disputes.** Claims are settled by quorum plus reopen, and cautious clients re-derive locally. Two options would let one bounded step settle a dispute:
   - **Per-module derivation chains:** one drv per bundled module or chunk, so a dispute re-runs one module in consensus.
   - **WASM execution checkpoints:** a Merkle root over linear memory and machine state every K instructions, with one-step re-execution. This is general but a large job.
-- **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any `$builders` or `$admission` change.
-
-Bounded replay step proofs currently require a source without `$admission` state or binding and refuse `$admission`/`$reducers` mutations. An empty evidence list alone does not establish open history admission; custom admission needs an exact policy-state witness before this proof profile can support it. Full independent replay still supports history-admission policies.
+- **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any change to the log's authority.
 
 ## Sharing pinned public builds
 

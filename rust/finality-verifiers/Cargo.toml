@@ -1,0 +1,20 @@
+[package]
+name = "chronolog-finality-verifiers"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Chronolog's standard finality verifiers (docs/SOVEREIGN_DOMAINS.md §3) as float-free, zero-import wasm32 programs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

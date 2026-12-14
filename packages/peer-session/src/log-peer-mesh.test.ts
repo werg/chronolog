@@ -10,7 +10,7 @@ closePagesAfterEach()
 describe('the peer mesh of a page log', () => {
   it('links every pair of five members, carries facts over the links while the service pull is paused, and agrees after reopening', async () => {
     // The service anchors the log alone, with a short window, so the writes become final within the test
-    const page = await meshPage(5, { settlement: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(5, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(expectedLinks(page, [0, 1, 2, 3, 4]))
     // The page's ICE input reaches every connection
     for (let i = 0; i < 5; i++) expect(page.network.configurations.get(String(i))?.[0]?.iceServers).toEqual([{ urls: 'stun:stun.example.test' }])
@@ -278,6 +278,25 @@ describe('the peer mesh of a page log', () => {
     await settle(() => got, [[['announce', 'peer']], [['announce', 'relay']]], 10_000)
     await third.signals.send('tunnel', 'to the device', { to: page.identities[1]!.publicKeyHex })
     await settle(() => got.map(list => list[1]), [['to the device', 'peer'], ['to the device', 'relay']], 10_000)
+    stop.abort()
+  }, 120_000)
+
+  it('an addressed signal a link took resolves with the relay down, though another session of the device is unreachable', async () => {
+    // The WebRTC qualification at 990d950a: a browser's closed session stays online in presence
+    // until it lapses, the host has stopped, and the signal to the browser failed on the relay copy
+    const page = await meshPage(2)
+    page.network.block('0', '1b')
+    const stop = new AbortController()
+    const { got, third } = await twoSessions(page, 'tunnel', stop.signal)
+    await settle(() => page.network.links(), ['0|1'], 30_000)
+    page.gates[0]!.socketDown = true
+    await expect(third.signals.send('tunnel', 'host down', { to: page.identities[1]!.publicKeyHex })).resolves.toMatchObject({ seq: expect.any(Number) })
+    await settle(() => got[0]!.at(-1), ['host down', 'peer'], 10_000)
+    // With no link to the device, the relay is the only way, and its failure is the send's
+    page.network.block('0', '1')
+    page.network.cut('0', '1')
+    await settle(() => page.network.links(), [], 30_000)
+    await expect(third.signals.send('tunnel', 'nowhere', { to: page.identities[1]!.publicKeyHex })).rejects.toThrow('SIGNAL_STREAM_UNAVAILABLE')
     stop.abort()
   }, 120_000)
 })

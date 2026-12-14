@@ -26,7 +26,7 @@ import type {
   VerifiedHookEvidence,
 } from './reference.js'
 import {
-  DEFAULT_COST_SCHEDULE,
+  DATALOG_DEFAULT_COST_SCHEDULE,
   FuelExhaustedError,
   createEmptyUsage,
 } from './reference.js'
@@ -1070,7 +1070,7 @@ export class SqlDbspEvaluator {
     this.driver = options.driver ?? createNodeSqliteDriver(':memory:')
     this.ownsDriver = options.driver === undefined
     this.hooks = options.hooks ?? {}
-    this.schedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
+    this.schedule = options.costSchedule ?? DATALOG_DEFAULT_COST_SCHEDULE
     this.defaultRecomputeThresholdRatio = options.recomputeThresholdRatio ?? 0.5
     this.stratumDeps = buildStratumDepIndices(this.analyzed)
     this.schemaSql = buildSchemaSqlCache(this.compiled.schemas)

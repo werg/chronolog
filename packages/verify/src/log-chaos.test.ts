@@ -9,21 +9,21 @@ import {
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
+  admitAs,
   buildProllyTree,
   commitAuthorityToProlly,
   computeFactId,
-  computeStatementHash,
   computeTotalFuel,
   createEmptyProllyTree,
   createLogIdentity,
-  DATALOG_DEFAULT_COST_SCHEDULE,
+  delegationWorkloadFacts,
+  delegationWorkloadProgram,
   decodeProllyProof,
   DEFAULT_COST_SCHEDULE,
   deleteProllyEntry,
   diffProllyTreeHashes,
   diffProllyTrees,
   DomainFoldEngine,
-  DomainSettlementTracker,
   encodeProllyProof,
   evaluateProgram,
   evaluateSqlDbsp,
@@ -31,7 +31,6 @@ import {
   generateEpochKey,
   groupEpoch,
   getProllyRootInfo,
-  getStandardJetAnalyzedProgram,
   mutateProllyTree,
   NegentropyReconciler,
   proveAbsence,
@@ -44,17 +43,14 @@ import {
   sealGroupLockbox,
   setProllyEntry,
   signFact,
-  signStatement,
   SovereignFuelExhaustedError,
   SovereignFuelMeter,
-  standardJetInputToFacts,
   toStorageKey,
   VerifierFuelCeilingError,
   verifyAuthorityCanProof,
   verifyProllyProof,
   vInt,
   vString,
-  WasmAuthorityJet,
   admitPrincipal,
   createLog,
   removeMemberAndRotateGroup,
@@ -65,9 +61,6 @@ import type {
   CostSchedule,
   DatalogTuple,
   DomainProgram,
-  JetGrantInput,
-  JetImpliesInput,
-  JetRevokeInput,
   NegentropyItem,
   ProllyAbsenceProof,
   ProllyChunkerConfig,
@@ -77,11 +70,11 @@ import type {
   ProllyKeyMode,
   ProllyMutation,
   ProllyProof,
-  SettlementContract,
-  DomainSettlementStatement,
-  SettlementStatementBody,
   UsageVector,
-  WasmJetInput,
+  WorkloadGrant,
+  WorkloadImplies,
+  WorkloadRevoke,
+  DelegationWorkloadInput,
 } from '@chronolog/peer-session'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
@@ -579,443 +572,24 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   })
 
   // =========================================================================
-  // 2. Height-Stratified Consensus, Partition & Takeover Chaos
+  // 3. Authority differential chaos
   // =========================================================================
-  describe('2. Height-Stratified Consensus, Partition & Takeover Chaos', () => {
-    it('enforces zero false slashes on delayed old-epoch primary statements, recoveryFence blocking, competing takeover halts, committee certified-prefix protection, and maxLinkLagMs across 36 randomized traces', () => {
-      const rng = mulberry32(0x20c0_5e55)
-      const logId = bytesToHex(sha256Sync(utf8('chaos:consensus-log')))
-      const contractId = bytesToHex(sha256Sync(utf8('chaos:consensus-contract')))
-      const authStmtHash = bytesToHex(sha256Sync(utf8('chaos:auth-stmt')))
-
-      let falseSlashes = 0
-      let supersededCount = 0
-      let staleLagRejections = 0
-      let fenceRejections = 0
-      let revokedTakeoverRejections = 0
-      let competingHalts = 0
-      let certifiedPrefixRejections = 0
-      let trueEquivocationsCaught = 0
-
-      for (let trace = 0; trace < 36; trace += 1) {
-        const maxLinkLagMs = randInt(rng, 10_000, 120_000)
-        const baseContract: SettlementContract = {
-          contractId,
-          domain: 'app',
-          epoch: 1,
-          kind: 'sequencer',
-          committee: new Set([ID_POOL.primary1.hex]),
-          threshold: 1,
-          order: 'authored',
-          authorityMode: 'linked',
-          maxLinkLagMs,
-          watermarkLagMs: 5_000,
-          closedEnvironment: true,
-          faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
-          takeoverClause: {
-            governedSigners: new Set([ID_POOL.admin1.hex, ID_POOL.admin2.hex, ID_POOL.admin3.hex]),
-            governedThreshold: 2,
-            timedStandbys: new Set([ID_POOL.standby1.hex, ID_POOL.standby2.hex]),
-            timedDelayMs: 600_000,
-            protectCertifiedPrefix: false,
-          },
-        }
-
-        const tracker = new DomainSettlementTracker(baseContract)
-        const historyBodies: SettlementStatementBody[] = []
-        const historyHashes: string[] = []
-
-        const preTakeoverHeights = randInt(rng, 3, 6)
-        let nowMs = 1_700_000_000_000 + trace * 10_000_000
-
-        // Phase A: Normal height-stratified progression + stale maxLinkLagMs injection
-        for (let h = 0; h < preTakeoverHeights; h += 1) {
-          nowMs += randInt(rng, 1_000, 5_000)
-          const delta = bytesToHex(sha256Sync(utf8(`t${trace}:h${h}:d`)))
-          const body: SettlementStatementBody = {
-            v: 1,
-            log: logId,
-            domain: 'app',
-            contract: contractId,
-            epoch: 1,
-            height: h,
-            predecessor: h === 0 ? null : historyHashes[h - 1]!,
-            from: h,
-            to: h + 1,
-            throughMs: nowMs - 500,
-            delta,
-            time: nowMs,
-            links: { authorityHeight: h, authorityStatementHash: authStmtHash },
-            recoveryFence: 0,
-          }
-          const stmt: DomainSettlementStatement = {
-            ...body,
-            signatures: [signStatement(body, ID_POOL.primary1.pub, ID_POOL.primary1.seed)],
-          }
-
-          // Inject stale linkedAuthorityTimeMs > maxLinkLagMs -> MUST reject with STATEMENT_LINK_STALE
-          const excessLag = randInt(rng, 1, 50_000)
-          const staleRes = tracker.applyStatement(stmt, {
-            linkedAuthorityTimeMs: nowMs - maxLinkLagMs - excessLag,
-          })
-          expect(staleRes.status).toBe('rejected')
-          if (staleRes.status === 'rejected') {
-            expect(staleRes.reason).toBe('STATEMENT_LINK_STALE')
-            staleLagRejections += 1
-          }
-
-          // Exact boundary lag (=== maxLinkLagMs) or fresh lag -> ACCEPTED!
-          const freshLag = rng() < 0.5 ? maxLinkLagMs : randInt(rng, 0, maxLinkLagMs)
-          const okRes = tracker.applyStatement(stmt, { linkedAuthorityTimeMs: nowMs - freshLag })
-          expect(okRes.status).toBe('accepted')
-          historyBodies.push(body)
-          historyHashes.push(computeStatementHash(body))
-        }
-
-        // Phase B: Revoke standby1 at fenceHeight in [1, preTakeoverHeights - 1]
-        const fenceHeight = randInt(rng, 1, preTakeoverHeights - 1)
-        tracker.revokeRecoveryPrincipal(ID_POOL.standby1.hex, fenceHeight)
-        expect(tracker.recoveryFence).toBe(fenceHeight)
-
-        // Revoked standby1 attempts self-resurrection anchored BELOW recoveryFence -> 100% rejected!
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          const belowAnchor = randInt(rng, 0, fenceHeight - 1)
-          const evilBody: SettlementStatementBody = {
-            v: 1,
-            log: logId,
-            domain: 'app',
-            contract: contractId,
-            epoch: 2,
-            height: belowAnchor + 1,
-            predecessor: historyHashes[belowAnchor]!,
-            from: belowAnchor + 1,
-            to: belowAnchor + 2,
-            throughMs: nowMs + 100,
-            delta: bytesToHex(sha256Sync(utf8(`evil-fence:${trace}:${attempt}`))),
-            time: nowMs + 1_000_000,
-            links: { authorityHeight: belowAnchor, authorityStatementHash: authStmtHash },
-            recoveryFence: 0,
-            takeover: { kind: 'timed', anchorHeight: belowAnchor, preTakeoverEpoch: 1 },
-          }
-          const evilRes = tracker.applyStatement({
-            ...evilBody,
-            signatures: [signStatement(evilBody, ID_POOL.standby1.pub, ID_POOL.standby1.seed)],
-          })
-          expect(evilRes.status).toBe('rejected')
-          if (evilRes.status === 'rejected') {
-            expect(evilRes.reason).toBe('TAKEOVER_BELOW_RECOVERY_FENCE')
-            fenceRejections += 1
-          }
-        }
-
-        // Revoked standby1 also tries anchored AT/ABOVE recoveryFence -> rejected as revoked!
-        const revokedAboveBody: SettlementStatementBody = {
-          v: 1,
-          log: logId,
-          domain: 'app',
-          contract: contractId,
-          epoch: 2,
-          height: fenceHeight + 1,
-          predecessor: historyHashes[fenceHeight]!,
-          from: fenceHeight + 1,
-          to: fenceHeight + 2,
-          throughMs: nowMs + 100,
-          delta: bytesToHex(sha256Sync(utf8(`evil-revoked:${trace}`))),
-          time: nowMs + 1_100_000,
-          links: { authorityHeight: fenceHeight, authorityStatementHash: authStmtHash },
-          recoveryFence: fenceHeight,
-          takeover: { kind: 'timed', anchorHeight: fenceHeight, preTakeoverEpoch: 1 },
-        }
-        const revokedAboveRes = tracker.applyStatement({
-          ...revokedAboveBody,
-          signatures: [signStatement(revokedAboveBody, ID_POOL.standby1.pub, ID_POOL.standby1.seed)],
-        })
-        expect(revokedAboveRes.status).toBe('rejected')
-        if (revokedAboveRes.status === 'rejected') {
-          expect(revokedAboveRes.reason).toBe('TAKEOVER_UNAUTHORIZED_OR_REVOKED')
-          revokedTakeoverRejections += 1
-        }
-
-        // Phase C: Valid governed OR timed takeover anchored >= recoveryFence (partitioning old primary1)
-        const drawnAnchor = randInt(rng, fenceHeight, preTakeoverHeights - 1)
-        const useGoverned = rng() < 0.65
-        // A timed takeover goes on from the tip: statements past its anchor prove the primary was not silent
-        const takeoverAnchor = useGoverned ? drawnAnchor : preTakeoverHeights - 1
-        const takeoverHeight = takeoverAnchor + 1
-        const takeoverBody: SettlementStatementBody = {
-          v: 1,
-          log: logId,
-          domain: 'app',
-          contract: contractId,
-          epoch: 2,
-          height: takeoverHeight,
-          predecessor: historyHashes[takeoverAnchor]!,
-          from: takeoverHeight,
-          to: takeoverHeight + 1,
-          throughMs: nowMs + 5_000,
-          delta: bytesToHex(sha256Sync(utf8(`takeover-good:${trace}`))),
-          time: nowMs + 700_000,
-          links: { authorityHeight: takeoverHeight, authorityStatementHash: authStmtHash },
-          recoveryFence: takeoverHeight,
-          takeover: {
-            kind: useGoverned ? 'governed' : 'timed',
-            anchorHeight: takeoverAnchor,
-            preTakeoverEpoch: 1,
-          },
-        }
-        const adminPair = shuffle([ID_POOL.admin1, ID_POOL.admin2, ID_POOL.admin3], rng).slice(0, 2)
-        const takeoverSigs = useGoverned
-          ? adminPair.map(a => signStatement(takeoverBody, a.pub, a.seed))
-          : [signStatement(takeoverBody, ID_POOL.standby2.pub, ID_POOL.standby2.seed)]
-
-        const takeoverRes = tracker.applyStatement(
-          { ...takeoverBody, signatures: takeoverSigs },
-          {
-            successorContract: {
-              ...baseContract,
-              epoch: 2,
-              committee: new Set([ID_POOL.primary2.hex]),
-            },
-            // The timed delay is measured on the verifier's clock, never the standby's signed time
-            nowMs: takeoverBody.time,
-          },
-        )
-        expect(takeoverRes.status).toBe('accepted')
-        expect(tracker.contract.epoch).toBe(2)
-
-        // Phase D: Partitioned old-epoch primary1 delivers 1..4 delayed statements from epoch 1
-        // MUST ALWAYS be `superseded` with ZERO false slashes!
-        const delayedCount = randInt(rng, 1, 4)
-        let oldPredHash = historyHashes[preTakeoverHeights - 1]!
-        for (let d = 0; d < delayedCount; d += 1) {
-          const oldH = preTakeoverHeights + d
-          const delayedBody: SettlementStatementBody = {
-            v: 1,
-            log: logId,
-            domain: 'app',
-            contract: contractId,
-            epoch: 1,
-            height: oldH,
-            predecessor: oldPredHash,
-            from: oldH,
-            to: oldH + 1,
-            throughMs: nowMs + 2_000 + d * 1000,
-            delta: bytesToHex(sha256Sync(utf8(`delayed-old-primary:${trace}:${d}`))),
-            time: nowMs + 3_000 + d * 1000,
-            links: { authorityHeight: oldH, authorityStatementHash: authStmtHash },
-            recoveryFence: 0,
-          }
-          const delayedRes = tracker.applyStatement({
-            ...delayedBody,
-            signatures: [signStatement(delayedBody, ID_POOL.primary1.pub, ID_POOL.primary1.seed)],
-          })
-          if (delayedRes.status === 'equivocation') {
-            falseSlashes += 1
-          }
-          expect(delayedRes.status).toBe('superseded')
-          expect(tracker.halted).toBe(false)
-          supersededCount += 1
-          oldPredHash = computeStatementHash(delayedBody)
-        }
-
-        // Phase E: Competing valid takeover at the SAME (preTakeoverEpoch=1, anchorHeight) -> 100% HALT!
-        const competingBody: SettlementStatementBody = {
-          ...takeoverBody,
-          takeover: { ...takeoverBody.takeover!, kind: 'governed' },
-          delta: bytesToHex(sha256Sync(utf8(`takeover-competing:${trace}`))),
-          time: takeoverBody.time + 1,
-        }
-        const compRes = tracker.applyStatement({
-          ...competingBody,
-          signatures: [
-            signStatement(competingBody, ID_POOL.admin1.pub, ID_POOL.admin1.seed),
-            signStatement(competingBody, ID_POOL.admin2.pub, ID_POOL.admin2.seed),
-          ],
-        })
-        expect(compRes.status).toBe('takeover-conflict')
-        expect(tracker.halted).toBe(true)
-        competingHalts += 1
-
-        // Phase F: Committee certified-prefix irreversible-effect protection
-        const commContract: SettlementContract = {
-          contractId,
-          domain: 'app',
-          epoch: 1,
-          kind: trace % 2 === 0 ? 'committee-tendermint' : 'committee-raft',
-          committee: new Set([ID_POOL.comm1.hex, ID_POOL.comm2.hex, ID_POOL.comm3.hex]),
-          threshold: trace % 2 === 0 ? 3 : 2,
-          order: 'arrival',
-          authorityMode: 'co-settled',
-          maxLinkLagMs: 60_000,
-          watermarkLagMs: 0,
-          closedEnvironment: true,
-          faultModel:
-            trace % 2 === 0
-              ? { kind: 'tendermint-bft', byzantineThreshold: 1 }
-              : { kind: 'raft-cft', majorityThreshold: 2 },
-          takeoverClause: {
-            governedSigners: new Set([ID_POOL.admin1.hex, ID_POOL.admin2.hex]),
-            governedThreshold: 2,
-            timedStandbys: new Set([ID_POOL.standby2.hex]),
-            timedDelayMs: 600_000,
-            protectCertifiedPrefix: true,
-          },
-        }
-        const commTracker = new DomainSettlementTracker(commContract)
-        const commHashes: string[] = []
-        const commLen = randInt(rng, 3, 5)
-        for (let h = 0; h < commLen; h += 1) {
-          const cb: SettlementStatementBody = {
-            v: 1,
-            log: logId,
-            domain: 'app',
-            contract: contractId,
-            epoch: 1,
-            height: h,
-            predecessor: h === 0 ? null : commHashes[h - 1]!,
-            from: h,
-            to: h + 1,
-            throughMs: null,
-            delta: bytesToHex(sha256Sync(utf8(`comm:${trace}:${h}`))),
-            time: nowMs + h * 1000,
-            links: { authorityHeight: h, authorityStatementHash: authStmtHash },
-            recoveryFence: 0,
-          }
-          const cSigs = [
-            signStatement(cb, ID_POOL.comm1.pub, ID_POOL.comm1.seed),
-            signStatement(cb, ID_POOL.comm2.pub, ID_POOL.comm2.seed),
-            ...(trace % 2 === 0 ? [signStatement(cb, ID_POOL.comm3.pub, ID_POOL.comm3.seed)] : []),
-          ]
-          expect(commTracker.applyStatement({ ...cb, signatures: cSigs }).status).toBe('accepted')
-          commHashes.push(computeStatementHash(cb))
-        }
-
-        const effectHeight = randInt(rng, 1, commLen - 1)
-        commTracker.markIrreversibleEffectReleased(effectHeight)
-
-        // Timed takeover on protected committee -> ALWAYS rejected!
-        const timedCommBody: SettlementStatementBody = {
-          v: 1,
-          log: logId,
-          domain: 'app',
-          contract: contractId,
-          epoch: 2,
-          height: commLen,
-          predecessor: commHashes[commLen - 1]!,
-          from: commLen,
-          to: commLen + 1,
-          throughMs: null,
-          delta: bytesToHex(sha256Sync(utf8(`comm-timed:${trace}`))),
-          time: nowMs + 2_000_000,
-          links: { authorityHeight: commLen, authorityStatementHash: authStmtHash },
-          recoveryFence: 0,
-          takeover: { kind: 'timed', anchorHeight: commLen - 1, preTakeoverEpoch: 1 },
-        }
-        const timedCommRes = commTracker.applyStatement({
-          ...timedCommBody,
-          signatures: [signStatement(timedCommBody, ID_POOL.standby2.pub, ID_POOL.standby2.seed)],
-        })
-        expect(timedCommRes.status).toBe('rejected')
-        if (timedCommRes.status === 'rejected') {
-          expect(timedCommRes.reason).toBe('COMMITTEE_TIMED_TAKEOVER_FORBIDDEN')
-        }
-
-        // Governed takeover anchored strictly below `effectHeight` -> ALWAYS rejected!
-        const badAnchor = randInt(rng, 0, effectHeight - 1)
-        const rollbackBody: SettlementStatementBody = {
-          v: 1,
-          log: logId,
-          domain: 'app',
-          contract: contractId,
-          epoch: 2,
-          height: badAnchor + 1,
-          predecessor: commHashes[badAnchor]!,
-          from: badAnchor + 1,
-          to: badAnchor + 2,
-          throughMs: null,
-          delta: bytesToHex(sha256Sync(utf8(`comm-rollback:${trace}`))),
-          time: nowMs + 2_100_000,
-          links: { authorityHeight: badAnchor, authorityStatementHash: authStmtHash },
-          recoveryFence: 0,
-          takeover: { kind: 'governed', anchorHeight: badAnchor, preTakeoverEpoch: 1 },
-        }
-        const rollbackRes = commTracker.applyStatement({
-          ...rollbackBody,
-          signatures: [
-            signStatement(rollbackBody, ID_POOL.admin1.pub, ID_POOL.admin1.seed),
-            signStatement(rollbackBody, ID_POOL.admin2.pub, ID_POOL.admin2.seed),
-          ],
-        })
-        expect(rollbackRes.status).toBe('rejected')
-        if (rollbackRes.status === 'rejected') {
-          expect(rollbackRes.reason).toBe('COMMITTEE_CERTIFIED_PREFIX_PROTECTED')
-          certifiedPrefixRejections += 1
-        }
-
-        // True same-epoch equivocation check on every 3rd trace (confirming real equivocations ARE slashed!)
-        if (trace % 3 === 0) {
-          const eqH = randInt(rng, 1, commLen - 1)
-          const eqBody: SettlementStatementBody = {
-            v: 1,
-            log: logId,
-            domain: 'app',
-            contract: contractId,
-            epoch: 1,
-            height: eqH,
-            predecessor: commHashes[eqH - 1]!,
-            from: eqH,
-            to: eqH + 1,
-            throughMs: null,
-            delta: bytesToHex(sha256Sync(utf8(`true-equiv:${trace}:${eqH}`))),
-            time: nowMs + eqH * 1000 + 77,
-            links: { authorityHeight: eqH, authorityStatementHash: authStmtHash },
-            recoveryFence: 0,
-          }
-          const eqRes = commTracker.applyStatement({
-            ...eqBody,
-            signatures: [
-              signStatement(eqBody, ID_POOL.comm1.pub, ID_POOL.comm1.seed),
-              signStatement(eqBody, ID_POOL.comm2.pub, ID_POOL.comm2.seed),
-              ...(trace % 2 === 0 ? [signStatement(eqBody, ID_POOL.comm3.pub, ID_POOL.comm3.seed)] : []),
-            ],
-          })
-          expect(eqRes.status).toBe('equivocation')
-          expect(commTracker.halted).toBe(true)
-          trueEquivocationsCaught += 1
-        }
-      }
-
-      expect(falseSlashes).toBe(0)
-      expect(supersededCount).toBeGreaterThanOrEqual(36)
-      expect(staleLagRejections).toBeGreaterThanOrEqual(108)
-      expect(fenceRejections).toBe(72)
-      expect(revokedTakeoverRejections).toBe(36)
-      expect(competingHalts).toBe(36)
-      expect(certifiedPrefixRejections).toBe(36)
-      expect(trueEquivocationsCaught).toBe(12)
-    }, 180_000)
-  })
-
-  // =========================================================================
-  // 3. Authority 3-Way Differential Chaos (Reference === SQL/DBSP+DRed === Rust WASM Jet)
-  // =========================================================================
-  describe('3. Authority 3-Way Differential Chaos (Reference === SQL/DBSP+DRed === Rust WASM Jet)', () => {
+  describe('3. Authority Differential Chaos (Reference === SQL/DBSP+DRed)', () => {
     it('maintains bit-identical authorityRoot, can, settled, thin-client Prolly proofs, and fuel-exhaustion boundary parity across 45 randomized histories', async () => {
-      const analyzed = getStandardJetAnalyzedProgram()
-      const jet = await WasmAuthorityJet.create()
+      const analyzed = delegationWorkloadProgram()
       const cas = createTestCas()
       const rng = mulberry32(0x30da_7a10)
 
       const users = ['alice', 'bob', 'carol', 'dave', 'eve', 'frank', 'grace']
       const caps = ['owner', 'admin', 'write', 'read']
       const resources = ['doc1', 'doc2', 'doc3']
-      const implies: JetImpliesInput[] = [
+      const implies: WorkloadImplies[] = [
         { parentCap: 'owner', childCap: 'admin' },
         { parentCap: 'admin', childCap: 'write' },
         { parentCap: 'write', childCap: 'read' },
       ]
 
-      const toGrantTuple = (g: JetGrantInput): DatalogTuple => [
+      const toGrantTuple = (g: WorkloadGrant): DatalogTuple => [
         vString(g.hash),
         vString(g.issuer),
         vString(g.subject),
@@ -1025,7 +599,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         vInt(BigInt(g.until)),
       ]
 
-      const toRevokeTuple = (r: JetRevokeInput): DatalogTuple => [
+      const toRevokeTuple = (r: WorkloadRevoke): DatalogTuple => [
         vString(r.grantHash),
         vInt(BigInt(r.from)),
       ]
@@ -1037,11 +611,11 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
       for (let h = 0; h < 45; h += 1) {
         const evalPos = BigInt(randInt(rng, 25, 75))
-        const activeGrants = new Map<string, JetGrantInput>()
-        const activeRevokes = new Map<string, JetRevokeInput>()
+        const activeGrants = new Map<string, WorkloadGrant>()
+        const activeRevokes = new Map<string, WorkloadRevoke>()
         let nextGrantSeq = 0
 
-        const addGrant = (g: JetGrantInput): JetGrantInput => {
+        const addGrant = (g: WorkloadGrant): WorkloadGrant => {
           activeGrants.set(g.hash, g)
           return g
         }
@@ -1073,7 +647,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             until,
           })
           if (rng() < 0.25) {
-            const rev: JetRevokeInput = { grantHash: g.hash, from: BigInt(randInt(rng, 5, 80)) }
+            const rev: WorkloadRevoke = { grantHash: g.hash, from: BigInt(randInt(rng, 5, 80)) }
             activeRevokes.set(`${rev.grantHash}:${rev.from}`, rev)
           }
         }
@@ -1096,7 +670,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
         }
 
-        const buildInput = (): WasmJetInput => ({
+        const buildInput = (): DelegationWorkloadInput => ({
           evalPos,
           grants: [...activeGrants.values()],
           revokes: [...activeRevokes.values()],
@@ -1108,31 +682,25 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
         const initialInput = buildInput()
         const sqlEval = evaluateSqlDbsp(analyzed, {
-          facts: standardJetInputToFacts(initialInput),
+          facts: delegationWorkloadFacts(initialInput),
           recomputeThresholdRatio: 0.45,
         })
 
         try {
-          const verify3Way = async (checkProofs: boolean): Promise<void> => {
+          const verifyParity = async (checkProofs: boolean): Promise<void> => {
             const curInput = buildInput()
-            const curFacts = standardJetInputToFacts(curInput)
+            const curFacts = delegationWorkloadFacts(curInput)
             const refRes = evaluateProgram(analyzed, { facts: curFacts })
-            const jetRes = jet.evaluate(curInput)
 
             expect(sqlEval.query('can')).toEqual(refRes.query('can'))
-            expect(jetRes.can).toEqual(refRes.query('can'))
             expect(sqlEval.query('settled')).toEqual(refRes.query('settled'))
-            expect(jetRes.settled).toEqual(refRes.query('settled'))
 
-            const [cRef, cSql, cJet] = await Promise.all([
+            const [cRef, cSql] = await Promise.all([
               commitAuthorityToProlly(cas, analyzed, refRes),
               commitAuthorityToProlly(cas, analyzed, sqlEval),
-              commitAuthorityToProlly(cas, analyzed, jetRes),
             ])
             expect(cSql.authorityRoot).toBe(cRef.authorityRoot)
-            expect(cJet.authorityRoot).toBe(cRef.authorityRoot)
             expect(cSql.relationRoots).toEqual(cRef.relationRoots)
-            expect(cJet.relationRoots).toEqual(cRef.relationRoots)
             totalStepChecks += 1
 
             if (checkProofs) {
@@ -1150,14 +718,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
                 expect(allowProof.allowed).toBe(true)
                 expect(verifyAuthorityCanProof(cRef.authorityRoot, allowProof).valid).toBe(true)
                 expect(verifyAuthorityCanProof(cSql.authorityRoot, allowProof).valid).toBe(true)
-                expect(verifyAuthorityCanProof(cJet.authorityRoot, allowProof).valid).toBe(true)
                 // Tampered root must fail!
                 expect(verifyAuthorityCanProof(corruptHex(cRef.authorityRoot, rng), allowProof).valid).toBe(false)
                 totalProofChecks += 1
               }
 
               // Negative proof for guaranteed unauthorized query
-              const denyProof = await proveAuthorityCan(cas, analyzed, cJet, {
+              const denyProof = await proveAuthorityCan(cas, analyzed, cSql, {
                 principal: vString('nobody_outsider'),
                 action: vString('owner'),
                 resource: vString('doc1'),
@@ -1169,7 +736,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             }
           }
 
-          await verify3Way(true)
+          await verifyParity(true)
 
           // Snapshot watermark before churn so we can test watermark rewind later
           const wmName = `wm-${h}`
@@ -1182,7 +749,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           const toRevoke = shuffle(grantList, rng).slice(0, randInt(rng, 2, 4))
           const step1Deltas: Array<{ relation: string; tuple: DatalogTuple; weight: 1 | -1 }> = []
           for (const g of toRevoke) {
-            const rev: JetRevokeInput = { grantHash: g.hash, from: BigInt(randInt(rng, 1, Number(evalPos))) }
+            const rev: WorkloadRevoke = { grantHash: g.hash, from: BigInt(randInt(rng, 1, Number(evalPos))) }
             const rKey = `${rev.grantHash}:${rev.from}`
             if (!activeRevokes.has(rKey)) {
               activeRevokes.set(rKey, rev)
@@ -1191,7 +758,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
           if (step1Deltas.length > 0) {
             sqlEval.applyDeltas(step1Deltas)
-            await verify3Way(false)
+            await verifyParity(false)
           }
 
           // Step 2: Retract revocations AND add/retract grants (`weight: -1` + `weight: 1`)
@@ -1203,9 +770,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             step2Deltas.push({ relation: 'revoke', tuple: toRevokeTuple(rev), weight: -1 })
           }
           // Add 2 speculative grants then retract 1 existing grant
-          const specGrants: JetGrantInput[] = []
+          const specGrants: WorkloadGrant[] = []
           for (let s = 0; s < 2; s += 1) {
-            const g: JetGrantInput = {
+            const g: WorkloadGrant = {
               hash: `g_${h}_${nextGrantSeq++}`,
               issuer: pick(rng, ['root', ...users]),
               subject: pick(rng, users),
@@ -1220,7 +787,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
           if (step2Deltas.length > 0) {
             sqlEval.applyDeltas(step2Deltas)
-            await verify3Way(false)
+            await verifyParity(false)
           }
 
           // Retract the speculative grants via `weight: -1`
@@ -1229,7 +796,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             return { relation: 'grant', tuple: toGrantTuple(g), weight: -1 as const }
           })
           sqlEval.applyDeltas(retractDeltas)
-          await verify3Way(h % 3 === 0)
+          await verifyParity(h % 3 === 0)
 
           // Step 3: Explicit watermark rewind -> restores EXACT watermark state across all 3 engines!
           if (h % 2 === 0) {
@@ -1239,13 +806,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             activeRevokes.clear()
             for (const [k, v] of wmRevokesSnapshot.entries()) activeRevokes.set(k, v)
             totalWatermarkRewinds += 1
-            await verify3Way(false)
+            await verifyParity(false)
           }
 
-          // Step 4: Exact fuel-exhaustion boundary parity & randomized tight budgets across ALL 3 engines!
+          // Step 4: Exact fuel-exhaustion boundary parity & randomized tight budgets across both engines
           if (h < 15) {
             const fuelInput = buildInput()
-            const fuelFacts = standardJetInputToFacts(fuelInput)
+            const fuelFacts = delegationWorkloadFacts(fuelInput)
 
             const refFull = evaluateProgram(analyzed, { facts: fuelFacts })
             expect(() => evaluateProgram(analyzed, { facts: fuelFacts, maxFuel: refFull.totalFuel })).not.toThrow()
@@ -1273,18 +840,12 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
               sqlCold.close()
             }
 
-            const jetFull = jet.evaluate(fuelInput)
-            const exactJetFuel = jetFull.steps * DATALOG_DEFAULT_COST_SCHEDULE.sqlSteps
-            expect(jet.evaluate(fuelInput, { maxFuel: exactJetFuel }).can).toEqual(jetFull.can)
-            expect(() => jet.evaluate(fuelInput, { maxFuel: exactJetFuel - 1 })).toThrow(FuelExhaustedError)
-
-            // Randomized tight budget strictly below all 3 engines' thresholds -> identical `vm:fuel_exhausted`
-            const minThreshold = Math.min(refFull.totalFuel, sqlEval.totalFuel, exactJetFuel)
+            // Randomized tight budget strictly below both engines' thresholds -> identical `vm:fuel_exhausted`
+            const minThreshold = Math.min(refFull.totalFuel, sqlEval.totalFuel)
             const tightBudget = randInt(rng, 1, Math.max(1, Math.min(minThreshold - 1, 25)))
             for (const run of [
               () => evaluateProgram(analyzed, { facts: fuelFacts, maxFuel: tightBudget }),
               () => evaluateSqlDbsp(analyzed, { facts: fuelFacts, maxFuel: tightBudget }),
-              () => jet.evaluate(fuelInput, { maxFuel: tightBudget }),
             ]) {
               let caught: unknown
               try {
@@ -1361,9 +922,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       // replays). The trial is about removal and rewrap, not admission.
       const genesis = await createLog(host, {
         creator: admin,
-        domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'] }],
+        domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
         initialGroups: [groupEpoch(groupId, epoch1Key)],
-        initialAuthority: ids.slice(1).map(member => ({ relation: 'admit' as const, principalHex: member.publicKeyHex, role: 'writer' as const })),
+        initialAuthority: ids.slice(1).flatMap(member => admitAs(member.publicKeyHex, 'writer')),
       })
 
       const makeSession = (identity: ReturnType<typeof createLogIdentity>) => {
@@ -1664,6 +1225,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           label: 'public',
           isDefaultDomain: true,
           topics: ['ledger'],
+          logId: 'b'.repeat(64),
           costSchedule: schedule,
         })
         for (const prog of [progV1, progV2Good, progV2BadVerify, progV2BadFrozen, progV2BadAppend, progV2GasHog]) {
@@ -2071,7 +1633,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       expect(totalHealingRounds).toBeGreaterThanOrEqual(30)
     })
 
-    it('converges a 5-peer LogSession mesh with hideMetadata=true (authorTime=0) over direct P2P Negentropy reconciliation', async () => {
+    it('converges a 5-peer LogSession mesh with sealed author times (authorTime=0) over direct P2P Negentropy reconciliation', async () => {
       const rng = mulberry32(0x705e_5510)
       const host = new LogService({ now: clock.now })
       const ids = Array.from({ length: 5 }, (_, i) => createLogIdentity({ accountId: `acct:mesh-${i}` }))
@@ -2090,7 +1652,8 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
       const genesis = await createLog(host, {
         creator: ids[0]!,
-        domains: [{ domain: 'mesh', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+        // Author times sealed: sync items carry time 0
+        domains: [{ domain: 'mesh', isDefaultDomain: true, topics: ['notes'], privacy: { authorTime: 'sealed', author: 'pseudonym' } }],
       })
       for (const id of ids.slice(1)) {
         await admitPrincipal(host, genesis.logId, { admitter: ids[0]!, principalHex: id.publicKeyHex, role: 'writer' })
@@ -2106,7 +1669,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             domains: genesis.domains,
             programs: [notesProg],
             initialBindings: [{ domain: 'mesh', topic: 'notes', programHash: notesProg.hash, initialState: [] }],
-            hideMetadata: true,
           }),
       )
 

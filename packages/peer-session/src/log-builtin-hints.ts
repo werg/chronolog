@@ -25,6 +25,7 @@
  *   it has not folded yet.
  * A topic that is merely bound, or that others ran (a claim from someone else), fetches nothing.
  */
+import { importedFactOf } from '@chronolog/kernel'
 import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
 import type { BuiltinRuntime, BuiltinContentFetcher, ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
@@ -109,7 +110,8 @@ export class LogBuiltinHints {
     if (response.prefetch !== undefined) this.#o.builtins.prefetch(response.prefetch, 'explicit')
     for (const entries of Object.values(response.deltaEntries)) {
       for (const entry of entries) {
-        for (const part of entry.publicFact?.parts ?? []) if (part.kind === 'command') this.#tailTopics.add(part.topic)
+        const fact = entry.publicFact === undefined ? undefined : importedFactOf(entry.publicFact) ?? entry.publicFact
+        for (const part of fact?.parts ?? []) if (part.kind === 'command') this.#tailTopics.add(part.topic)
       }
     }
   }

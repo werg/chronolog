@@ -6,11 +6,12 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
+import { FoldInterruptedError, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 /** Default memory ceiling for one reducer call. */
 export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
@@ -54,6 +55,12 @@ export interface ModuleProgramOptions {
   readonly queryFuel?: number
   /** The `chronolog:derive` host of a binding that is granted derivations (see `bindingDerivations`). */
   readonly deriveHost?: (binding: BindRegister) => DeriveHost | undefined
+  /**
+   * This device's author key (hex): folding a fact it signed is this device's write, so its reduce
+   * (and the derivations it waits on) runs as `own` work on a pooled host; any other fact's as
+   * `ingest`. Scheduling only: never part of the call's result.
+   */
+  readonly localAuthor?: string
 }
 
 /**
@@ -79,7 +86,6 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  * - `vm:invalid_output`, `vm:invalid_reducer_return`: what the program returned is not a valid answer.
  * - `vm:module_load_error`, `vm:module_rejected`, `vm:missing_method:*`: the pinned module does not
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
- * - `execution:external_dependency`: the program reached for something no on-log program has.
  * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
  *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
  * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
@@ -97,7 +103,6 @@ const DETERMINISTIC_SANDBOX_CODES: ReadonlySet<string> = new Set([
   'vm:invalid_reducer_return',
   'vm:module_load_error',
   'vm:module_rejected',
-  'execution:external_dependency',
   'content:undeclared',
 ])
 
@@ -136,11 +141,17 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
   const named: unknown[] = []
   for (const part of parts) {
     if (part.kind === 'command') named.push(part.input)
+    // An import names what the command it carries names
+    else if (part.kind === 'import') named.push(...namedValues(part.fact.parts))
     // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context]
     else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[7])
     else if (part.kind === 'assertion' && part.relation === 'bind') {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
+    }
+    else if (part.kind === 'assertion' && part.relation === 'rebind') {
+      const a = partToAssertion(part)
+      if (a?.relation === 'rebind') named.push(a.module, a.imports, a.config ?? null)
     }
   }
   return named
@@ -156,6 +167,9 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
  */
 export function declaredContent(fact: { readonly label: string; readonly parts: readonly FactPart[]; readonly content?: readonly string[] | undefined }): readonly string[] {
   if (fact.label !== 'public') return fact.content ?? []
+  // An import declares what the command it carries declares
+  const imported = importedFactOf(fact)
+  if (imported !== null) return declaredContent(imported)
   const parts = partContent(fact.parts)
   return fact.content === undefined || fact.content.length === 0 ? parts : [...new Set([...parts, ...fact.content])].sort()
 }
@@ -166,17 +180,26 @@ function partitionOf(label: string): CasPartition {
 
 const USAGE_KINDS: readonly UsageCounterKind[] = ['wasmOps', 'jsTicks', 'sqlSteps', 'pageReads', 'pageWrites', 'casBytes', 'bytesHashed', 'sigVerifies']
 
+/**
+ * Charge a sandbox call's reported usage to the fold's meter. The sandbox reports WASM as metered
+ * instructions and debits them per `WASM_INSTRUCTIONS_PER_FUEL`, so the fold counts them in the
+ * same units: a domain's `factFuel` buys the same WASM work on both meters.
+ */
 function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   if (usage === null || typeof usage !== 'object') return
   for (const kind of USAGE_KINDS) {
     const n = (usage as Record<string, unknown>)[kind]
-    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, n)
+    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, kind === 'wasmOps' ? Math.ceil(n / WASM_INSTRUCTIONS_PER_FUEL) : n)
   }
 }
 
 /** A fold program for one on-log binding. */
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
+  // Only the reducer runtime this client embeds runs a binding: another interpreter's programs are
+  // refused, the same way on every replica of this build (the fold commits it as a refusal)
+  const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null
+    : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
   const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
   const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
   const topicBindings = (programs: ReadonlyMap<string, string>) => {
@@ -227,6 +250,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     hash: binding.programHash,
     binding,
     async reduce(state, command, input, ctx) {
+      if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
@@ -249,7 +273,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // The fact's command parts and this one's place among them
           updates: ctx.updates.map(u => ({ topic: u.topic, input: (u.input ?? null) as JsonValue })),
           updateIndex: ctx.updateIndex,
-          // A guest (`guest_writes`) holds no role: programs tell it apart from members
+          // A guest (writing under a grant to `@signed-in` or `@anyone`) holds no role: programs tell it apart from members
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
@@ -268,6 +292,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         },
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
+        priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',
         contentReads: { declared: declaredContent({ label: ctx.label, parts: ctx.updates.map(u => ({ kind: 'command', topic: u.topic, command: u.command, input: u.input })), content: ctx.content }) },
       }
       const res = await options.sandbox.invoke(invocation)
@@ -285,6 +310,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       return { state: rec['state'] === undefined ? null : rec['state'] }
     },
     async query(state, input, queryOptions) {
+      if (unrunnable !== null) throw unrunnable
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         method: 'query',

@@ -1,32 +1,13 @@
-import type { WaitOptions as InlineWaitOptions, CommandOptions as InlineCommandOptions, MaterializedRevision } from './session-types.js'
-import type { ApplicationDescription as InlineApplicationDescription } from '@chronolog/authority'
-import { check, recordDigest } from '@chronolog/authority'
-import type { ApplicationSession } from './session.js'
-import { describeApplication } from './definition.js'
-import type { OperationInspection } from './operation.js'
+import { check, recordDigest, type ApplicationDescription } from '@chronolog/authority'
+import type { LogApplicationSession, LogOperation, LogRevision } from './log-application.js'
+import { bindApplicationSession, type LogCommandOptions } from './application-binding.js'
+import { describeApplication, type ApplicationDefinition } from './definition.js'
+import { awaitOwnedTask } from './lifetime.js'
 
-interface ToolOperation {
-  readonly id: string
-  readonly operationId: string
-  inspect(): Promise<OperationInspection>
-  materialized(options?: InlineWaitOptions): Promise<unknown>
-  retained(options?: InlineWaitOptions): Promise<unknown>
-  finalized(options?: InlineWaitOptions): Promise<unknown>
-}
-
-interface ToolSession {
-  readonly scopeOperationId?: (rawId: string) => string
-  readonly definition?: ApplicationSession['definition']
-  describe?(): InlineApplicationDescription | Promise<InlineApplicationDescription>
-  readonly applicationId: string
-  readonly identity: { readonly publicKey: string }
-  command(name: string, input: unknown, options?: InlineCommandOptions): Promise<ToolOperation>
+type ToolSession = Pick<LogApplicationSession, 'applicationId' | 'publicKeyHex' | 'operations' | 'readView' | 'signal' | 'submit'> & {
+  readonly definition?: ApplicationDefinition
+  command?(name: string, input: unknown, options?: LogCommandOptions): Promise<LogOperation>
   query(name: string, input: unknown): Promise<unknown>
-  readonly operations: {
-    retry(id: string): Promise<ToolOperation>
-    get(id: string): Promise<ToolOperation | null>
-  }
-  readView(): Promise<{ readonly revision: MaterializedRevision; release(): void | Promise<void> }>
 }
 
 export interface ScopedToolRequest {
@@ -34,7 +15,7 @@ export interface ScopedToolRequest {
   readonly name?: string
   readonly input?: unknown
   readonly operationId?: string
-  readonly basedOn?: MaterializedRevision
+  readonly basedOn?: LogRevision
   readonly fact?: 'stored' | 'materialized' | 'retained' | 'finalized'
 }
 
@@ -46,26 +27,28 @@ export interface ScopedToolContext {
 
 /** Named executable allowlists and caller-scoped idempotency cannot be widened by request input. */
 export function createScopedApplicationTools(
-  session: ToolSession,
+  owner: ToolSession,
   options: {
     readonly commands?: readonly string[]
     readonly queries?: readonly string[]
-    readonly description?: InlineApplicationDescription
+    readonly definition?: ApplicationDefinition
+    readonly description?: ApplicationDescription
   } = {},
 ) {
-  const syncDescription = options.description ?? (session.definition !== undefined ? describeApplication(session.definition) : undefined)
-  const syncMaybe = syncDescription ?? (session.describe ? session.describe() : undefined)
-  const description = syncMaybe !== undefined && !(syncMaybe instanceof Promise) ? syncMaybe : undefined
+  const session: ToolSession = options.definition ? bindApplicationSession(owner, options.definition) : owner
+  const command = session.command?.bind(session)
+  check(command !== undefined, 'APPLICATION_TOOL_DEFINITION_REQUIRED')
+  const description = session.definition ? describeApplication(session.definition) : options.description
   check(description !== undefined, 'APPLICATION_TOOL_DESCRIPTION_REQUIRED')
 
-  const commands = options.commands ?? description.commands.map(c => c.name)
-  const queries = options.queries ?? description.queries.map(q => q.name)
+  const commands = [...(options.commands ?? description.commands.map(c => c.name))]
+  const queries = [...(options.queries ?? description.queries.map(q => q.name))]
   for (const name of commands) check(description.commands.some(entry => entry.name === name), 'APPLICATION_TOOL_COMMAND_UNKNOWN')
   for (const name of queries) check(description.queries.some(entry => entry.name === name), 'APPLICATION_TOOL_QUERY_UNKNOWN')
 
-  const result = async (operation: ToolOperation) => {
+  const result = async (operation: LogOperation) => {
     const state = await operation.inspect()
-    check(state.applicationId === session.applicationId && state.author === session.identity.publicKey, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
+    check(state.applicationId === session.applicationId && state.author === session.publicKeyHex, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
     return {
       state,
       operationReference: {
@@ -79,8 +62,8 @@ export function createScopedApplicationTools(
 
   const scopedOperationId = async (rawId: string, context: { readonly caller: string }): Promise<string> => {
     check(typeof context.caller === 'string' && context.caller.length > 0 && context.caller.length <= 512 && typeof rawId === 'string' && rawId.length > 0 && rawId.length <= 512, 'APPLICATION_TOOL_SCOPE_INVALID')
-    const digest = await recordDigest(['scoped-tool-operation', session.applicationId, session.identity.publicKey, context.caller, rawId])
-    return session.scopeOperationId?.(digest) ?? digest
+    const digest = await recordDigest(['scoped-tool-operation', session.applicationId, session.publicKeyHex, context.caller, rawId])
+    return digest
   }
 
   return {
@@ -105,23 +88,23 @@ export function createScopedApplicationTools(
         if (request.basedOn !== undefined) {
           const view = await session.readView()
           try { check(view.revision.digest === request.basedOn.digest, 'APPLICATION_TOOL_VIEW_STALE') }
-          finally { await view.release() }
+          finally { view.release() }
         }
-        const operation = await session.command(request.name, request.input, { operationId })
+        const operation = await command(request.name, request.input, { operationId })
         context.signal?.throwIfAborted()
         return result(operation)
       }
-      if (request.kind === 'retry') return result(await session.operations.retry(operationId))
-      const operation = await session.operations.get(operationId)
-      check(operation !== null && (await operation.inspect()).author === session.identity.publicKey, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
+      const operation = await session.operations[request.kind === 'retry' ? 'retry' : 'get'](operationId)
+      check(operation !== null && (await operation.inspect()).author === session.publicKeyHex, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
       if (request.kind === 'wait') {
         const fact = request.fact ?? 'materialized'
         check(['stored', 'materialized', 'retained', 'finalized'].includes(fact), 'APPLICATION_TOOL_FACT_INVALID')
         if (fact !== 'stored') {
-          await operation[fact]({
-            ...(context.signal === undefined ? {} : { signal: context.signal }),
-            ...(context.timeoutMs === undefined ? {} : { timeoutMs: context.timeoutMs }),
-          })
+          const signals = [session.signal]
+          if (context.signal) signals.push(context.signal)
+          if (context.timeoutMs !== undefined) signals.push(AbortSignal.timeout(context.timeoutMs))
+          const signal = AbortSignal.any(signals)
+          await awaitOwnedTask<unknown>(signal, () => fact === 'finalized' ? operation.finalized({ signal }) : operation[fact]())
         }
       } else {
         check(request.kind === 'inspect' || request.kind === 'retry', 'APPLICATION_TOOL_KIND_INVALID')

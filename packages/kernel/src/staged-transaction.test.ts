@@ -16,7 +16,7 @@ function makeOracle(): AuthorityOracle {
 }
 
 describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () => {
-  it('rolls back earlier parts (state, bindings, and emitted effects) atomically when a later part fails', async () => {
+  it('rolls back earlier parts (state and bindings) atomically when a later part fails', async () => {
     const seed = new Uint8Array(32).fill(9)
     const author = { seed, pub: mldsa65PublicKeyFromSeedSync(seed) }
     const seenIntents: string[] = []
@@ -30,7 +30,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
           const delta = (input as { by: number }).by
           return {
             state: { count: cur.count + delta },
-            effects: [{ effectId: `${ctx.intentId}:${ctx.topic}`, kind: 'notify', payload: { delta } }],
           }
         }
         if (command === 'readA_and_fail') {
@@ -42,7 +41,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
           const aState = ctx.readTopic('topicA') as { count: number }
           return {
             state: { count: cur.count + 1, seenA: aState.count },
-            effects: [{ effectId: `${ctx.intentId}:b`, kind: 'notify', payload: { seenA: aState.count } }],
           }
         }
         throw new ProgramRejectedError(`UNKNOWN:${command}`)
@@ -54,6 +52,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       label: 'public',
       isDefaultDomain: true,
       topics: ['topicA', 'topicB', 'topicC'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(prog)
@@ -87,11 +86,10 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       height: 1,
     })
 
-    // Zero state mutations and zero effects committed from ANY part!
+    // Zero state mutations committed from ANY part!
     expect(engine.getTopicState('topicA')).toEqual({ count: 0 })
     expect(engine.getTopicState('topicB')).toEqual({ count: 0 })
     expect(engine.getTopicState('topicC')).toEqual({ count: 0 })
-    expect(engine.listEffects()).toHaveLength(0)
 
     expect(failRes.outcomes).toHaveLength(3)
     expect(failRes.outcomes[0]?.status).toBe('rejected')
@@ -138,7 +136,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     expect(okRes.outcomes[1]?.status).toBe('accepted')
     expect(engine.getTopicState('topicA')).toEqual({ count: 7 })
     expect(engine.getTopicState('topicB')).toEqual({ count: 1, seenA: 7 })
-    expect(engine.listEffects()).toHaveLength(2)
     expect(seenIntents.at(-1)).toBe(computeIntentId(okFact))
   })
 
@@ -167,6 +164,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       label: 'public',
       isDefaultDomain: true,
       topics: ['vm'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(prog)
@@ -219,6 +217,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       label: 'public',
       isDefaultDomain: true,
       topics: ['proc'],
+      logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
     engine.registerProgram(procProg)

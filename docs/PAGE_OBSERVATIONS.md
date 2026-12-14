@@ -81,7 +81,7 @@ a receiver that also holds a domain's anchor statements can check that a covered
 domain's accepted facts through a final cut `F`. The planned certificate field `cut: { throughMs,
 anchors }` will carry each settlement signer's statement chain for the domain up to the statement
 that seals `F` (a statement lists only newly covered entries, so a citation needs the chain, not one
-hash), checked against the genesis's settlement policy as `decideDomain` does. It is not implemented
+hash), checked against the domain's finality binding as `decideDomain` does. It is not implemented
 yet and stays optional: leaving it out changes nothing about what a certificate covers. Without it,
 the receiver uses the knowledge rule below.
 
@@ -141,15 +141,19 @@ image by the journal's format.
 | --- | --- | --- |
 | Input | `SignedOperation` core (8-key CBOR) | each fact's signed payload (`encodeUnsignedFactPayload`, canonical kernel CBOR) and signature |
 | Signature | ML-DSA-65 over `chronolog/op/v1\0` + core | ML-DSA-65 over `chronolog/fact/v1` + payload, context `chronolog/ML-DSA-65/v1` |
-| Source | `hash("chronolog/genesis/v1", genesis)` | the log id every fact targets (`target: { kind: 'log', logId }`) |
+| Source | `hash("chronolog/genesis/v1", genesis)` | the log id every fact targets (`target: { kind: 'log', logId }`, or its family with this log as the command's home) |
 | Domain | none | the label every fact carries (`public`, `default` or a key group) |
 | Coverage id | `hash("chronolog/op/v1", core)` | `computeFactId(fact)`: SHA-256 of payload and signature |
 | Order | `(time, author, id)` | `(authorTime, factId)`, the authored order |
-| Journals | `chronolog-sequence-auth/v1`, `-projection/v1` | `chronolog-page-auth/v1`, `chronolog-page-projection/v1` (with `label`) |
+| Journals | `chronolog-sequence-auth/v1`, `-projection/v1` | `chronolog-page-auth/v2`, `chronolog-page-projection/v2` (with `label` and the batches' signature statements) |
 
 The **authentication** guest checks every signature of one batch (up to 256 facts) and commits to
-the batch: `{ source, label, commitment, coverage }`, the commitment hashing the source, label, a
-private 32-byte salt and the ordered fact ids. The **projection** guest takes the same bytes without
+the batch: `{ source, label, commitment, coverage, signatures }`, the commitment hashing the
+source, label, a private 32-byte salt and the ordered fact ids. `signatures` states the batch's
+ML-DSA checks: the entries `tr ‖ µ ‖ SHAKE256(sig)`, sorted and cut by the circuit's canonical
+plan under the batch's caps (`zk` by default), one digest per chunk, each the input of one proof of
+the ML-DSA circuit (docs/VERIFIABLE_SHARING.md, Tier Z). The projection guest states the same
+digests, so the two receipts agree on exactly which checks were made. The **projection** guest takes the same bytes without
 checking signatures, recomputes the same ids and commitment (so it links only to that authentication
 receipt), orders the facts as authored and evaluates the program. A projection receipt is never
 accepted without every authentication receipt it names.
@@ -161,6 +165,7 @@ statement:
 {
   profile: { kind: 'signed-updates' } | { kind: 'records', topic },
   authors?: string[],      // SHA-256 of author keys (64 hex, ascending): only their facts make rows
+  importers?: string[],    // as authors: only imports by these keys make rows (absent: authors)
   filter: Expression,       // the v2 expression grammar (field, literal, eq, lt, le, add, sub, mul, and, or, not, contains, exists)
   distinct?: Expression,    // keep the last selected row, in authored order, per value
   output: { kind: 'count' | 'any' | 'all' | 'snapshot' } | { kind: 'sum' | 'min' | 'max' | 'last', value } | { kind: 'tally', key },
@@ -169,7 +174,24 @@ statement:
 ```
 
 `signed-updates` rows are the command parts of the covered facts: `{ id, author, time, commandId,
-part, topic, command, input }`, `author` being the SHA-256 of the key. `records` folds one topic's
+part, topic, command, input }`, `author` being the SHA-256 of the key.
+
+**Family commands and imports** ([forks](FORKS.md#fork-families-following-and-merging)). A fact
+targeting the source's fork family is taken as itself only in its home (a copy names itself in the
+target), else the run is refused (`family_not_home`). A family command written in another log enters as an import: the core checks
+the import's signature and the imported command's (two signature checks in the batch's statement),
+that the command is a public family command of the source's family (`import_target`), written in
+another log (`import_own`), dated at or after the source's creation (`import_before_genesis`).
+It folds at the import's place, as its author's command: `id` and `time` are the import's,
+`author`, `commandId` and the parts the command's, and its rows carry `imported: { id, importer,
+time }` (the command's fact id, the importer's key hash, the command's own author time). A command
+applies once: taken as itself, or by the first import of it, in authored order, whose importer the
+program takes (`importers`, else `authors`) and whose author it takes; a later import of it makes
+no rows but stays in coverage, as the log's fold refuses it (`DomainFoldState.imported`). An import
+of a command the source holds as itself is its own command (`import_own`). The source's family root and creation time come from its genesis
+node, which the witness carries (`genesis`, the node's kernel CBOR) and the core checks against
+`source` by the genesis hash rule. A family target naming a home, or an import, needs it
+(`genesis_required`); without one the source is judged as a family root. `records` folds one topic's
 `put { key, value }` and `remove { key }` commands with the v2 records rules (a retried request,
 same author and `commandId`, applies once); rows are `{ key, value }` and `snapshot` commits to the
 whole state. `tally` counts selected rows per string value of `key` (at most 64 values). Inputs must
@@ -185,26 +207,41 @@ give this output under this program." `signed-updates` does not claim the page's
 the facts, and the guests do not fold the authority domain: a fact by a key that was never admitted
 counts unless the program's `authors` excludes it. A receiver that must rule out ballot stuffing by
 the prover (minting keys) checks `authors` against the source's public authority domain; binding
-that check into verification is a follow-up.
+that check into verification is a follow-up. The log's import rules that need authority state are
+the program's committed lists in the same way: `importers` stands for "the importer writes the
+topics as a member" and `authors` for "the command's author writes here, as a member or as a guest
+counted in the import's window". Neither is judged per topic or per time, nor are guest limits
+counted: those need the authority registers and the guest-limit state at each position.
 
-**Verification** reads the receipts and journals from content and runs the hash-pinned verifier WASM
-(`SEQUENCE_VERIFIER_CAS_REF`) under a fuel meter (`verifyPageSequenceProof`), with the source and
+**Verification** resolves the proof verifier through the source's registry (`risc0-sequence`,
+docs/SOVEREIGN_DOMAINS.md §4): an outsider takes the entry the genesis seeds, the source's own page
+the entry in force at the certificate's coverage (the latest covered author time). The certificate
+names the ref it was proved under (`proof.verifierRef`), so one proved before a rotation keeps
+verifying; it must equal the resolved ref (`PAGE_OBSERVATION_VERIFIER_UNREGISTERED`), the entry must
+be a proof verifier (`REGISTRY_NAME_UNKNOWN`) and the bytes run must hash to it
+(`PAGE_OBSERVATION_VERIFIER_MISMATCH`); a registered build this client does not embed is
+`PAGE_OBSERVATION_VERIFIER_UNSUPPORTED`. It reads the receipts and journals from content and runs
+that verifier under a fuel meter (`verifyPageSequenceProof`), with the source and
 program from the certificate and the label from the genesis node for the certificate's domain. Then
 the statement's coverage commitment and count and its output must equal the certificate's.
 
 **Proving is optional and owner-run.** Replay stays the default evidence for public domains. A
 device that holds the facts (decrypted) proves, natively. The cost is the authentication guest's
-ML-DSA-65 verification, about 2.8M cycles per signed fact: the checked-in fixture's two ballots are
-5.6M cycles, 29 segments at `CHRONOLOG_SEGMENT_PO2=18`, at about five minutes per segment with
-lift and join on a loaded 4-thread CPU prover. Cost is linear in facts: the 256-fact limit
-(`PAGE_PROOF_MAX_FACTS`) is about 720M cycles, days of such a CPU, so tallies beyond a few dozen
+ML-DSA-65 verification: about 1.4M cycles per signed fact, 1.0M for an author's later facts in a
+batch. The checked-in fixture's two ballots are 2.3M cycles, 3 segments at
+`CHRONOLOG_SEGMENT_PO2=20`, at about five minutes per po2-18 segment with lift and join on a loaded
+4-thread CPU prover. Cost is linear in facts: the 256-fact limit
+(`PAGE_PROOF_MAX_FACTS`) is about 360M cycles, days of such a CPU, so tallies beyond a few dozen
 ballots need a GPU prover. Steps:
 
 1. `observations.defineExport({ name, domain, projection: { kind: 'page-sequence', program } })`;
 2. `observations.proofWitnesses(name)` returns the two witnesses (every held fact of the domain, a
    fresh salt). They contain the facts: they stay on the proving device;
-3. `node tools/prove-page-observation.mjs witnesses.json bundle.json` proves both receipts one
-   bounded job at a time (`tools/prove-sequence.mjs`, `CHRONOLOG_SEGMENT_PO2` 16 to 20);
+3. `node tools/prove-page-observation.mjs witnesses.json bundle.json` proves the receipts one
+   bounded job at a time (`tools/prove-sequence.mjs`, `CHRONOLOG_SEGMENT_PO2` 16 to 20). Facts go
+   in authentication batches of 26, and each batch's receipt is cached by its fact ids
+   (`CHRONOLOG_PAGE_PROOF_CACHE`), so a later proof re-proves only the batch with the new facts,
+   and the projection;
 4. `observations.attachProof(name, { bundle: decodePageProofBundle(json) })` verifies the proof with
    the pinned verifier and keeps the receipts; `share(name)` and `outbox.send(name, target)` then
    carry a fresh proof certificate (with the current consent).
@@ -221,7 +258,7 @@ images and selects one by journal format.
 
 - **One receipt encoding: content references.** Page-proof and process-proof certificates link each
   receipt and journal as a public blob DAG (`receiptRef`, `journalRef`) and name the verifier by
-  `SEQUENCE_VERIFIER_CAS_REF`; a packet carries the nodes. Outbox facts stay small, receipts
+  its registered ref (`risc0-sequence`); a packet carries the nodes. Outbox facts stay small, receipts
   deduplicate across certificates, and the certificate id commits to them through the links.
 - **Evidence `process-proof`** (planned) beside `page-proof`: a page certificate whose projection
   names a `wasi-proc-v3` derivation binding and whose result is the disclosed output, verified with

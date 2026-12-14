@@ -1,9 +1,11 @@
 import {
   assertCanonicalCbor,
+  assertKnownOptions,
   bytesToHex,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   equalBytes,
+  optionKeys,
   sha256Sync,
   utf8,
   type CborMapKey,
@@ -155,6 +157,8 @@ export interface BytesStoreCasMirrorStoreOptions {
   readonly compression?: CasCompression
 }
 
+const BYTES_STORE_CAS_MIRROR_STORE_OPTIONS = optionKeys<BytesStoreCasMirrorStoreOptions>()(['prefix', 'maxAttestationsPerSubject', 'compression'])
+
 function attestationSlot(signer: string, discriminator: JsonValue): string {
   return `${signer}.${bytesToHex(sha256Sync(utf8(canonicalJson(discriminator))))}`
 }
@@ -174,6 +178,7 @@ function attestationSlot(signer: string, discriminator: JsonValue): string {
  * the returned mirror store serves CAS nodes only.
  */
 export function createBytesStoreCasMirrorStore(store: BytesStore, options: BytesStoreCasMirrorStoreOptions = {}): CasMirrorStore {
+  assertKnownOptions(options, BYTES_STORE_CAS_MIRROR_STORE_OPTIONS, 'createBytesStoreCasMirrorStore')
   const prefix = options.prefix ?? 'mirror/'
   const maxPerSubject = Math.max(1, Math.floor(options.maxAttestationsPerSubject ?? DEFAULT_MAX_MIRROR_ATTESTATIONS_PER_SUBJECT))
   const dec = new TextDecoder()
@@ -408,6 +413,11 @@ export interface CasMirrorHandlerOptions {
   readonly compression?: CasCompression
 }
 
+const CAS_MIRROR_HANDLER_OPTIONS = optionKeys<CasMirrorHandlerOptions>()([
+  'store', 'basePath', 'allowWrites', 'authorizeWrite', 'isServableTree', 'resolveMediaType', 'maxNodeBytes', 'maxSubgraphNodes',
+  'maxSubgraphBytes', 'maxTreeFileBytes', 'headers', 'compression',
+])
+
 /** True when a request or response says its side reads `deflate-raw` node bodies. */
 export function acceptsCompressedCasBodies(headers: Headers): boolean {
   return (headers.get(CAS_BODY_ENCODING_HEADER) ?? '').split(',').some(value => value.trim().toLowerCase() === 'deflate-raw')
@@ -426,6 +436,7 @@ function jsonResponse(body: unknown, status = 200, extra?: Readonly<Record<strin
  * derivation/audit attestations, and `chronolog-tree/v1` static files with metadata-first 304 & Range/206.
  */
 export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (request: Request) => Promise<Response> {
+  assertKnownOptions(options, CAS_MIRROR_HANDLER_OPTIONS, 'createCasMirrorHandler')
   const handle = createCasMirrorRoutes(options)
   if (options.compression === 'none') return handle
   return async request => {
@@ -738,6 +749,8 @@ export interface CasMirrorClientOptions {
   readonly compression?: CasCompression
 }
 
+const CAS_MIRROR_CLIENT_OPTIONS = optionKeys<CasMirrorClientOptions>()(['fetch', 'headers', 'compression'])
+
 export interface CasMirrorClient {
   readonly baseUrl: string
   fetchNode(hash: string): Promise<MirrorCasNode | null>
@@ -760,6 +773,7 @@ export interface CasMirrorClient {
  * Every CAS node hash and every ML-DSA-65 attestation signature is re-verified locally.
  */
 export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientOptions = {}): CasMirrorClient {
+  assertKnownOptions(options, CAS_MIRROR_CLIENT_OPTIONS, 'createCasMirrorClient')
   const base = baseUrl.replace(/\/+$/u, '')
   const compression = options.compression ?? 'deflate-raw'
   // Pushes stay plain until a response from this mirror says it reads compressed bodies.

@@ -1,13 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
+import type { DomainProgram, EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import {
-  createApplicationSession,
-  openApplicationDevice,
-  type ApplicationDevice,
-  type ApplicationSession,
-  type SessionCasNode,
-  type SessionFacts,
-} from '@chronolog/peer-session'
+import { LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from '@chronolog/peer-session'
 import { TraceRecorder } from './tla.js'
 
 /** Deterministic Mulberry32 PRNG for 100% seed-reproducible simulations. */
@@ -55,7 +49,7 @@ export interface DstInFlightPacket {
   readonly from: string
   readonly to: string
   readonly deliverAtTick: number
-  readonly facts: SessionFacts
+  readonly facts: DstFacts
 }
 
 export interface DstNetworkConfig {
@@ -65,7 +59,7 @@ export interface DstNetworkConfig {
 }
 
 /**
- * Partitionable, lossy, reordering, deterministic virtual network over `SessionFacts`.
+ * Partitionable, lossy, reordering, deterministic virtual network over `DstFacts`.
  */
 export class DstNetwork {
   readonly #rng: DeterministicRng
@@ -111,18 +105,17 @@ export class DstNetwork {
     return this.#partitions.has(this.#linkKey(from, to))
   }
 
-  shuffleFacts(facts: SessionFacts): SessionFacts {
-    return {
-      ...(facts.genesisBytes === undefined ? {} : { genesisBytes: facts.genesisBytes }),
-      publicOps: this.#rng.shuffle(facts.publicOps),
-      encryptedEnvelopes: this.#rng.shuffle(facts.encryptedEnvelopes),
-      casNodes: this.#rng.shuffle(facts.casNodes),
-      retentions: this.#rng.shuffle(facts.retentions),
-      evidence: this.#rng.shuffle(facts.evidence),
-    }
+  /** The same bundle with every domain's facts, envelopes and anchors in a fresh random order. */
+  shuffleFacts(facts: DstFacts): DstFacts {
+    return this.#rng.shuffle(facts).map(d => ({
+      domain: d.domain,
+      facts: this.#rng.shuffle(d.facts),
+      envelopes: this.#rng.shuffle(d.envelopes),
+      anchors: this.#rng.shuffle(d.anchors),
+    }))
   }
 
-  enqueue(from: string, to: string, facts: SessionFacts): void {
+  enqueue(from: string, to: string, facts: DstFacts): void {
     if (this.isPartitioned(from, to)) return
     if (this.#rng.chance(this.#cfg.dropRate)) return
     const shuffled = this.shuffleFacts(facts)
@@ -164,37 +157,48 @@ export class DstNetwork {
   }
 }
 
+/** What one peer sends another: per readable domain, the facts (plaintext or sealed) and anchors it holds. */
+export type DstFacts = readonly {
+  readonly domain: string
+  readonly facts: readonly SignedFact[]
+  readonly envelopes: readonly EncryptedFactEnvelope[]
+  readonly anchors: readonly AnchorStatement[]
+}[]
+
 export interface DstPeerOptions {
   readonly id: string
-  readonly device: ApplicationDevice
+  readonly identity: LogPrincipalIdentity
+  /** The page's service, used only while the peer is online (`DstCluster.setOnline`). */
+  readonly host: LogServiceApi
+  readonly genesis: DomainLogGenesis
+  readonly programs?: readonly DomainProgram[]
+  readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
+  /** Group keys this peer holds (`[label, epoch, key]`). A peer without a domain's key is blind to it. */
+  readonly groupKeys?: readonly (readonly [string, number, Uint8Array])[]
   readonly store?: MemoryBytesStore
-  readonly genesisBytes: Uint8Array
-  readonly casNodes?: readonly SessionCasNode[]
-  readonly blindHostMode?: boolean
-  readonly epochKeys?: ReadonlyMap<number, Uint8Array>
   readonly clockSkewMs?: number
 }
 
 export interface DstPeerNode {
   readonly id: string
-  readonly device: ApplicationDevice
   readonly store: MemoryBytesStore
-  readonly blindHostMode: boolean
   readonly clockSkewMs: number
-  session: ApplicationSession
+  session: LogSession
   crashed: boolean
 }
 
 /**
- * Reusable multi-replica Deterministic Simulation Testing (DST) cluster over `ApplicationSession`.
- * Supports virtual clocks with per-peer skew, partitions, drops, crash/cold-reopen, mid-replay GC,
- * Byzantine snapshot injection, and `TraceRecorder` export for closed-loop TLA+ trace validation.
+ * Multi-replica Deterministic Simulation Testing (DST) over page-log `LogSession`s: virtual clocks
+ * with per-peer skew, partitions, drops, duplicates and reordering of peer fact bundles, crash and
+ * cold reopen from the durable store, peers blind to private domains, and `TraceRecorder` export
+ * for closed-loop TLA+ trace validation. Peers exchange facts peer to peer (`peerFacts` /
+ * `ingestPeerFacts`); the service is reached only while a peer is online.
  */
 export class DstCluster {
   readonly rng: DeterministicRng
   readonly network: DstNetwork
   readonly peers = new Map<string, DstPeerNode>()
-  readonly #peerConfigs = new Map<string, DstPeerOptions>()
+  readonly #configs = new Map<string, DstPeerOptions & { readonly store: MemoryBytesStore }>()
   #virtualTimeMs: number
   readonly traces: TraceRecorder[] = []
 
@@ -212,131 +216,153 @@ export class DstCluster {
   }
 
   peerTime(peerId: string): number {
-    const peer = this.peers.get(peerId)
-    return this.#virtualTimeMs + (peer?.clockSkewMs ?? 0)
+    return this.#virtualTimeMs + (this.peers.get(peerId)?.clockSkewMs ?? 0)
+  }
+
+  async #open(config: DstPeerOptions & { readonly store: MemoryBytesStore }): Promise<LogSession> {
+    const session = await LogSession.open({
+      logId: config.genesis.logId,
+      identity: config.identity,
+      host: config.host,
+      genesis: config.genesis,
+      domains: config.genesis.domains,
+      store: config.store,
+      now: () => this.peerTime(config.id),
+      ...(config.programs === undefined ? {} : { programs: config.programs }),
+      ...(config.initialBindings === undefined ? {} : { initialBindings: config.initialBindings }),
+    })
+    for (const [label, epoch, key] of config.groupKeys ?? []) session.setGroupKey(label, epoch, key)
+    return session
   }
 
   async addPeer(options: DstPeerOptions): Promise<DstPeerNode> {
-    const store = options.store ?? (options.device.store as MemoryBytesStore)
-    const session = await createApplicationSession({
-      device: options.device,
-      genesis: options.genesisBytes,
-      ...(options.casNodes === undefined ? {} : { casNodes: options.casNodes }),
-      blindHostMode: options.blindHostMode ?? false,
-      ...(options.epochKeys === undefined || options.blindHostMode ? {} : { epochKeys: options.epochKeys }),
-    })
-    const node: DstPeerNode = {
-      id: options.id,
-      device: options.device,
-      store,
-      blindHostMode: options.blindHostMode ?? false,
-      clockSkewMs: options.clockSkewMs ?? 0,
-      session,
-      crashed: false,
-    }
+    const config = { ...options, store: options.store ?? new MemoryBytesStore() }
+    this.#configs.set(options.id, config)
+    const node: DstPeerNode = { id: options.id, store: config.store, clockSkewMs: options.clockSkewMs ?? 0, session: undefined as unknown as LogSession, crashed: false }
     this.peers.set(options.id, node)
-    this.#peerConfigs.set(options.id, { ...options, store })
+    node.session = await this.#open(config)
     return node
   }
 
-  /** Simulate sudden crash (closes session without flushing extra state). */
-  async crashPeer(peerId: string): Promise<void> {
-    const peer = this.peers.get(peerId)
-    if (peer === undefined || peer.crashed) return
-    peer.crashed = true
-    await peer.session.close()
+  /** Take every live peer on or off its service; offline peers reach each other only through `network`. */
+  setOnline(online: boolean): void {
+    for (const peer of this.peers.values()) if (!peer.crashed) peer.session.setOnline(online)
   }
 
-  /** Cold-reopen a crashed peer from its durable `BytesStore`. */
+  /** Closing sessions of crashed peers, awaited before a restart reopens the store. */
+  readonly #closing = new Map<string, Promise<void>>()
+
+  /**
+   * Sudden crash: the session is closed at once (`LogSession.close`). It takes nothing more from
+   * the network or the test, and the store keeps only what it had taken before the crash.
+   */
+  crashPeer(peerId: string): void {
+    const peer = this.peers.get(peerId)
+    if (peer === undefined || peer.crashed) return
+    peer.session.setOnline(false)
+    peer.crashed = true
+    // A crash reports nothing: a failed store write shows as missing state after the restart
+    this.#closing.set(peerId, peer.session.close().catch(() => undefined))
+  }
+
+  /** Cold-reopen a peer from its durable store (offline, like the rest of the simulation). */
   async restartPeer(peerId: string): Promise<DstPeerNode> {
     const peer = this.peers.get(peerId)
-    const cfg = this.#peerConfigs.get(peerId)
-    if (peer === undefined || cfg === undefined) throw new Error(`DST_PEER_NOT_FOUND:${peerId}`)
-    if (!peer.crashed) await peer.session.close()
-    const freshDevice = await openApplicationDevice({ store: peer.store })
-    const reopened = await createApplicationSession({
-      device: freshDevice,
-      genesis: cfg.genesisBytes,
-      ...(cfg.casNodes === undefined ? {} : { casNodes: cfg.casNodes }),
-      blindHostMode: cfg.blindHostMode ?? false,
-      ...(cfg.epochKeys === undefined || cfg.blindHostMode ? {} : { epochKeys: cfg.epochKeys }),
-    })
-    peer.session = reopened
+    const config = this.#configs.get(peerId)
+    if (peer === undefined || config === undefined) throw new Error(`DST_PEER_NOT_FOUND:${peerId}`)
+    // The old session lets go of the store before the new one reads it
+    await (this.#closing.get(peerId) ?? peer.session.close())
+    this.#closing.delete(peerId)
+    peer.session = await this.#open(config)
+    peer.session.setOnline(false)
     peer.crashed = false
     return peer
   }
 
-  /** Queue gossip facts from `fromId` to `toId` through the simulated network. */
+  /** Everything `peerId` holds and may send: facts and anchors of each domain it shares with peers. */
+  async factsOf(peerId: string): Promise<DstFacts> {
+    const session = this.peers.get(peerId)!.session
+    const out: DstFacts[number][] = []
+    for (const spec of session.peerDomains()) {
+      const ids = session.exportNegentropyItems(spec.domain).map(item => item.id)
+      const { facts, envelopes } = await session.peerFacts(spec.domain, ids)
+      const anchors = session.peerAnchors(spec.domain, session.peerAnchorItems(spec.domain).map(item => item.id))
+      out.push({ domain: spec.domain, facts, envelopes, anchors })
+    }
+    return out
+  }
+
+  /** As the peer fact protocol decides (`reconcilePeerSessions`): a domain goes only to a peer that reads it. */
+  static reads(session: LogSession, domain: string): boolean {
+    const spec = session.peerDomain(domain)
+    return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
+  }
+
+  async #deliver(peer: DstPeerNode, facts: DstFacts): Promise<void> {
+    for (const d of facts) {
+      if (!DstCluster.reads(peer.session, d.domain)) continue
+      if (d.facts.length > 0) await peer.session.ingestPeerFacts(d.domain, d.facts)
+      if (d.envelopes.length > 0) await peer.session.ingestPeerEnvelopes(d.domain, d.envelopes)
+      if (d.anchors.length > 0) await peer.session.ingestPeerAnchors(d.domain, d.anchors)
+    }
+  }
+
+  /** Queue `fromId`'s facts for `toId` through the simulated network. */
   async gossip(fromId: string, toId: string): Promise<void> {
     const from = this.peers.get(fromId)
     const to = this.peers.get(toId)
     if (from === undefined || to === undefined || from.crashed || to.crashed) return
-    const facts = await from.session.exportFacts()
-    this.network.enqueue(fromId, toId, facts)
+    this.network.enqueue(fromId, toId, await this.factsOf(fromId))
   }
 
   /** Advance one virtual tick and deliver all due non-partitioned packets to live peers. */
   async stepNetwork(): Promise<number> {
-    const due = this.network.advanceTick()
     let delivered = 0
-    for (const pkt of due) {
+    for (const pkt of this.network.advanceTick()) {
       const target = this.peers.get(pkt.to)
       if (target === undefined || target.crashed) continue
-      await target.session.mergeFacts(pkt.facts)
+      await this.#deliver(target, pkt.facts)
       delivered++
     }
     return delivered
   }
 
-  /** Heal all partitions, restart crashed peers if requested, and gossip until every pair converges. */
+  /** Heal all partitions, deliver what is in flight, and gossip all pairs until every peer holds everything. */
   async healAndConverge(rounds = 3): Promise<void> {
     this.network.healAll()
     for (const pkt of this.network.drainAll()) {
       const target = this.peers.get(pkt.to)
-      if (target !== undefined && !target.crashed) {
-        await target.session.mergeFacts(pkt.facts)
-      }
+      if (target !== undefined && !target.crashed) await this.#deliver(target, pkt.facts)
     }
     const live = [...this.peers.values()].filter(p => !p.crashed)
     for (let r = 0; r < rounds; r++) {
       for (const a of live) {
-        const fa = this.network.shuffleFacts(await a.session.exportFacts())
-        for (const b of live) {
-          if (a.id === b.id) continue
-          await b.session.mergeFacts(fa)
-        }
+        const facts = await this.factsOf(a.id)
+        for (const b of live) if (a.id !== b.id) await this.#deliver(b, this.network.shuffleFacts(facts))
       }
     }
   }
 
-  /** Assert partition-root parity across all live peers (including blind hosts on `public`). */
+  /**
+   * Every live peer that reads a domain has the same state root for it (for the authority domain,
+   * the same authority facts). A peer without a private domain's key is checked on the domains it reads.
+   */
   assertPartitionParity(): void {
-    const live = [...this.peers.values()].filter(p => !p.crashed)
-    if (live.length < 2) return
-    const publicRoots = new Map<string, string>()
-    const groupRoots = new Map<string, Map<string, string>>()
-    for (const peer of live) {
-      const roots = peer.session.partitionRoots()
-      const pub = roots.public
-      if (pub !== undefined) publicRoots.set(peer.id, `${pub.stateRoot}:${pub.historyDigest}`)
-      if (!peer.blindHostMode) {
-        for (const [part, digest] of Object.entries(roots)) {
-          if (part === 'public') continue
-          let m = groupRoots.get(part)
-          if (m === undefined) { m = new Map(); groupRoots.set(part, m) }
-          m.set(peer.id, `${digest.stateRoot}:${digest.historyDigest}`)
-        }
+    const roots = new Map<string, Map<string, string>>()
+    for (const peer of this.peers.values()) {
+      if (peer.crashed) continue
+      for (const spec of peer.session.peerDomains()) {
+        if (!DstCluster.reads(peer.session, spec.domain)) continue
+        let byPeer = roots.get(spec.domain)
+        if (byPeer === undefined) roots.set(spec.domain, byPeer = new Map<string, string>())
+        // The authority domain has no fold engine: its state is the set of authority facts held
+        byPeer.set(peer.id, spec.domain === 'authority'
+          ? [...(peer.session.authority?.facts().keys() ?? [])].sort().join(',')
+          : peer.session.getEngine(spec.domain).computeStateRoot())
       }
     }
-    const distinctPublic = new Set(publicRoots.values())
-    if (distinctPublic.size > 1) {
-      throw new Error(`DST_PUBLIC_PARTITION_DIVERGENCE:${JSON.stringify([...publicRoots.entries()])}`)
-    }
-    for (const [part, map] of groupRoots.entries()) {
-      const distinct = new Set(map.values())
-      if (distinct.size > 1) {
-        throw new Error(`DST_GROUP_PARTITION_DIVERGENCE:${part}:${JSON.stringify([...map.entries()])}`)
-      }
+    for (const [domain, byPeer] of roots) {
+      if (new Set(byPeer.values()).size > 1) throw new Error(`DST_DOMAIN_DIVERGENCE:${domain}:${JSON.stringify([...byPeer])}`)
     }
   }
 
@@ -348,13 +374,11 @@ export class DstCluster {
 
   async close(): Promise<void> {
     for (const peer of this.peers.values()) {
-      if (!peer.crashed) {
-        try { await peer.session.close() } catch { /* ignore */ }
-      }
+      if (peer.crashed) continue
+      peer.session.setOnline(false)
+      try { await peer.session.close() } catch { /* ignore */ }
     }
+    await Promise.all(this.#closing.values())
+    this.#closing.clear()
   }
-}
-
-export async function createDstDevice(): Promise<ApplicationDevice> {
-  return openApplicationDevice({ store: new MemoryBytesStore(), create: true })
 }

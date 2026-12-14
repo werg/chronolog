@@ -8,6 +8,7 @@ import {
   LogService,
   LogSession,
   admitPrincipal,
+  buildLogGenesis,
   createLog,
   createLogIdentity,
   createPseudonym,
@@ -16,7 +17,10 @@ import {
   groupEpoch,
   sealGroupLockbox,
   type LogPrincipalIdentity,
+  metadataHiddenAt,
 } from './log-session.js'
+import { PAGE } from '@chronolog/authority'
+import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
 
 const notes: DomainProgram = {
   hash: 'n'.repeat(64),
@@ -33,7 +37,8 @@ const slowNotes: DomainProgram = {
 }
 
 async function teamLog(program: DomainProgram = notes) {
-  const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
+  const serviceStore = new MemoryBytesStore()
+  const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: serviceStore })
   const owner = createLogIdentity({ accountId: 'acct:owner' })
   const member = createLogIdentity()
   const group = 'e'.repeat(64)
@@ -42,7 +47,7 @@ async function teamLog(program: DomainProgram = notes) {
     sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+    domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(group, key, 1)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
@@ -56,7 +61,7 @@ async function teamLog(program: DomainProgram = notes) {
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: program.hash, initialState: [] }],
       ...(store !== undefined ? { store } : {}),
     })
-  return { host, owner, member, group, key, genesis, session }
+  return { host, serviceStore, owner, member, group, key, genesis, session }
 }
 
 const texts = (s: LogSession) => (s.getEngine('team').getTopicState('notes') as Array<{ text: string }>).map(n => n.text)
@@ -151,12 +156,19 @@ describe('log session robustness', () => {
   })
 
   it('drops a write the service refused for good from local state and the store, and says why', async () => {
-    const { host, owner, member, genesis, session } = await teamLog()
+    const { owner, member, session } = await teamLog()
     const store = new MemoryBytesStore()
     const writer = session(member, store)
     await writer.bootFromHost()
-    // Demoted to reader while it writes offline
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
+    // Demoted to reader while it writes offline. Grants add up, so the writer grant is revoked:
+    // admitting the member again as a reader would leave it a writer
+    const admin = session(owner)
+    await admin.bootFromHost()
+    const subject = deviceSubjectOf(member.publicKeyHex)
+    expect((await admin.submitAuthority([
+      { relation: 'revoke_grant', subject, role: 'writer', target: PAGE },
+      { relation: 'grant', subject, role: 'reader', target: PAGE },
+    ])).ok).toBe(true)
     const { factId } = await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'ghost' } })
     expect(texts(writer)).toEqual(['ghost'])
     const result = await writer.syncWithHost()
@@ -204,6 +216,119 @@ describe('log session robustness', () => {
     expect((after['mldsa65.memo'] ?? 0) - (before['mldsa65.memo'] ?? 0)).toBe(0)
   })
 
+  it('close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state', async () => {
+    const owner = createLogIdentity()
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    const store = new MemoryBytesStore()
+    const options = {
+      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [slowNotes], store,
+      initialBindings: [{ domain: 'notes', topic: 'list', programHash: slowNotes.hash, initialState: [] }],
+    }
+    const add = (s: LogSession, input: number) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
+    const session = await LogSession.open(options)
+    for (const i of [1, 2]) expect((await add(session, i)).provisionalOutcome?.status).toBe('accepted')
+    const branch = await session.openBranch('notes')
+    const changes: (readonly string[])[] = []
+    session.onChange(domains => { changes.push(domains) })
+    // A write already running when close is called finishes, and the store keeps it
+    const running = add(session, 3)
+    const closing = session.close()
+    expect(session.closed).toBe(true)
+    expect(session.close()).toBe(closing)
+    await closing
+    expect((await running).provisionalOutcome?.status).toBe('accepted')
+    const seen = changes.length
+    // Every entry point refuses: reads, writes, peers, listeners, branches
+    expect(() => session.getEngine('notes')).toThrow('SESSION_CLOSED')
+    expect(() => session.heldFacts('notes')).toThrow('SESSION_CLOSED')
+    expect(() => session.onChange(() => undefined)).toThrow('SESSION_CLOSED')
+    for (const call of [
+      () => add(session, 4), () => session.query('notes', 'list', null), () => session.ingestPeerFacts('notes', []),
+      () => session.openBranch('notes'), () => session.submitAuthority([]), () => session.flush(), () => session.exportCheckpoint('notes'),
+    ]) await expect(call()).rejects.toMatchObject({ message: 'SESSION_CLOSED', code: 'SESSION_CLOSED' })
+    // Its branch was closed with it, and its listeners hear nothing more
+    expect(() => branch.topicState('list')).toThrow('BRANCH_CLOSED')
+    expect(changes).toHaveLength(seen)
+    await session.close()
+    // A cold reopen reads what the closed session left in the store
+    const reopened = await LogSession.open(options)
+    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
+    await reopened.close()
+  })
+
+  it('a closed session holds no timer or handle that keeps the process alive', async () => {
+    const owner = createLogIdentity()
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    await settle()
+    const before = process.getActiveResourcesInfo().sort()
+    const store = new MemoryBytesStore()
+    for (let round = 0; round < 2; round++) {
+      const session = await LogSession.open({
+        logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [slowNotes], store,
+        initialBindings: [{ domain: 'notes', topic: 'list', programHash: slowNotes.hash, initialState: [] }],
+      })
+      await session.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: round })
+      await session.openBranch('notes')
+      session.onChange(() => undefined)
+      await session.close()
+    }
+    await settle()
+    expect(process.getActiveResourcesInfo().sort()).toEqual(before)
+  })
+
+  it('keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices', async () => {
+    const { host, serviceStore, owner, member, group, key, genesis, session } = await teamLog()
+    const held = async () => {
+      let n = 0
+      for await (const _ of serviceStore.iteratePrefix(`log/${genesis.logId}/sub/`)) n++
+      return n
+    }
+    const device = async (store: MemoryBytesStore) => {
+      const s = await LogSession.open({
+        logId: genesis.logId, identity: owner, host, domains: genesis.domains, programs: [notes],
+        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }], store,
+      })
+      s.setGroupKey(group, 1, key)
+      return s
+    }
+    const subscribe = (s: LogSession) => s.subscribeNotices({ group, selectors: [], layer1Wakeups: true })
+    const phone = new MemoryBytesStore()
+    let open = await device(phone)
+    await open.bootFromHost()
+    const { subscriptionId } = await subscribe(open)
+    await open.close()
+    // Every reopen of the same store subscribes as the same device: replaced, never added; close keeps it
+    for (let i = 0; i < 3; i++) {
+      open = await device(phone)
+      expect((await subscribe(open)).subscriptionId).toBe(subscriptionId)
+      await open.close()
+    }
+    expect(await held()).toBe(1)
+
+    // Written while the device was closed: the reopened device gets it, once
+    const writer = session(member)
+    await writer.bootFromHost()
+    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'while away' } })
+    await writer.syncWithHost()
+    open = await device(phone)
+    expect((await open.pollAndVerifyNotices()).layer1ReceiptTimes).toHaveLength(1)
+
+    // Another device of the same principal holds its own
+    const laptop = await device(new MemoryBytesStore())
+    expect((await subscribe(laptop)).subscriptionId).not.toBe(subscriptionId)
+    expect(await held()).toBe(2)
+
+    // Only the subscriber ends it; the reopened device ends its own without subscribing again
+    await expect(host.unregisterSubscription(signHostRequest({ action: 'unsubscribe', logId: genesis.logId, body: { subscriptionId }, issuedAtMs: Date.now(), signer: member })))
+      .rejects.toThrow('SUBSCRIPTION_NOT_YOURS')
+    expect(await held()).toBe(2)
+    expect(await open.unsubscribeNotices(group)).toBe(true)
+    expect(await open.unsubscribeNotices(group)).toBe(false)
+    expect(await held()).toBe(1)
+    for (const s of [open, laptop]) await s.close()
+  })
+
   it('folds no write by a principal the log does not let write, even when the sender is hidden', async () => {
     const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
@@ -216,7 +341,7 @@ describe('log session robustness', () => {
     const readerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, readerPseudonym.publicKey])],
     })
     await admitPrincipal(host, genesis.logId, {
@@ -233,7 +358,6 @@ describe('log session robustness', () => {
         domains: genesis.domains,
         programs: [notes],
         initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
-        hideMetadata: true,
       })
     const sneaky = session(reader)
     await sneaky.bootFromHost()
@@ -277,7 +401,7 @@ describe('log session robustness', () => {
   it('opens a log whose genesis was built a day before (offline), but not one dated ahead', async () => {
     const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const domains = [{ domain: 'team', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
+    const domains = [{ domain: 'team', isDefaultDomain: true, topics: ['notes'] }]
     const day = 24 * 60 * 60 * 1000
     const genesis = await createLog(host, { creator: owner, domains, createdAtMs: Date.now() - day })
     const writer = new LogSession({
@@ -330,9 +454,8 @@ describe('log session robustness', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1)],
-      trustAxes: { metadata: 'hardened' },
     })
     await admitPrincipal(host, genesis.logId, {
       admitter: owner, principalHex: member.publicKeyHex, role: 'writer',
@@ -350,7 +473,7 @@ describe('log session robustness', () => {
     // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
     const own = session(member)
     await own.bootFromHost()
-    expect(own.trustAxes.metadata).toBe('hardened')
+    expect(metadataHiddenAt(own, 'team', Date.now())).toBe(true)
     expect(await own.fetchLockbox(group, 1, member.publicKeyHex)).not.toBeNull()
     const courier = session(owner)
     await courier.bootFromHost()

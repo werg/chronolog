@@ -17,17 +17,6 @@ type Mutation = [description: string, guard: string, replacement: string, violat
 // Every model needs a positive run and at least one deliberately wrong transition.
 // Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
 const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
-  AnchorFinality: [
-    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
-    ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
-    ['refusal with fewer than R vetoes', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= R', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= 1', 'DecisionAgreement'],
-    // The refusal quorum n - q + 1 meets an accepting quorum in one signer: an equivocator decides both ways
-    ['a refusal quorum that ignores the tolerated equivocators', 'R == Cardinality(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1', 'DecisionAgreement'],
-    ['a final cut past an undecided fact', '/\\ (Accepted(f) \\/ Refused(f) \\/ (~Listed(f) /\\ f \\notin held))', '/\\ TRUE', 'FinalStable'],
-    ['a final cut sealed by fewer than R signers', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= R', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= 1', 'FinalStable'],
-    // A late minority listing of a refused fact the replica never fetched pulls the cut back
-    ['a refused fact\'s listing that holds the cut', '/\\ ((Listed(f) /\\ ~Refused(f)) => f \\in held)', '/\\ (Listed(f) => f \\in held)', 'CutMonotone'],
-  ],
   AuthorityAndTakeover: [
     [
       'weakening monotonic recovery fence (revoked standby self-resurrection)',
@@ -72,22 +61,34 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
       'HeightStratifiedVerification',
     ],
   ],
+  AuthorityModel: [
+    ['a grant without dominance', '  /\\ \\A c \\in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])\n  /\\ GovernableIn', '  /\\ GovernableIn', 'NoEscalation'],
+    ['a group member added without dominance over the group', '  /\\ Dominates(p, G)\n  /\\ members\' = members \\cup {q}', '  /\\ members\' = members \\cup {q}', 'NoEscalation'],
+    ['expiry ignored', '/\\ (now = 0 \\/ ~Expiring(grant[<<s, t>>]))) = TRUE', ') = TRUE', 'ExpiryRespected'],
+    ['the inheritance cut ignored', '(~cut \\/ (c = "read" /\\ ~priv) \\/ HoldsOn(S, "govern", "page"))', 'TRUE', 'InheritanceCut'],
+    ['the cut applied to public read', '(~cut \\/ (c = "read" /\\ ~priv) \\/ HoldsOn(S, "govern", "page"))', '(~cut \\/ HoldsOn(S, "govern", "page"))', 'ReadInherits'],
+    ['a private cut passing read down', '(c = "read" /\\ ~priv)', 'c = "read"', 'InheritanceCut'],
+    ['a grant seal ignored', 'Grant(p, slot, v) ==\n  /\\ slot[2] \\notin sealed', 'Grant(p, slot, v) ==\n  /\\ TRUE', 'SealedImmutable'],
+    ['a revocation that leaves nobody governing', '  /\\ GovernableIn(grant, members, revoked \\cup {q})\n', '', 'NeverBricked'],
+    ['a revoked device keeping its grants', 'SubjectsOf(p) == IF p \\in revoked THEN {} ELSE', 'SubjectsOf(p) == IF FALSE THEN {} ELSE', 'RevokedHoldsNothing'],
+  ],
+  AuthorityRules: [
+    ['a hook that answers instead of the rules', 'Ok(R, f) == RulesAllow(R, f) /\\ f.hook', 'Ok(R, f) == f.hook', 'RulesBound'],
+    ['a hook refusal ignored', 'Ok(R, f) == RulesAllow(R, f) /\\ f.hook', 'Ok(R, f) == RulesAllow(R, f)', 'HookNarrows'],
+    ['a rotation judged by the rules it binds', 'Ok(R, f) == RulesAllow(R, f)', 'Ok(R, f) == RulesAllow(IF f.act = "w" THEN R ELSE Target(f.act), f)', 'RulesBound'],
+    ['a final cut past an unheld fact', '  /\\ (cut[r] + 1) \\in held[r] \\/ (cut[r] + 1) \\in closed\n', '  /\\ TRUE\n', 'DecidedStable'],
+    ['a bricking rule set accepted', ' /\\ (f.act = "w" \\/ Live(Target(f.act)))', '', 'NeverBricked'],
+  ],
   BranchingAndInclusion: [
-    ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
-    ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
-  ],
-  BridgeExposureClosure: [
-    ['lost ancestor debt after revocation and rollback', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup {current}]", 'KnownKeyRequiresRotation'],
-    ['older keys exposed across a chain break', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup (0..current)]", 'NoInventedExposure'],
-  ],
-  BuildersAndSpecSeals: [
-    ['clearing a pinned refutation while the appeal is open', 'status \\in {"claim-refuted", "both-refuted", "appeal", "claim-upheld"}', 'status \\in {"claim-refuted", "both-refuted", "claim-upheld"}', 'InvAppealPreservesPinnedFreeze'],
-    ['a mutable quorum overturning a pinned verdict', 'Cardinality(vUp \\cap pinnedVerifiers) < Quorum', 'Cardinality(vUp) < Quorum', 'InvAppealPreservesPinnedFreeze'],
-    ['a fault permitting sealed engine migration', 'MigrateEngine ==\n  /\\ sealGovernance = "builders"', 'MigrateEngine ==\n  /\\ sealGovernance = "sealed"', 'InvConstitutionalEngineImmutable'],
-    ['migration without a fault', '/\\ claimStatus = "faulted"', '/\\ TRUE', 'InvMigrationRequiresFault'],
-    ['downgrading sealed governance', '(sealGovernance = "sealed" => gov = "sealed")', 'TRUE', 'InvConstitutionalEngineImmutable'],
-    ['weakening the freeze policy', '(sealOnRefuted = "freeze" => onRef = "freeze")', 'TRUE', 'InvFreezeMonotonic'],
-    ['unqualified refutation quorum', 'Cardinality(vRef \\cap pinnedVerifiers) >= Quorum', 'Cardinality(vRef) >= Quorum', 'InvFreezeRequiresPinnedQuorum'],
+    ['a second delivery of a fact making a second entry', '  /\\ entries[f] = 0\n', '  /\\ TRUE\n', 'InvOneEntryPerFact'],
+    ['a fact dated before the child\'s genesis imported, re-applying its base', '  /\\ G <= time[f]\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
+    ['a copy dated at or before a base fact, which then arrives again', '  /\\ DatedAfterBase(authored, g)\n', '  /\\ TRUE\n', 'InvAppliedOnce'],
+    ['a fact whose target does not cover the child admitted as itself', '  /\\ AsItself(target[f])\n', '  /\\ TRUE\n', 'InvTargetCovers'],
+    ['a family command of another log taken as itself, then imported too', 'AsItself(k) == k = "lineage"', 'AsItself(k) == k \\in {"lineage", "family"}', 'InvAppliedOnce'],
+    ['a second import of a command applied again', "  /\\ applied' = IF f \\in folded THEN applied ELSE", "  /\\ applied' = IF FALSE THEN applied ELSE", 'InvAppliedOnce'],
+    ['a checkpoint that does not carry the imports its fold took', 'Carried(s) == s', 'Carried(s) == {}', 'InvAppliedOnce'],
+    ['an import the fold does not apply', "ELSE [applied EXCEPT ![f] = @ + 1]\n  /\\ folded'", "ELSE applied\n  /\\ folded'", 'InvTakenApplied'],
+    ['an import judged at the command\'s original author time (a closed window loses a final parent write)', 'ImportPlace(f) == now', 'ImportPlace(f) == time[f]', 'InvFamilyNeverLate'],
   ],
   ContinuationConsent: [
     ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],
@@ -114,23 +115,23 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   DelegatedRoles: [
     ['relaying an older cut', 'RelayForward(h) == h >= pageH', 'RelayForward(h) == TRUE', 'CutNeverBackwards'],
-    ['re-pointing a delegated import', 'RePointAllowed == maxRole = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
-    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN', 'IF m = "none" THEN', 'NoRoleAfterRevoke'],
-    ['an uncapped delegated role', 'ELSE Cap(StoredRole(g[KeyOf(d)]), m)', 'ELSE StoredRole(g[KeyOf(d)])', 'CappedAtMaxRole'],
-    ['advancing the cut without its grants', 'RelayedGrants(h, base) == Cut(h)', 'RelayedGrants(h, base) == base', 'RoleMatchesCut'],
-    ['grants that never lapse', 'Lapsed(g, h, t, m) == IF m = "none" THEN g ELSE LapseAt(g, h, t)', 'Lapsed(g, h, t, m) == g', 'RoleMatchesCut'],
-    ['a non-member advancing the cut', 'RelayAuthorized(d, base) == MemberIn(d, base)', 'RelayAuthorized(d, base) == TRUE', 'NoOutsiderAdvance'],
+    ['re-pointing a delegated import', 'RePointAllowed == max = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
+    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN {}', 'IF m = "none" THEN {}', 'NoRoleAfterRevoke'],
+    ['an uncapped delegated grant', ' /\\ RoleCaps(RoleOf(g[KeyOf(d)])) \\subseteq RoleCaps(m)', '', 'CappedAtMaxRole'],
+    ['advancing the cut without its grants', 'RelayedGrants(h) == Cut(h)', 'RelayedGrants(h) == pageGrants', 'RoleMatchesCut'],
+    ['grants that never expire', 'Live(v, h, t) == (t <= h + MaxStale /\\ (v # "admin1" \\/ t <= 1)) = TRUE', 'Live(v, h, t) == TRUE', 'RoleMatchesCut'],
+    ['a non-member advancing the cut', 'RelayAuthorized(d, t) == MemberIn(d, pageGrants, t)', 'RelayAuthorized(d, t) == TRUE', 'NoOutsiderAdvance'],
   ],
   DerivedCommands: [
-    ['allowing banned accounts on the derivation allowlist', 'CanDecide(s) == ~s.bannedAccount /\\ (s.roleOrPrincipal \\/', 'CanDecide(s) == (s.roleOrPrincipal \\/', 'NoBannedAccountClaim'],
-    ['allowlisting an unverified guest account', '(s.accountListed /\\ s.verifiedGuest)', 's.accountListed', 'AllowlistRequiresCredential'],
+    ['letting a banned key or account decide', 'CanDecide(s) == ~s.banned /\\ s.holdsDecide', 'CanDecide(s) == s.holdsDecide', 'NoBannedClaim'],
+    ['a sign-in deciding without a verified credential', ' /\\ (s.viaSignIn => s.verifiedCredential)', '', 'SignInRequiresCredential'],
     ['releasing a claim before its challenge window closes', 'basis[r] = "claimed" /\\ effectVerify = "never" /\\ closed /\\ ~challenged', 'basis[r] = "claimed" /\\ effectVerify = "never"', 'NoReleaseFromChallengeableClaim'],
     ['releasing an effect from a claim under the default always policy', 'effectVerify = "never" /\\ closed /\\ ~challenged', 'closed /\\ ~challenged', 'NoReleaseFromChallengeableClaim'],
     ['publishing a checkpoint on a claim under always', 'basis[r] = "claimed" /\\ checkpointVerify = "never" /\\ ~challenged', 'basis[r] = "claimed" /\\ ~challenged', 'CheckpointUnderAlwaysExecuted'],
     ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
     ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],
     ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
-    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
+    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider \\/ challenged)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider \\/ challenged)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
   ],
   LazyReplicas: [
     ['executing a step a claim answers', '  /\\ ~claimed\n  /\\ (demand = "act" \\/ graceOver)', '  /\\ (demand = "act" \\/ graceOver)', 'NoExecutionOverAcceptableClaim'],
@@ -185,6 +186,16 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The anyone rule checked before the ban (U-M1): a banned anonymous key still signals
     ['a banned anonymous signer that signals where anyone writes', 'MaySignal(o) == open /\\ ~banned /\\ (mode = "anyone" \\/ SignedInHolds(o))', 'MaySignal(o) == open /\\ (mode = "anyone" \\/ (~banned /\\ SignedInHolds(o)))', 'NoBannedSignal'],
   ],
+  GuestQuotaCuts: [
+    // A quota refusal committed past the shared cut: an earlier fact the lagging domain later refuses as late releases it
+    ['exclusion committed beyond the shared cut', 'Committed(r) == {f \\in Provisional(r) : AT[f] <= Window(r)}', 'Committed(r) == Provisional(r)', 'CommittedInCut'],
+    // A domain's cut taken from its statements alone, without holding the facts they list: an earlier listed fact arriving later flips a shown acceptance
+    ['a cut that passes listed facts not held', 'HoldsThrough(r, d, t) == \\A f \\in sig[d] : AT[f] <= t => f \\in held[r]', 'HoldsThrough(r, d, t) == TRUE', 'NoFlip'],
+    // A fact refused as late still counted: once a replica holds it, it displaces a decided one
+    ['a late fact counted toward the limits', 'Trial(r) == held[r] \\ Late', 'Trial(r) == held[r]', 'NoFlip'],
+    // A replica breaking same-millisecond ties the other way decides stably, but not as the others do
+    ['a replica breaking ties in reverse', 'Earlier(r, g, f) == Before(g, f)', 'Earlier(r, g, f) == IF r = 1 THEN Before(g, f) ELSE (AT[g] < AT[f] \\/ (AT[g] = AT[f] /\\ g > f))', 'Agreement'],
+  ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
     ['spurious callback return', "stack' = stack\n", "stack' = <<>>\n", 'RealReturnsOnly'],
@@ -196,6 +207,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['pre-join history via an unbroken key chain', "prevLink' = [prevLink EXCEPT ![nextE] = FALSE]", "prevLink' = [prevLink EXCEPT ![nextE] = TRUE]", 'InvFromJoinBlocksPreJoinHistory'],
     ['removed member receiving the new epoch key', '![nextE] = remaining]', '![nextE] = activeMembers]', 'InvRemovedNeverReachesPostRemoval'],
     ['reapplying a rewrapped operation', 'RewrapAndApplyOfflineOp ==\n  /\\ offlineApplied = 0', 'RewrapAndApplyOfflineOp ==\n  /\\ TRUE', 'InvRewrapNoDoubleApply'],
+    ['readmitting a removed member', '  /\\ removedAtEpoch[m] = 0\n  /\\ IF', '  /\\ TRUE\n  /\\ IF', 'InvRemovedNeverReachesPostRemoval'],
   ],
   ObservationFullCuts: [
     ['full cuts missing required originals', 'required \\subseteq authenticated', 'TRUE', 'NoCompleteWithoutOriginals'],
@@ -252,12 +264,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['sending a private fact to a member outside its key group', '/\\ i \\in held[m]\n  /\\ Reads(n, i)\n', '/\\ i \\in held[m]\n', 'PrivateOnlyToReaders'],
     ['accepting a fact or statement without checking its signature', '/\\ forged\' = forged\n', '/\\ forged\' = [forged EXCEPT ![n] = TRUE]\n', 'OnlySigned'],
   ],
-  PartitionConsensusAndFastInterpreters: [
-    ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
-    ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],
-    ['SMR batch rewriting committed prefix', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = smrPrefix + 1', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = 0', 'AppendOnlyNeverReorders'],
-    ['order-key closure lagging the settled prefix', "p1ClosedMs' = p1ClosedMs + 1", "p1ClosedMs' = p1ClosedMs", 'OrderKeyMonotonicPrefix'],
-  ],
   PartitionParity: [
     ['blind admission of late public input', 'op <= pinnedFrontier.closed /\\ op \\notin pinnedFrontier.included', 'FALSE', 'InvBlindHostControlParity'],
     ['public evidence closing private input', 'e[1] = g', 'e[1] = g /\\ closedThroughPub = 0', 'InvControlEvidenceNeverClosesEncrypted'],
@@ -267,6 +273,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['classical suite acceptance', 'IF requested = "mlkem"', 'IF requested \\in Schemes', 'InvNoClassicalSuite'],
     ['active wrap-key downgrade', 'IF m \\in members /\\ requested # "mlkem"', 'IF FALSE', 'InvEveryReaderHasPostQuantumKey'],
     ['silently omitted reader', "holders' = members", "holders' = {}", 'InvNoReaderSilentlyDropped'],
+  ],
+  PrivacyRotation: [
+    ['host stores without the segment guard', '  /\\ flv[i] = SegAt(ft[i])\n  /\\ stored\' = stored', '  /\\ TRUE\n  /\\ stored\' = stored', 'HostOnlyPublic'],
+    ['rotation behind the authority cut', '  /\\ r > authCut\n', '  /\\ TRUE\n', 'AcceptedMatchesSegment'],
+    ['accept without the segment check', '  /\\ IF flv[i] = SegAt(ft[i])\n', '  /\\ IF TRUE\n', 'AcceptedMatchesSegment'],
+    ['delivery ignores the epoch', '  /\\ p \\in Readers(flv[i], fep[i])\n', '  /\\ TRUE\n', 'ExposureFixed'],
+    ['a host that reads sealed content', '  /\\ seen\' = IF flv[i] = "pub" THEN [seen EXCEPT !["host"]', '  /\\ seen\' = IF TRUE THEN [seen EXCEPT !["host"]', 'HostSeesNoSealed'],
+    ['disclosure without acceptance', '  /\\ i \\in accepted\n  /\\ disclosed\'', '  /\\ ft[i] > 0\n  /\\ disclosed\'', 'NoRefusedDisclosed'],
   ],
   PrivateProjectionCoverage: [
     ['keeping stale approval after learning a removal', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'AcceptedCoversKnowledge'],
@@ -284,10 +298,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an administrator acting alone under a quorum', 'DirectAllowed == ~quorumOn', 'DirectAllowed == TRUE', 'NoDirectGovernanceUnderQuorum'],
     ['a departure without the lockout guard', '/\\ (quorumOn => LockoutOK(members, members \\ {d}, TRUE, threshold, FALSE))', '/\\ TRUE', 'NoLockout'],
     ['a proposal applying without the lockout guard', '/\\ LockoutOK(members, NextMembers(pl), NextOn(pl), NextThreshold(pl), pl \\in {"raise", "off"})', '/\\ TRUE', 'NoLockout'],
-    // The rule before the fix: `admit` binding a key to an approver account needed only `admit`
-    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ r \\in GatedRoles))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ r \\in GatedRoles)', 'NoUnilateralGovernance'],
-    // A quorum naming a role that day-to-day admission grants (QUORUM_APPROVER_ROLES refuses it)
-    ['an approver role below admin', 'ApproverRoles == {"admin"}', 'ApproverRoles == {"admin", "writer"}', 'NoUnilateralGovernance'],
+    // `admit` binding a key to an approver account with only `admit`
+    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ RoleCaps(r) \\cap GatedCaps # {}))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ RoleCaps(r) \\cap GatedCaps # {})', 'NoUnilateralGovernance'],
+    // Approvers that are holders of a capability day-to-day admission grants (`holders:write`)
+    ['approvers holding a day-to-day capability', 'Eligible(M, d) == (d \\in M /\\ Acct(d) \\in ApproverAccounts) = TRUE', 'Eligible(M, d) == (d \\in M /\\ (Acct(d) \\in ApproverAccounts \\/ "write" \\in Caps(d))) = TRUE', 'NoUnilateralGovernance'],
   ],
   ChildProcesses: [
     ['a child budget past what the job has left', "/\\ cBudget' = IF pkg < Left THEN pkg ELSE Left\n  /\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ cBudget' = pkg\n  /\\ reserved' = pkg", 'WithinBudget'],
@@ -318,18 +332,22 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],
     ['reuse after a change of interpretation context', 'ReuseCachedPrefix == /\\ version = 0 /\\ context = 0', 'ReuseCachedPrefix == /\\ version = 0', 'NoStaleContextPermission'],
   ],
+  SealRatchet: [
+    ['the revision check dropped: a stale rebind applied once its program hash is current again', '  /\\ binding[t].rev = fr\n', '', 'FromFresh'],
+    ['a changed bind replacing a bound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB\n  /\\ binding[t] = NoBind', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'FromFresh'],
+    ['a rebind past the seal', 'Rebind(t, f, fr, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a bind past the seal of an unbound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'Bind(t, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a registry entry rotated past its seal', 'Entry(n, r) ==\n  /\\ n \\notin sealedR', 'Entry(n, r) ==\n  /\\ TRUE', 'SealedEntryFrozen'],
+  ],
   SequenceProofComposition: [
     ['keeping approval after learning an uncovered fact', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'NoForgottenEvidence'],
     ['using unauthenticated inputs', 'm /\\ c \\subseteq a /\\ known', 'm /\\ known', 'NoUnauthenticatedComputation'],
     ['acceptance of an unqualified program', "/\\ accepted' = (q /\\ v", "/\\ accepted' = (v", 'NoUnqualifiedProgram'],
   ],
-  SettlementAndFreshReads: [
-    ['completing fresh read before certificate installation', '/\\ installed >= readBarrier', '/\\ TRUE', 'FreshReadLinearizability'],
-    ['completing fresh read with unresolved private envelope', '/\\ installed >= readBarrier\n  /\\ opaqueReady = TRUE', '/\\ installed >= readBarrier', 'PrivateCompleteness'],
-  ],
   SnapshotTrust: [
     ['signing a checkpoint from pending state', 'SignCheckpoint ==\n  /\\ adoptedKind = "replayed"', 'SignCheckpoint ==\n  /\\ adoptedKind = "pending"', 'InvCheckpointRequiresReplay'],
     ['retaining a forged result after replay', "adoptedForged' = FALSE\n  /\\ rejectedMem'", "adoptedForged' = adoptedForged\n  /\\ rejectedMem'", 'InvReplayedNeverForged'],
+    ['adopting a checkpoint an untrusted sealer claimed', '/\\ s \\in TrustedSealers', '/\\ s \\in Sealers', 'InvCheckpointOnlyTrusted'],
   ],
   SpeculativePresentation: [
     ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],
@@ -338,22 +356,40 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   StrictReplayAncestry: [
     ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
   ],
-  UpgradeGovernance: [
-    ['loosening inherited authority after sealing', 'AdminChangeInheritedAuthority ==\n  /\\ policySeal = "open"', 'AdminChangeInheritedAuthority ==\n  /\\ TRUE', 'InvSealedPolicyNeverWeakened'],
-    ['an unattested module on a protected topic', '(m \\in attestedModules /\\ ~authorityDistrusted)', 'TRUE', 'InvProtectedTopicAlwaysAttested'],
+  VerifierFinality: [
+    // The anchor-quorum instance (mode "aq"): AnchorFinality's mutations, with the same verdicts
+    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
+    ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
+    ['refusal with fewer than R vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= R', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    // The refusal quorum n - q + 1 meets an accepting quorum in one signer: an equivocator decides both ways
+    ['a refusal quorum that ignores the tolerated equivocators', 'R == Cardinality(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1', 'DecisionAgreement'],
+    ['a final cut past an undecided fact', '/\\ (Accepted(f, sn) \\/ Refused(f, sn) \\/ (~Listed(f, sn) /\\ f \\notin h))', '/\\ TRUE', 'FinalStable'],
+    ['a final cut sealed by fewer than R signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= R', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
+    // A late minority listing of a refused fact the replica never fetched pulls the cut back
+    ['a refused fact\'s listing that holds the cut', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'CutMonotone'],
+    // The refinement: an evaluation whose acceptances are not applied leaves a record that is not the view
+    ['an evaluation that applies no acceptance', '      A == {f \\in h : Accepted(f, sn)} \\ racc\n', '      A == {}\n', 'RecordIsView'],
+    // The guard against an adversarial verifier (mode "abs")
+    ['the guard letting a cut move back', '  /\\ c >= c0\n', '  /\\ TRUE\n', 'CutMonotone'],
+    ['the guard letting a cut pass the authority cut', '  /\\ c <= ceil\n', '  /\\ TRUE\n', 'BehindAuthority'],
+    ['the guard letting an accepted fact be refused', '  /\\ Rf \\cap a0 = {}\n', '  /\\ TRUE\n', 'RefusedStaysRefused'],
+    ['the guard letting a fact not held be decided', '  /\\ A \\cup Rf \\subseteq h \\cap range\n', '  /\\ A \\cup Rf \\subseteq range\n', 'DecidedHeld'],
+    ['the old binding deciding past a rotation not final yet', '  /\\ \\A f \\in A \\cup Rf : at[f] <= ceil\n', '  /\\ TRUE\n', 'DecidedInGoverningSegment'],
+    ['a rotation applied ahead of the authority cut', "  /\\ applied' = (t >= Rot)\n", "  /\\ applied' = (t + 1 >= Rot)\n", 'RotationBehindCut'],
   ],
 }
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
-  AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },
-  BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
+  AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
+  BranchingAndInclusion: { maxStates: 200_000, maxDepth: 48, minStates: 150_000 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
   DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 250_000 },
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
+  GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
@@ -364,7 +400,10 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ChildProcesses: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   ProcessPipes: { maxStates: 100_000, maxDepth: 48, minStates: 50 },
   QuantumSignals: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 1_800 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
+  // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's
+  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },
 }
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {

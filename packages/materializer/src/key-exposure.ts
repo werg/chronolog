@@ -1,7 +1,13 @@
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { deriveEpochMailboxKeyPair, epochKeyCommitment, signMLDSA65Sync, verifyMLDSA65Sync, MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
 import { canonicalJson, isSignatureHex, isSigningPublicKeyHex, type JsonValue } from '@chronolog/protocol'
-import type { AdmissionEvidence } from '@chronolog/authority'
+
+/** A signed evidence record as it travels (`kind` names its shape; only `key-exposure` is read here). */
+export interface EvidenceRecord {
+  readonly kind: string
+  readonly payload: unknown
+  readonly data: unknown
+}
 
 export interface KeyExposureRecipient {
   readonly publicKey:string
@@ -26,12 +32,12 @@ export function signKeyExposure(logId:string,group:string,epochKey:Uint8Array,re
   try {
     exposure={kind:'key-exposure',payload,data:{signature:bytesToHex(signMLDSA65Sync(signer.seed,message(payload)))}}
   } finally { signer.seed.fill(0) }
-  if (verifiedKeyExposures([exposure as unknown as AdmissionEvidence],logId).length!==1) throw new Error('KEY_EXPOSURE_INVALID')
+  if (verifiedKeyExposures([exposure],logId).length!==1) throw new Error('KEY_EXPOSURE_INVALID')
   return exposure
 }
 
 /** Forged notices cannot affect a key whose committed mailbox public key they do not control. */
-export function verifiedKeyExposures(evidence:readonly AdmissionEvidence[],logId:string):readonly KeyExposure[] {
+export function verifiedKeyExposures(evidence:readonly EvidenceRecord[],logId:string):readonly KeyExposure[] {
   const out=new Map<string,KeyExposure>()
   for(const raw of evidence){
     if(raw.kind!=='key-exposure')continue

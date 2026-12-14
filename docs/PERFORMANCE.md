@@ -8,22 +8,28 @@
 pnpm bench                                   # kv + sql reducers, N = 100,500,1000
 pnpm bench --sizes 400,2000 --reducers sql --json bench/results/run.json
 BENCH_DEBUG=1 pnpm bench --sizes 50          # phase logging
+pnpm tsx bench/pagelog.bench.ts              # crypto, service time per submit call, cold readers
 pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS reducer call
+pnpm tsx bench/replay-ci.mjs memory 128 5    # a late-authored fact: time to a query that includes it
+node --import tsx bench/ordered-replay.mjs   # the same, appended vs authored halfway
+
 pnpm tsx bench/content.bench.ts              # blob/content pull: 1 and 16 MiB, 0 and 50 ms RTT
 pnpm tsx bench/coldopen.bench.ts --sizes 400,2000,5000 --json bench/results/coldopen-after.json
 pnpm tsx bench/coldopen.bench.ts --sizes 2000 --stores memory --scenarios reopen --reps 1 --profile /tmp/prof
 pnpm tsx bench/admission.bench.ts --sizes 1,10,30,60,120  # control-op cost as the roster grows
+pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --json out.json [--profile dir]  # page load phases
+pnpm tsx bench/worker-memory.bench.ts        # RSS of a worker with QuickJS + SQLite-wasm loaded
 ```
 
-`bench/coldopen.bench.ts` measures, per N (SQL reducer, private log): reopen of device + session
-from a `MemoryBytesStore` and a `NativeBytesStore` (median of 3), the same with the persisted
-materialized cache deleted, and a fresh peer's time to the author's revision ("first state") and
-to completed synchronization, with snapshot bootstrap disabled (`snapshotBootstrap: false`, full
-replay) and enabled. `--profile <dir>` writes a `.cpuprofile` per measured phase.
+The v2 session benchmarks (`coldopen`, `coldmerge`, `admission`, `admission-calls`,
+`admission-memo`, `members`, `content`, `http-catchup` and `no-consensus`) were removed with the
+v2 runtime. The sections below that cite them, and their files in `bench/results/`, are
+historical baselines of that runtime.
 
-`bench/sync.bench.ts` reports, per log size N: local submit ms/op (first and last decile, so per-op
-growth with N is visible), reopen, cold sync to a fresh peer (wall time and wire bytes each way),
-steady-state live latency A→B, and reconnect with nothing new. Each phase also records
+`bench/sync.bench.ts` runs two devices of one owner on a page log, over the HTTP wire of an
+in-process `LogService`. It reports, per log size N: local write ms/op (first and last decile, so
+per-op growth with N is visible), reopen, cold sync of a device with an empty store (wall time,
+wire bytes each way and calls), steady-state live latency A→B, and reopening B with nothing new. Each phase also records
 `perfCounters()` from `@chronolog/canonical`: SHA-256 calls and bytes, CBOR encode/decode,
 ML-DSA-65 sign/verify, QuickJS contexts and calls by method, kernel/session timings and wire
 messages by kind. Counters are deterministic, so compare them when wall time is noisy.
@@ -115,10 +121,9 @@ removed most of that term (below).
 
 **Signature verification after the PQ cutover.** Every runtime signs and verifies ML-DSA-65 with one module, `packages/protocol/wasm/mldsa65.wasm` (RustCrypto `ml-dsa` 0.1.2, built by `tools/build-mldsa-wasm.mjs`), synchronously, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. It holds expanded signing keys and verifying keys (the matrix Â) in bounded caches. `mldsa65-noble.test.ts` checks it against noble and `pnpm test:mldsa65-differential` against native OpenSSL. Costs and the signature census of a page are in [PQC at scale](PQC_AT_SCALE.md); `bench/mldsa.bench.ts` re-measures them.
 
-**Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
-`{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; one
-implementation, `protocol/src/keyed-map.ts`, used by host code and bundled into `chronolog/admission`
-and `chronolog/groups` so no extra module loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
+**Bucketed keyed maps.** Each flat epoch's `boxes` is stored as
+`{ [pk.slice(0, 2)]: { [pk]: record } }` (one implementation, `protocol/src/keyed-map.ts`, used by
+host code and bundled into `chronolog/groups` so no extra module loads). A one-member change copies and re-hashes one bucket (about N/256 entries) plus the bucket
 index (at most 256 entries) instead of the N-entry map. Lookups try the bucket and then the flat
 key, both O(1). The write path reads only the bucket index's keys to decide whether a map still
 holds flat keys. `admission.bench.ts --pq` (fresh device merging N admissions, each with its
@@ -635,6 +640,38 @@ linear with a small constant (≈ 40 µs per op): decoding the O(N) cache and `f
 and indexing O(N) keys, and building the held-fact and kernel-input maps. An O(1) open would need
 the cache's outcomes and the key index to be paged as well.
 
+## Page-log reducer pool (`page-log-reducer-pool.test.ts`)
+
+Page logs run reducer calls on a `WorkerReducerHost` pool (docs/KERNEL_WORKER.md). Measured
+2026-12-14 on the shared 16-thread machine (Node, workers loaded from source through tsx, load
+high; wall times are indicative, the test pins counters only):
+
+| What | In process | Worker pool |
+| --- | ---: | ---: |
+| Ordinary reduce (counter, one 256 B readable topic), per call, 300 warm calls | 0.28 ms | 0.91 ms (+0.63 ms round trip, structured clone both ways) |
+| Same through the in-process endpoint (no worker: the same protocol on the calling thread) | 0.29 ms | – |
+| Write to visible (`authorCommand` to its provisional outcome), idle | 3–13 ms | 7–17 ms |
+| Write to visible in another domain while a 6.6 s derivation runs | blocked until it ends | 8–19 ms |
+| Peer fact ingested and query answered while that derivation runs | after it ends | 0.52 s (waits for the spare's module load), query 5 ms |
+| Memory | – | ≈ 43 MiB RSS for the first worker |
+| Write to visible in another domain while a `wasi-proc-v3` derivation job runs (2·10⁹ loops, ≈ 4 s on a worker) | blocked until it ends | 12–23 ms (idle 10–18 ms) |
+| Peer fact ingested / query answered during that job | after it ends | 0.18 s / 6 ms |
+
+- The added cost of a worker call is one message each way plus cloning the invocation (the
+  readable topics are resent each call: `ctx.readableTopics()` clones state) and the result; it
+  stays under 1 ms for ordinary reduces.
+- Workers start on demand: the first when a page log opens its sandbox (calls run in process until
+  it listens), more only while every worker is busy (one per waiting call, one spare after 100 ms
+  of all-busy), and a worker beyond the first stops after 30 s idle. Sequential warm calls never
+  start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
+- WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
+  (`ReducerSandbox.runJob`); a worker runs them with the session's live worker-safe jets
+  (docs/KERNEL_WORKER.md "Jets on workers"). Not measured here: no jet ships in this repository;
+  Chronolog OS's wasmtime WASI jet on a worker is the case to measure (queued).
+- A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
+  the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
+  load (≈ 0.5 s from source in Node).
+
 ## QuickJS reducer invocation fixed cost
 
 Every `reduce`/`query`/`describe`/`onConflict`/`derive` call still runs in a fresh
@@ -703,7 +740,9 @@ Ideas evaluated and not done:
 
 ## QuickJS stack budget
 
-`QUICKJS_STACK_BYTES` (48 KiB top level, 8 KiB per nested `ctx.query()` runtime, 4 deep) is
+`QUICKJS_STACK_BYTES` (48 KiB top level; a nested `ctx.query()` runtime gets one byte per 8
+characters of its entry module's source, 8–32 KiB, within the 80 KiB the whole chain may hold,
+`quickjsNestedStackBytes`) is
 QuickJS's own shadow-stack limit, so the trap depth is deterministic: 276 plain JS frames at the
 top level (176 B/frame), identical on Node, Chromium, Firefox, WebKit and workerd
 (`pnpm test:quickjs-stack`; pinned in `quickjs-stack.test.ts`). The budget is bounded by
@@ -838,6 +877,76 @@ before ran at load ≈ 7–12, after at ≈ 3–5):
 The debounced local-cache persist still re-encodes the cache. Folding bounds active reducer
 replay, while persisted coverage, retained-resource roots and audit metadata can grow with history.
 
+## Authority jet: measured and deleted
+
+The Rust authority jet (`authority-jet.wasm`, `WasmAuthorityJet`) was measured against the incremental path
+(`IncrementalDatalogViews.syncBaseFactsSync`), the engine the page-log authority fold runs, before deciding
+whether to register it in the kernel `JetRegistry`. It was deleted, together with its loader, the `CDLG`
+compiler, `tools/build-authority-jet.mjs` and the `rust/authority-jet` crate. This is the measurement.
+
+Setup: Node 24, shared 16-core machine under load, with medians over repeated runs. The workloads were the
+attested and open admission presets, at 1k, 5k and 10k members. Answers were equal in every case. The
+"new member" column is the cost of one more admit: one incremental sync, against a full jet evaluation
+(the jet has no incremental mode).
+
+| Preset, members | cold incremental | cold reference | cold jet | new member, incremental | new member, jet | revoke, incremental |
+|---|---|---|---|---|---|---|
+| attested 1k | 1777 ms | 1990 ms | 2837 ms | 5.5 ms | 2124 ms | 8.3 ms |
+| attested 5k | 8901 ms | 8601 ms | 11933 ms | 26.6 ms | 11174 ms | 39.4 ms |
+| attested 10k | 21108 ms | 16745 ms | 19932 ms | 48.5 ms | 13825 ms | 58.0 ms |
+| open 1k | 473 ms | 437 ms | 354 ms | 1.2 ms | 319 ms | 2.0 ms |
+| open 5k | 2052 ms | 2228 ms | 2585 ms | 9.8 ms | 3049 ms | 12.1 ms |
+| open 10k | 4684 ms | 4587 ms | 5989 ms | 16.5 ms | 5932 ms | 29.0 ms |
+
+A cold fold of 2,000 attested facts applied one at a time takes 13.2 s incrementally. The jet took
+27.2 s for its first 200 facts.
+
+The decision rule was: delete the jet if it never wins, and dispatch it only on cold evaluation if it
+wins only there.
+
+- **Incremental.** The jet never wins: a new member costs 266 to 420 times more through it.
+- **Cold.** It wins once, on open at 1k, by 119 ms. Elsewhere it loses to the incremental path or to the
+  reference interpreter.
+- **Rotations** are incremental deltas under the authority model (`docs/AUTHORITY_MODEL.md` §10), so a
+  full re-evaluation is the wrong shape for them too.
+
+The measurement also shows that the incremental per-write cost grows with members, from 5.5 ms to 48.5 ms
+between 1k and 10k (attested). This is not jet-related. `config("authority_time")` changes on every fact,
+so every attestation's freshness is re-derived, and `LogAuthorityView.grants()` rebuilds a
+members × capabilities table on every authority change. The authority model removes both, and asserts
+equal per-write deltas at 1k and 10k (`docs/AUTHORITY_MODEL.md` §10).
+
+## Finality verifiers: calls and the authority-cut latency
+
+The finality runtime (docs/SOVEREIGN_DOMAINS.md §3) counts `finality.verifierCalls`,
+`finality.evaluations`, `finality.jetHits`, `finality.fuel`, `finality.violations` and
+`programs.loads`. `finality-budget.test.ts` asserts exact numbers on a real session:
+
+| Workload | verifier calls | evaluations | jet hits | program loads |
+|---|---|---|---|---|
+| 1,000 local writes | 0 | 0 | 0 | 0 |
+| 20 anchor statements | 20 | ≤ 20 | 20 | 0 |
+| 10 writes and statements in a domain bound to `'none'` | 0 | 0 | 0 | 0 |
+
+A write dated above every quiet bound costs no call, because no statement can list it yet. The
+anchor-quorum program compiles once per process in the background (`WebAssembly.compile`), from
+the first binding on. Meanwhile its jet answers. A session's open costs that one load, and later
+work costs none.
+
+**The authority-cut latency.** An application domain's cut never passes the authority domain's
+final cut (§7), and its signer sets and bindings are known only that far. A fact a committee
+domain's quorum lists in time is therefore accepted only once the authority domain is final past
+it. That takes the authority signers' first statement at least a slack after the fact. The added
+latency is the authority policy's `slackMs` plus at most one authority `intervalMs`.
+
+- **Measured.** In `log-finality.test.ts` ("finalizes with a committee quorum"), slack is 1,000 ms
+  and the owner signs every 100 ms. The quorum listed the fact as it was written, and it was
+  accepted 1,000 ms later. The test bounds the added time to [slack, slack + one interval] =
+  [1,000, 1,100] ms.
+- **Defaults.** With `DEFAULT_SETTLEMENT` on the authority domain (slack 600 s, interval 60 s), the
+  added latency is 10 to 11 minutes of wall time. It affects only `factStatus` and `whenFinal`:
+  writes and reads never wait for finality.
+
 ## Ordered SQLite insertion
 
 A public in-memory log held one schema migration and either 32 or 128 signed, materialized single-row inserts. A fresh observer loaded the same history before each measurement. The timed interval covered merging one previously signed insert through local materialization. A SQL query checked the final row count after the timer stopped. The benchmark alternates measurement order and excludes key generation, signing, bootstrap, query, and networking.
@@ -888,9 +997,9 @@ Measured on branch `perf-harness` (base `2207779f`) on the shared development ma
 
 - **Signature trace.** `vitest.bench.config.ts` instruments `@chronolog/protocol/primitives` for these runs only; the source is unchanged. Both signing paths and every verification request are reported to `bench/checks/sig-trace.ts`, which attributes each to a call site and an actor (service or member). It reports arithmetic verifications, memo hits, the verifications a deployment does (one per actor and signature) and same-actor repeats. The `perfCounters()` key `mldsa65.sign` counts only `signMLDSA65` with a key handle. It misses `signMLDSA65Sync`, which signs every fact, anchor, signal frame and signed request. Use the trace for sign counts.
 - **`op-costs.check.ts`.** Per operation, it counts signatures, signed bytes, verifications, service requests, HTTP-wire bytes, pushed bytes, link frames and bytes, device and service store writes and reads, SHA-256 bytes and QuickJS calls. It runs on a three-member page with a public and a private domain. The operations are: author a public or private fact, upload it, receive it through the service, a presence update, a signal frame, an admission at 5 and at 50 members, and receiving a fact over a peer link, with and without the receiver's pulls. Set `BENCH_TABLES=1` for call-site tables and `BENCH_JSON=<file>` for the numbers.
-- **`server-load.check.ts`.** This ports Track R's `log-server-load.test.ts` from branch `mailbox-rendezvous` to main, where it runs unchanged. It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
+- **`server-load.check.ts`.** This ports Track R's `log-server-load.test.ts` from branch `mailbox-rendezvous` to main, where it runs unchanged. It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup window has closed: the owner's closing statement, due `slackMs` (600 s) after the setup facts, and each member's one sync after it. That window's cost is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
 - **`no-finality-wait.check.ts`.** The settlement policy names one signer key that nobody holds, so the log never becomes final. These flows must finish within a time bound with zero `whenFinal` calls: author to own view, upload, receipt over a link, receipt through the service, a private write reaching a key holder, presence, the operation handle, and reopen. Flows that still wait are listed in `KNOWN_FINALITY_WAITS`. The check fails when a new flow starts waiting and when a listed flow stops waiting.
-- `tools/check-bench-regression.ts`'s key-delivery check had failed on main since key delivery started waiting for final authority. It now gives the log a 1 s host-notary window and waits for final authority before the counted delivery. `bench/pagelog.bench.ts` failed with "no checkpoint installed" because checkpoints are published only from the final prefix. Its log now uses the host notary with a 120 s window, and the writer waits for finality before the cold readers start. Shorter windows were too short. A 256-write batch takes more than 30 s under load, so the oldest writes were uploaded after an anchor past their time and refused as late: with 5,000 facts the reader stopped at 4,096 with a 1 s window and at 4,579 with a 30 s window.
+- `tools/check-bench-regression.ts`'s key-delivery check had failed on main since key delivery started waiting for final authority; it then waited for final authority before the counted delivery. Keys are now sealed on provisional admissions, so the check no longer waits: the next sync delivers them (6 requests at 1,000 members and 4 at 100, against 10 and 10 with the wait; 3 lockbox uploads either way). `bench/pagelog.bench.ts` failed with "no checkpoint installed" because checkpoints are published only from the final prefix. Its log now uses the host notary with a 120 s window, and the writer waits for finality before the cold readers start. Shorter windows were too short. A 256-write batch takes more than 30 s under load, so the oldest writes were uploaded after an anchor past their time and refused as late: with 5,000 facts the reader stopped at 4,096 with a 1 s window and at 4,579 with a 30 s window.
 - The `logSessionBatchedCatchup` check, after the key-delivery check, was stale in two ways. It authored commands with fixed 2023 times, so after the first sync's anchors the second batch was refused as late and every session folded only 15 of the 30 entries. And it expected a boot to fold nothing, but a boot now pulls every domain. The check now authors at current times, expects the boot to fold each entry once, and caps the next sync at N reducer calls (finding 5).
 
 ### Per-operation costs (three-member page, per operation or per fact carried)
@@ -980,3 +1089,147 @@ Per operation, from `BENCH_TABLES=1 pnpm vitest run --config vitest.bench.config
 | `members` (older stack) | admission mean 232, 579 and 2,156 ms at 100, 250 and 500 members. It grows with the roster; stopped at the 25-minute limit before 1,000 |
 | `content` | 16 MiB public pull 0.97–1.09 s, private 1.36–1.40 s |
 | `coldmerge` | N=200: merge 2.05 s (memory), 3.03 s (native) |
+
+## Where page load time goes (compute-pool phase 1, 2026-12-14)
+
+Measured before building one compute pool for deterministic work (verification, folds,
+derivations). Chronolog main `a20f857a` plus phase timers (`b4b2e02c`). The machine was shared
+(16 cores, load average 20-40), so read the wall times as noisy and compare counts.
+
+`bench/page-load.bench.ts`: a page log served over HTTP by a separate host process
+(`bench/page-load-host.ts`, `LogService` on `node:sqlite`). An owner and three members write
+2,400 facts across three domains: `notes` (public, `chronolog/sql`), `chat` (public, a ring
+module), and `team` (the private group, a ring module). The bench counts the facts the log held:
+notes 960, chat 840, team 600. A measured member opens each phase in a fresh process
+(`bench/page-load-device.ts`, `NativeBytesStore`) and syncs until it holds every final fact.
+Phase timers come from `perfCounters` (`*.ms`). Async timers overlap concurrent work, so they
+overstate CPU time. Per-call hot paths (CBOR encode and decode, SHA-256) are counted only, unless
+the bench runs with `--fine-timers` (`setFinePerfTimers`): timing them costs two clock reads per call. CPU time comes from the `--profile` CPU profiles, one category per sample by
+the nearest named frame (tendriller-perf `scripts/bench/profile-breakdown.mjs`).
+
+### In-process phases (Node 24, one process per open)
+
+| Phase | Ready | Busy CPU | Network | ML-DSA verify | Reduces | Notes |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| cold, checkpoints (admins) | 3.4 s | 0.9 s | 13 calls, 7.6 MB, 0.26 s outstanding | 402 / 176 ms (391 anchor statements) | 0 | install 51 ms, lockbox 19 ms |
+| warm reopen | 0.34-0.42 s | | 5 calls, 3.6 MB | 0 | 0 | authority refold 22-24 ms |
+| cold replay (trust none) | 49.3 s | 25.7 s | 15 calls, 24.1 MB, 2.7 s outstanding | 3,400 / 2.2 s | 2,401 | see below |
+| catch-up, 300 new facts | 9.1 s | 4.8 s | 9 calls, 6.4 MB, 1.2 s outstanding | 418 / 311 ms | 300 | |
+| warm after catch-up | 5.4 s | 5.5 s | 0 | 0 | 300 | main has no device fold snapshot: refolds the tail |
+
+CPU by kind of work (ms, profile samples):
+
+| Phase | QuickJS | domain fold (JS) | ML-DSA | SQLite | CBOR | authority | hashing | decryption | GC | other/root |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold, checkpoints | 83 | 9 | 199 | 31 | 70 | 23 | 21 | 16 | 51 | 339 |
+| cold replay | 10,076 | 5,948 | 2,297 | 1,321 | 1,127 | 411 | 573 | 525 | 554 | 2,134 |
+| catch-up 300 | 1,588 | 708 | 389 | 318 | 480 | 147 | 135 | 91 | 92 | 760 |
+| warm after catch-up | 2,533 | 993 | 21 | 471 | 552 | 196 | 139 | 52 | 107 | 344 |
+
+What the numbers say:
+
+- **A checkpointed cold open does almost no compute.** 0.9 s of the 3.4 s is CPU, and 391 of the
+  402 signature checks are the service's anchor statements. The rest of the time is waiting for
+  the host and the device's storage worker (`NativeBytesStore` answers each request in a
+  `postMessage` round trip; the profile shows ~100 ms gaps after `request@native.ts`). A pool
+  can't speed this path up. Fewer round trips, and verifying the anchor statements off the main
+  thread, can.
+- **Replay is reducer-bound.** Of 25.7 s busy, QuickJS takes 10.1 s and the fold's own JS 5.9 s.
+  4.7 s of the 16.4 s inside `reduce` is `LogAuthorityView.grants(cut)`. Its cache is keyed by
+  the exact cut, and each fact has its own cut, so 2,400 facts evaluate the authority 2,440 times
+  (`fold.authority.at`, 420 ms) and rebuild the grants table 2,400 times. Its inner loop is
+  `authorityAllows` → `ReferenceResult.has` → `tupleKeyHex`; encoding the values takes 1.3 s.
+  Grants only change at an authority fact or at a time rule's boundary. Caching them per register
+  snapshot and validity interval saves about a fifth of replay CPU without a pool.
+- **Signature checks are 2.3 s of replay** (3,400 checks, about 0.65 ms each). They're independent
+  per fact, so they're the first thing to spread over workers.
+- **The per-domain folds overlap.** `fold.rebuild:notes` 14.5 s, `chat` 12.3 s and `team` 4.3 s
+  run concurrently on one thread (async). A pool with one worker per domain (authority first)
+  runs them in parallel; each domain's fold stays sequential.
+- CAS body compression (`encodeCasBody` → zlib) takes 0.9 s of replay on the main thread.
+- No jets were registered on these pages: `jet.resolve` 0, `jet.hit` 0, `jet.audit` 0.
+
+### Memory per worker (`bench/worker-memory.bench.ts`, Node 24)
+
+| Workers | RSS increase, empty workers | RSS increase, QuickJS + SQLite-wasm loaded (2,000-row table) |
+| ---: | ---: | ---: |
+| 1 | 27 MB | 223 MB |
+| 2 | 33 MB | 297 MB |
+| 4 | 77 MB | 543 MB |
+
+The slope is about 17 MB per empty worker and about 107 MB per loaded worker. QuickJS plus
+SQLite-wasm with a 2,000-row table adds about 90 MB, of which about 43 MB is JS heap and 135-152 MB
+is external (wasm memory) in the first worker. At `hardwareConcurrency - 1` workers on an 8-core
+laptop, a loaded pool costs about 750 MB. So the pool keeps domain engines warm only in workers
+that fold that domain, and verification workers load neither QuickJS nor SQLite.
+
+### Browser (Tendriller, Chromium)
+
+Queued (the owner runs measurements): tendriller-perf `scripts/bench/run.mjs --scenarios large
+--large-gap 300 --cpu-profile` against a Tendriller built on this branch, then
+`scripts/bench/profile-breakdown.mjs` on the profiles, per thread (page, session worker).
+
+
+## One worker pool (phase 2, 2026-12-14)
+
+A device runs reducer calls, derivation jobs and **compute tasks** on one pool: the reducer
+host's (`WorkerReducerHost`, docs/KERNEL_WORKER.md "Scheduling" and "Compute tasks"). A compute
+task (`@chronolog/kernel` `compute-pool.ts`) is a pure function of its input, named by `kind`, with
+no sandbox, CAS or host reads, so a worker that ran only tasks never loads QuickJS or SQLite.
+Where any of them runs never changes its answer: on a worker, or on the calling thread through the
+in-process endpoint, which serves the same protocol.
+
+- **Size.** At most `computePoolCap()` active workers: `hardwareConcurrency - 1`, at least 1, and 1
+  on a phone. A worker waiting on a nested run (a `derive` or `topicQuery` host read) does not
+  count, up to a ceiling of the cap plus `nestedWorkers` (8). Past the ceiling, a nested run runs in
+  process instead of waiting for a worker it may itself hold.
+- **Priority.** `own` (this device's writes and queries) > `ingest` > `verify` (backlog) > `long`
+  (derivation jobs, Linux boots). A freed worker takes the most urgent waiting call, first come
+  first served within one. When every worker the cap allows runs long work, `own` and `ingest`
+  work runs in process rather than wait (on a phone, the only worker booting Linux). Priority is
+  scheduling only: it is never posted, keyed or hashed.
+- **Order.** Tasks with the same `chain` run one after another, so one domain's fold stays
+  sequential at any pool size. `runBatch` returns results in input order.
+- **Jets.** One dispatch wherever a run happens (`worker-jets.ts`): the session registry sends a
+  worker its live worker-safe jets and audit rate; the worker resolves and audits as the session
+  would, and reports hits, audits and quarantines back.
+- **Messages.** Structured clones; a `transfer` list moves buffers. No SharedArrayBuffer.
+
+**Signature checks run on the pool first.** A worker checks signatures with the one acceptance
+rule (`verifyMLDSA65Sync`) and returns a receipt for each signature it accepted
+(`collectMLDSA65Receipts`). The session adds the receipts to its verification memo
+(`acceptMLDSA65Receipts`), and its unchanged checks then find them there.
+
+The pool never decides what is accepted. A signature without a receipt, such as a forgery or one
+past the batch limit (half the 4,096-entry memo), is checked on the session thread as before. A page
+log uses its reducer host for this (`OpenLogApplicationOptions.reducerHost`, the default host
+otherwise; `LogSessionOptions.computePool` for a bare session), for these sources:
+- a service page of entries;
+- its anchor statements;
+- a peer's facts, envelopes (outer signature) and anchor statements.
+
+A pool whose workers don't listen yet is skipped, because the session thread would only do the
+same work earlier while the caller waits. A pool without workers runs the same path in process.
+
+`reducer-pool-scheduling.test.ts` checks that a reader's peer ingest of the authority, 12 notes with
+one forged fact, and the anchors with one forged statement comes out identical in four setups: no
+pool, in process, one worker and two workers. The comparison covers accepted, added and rejected
+facts, state, final commands and statuses. With workers, the session thread checks exactly the
+two forgeries (`mldsa65.verify` 2). Without workers, it checks every signature once. Mutations are
+in `tools/mutations/hosts.json`.
+
+Not yet on the pool:
+- **Per-domain folds and pinned programs** as compute tasks (`chain` gives per-domain order).
+- **The inner signature of a private fact.** It is checked after decryption.
+
+Measure with `pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --pool N --json out.json`.
+Here `N` is the most workers (a `createSourceReducerHost({ maxWorkers: N })` as the reader's
+`reducerHost`); 0, or leaving it out, runs the default host in process, with no prewarm. The
+summary line reports these counters per phase:
+- session-thread `verifies`;
+- `poolVerifies` (`pool.worker:mldsa65.verify`);
+- `receipts`;
+- `jetHits` and `jetAudits`;
+- `rssMB`.
+
+Numbers on the unified pool: queued (CHECK REQUEST, page-load `--pool 0/1/4`).

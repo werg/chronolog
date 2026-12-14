@@ -24,6 +24,7 @@ import {
   DEFAULT_NANODA_MAX_FUEL,
   NANODA_VERIFIER_REF,
 } from './lean.js'
+import { ledgerPolicy } from './lean.fixture.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REAL_LEAN_EXPORT_PATH = resolve(HERE, '../../../specs/lean/ledger-v1.export')
@@ -197,6 +198,7 @@ export const ledger = {
 };
 `
       const realExport = new Uint8Array(await readFile(REAL_LEAN_EXPORT_PATH))
+      const policy = await ledgerPolicy(cas, realExport)
       const srcTree = await putTreeDag(cas, { 'ledger.ts': source })
       const { extracted, certRef } = await buildProofCertBundle({
         cas,
@@ -204,7 +206,8 @@ export const ledger = {
         entrySource: source,
         exportName: 'ledger',
         leanExportBytes: realExport,
-        theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+        theorems: policy.requiredTheorems,
+        axioms: policy.axioms,
       })
 
       const drv = await putDerivationNode(cas, {
@@ -219,7 +222,9 @@ export const ledger = {
           entryPath: 'ledger.ts',
           exportName: 'ledger',
           contractHash: extracted.contractHash,
-          theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+          theorems: policy.requiredTheorems,
+          envHash: policy.expectedEnvHash,
+          axioms: policy.axioms,
         },
         limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
         verifiable: true,
@@ -246,7 +251,9 @@ export const ledger = {
           entryPath: 'ledger.ts',
           exportName: 'ledger',
           contractHash: extracted.contractHash,
-          theorems: ['Chronolog.Verified.ledger.noOverdraft'],
+          theorems: policy.requiredTheorems,
+          envHash: policy.expectedEnvHash,
+          axioms: policy.axioms,
         },
         limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
         verifiable: true,

@@ -6,6 +6,8 @@ import { mldsa65PublicKeyFromSeedSync, verifyMLDSA65MuSync, protocolInvariant, u
 
 /** One signature implementation for protocol, sessions and deterministic reducers. */
 export { verifyMLDSA65Sync, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
+/** Signature receipts between tiers one host controls (a compute worker and its session). */
+export { acceptMLDSA65Receipts, collectMLDSA65Receipts, MLDSA65_VERIFY_MEMO_ENTRIES } from '@chronolog/protocol/primitives'
 
 /** Synchronous HMAC-SHA256 for pure deterministic QuickJS reducers. */
 export function hmacSha256Sync(key: Uint8Array, message: Uint8Array): Uint8Array {
@@ -37,6 +39,11 @@ export function mldsa65Representative(publicKey: Uint8Array, message: Uint8Array
   const context = utf8(SIGNING_CONTEXT)
   const tr = mldsa65PublicKeyBinding(publicKey)
   return shake256(concatBytes(tr, Uint8Array.of(0, context.length), context, Uint8Array.from(message)), { dkLen: 64 })
+}
+
+/** SHAKE256 to 64 bytes: the ML-DSA statement entries' hash (`tr`, `SHAKE256(sig)`, chunk digests). */
+export function shake256x64(...parts: readonly Uint8Array[]): Uint8Array {
+  return shake256(concatBytes(...parts), { dkLen: 64 })
 }
 
 /** FIPS 204 tr: the public-key binding included in the message representative. */

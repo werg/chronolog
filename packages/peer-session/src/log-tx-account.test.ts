@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { ANYONE } from '@chronolog/authority'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -21,12 +22,10 @@ describe('tx.account: the account a write was signed in as', () => {
   it('every device of one account writes as it; a device without one, and anyone\'s write, as none; a signed-in guest as its own', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['who'] }],
-      admissionPreset: 'attestedAdmission',
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['who'] }],
       trustedIssuers: [host.identity.publicKeyHex],
-      defaultSelfAdmitRole: 'writer',
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -63,7 +62,7 @@ describe('tx.account: the account a write was signed in as', () => {
     expect(await last()).toBe('acct:ada')
 
     // A signed-in guest writes as its credential's account; anyone's write as none
-    await owned.setGuestWrites({ who: 'anyone', topics: ['who'] })
+    await owned.grant({ subject: ANYONE, role: 'writer', target: 'topic:who' })
     const visitorId = createLogIdentity()
     const visitor = await open(visitorId)
     visitor.writeAsGuest({ accountId: 'acct:grace', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitorId.publicKeyHex, accountId: 'acct:grace', issuedAtMs: Date.now() }) })

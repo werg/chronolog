@@ -16,14 +16,19 @@
 \* Assumptions: execution is deterministic; a run that observes the same values computes the same
 \* output (read-set completeness); a dishonest claim that holds for the drive is challenged by some
 \* executing replica before its challenge window closes.
+\*
+\* A challenged claim is never taken again as a claim's word: a trusting replica that rewinds it
+\* executes the command (a page log's verifier re-executes an overturned answer, `onOverturn`).
 EXTENDS Naturals
 VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify
 vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Replicas == {"paranoid", "truster"}
-Standings == [roleOrPrincipal : BOOLEAN, accountListed : BOOLEAN, verifiedGuest : BOOLEAN,
-              bannedAccount : BOOLEAN, guestWrites : BOOLEAN, openDeciders : BOOLEAN]
-CanDecide(s) == ~s.bannedAccount /\ (s.roleOrPrincipal \/
-  (s.guestWrites /\ ((s.accountListed /\ s.verifiedGuest) \/ s.openDeciders)))
+\* The signer's standing (docs/AUTHORITY_MODEL.md): whether some grant gives it `decide` on the page,
+\* whether that grant reaches it only through its sign-in (a grant to `@signed-in` or to its
+\* account, for a key that has not joined), whether its fact carries a verified credential for that
+\* sign-in, and whether its key or account is banned.
+Standings == [holdsDecide : BOOLEAN, viaSignIn : BOOLEAN, verifiedCredential : BOOLEAN, banned : BOOLEAN]
+CanDecide(s) == ~s.banned /\ s.holdsDecide /\ (s.viaSignIn => s.verifiedCredential)
 decider == CanDecide(standing)
 Other(o) == IF o = "accept" THEN "reject" ELSE "accept"
 \* The command's outcome on the drive at version v: it depends on v only if it read the written file.
@@ -42,12 +47,12 @@ Init ==
   /\ effectVerify \in {"always", "never"} /\ checkpointVerify \in {"always", "never"}
 Execute(r) ==
   /\ basis[r] = "none" /\ ~missing[r]
-  /\ (r = "paranoid" \/ ~Valid \/ ~decider)
+  /\ (r = "paranoid" \/ ~Valid \/ ~decider \/ challenged)
   /\ out' = [out EXCEPT ![r] = Truth(at)]
   /\ basis' = [basis EXCEPT ![r] = "executed"]
   /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 FoldClaim(r) ==
-  /\ basis[r] = "none" /\ r = "truster" /\ Valid /\ decider
+  /\ basis[r] = "none" /\ r = "truster" /\ Valid /\ decider /\ ~challenged
   /\ out' = [out EXCEPT ![r] = Claimed]
   /\ basis' = [basis EXCEPT ![r] = "claimed"]
   /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
@@ -93,9 +98,9 @@ TypeOK ==
 \* A replica's result is final when it executed, or took a claim whose window closed unchallenged.
 Final(r) == basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged)
 ParanoidNeverFromClaims == basis["paranoid"] # "claimed"
-NoBannedAccountClaim == \A r \in Replicas : basis[r] = "claimed" => ~standing.bannedAccount
-AllowlistRequiresCredential == \A r \in Replicas :
-  (basis[r] = "claimed" /\ ~standing.roleOrPrincipal /\ ~standing.openDeciders) => standing.verifiedGuest
+NoBannedClaim == \A r \in Replicas : basis[r] = "claimed" => ~standing.banned
+SignInRequiresCredential == \A r \in Replicas :
+  (basis[r] = "claimed" /\ standing.viaSignIn) => standing.verifiedCredential
 ClaimRequiresDecider == \A r \in Replicas : basis[r] = "claimed" => decider
 \* An irreversible release rests on a claim only when the replica opted out of verifying it, and the
 \* claim's window closed unchallenged.

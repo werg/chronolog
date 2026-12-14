@@ -1,75 +1,57 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, generateSigningKeyPair, MLDSA65_PUBLIC_KEY_BYTES, operationIdDigest, type JsonValue, type LogGenesis, type OperationCore } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { TopicKernel, type KernelOperationInput } from '../kernel.js'
-import { seedStandardModules } from '../std-modules.js'
+import { generateSigningKeyPair, MLDSA65_PUBLIC_KEY_BYTES, type JsonValue } from '@chronolog/protocol'
+import { standardSandbox } from './standard-sandbox.fixture.js'
 import { branchAdmissionFromMembers, branchAdmissionOf, branchAttestedAccount, branchAttestedGroups, type BranchAdmissionMemberLike } from '@chronolog/protocol'
 
 interface Context { topic(name: string): unknown; can(role: string, key: string): boolean }
-// The std programs bundle this very module; a reducer reads admission through branchAdmissionOf(ctx).
-const rules = {
-  branchAttestedAccount: (ctx: Context, key: string) => branchAttestedAccount(branchAdmissionOf(ctx), key),
-  branchAttestedGroups: (ctx: Context, principal: { keys: string[] }) => branchAttestedGroups(branchAdmissionOf(ctx), principal),
-}
 const attestedBranchGroups = (principal: { keys: string[] }, members: readonly BranchAdmissionMemberLike[]) => branchAttestedGroups(branchAdmissionFromMembers(members), principal)
 
 describe('ML-DSA-65 branch identities', () => {
-  it('uses the full admitted key in flat, bucketed and nested account/group policies', () => {
+  it('a host reads attested accounts and groups from admitted records; a reducer reads no topic and knows administrators only', () => {
     const key = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES)
     const member: BranchAdmissionMemberLike = { publicKey: key, attested: { accountId: 'owner', attestation: { payload: { publicKey: key, groups: ['github-team:Example/Review'] } } } }
-    const expected = attestedBranchGroups({ keys: [key] }, [member])
-    expect([...expected]).toEqual(['github-team:example/review'])
-    for (const members of [{ [key]: member }, { ab: { [key]: member } }, { a: { b: { [key]: member } } }]) {
-      const ctx: Context = { topic: () => ({ members }), can: () => false }
-      expect(rules.branchAttestedAccount(ctx, key)).toBe('owner')
-      expect(rules.branchAttestedGroups(ctx, { keys: [key] })).toEqual(expected)
-      const other = key.slice(0, -2) + 'cd'
-      expect(rules.branchAttestedAccount(ctx, other)).toBeNull()
-      expect(rules.branchAttestedGroups(ctx, { keys: [other] })).toEqual(new Set())
-    }
+    const host = branchAdmissionFromMembers([member])
+    expect(branchAttestedAccount(host, key)).toBe('owner')
+    expect([...attestedBranchGroups({ keys: [key] }, [member])]).toEqual(['github-team:example/review'])
+    const other = key.slice(0, -2) + 'cd'
+    expect(branchAttestedAccount(host, other)).toBeNull()
+    expect(attestedBranchGroups({ keys: [other] }, [member])).toEqual(new Set())
     for (const bad of [key.slice(0, 64), key.toUpperCase(), 'zz' + key.slice(2)]) {
       const malformed = { ...member, publicKey: bad, attested: { ...member.attested, attestation: { payload: { publicKey: bad, groups: ['forged'] } } } }
-      const ctx: Context = { topic: () => ({ members: { [bad]: malformed, [bad.slice(0, 2)]: { [bad]: malformed } } }), can: () => false }
-      expect(rules.branchAttestedAccount(ctx, bad)).toBeNull()
-      expect(rules.branchAttestedGroups(ctx, { keys: [bad] })).toEqual(new Set())
+      expect(branchAttestedAccount(branchAdmissionFromMembers([malformed]), bad)).toBeNull()
       expect(attestedBranchGroups({ keys: [bad] }, [malformed])).toEqual(new Set())
     }
+    // A page log's reducer context has no admitted records: the reducer view never reads a topic
+    const topics: string[] = []
+    const ctx: Context = { topic: name => { topics.push(name); return { members: { [key]: member } } }, can: (role, k) => role === 'administrator' && k === key }
+    const reducer = branchAdmissionOf(ctx)
+    expect(reducer.isAdministrator(key)).toBe(true)
+    expect(reducer.isAdministrator(other)).toBe(false)
+    expect(branchAttestedAccount(reducer, key)).toBeNull()
+    expect(branchAttestedGroups(reducer, { keys: [key] })).toEqual(new Set())
+    expect(topics).toEqual([])
   })
 
   it('accepts complete publication owner, writer, reader and route keys and rejects malformed substitutions', async () => {
     const admin = await generateSigningKeyPair(), member = await generateSigningKeyPair()
     const adminId = bytesToHex(admin.publicKeyBytes), memberId = bytesToHex(member.publicKeyBytes)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const genesis: LogGenesis = { version: 1, privateLog: false, salt: new Uint8Array(16).fill(13),
-      limits: { maxMemoryBytes: 32 * 1024 * 1024, maxTopicStateBytes: 1_048_576, maxUpdatesPerOp: 16, maxFuel: 500_000 },
-      initialTopics: {
-        $reducers: { runtime: { ...DEFAULT_RUNTIME_MANIFEST }, imports: await seedStandardModules(cas), topics: {
-          $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, $publications: { module: 'chronolog/publications', export: 'signedReleases' },
-        } },
-        $admission: { members: { [adminId]: { publicKey: adminId, reader: true, writer: true, administrator: true }, [memberId]: { publicKey: memberId, reader: true, writer: true } }, admission: null },
-      },
-    }
-    const kernel = new TopicKernel({ genesis, cas }), ops: KernelOperationInput[] = []
-    const run = async (input: JsonValue) => {
-      const core: OperationCore = { version: 1, logId: kernel.logId, author: admin.publicKeyBytes, operationId: `branch-${ops.length}`, authorTimestampMs: BigInt(ops.length + 1), nonce: new Uint8Array(16).fill(ops.length), visibility: 'public', updates: [{ topic: '$publications', input }] }
-      const opId = operationIdDigest(core); ops.push({ core, opId })
-      return (await kernel.materialize(ops)).outcomes.find(outcome => outcome.opId === bytesToHex(opId))!
-    }
+    const vm = await standardSandbox({}, { [adminId]: ['administrator', 'publisher', 'writer', 'reader', 'member'], [memberId]: ['writer', 'reader', 'member'] })
+    const run = (input: JsonValue) => vm.reduce('$publications', adminId, input)
     const policy = { kind: 'personal', owner: { publicKey: memberId }, write: { mode: 'restricted', keys: [memberId] }, read: { mode: 'restricted', keys: [memberId] } }
     try {
-      expect((await run({ action: 'configureBranch', branch: 'personal', policy })).outcome).toBe('accepted')
-      expect((await run({ action: 'setRoute', target: `pk:${memberId}`, branch: 'personal' })).outcome).toBe('accepted')
-      const state = kernel.topic('$publications') as { branches: Record<string, { policy: JsonValue }>; routes: Record<string, string> }
+      expect(await run({ action: 'configureBranch', branch: 'personal', policy })).toMatchObject({ ok: true })
+      expect(await run({ action: 'setRoute', target: `pk:${memberId}`, branch: 'personal' })).toMatchObject({ ok: true })
+      const state = vm.topic('$publications') as { branches: Record<string, { policy: JsonValue }>; routes: Record<string, string> }
       expect(state.branches.personal!.policy).toMatchObject(policy)
       expect(state.routes[`pk:${memberId}`]).toBe('personal')
       for (const key of [memberId.slice(0, 64), memberId.toUpperCase(), 'zz' + memberId.slice(2)]) {
         for (const invalid of [{ ...policy, owner: { publicKey: key } }, { ...policy, write: { mode: 'restricted', keys: [key] } }, { ...policy, read: { mode: 'restricted', keys: [key] } }]) {
-          expect((await run({ action: 'configureBranch', branch: 'personal', policy: invalid })).rejectionCode).toBe('invalid_branch_policy')
+          expect(await run({ action: 'configureBranch', branch: 'personal', policy: invalid })).toMatchObject({ ok: false, code: 'invalid_branch_policy' })
         }
-        expect((await run({ action: 'setRoute', target: `pk:${key}`, branch: 'personal' })).rejectionCode).toBe('invalid_route_target')
+        expect(await run({ action: 'setRoute', target: `pk:${key}`, branch: 'personal' })).toMatchObject({ ok: false, code: 'invalid_route_target' })
       }
-      expect((await run({ action: 'retain', key: '11'.repeat(32), roots: ['22'.repeat(32)] })).outcome).toBe('accepted')
-    } finally { kernel.sandbox.dispose() }
+      expect(await run({ action: 'retain', key: '11'.repeat(32), roots: ['22'.repeat(32)] })).toMatchObject({ ok: true })
+    } finally { vm.dispose() }
   })
 })

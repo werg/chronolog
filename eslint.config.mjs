@@ -51,6 +51,34 @@ export default tseslint.config(
     },
   },
   {
+    // Compiling and instantiating WebAssembly goes through @chronolog/canonical's wasm-compile.ts
+    // (counted; large modules compile asynchronously off a session thread's critical path)
+    files: ["**/*.{ts,tsx,mts,cts}"],
+    ignores: [
+      "**/*.test.ts",
+      "**/*.fixture.ts",
+      "packages/canonical/src/wasm-compile.ts",
+      "packages/materializer/src/pinned-continuation-fixture.ts",
+      "packages/materializer/src/wasm-continuation-prototype.ts",
+      "packages/verify/src/worker-jets-fixture.ts",
+      "tools/prototypes/compile-native-wasm-continuation.ts",
+      "tools/prototypes/native-continuation-inventory.ts",
+    ],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "NewExpression[callee.object.name='WebAssembly'][callee.property.name=/^(Module|Instance)$/]",
+          message: "Use compileWasm / compileWasmSync / instantiateWasm from @chronolog/canonical (wasm-compile.ts).",
+        },
+        {
+          selector: "CallExpression[callee.object.name='WebAssembly'][callee.property.name=/^(compile|instantiate|compileStreaming|instantiateStreaming)$/]",
+          message: "Use compileWasm / instantiateWasmAsync from @chronolog/canonical (wasm-compile.ts).",
+        },
+      ],
+    },
+  },
+  {
     files: ["**/*.test.ts", "**/*.test.tsx", "test/**/*.ts"],
     rules: {
       "@typescript-eslint/no-unsafe-argument": "off",

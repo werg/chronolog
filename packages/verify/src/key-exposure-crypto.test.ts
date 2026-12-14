@@ -3,12 +3,11 @@ import fc from 'fast-check'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { deriveEpochMailboxKeyPair, signMLDSA65Sync } from '@chronolog/crypto'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import type { AdmissionEvidence } from '@chronolog/authority'
-import { keyExposureKey, keyExposureValues, signKeyExposure, verifiedKeyExposures, type KeyExposure } from '../../materializer/src/key-exposure.js'
+import { keyExposureKey, keyExposureValues, signKeyExposure, verifiedKeyExposures, type EvidenceRecord, type KeyExposure } from '../../materializer/src/key-exposure.js'
 
 const logId = '11'.repeat(32), group = '22'.repeat(32)
 const recipient = { publicKey: '33'.repeat(1952), wrapKey: '66'.repeat(1184) }
-const evidence = (value: KeyExposure) => value as unknown as AdmissionEvidence
+const evidence = (value: KeyExposure) => value as unknown as EvidenceRecord
 const different = (hex: string) => (hex[0] === '0' ? '1' : '0') + hex.slice(1)
 
 describe('independently authenticated key exposure', () => {

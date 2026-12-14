@@ -1,6 +1,6 @@
 /**
  * Layer 3: guest facts and guest content uploads (`putContent`) against the log's guest budget. A
- * log's `guest_writes.limits` cap, per fixed window of `windowMs`, how many guest facts each key,
+ * log's `guest_limits` cap, per fixed window of `windowMs`, how many guest facts each key,
  * each signed-in account (over all its keys) and all guests of the log together may write, counted
  * in windows of their author time among the log's guest facts alone: every replica counts them so
  * (log-guest-quota.ts), and the service refuses a fact past a limit as `quota`. A guest's upload
@@ -63,7 +63,7 @@ const scenario = fc.record({
   startOffset: fc.nat({ max: 59_999 }),
 }).chain(s => fc.record({ s: fc.constant(s), steps: fc.array(step(s.windowMs), { minLength: 1, maxLength: 18 }) }))
 
-/** Window-history model of `guest_writes.limits`: what was admitted, and when. */
+/** Window-history model of `guest_limits`: what was admitted, and when. */
 class GuestBudgetModel {
   readonly #admitted: { readonly window: number; readonly t: number; readonly id: string; readonly key: number; readonly account: string | null; readonly fact: boolean }[] = []
   constructor(readonly limits: Required<Pick<GuestLimits, 'windowMs' | 'perKey' | 'perAccount' | 'perLog'>>) {}
@@ -126,11 +126,15 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const clock = { ms: BASE_MS + s.startOffset }
   const { api, service } = serviceOver(transport, () => clock.ms)
   const owner = createLogIdentity()
-  const genesis = await createLog(api, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
+  // Invitation-only but for the guest grant below: only `book` takes guest writes
+  const genesis = await createLog(api, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perLog: s.perLog }
   const opened = await api.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: clock.ms,
-    assertions: [{ relation: 'guest_writes', guestWrites: { who: s.who, topics: ['book'], limits } }] }))
+    assertions: [
+      { relation: 'grant', subject: s.who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' },
+      { relation: 'guest_limits', limits },
+    ] }))
   expect(opened.ok, JSON.stringify(opened)).toBe(true)
 
   const keys: LogPrincipalIdentity[] = GUEST_ACCOUNTS.map(() => createLogIdentity())

@@ -138,9 +138,9 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, { settlement: quickFinality(host),
+    const genesis = await createLog(host, { finality: quickFinality(host),
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
 
@@ -260,8 +260,8 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
-    const genesis = await createLog(host, { settlement: quickFinality(host), creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['tool'] }],
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice,
+      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
     })
     const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: { mode: 'execute' }, attest: false } })

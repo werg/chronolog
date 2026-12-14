@@ -1,0 +1,23 @@
+{
+  "format": "chronolog-page-replay-wasm/v1",
+  "statement": "chronolog_sequence_page_core::replay_projection",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "maxMemoryBytes": 536870912,
+  "sources": [
+    "proofs/common/scripts/rustc-reproducible.sh",
+    "proofs/mldsa-air/plan/Cargo.toml",
+    "proofs/mldsa-air/plan/src/lib.rs",
+    "proofs/sequence/page/core/Cargo.toml",
+    "proofs/sequence/page/core/src/lib.rs",
+    "proofs/sequence/page/core/src/mldsa65.rs",
+    "proofs/sequence/page/core/src/shared.rs",
+    "rust-toolchain.toml",
+    "rust/page-replay/Cargo.lock",
+    "rust/page-replay/Cargo.toml",
+    "rust/page-replay/src/lib.rs"
+  ],
+  "sourceSha256": "5a52fd5984c23d9c93fd3c7795e0095c9672e5ef1952e90b890e43fe1715ac6e",
+  "wasmSha256": "f72a93adcd1654c81e0ed1080b5da62fdf863195751b7a39bd73417702c0ceb8",
+  "casRef": "cas:sha256-33d1317d536a4e2cf5305ac807031f6c1a69840ff6649695db3fe6c1593556a1"
+}

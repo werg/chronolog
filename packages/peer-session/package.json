@@ -10,18 +10,17 @@
     "./webrtc": "./src/webrtc.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
-    "./testing": "./src/testing.ts",
     "./mirror": "./src/mirror.ts",
     "./workerd-plugin": "./src/workerd-plugin.ts",
     "./reducer-worker": "./src/reducer-worker.ts",
-    "./effects": "./src/effects.ts",
-    "./consensus": "./src/consensus.ts",
+    "./testing": "./src/log-testing.ts",
+    "./effects": "./src/log-effects.ts",
     "./proofs": "./src/proofs.ts",
-    "./settlement": "./src/settlement.ts",
+    "./canonical": "./src/canonical.ts",
     "./log-service": "./src/log-service.ts",
     "./signing": "./src/signing.ts",
     "./reducer-types": "./src/reducer-types.ts",
-    "./reducer-env": "../materializer/reducer-env.d.ts"
+    "./reducer-env": "./reducer-env.d.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",
@@ -34,7 +33,6 @@
     "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
-    "@chronolog/signals": "workspace:*",
     "chronolog-db": "workspace:*",
     "@chronolog/transport-webrtc": "workspace:*"
   },

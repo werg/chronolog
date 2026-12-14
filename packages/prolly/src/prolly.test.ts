@@ -3,9 +3,12 @@ import {
   bytesToHex,
   compareBytes,
   concatBytes,
+  encodeCanonicalCbor,
   equalBytes,
+  hexToBytes,
   sha256Sync,
   utf8,
+  type CborValue,
 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { CasNode, CasPartition } from '@chronolog/records'
@@ -20,13 +23,16 @@ import {
   encodeProllyKey,
   encodeProllyProof,
   getProllyEntry,
+  getProllyEntrySync,
   getProllyRootInfo,
   getProllyValueHash,
   hashProllyKey,
   hasProllyEntry,
+  isProllyMissingNodeError,
   mutateProllyTree,
   mutateProllyTreeSync,
   PROLLY_NODE_FORMAT,
+  ProllyMissingNodeError,
   proveAbsence,
   proveInclusion,
   proveProllyLookup,
@@ -835,6 +841,37 @@ describe('@chronolog/prolly', () => {
 })
 
 describe('prolly values that name CAS references', () => {
+  it('links nested binary CasRefs and ASCII references once across builds, edits and proofs', async () => {
+    const cas = createTestCas()
+    const a = await cas.put(utf8('first'), [], 'public')
+    const b = await cas.put(utf8('second'), [], 'public')
+    const c = await cas.put(utf8('third'), [], 'public')
+    const value = encodeCanonicalCbor(new Map<string, CborValue>([
+      ['nested', [[['cas', hexToBytes(a)]], new Map<string, CborValue>([['ref', ['cas', hexToBytes(b)]]])]],
+      ['text', [`cas:sha256-${b}`, `cas:sha256-${c}`]],
+      ['ignored', [['cas', new Uint8Array(31)], ['cas', new Uint8Array(32), null], ['other', new Uint8Array(32)]]],
+    ]))
+    expect(prollyValueLinks(value)).toEqual([a, b, c].sort())
+    const key = utf8('entry')
+    const root = await buildProllyTree(cas, [{ key, value }])
+    const empty = await createEmptyProllyTree(cas)
+    expect(await setProllyEntry(cas, empty, key, value)).toBe(root)
+    expect(mutateProllyTreeSync(cas, empty, [{ type: 'set', key, value }])).toBe(root)
+    expect((await cas.reachable([root])).has(a)).toBe(true)
+    expect(verifyProllyProof(root, (await proveInclusion(cas, root, key))!).valid).toBe(true)
+  })
+
+  it('ignores raw, malformed, noncanonical and too-deep binary envelopes', () => {
+    let ref: CborValue = ['cas', new Uint8Array(32)]
+    const encoded = encodeCanonicalCbor(ref)
+    expect(prollyValueLinks(encoded)).toEqual(['0'.repeat(64)])
+    expect(prollyValueLinks(utf8('["cas","text"]'))).toEqual([])
+    expect(prollyValueLinks(concatBytes(encoded, Uint8Array.of(0)))).toEqual([])
+    expect(prollyValueLinks(concatBytes(Uint8Array.of(0x98, 2), encoded.slice(1)))).toEqual([])
+    for (let i = 0; i < 32; i++) ref = [ref]
+    expect(prollyValueLinks(encodeCanonicalCbor(ref))).toEqual([])
+  })
+
   it('link the references, so a tree root\'s closure holds what its values name', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const body = await cas.put(utf8('file body'), [], 'public')
@@ -853,6 +890,28 @@ describe('prolly values that name CAS references', () => {
     expect(mutateProllyTreeSync(cas, empty, [{ type: 'set', key: utf8('/f'), value }])).toBe(root)
     const proof = await proveInclusion(cas, root, utf8('/f'))
     expect(verifyProllyProof(root, proof!, { expectedValue: value }).valid).toBe(true)
+  })
+})
+
+describe('missing prolly nodes', () => {
+  it('identifies missing nodes and value blobs on async, sync and proof paths', async () => {
+    const full = createTestCas()
+    const key = utf8('k')
+    const root = await buildProllyTree(full, [{ key, value: utf8('v') }])
+    const valueHash = (await getProllyValueHash(full, root, key))!
+    const sparse = createTestCas()
+    for (const [hash, kind] of [[root, 'node'], [valueHash, 'value']] as const) {
+      const expected = { code: 'PROLLY_NODE_MISSING', hash, kind, message: `PROLLY_NODE_MISSING: ${hash}` }
+      await expect(getProllyEntry(sparse, root, key)).rejects.toMatchObject(expected)
+      await expect(getProllyEntry(sparse, root, key)).rejects.toBeInstanceOf(ProllyMissingNodeError)
+      await expect(proveInclusion(sparse, root, key)).rejects.toMatchObject(expected)
+      expect(() => getProllyEntrySync(sparse, root, key)).toThrowError(expect.objectContaining(expected))
+      if (kind === 'node') {
+        const nodes = await full.collectSubgraph([root])
+        await sparse.putManyVerified(nodes.filter(n => n.hash !== valueHash))
+      }
+    }
+    expect(isProllyMissingNodeError(new Error('PROLLY_NODE_MISSING'))).toBe(false)
   })
 })
 

@@ -1,7 +1,7 @@
 import type { SigningPrivateKey } from './primitives.js'
 import { signMLDSA65 } from './primitives.js'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from './v2.js'
+import { canonicalJson, type JsonValue } from './json.js'
 import { verifyMLDSA65Sync } from './primitives.js'
 
 /**
@@ -153,4 +153,11 @@ export function createDerivationChallenge(claim: SignedClaim, recomputedOutput: 
     action: 'challenge', drvRef: claim.payload.drvRef!, claimedOutput: claim.payload.outputRef, recomputedOutput, challenger,
     claim: structuredClone(claim),
   }
+}
+
+export type ReplayPartition = 'log' | 'public'
+
+/** Public replays certify control state. Whole-log replays certify application state. */
+export function replayClaimKind(partition: ReplayPartition): 'state' | 'control' {
+  return partition === 'public' ? 'control' : 'state'
 }

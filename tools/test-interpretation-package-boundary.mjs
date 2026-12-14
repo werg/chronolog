@@ -16,57 +16,32 @@ await writeFile(join(consumer, 'package.json'), JSON.stringify({ name: 'chronolo
 execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: consumer, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] });
 const probe = `
 import assert from 'node:assert/strict';
-import { importSigningPrivateKey } from '@chronolog/authority';
-import * as authority from '@chronolog/authority/interpretation';
-import { signSettlementStatement } from '@chronolog/authority/settlement';
-import { MemoryBytesStore, openApplicationDevice, createLogGenesis, createApplicationSession, decodeSignedOperation } from '@chronolog/peer-session';
-import * as native from '@chronolog/peer-session/native';
-import * as consensus from '@chronolog/peer-session/consensus';
-const key = await importSigningPrivateKey(new Uint8Array(32).fill(91));
-const signer = Buffer.from(key.publicKey()).toString('hex');
-const store = new MemoryBytesStore();
-const device = await openApplicationDevice({ store, create: true });
-const genesis = await createLogGenesis({ privateLog: false, executionEnvironment: 'on-log', creator: { publicKey: device.identity.publicKey },
-  consensus: { partition: 'log', members: [signer], threshold: 1 },
-  imports: { app: 'import {defineReducer} from "chronolog/reducer"; export default defineReducer({initialState:[],commands:{add:{input:{type:"integer"},run(s,v){return [...s,v];}}},queries:{values:{input:{type:"null"},run(s){return s;}}}});' },
-  topics: { values: { module: 'app' } } });
-const session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes });
+import { decodeSignedFact, encodeSignedFact, signFact } from '@chronolog/peer-session';
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session';
+const host = new LogService();
+const identity = createLogIdentity();
+const genesis = await createLog(host, { creator: identity });
+const app = await LogApplicationSession.open({ host, identity, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 });
 try {
-  const operation = await session.command('values:add', 7, { operationId: 'boundary-command', authorTimestampMs: 1n });
-  await operation.materialized();
-  const prepared = await session.admission.prepareSettlement({ throughMs: 1 });
-  assert.equal(prepared.kind, 'prepared');
-  const signature = await signSettlementStatement(prepared.statement, key);
-  assert.equal(session.admission.consensus().frontier, null);
-  const corrupt = { ...signature, signature: signature.signature.slice(2) };
-  try { await session.admission.submitEvidence([{ kind:'settlement', payload:prepared.statement, data:{commit:{signatures:[corrupt]},readiness:null} }]); } catch {}
-  assert.equal(session.admission.consensus().frontier, null);
-  await session.admission.submitEvidence([{ kind:'settlement', payload:prepared.statement, data:{commit:{signatures:[signature]},readiness:null} }]);
-  const settled = await session.settledReadView();
-  assert.equal(settled.kind, 'settled');
-  try { assert.equal(settled.capture.stability, 'prefix'); assert.deepEqual(await settled.capture.view.query('values',{query:'values',arguments:null}),[7]); }
-  finally { settled.capture.release(); }
-  const facts = await session.exportFacts({ includePrivateCas: true });
-  const cas = new native.ContentAddressedStore({ store, scope: genesis.logId });
-  const computation = await native.PreparedInterpretation.prepare({ kernel: { genesis: genesis.genesisBytes, cas }, facts: facts.publicOps.map(decodeSignedOperation) });
-  assert.equal(computation.kind, 'prepared');
-  try {
-    const verified = await computation.candidate.verify();
-    assert.equal(verified.kind, 'verified');
-    assert.equal(native.isVerifiedRevision(verified.accepted), true);
-    assert.equal(native.isVerifiedRevision(structuredClone(verified.accepted)), false);
-    assert.equal(authority.isVerifiedRevision(verified.accepted), false);
-    const published = await computation.candidate.publishProposal();
-    assert.equal(published.kind,'published');
-    const replay = await native.preparePublishedInterpretationProposal({kernel:{genesis:genesis.genesisBytes,cas},root:published.root});
-    assert.equal(replay.kind,'prepared');
-    try { assert.deepEqual(replay.candidate.revision,computation.candidate.revision); } finally { replay.candidate.dispose(); }
-  } finally { computation.candidate.dispose(); }
-  for (const name of ['attachConsensusDriver','SessionConsensusDriver','createWasiProtocolEngine']) assert.equal(typeof consensus[name],'function',name);
-  for (const name of ['RaftReplica','BftReplica','ProtocolInterpretationHost','RevisionFrontierStore','verifyDecisionCertificate']) assert.equal(native[name],undefined,name);
-  console.log(JSON.stringify({ passed:true, actualSessionSettlement:true, foreignPortableSignatureVerifiedOnLog:true, malformedProofRejected:true,
-    sameOwnerComputation:true, foreignAndSerializedTokensRejected:true, sessionConsensusExports:true, obsoleteAuthorityAPIsAbsent:true }));
-} finally { await session.close(); await device.close(); }
+  await app.sync();
+  const source = 'export default { reduce(state, tx) { return { ok: true, state: state + tx.payload } } }';
+  const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(source), [], 'public');
+  await app.bindTopic({ topic: 'app', module, initialState: 0 });
+  app.setOnline(false);
+  const signed = signFact({
+    v: 1, author: identity.publicKey, authorTime: app.session.nextAuthorTime('public'),
+    target: { kind: 'log', logId: genesis.logId }, label: 'public',
+    parts: [{ kind: 'command', topic: 'app', command: 'add', input: 7 }],
+  }, identity.signingSeed);
+  const fact = decodeSignedFact(encodeSignedFact(signed));
+  const corrupt = structuredClone(fact);
+  corrupt.signature[0] ^= 1;
+  assert.equal((await app.session.ingestPeerFacts('public', [corrupt])).rejected, 1);
+  assert.equal((await app.session.ingestPeerFacts('public', [fact])).added.length, 1);
+  assert.equal((await app.session.ingestPeerFacts('public', [fact])).added.length, 0);
+  assert.equal(app.topic('app'), 7);
+  console.log(JSON.stringify({ passed: true, foreignSignedFactVerified: true, tamperingRejected: true, duplicateIgnored: true }));
+} finally { await app.close(); }
 `;
 await writeFile(join(consumer, 'probe.mjs'), probe);
 const output = execFileSync(process.execPath, ['probe.mjs'], { cwd: consumer, timeout: 30_000, encoding: 'utf8' });

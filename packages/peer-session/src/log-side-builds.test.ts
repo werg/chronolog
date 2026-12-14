@@ -36,7 +36,7 @@ const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 async function page(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['proc'] }] })
+  const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device with its own content store and local store, and the builds it kept there */

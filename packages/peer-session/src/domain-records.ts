@@ -1,0 +1,297 @@
+/**
+ * Domain records (docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
+ *
+ * The genesis states each domain's initial record (its lane, finality and privacy) and the rule set
+ * the log starts under; the authority domain rotates them later (`domain_lane`, `domain_finality`,
+ * `domain_privacy`, `authority_rules`). This module holds the shapes' checks, shared by `createLog`,
+ * the genesis check and the authority fold, so that all three refuse the same records.
+ */
+import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
+import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
+import type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
+import { REGISTRY_NAME, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
+
+/** The position the genesis seeds every authority register at (`from` of a register's first segment). */
+export const GENESIS_POSITION = 0
+
+/** Most fuel one fact may spend folding when its domain names no `factFuel` (`ctx.meter` units). */
+export const DEFAULT_FACT_FUEL = 1_000_000
+/** The most a domain's `factFuel` may be. */
+export const MAX_FACT_FUEL = 100_000_000
+
+/** The most UTF-8 bytes an authority rule set's source may carry inline. */
+export const RULE_SOURCE_MAX_BYTES = 64 * 1024
+
+export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
+  content: 'public',
+  authorTime: 'shown',
+  author: 'shown',
+  hostView: 'store-and-relay',
+  disclosure: Object.freeze({ exports: 'none' }),
+})
+
+/** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default). */
+export function anchorBinding(policy: SettlementPolicy = DEFAULT_SETTLEMENT): VerifierBinding {
+  return { verifier: 'anchor-quorum', policy }
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !(v instanceof Map)
+const onlyKeys = (v: Record<string, unknown>, allowed: readonly string[]): boolean =>
+  Object.keys(v).every(k => allowed.includes(k))
+
+const DOMAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
+const TOPIC_NAME = /^[^\s\0]{1,256}$/u
+const GROUP_LABEL = /^(?:default|[0-9a-f]{64})$/u
+const MAX_TOPICS = 1024
+
+/** Why `lane` cannot be used (`DOMAIN_LANE_INVALID`, `DOMAIN_LANE_UNSUPPORTED`), or null. */
+export function laneProblem(lane: unknown): string | null {
+  if (lane === 'authored-order') return null
+  if (lane === 'settled-sequence') return 'DOMAIN_LANE_UNSUPPORTED: the settled-sequence lane is not supported yet'
+  return `DOMAIN_LANE_INVALID: ${String(lane)}`
+}
+
+/** The most registry names one domain lists. */
+const MAX_USES = 64
+
+/**
+ * Why `binding` is not a verifier binding, or null: a 'finality' registry name (resolved by the fold
+ * where the binding starts) with a valid, plain anchor policy.
+ */
+export function verifierBindingProblem(binding: unknown): string | null {
+  if (!isPlainObject(binding) || !onlyKeys(binding, ['verifier', 'policy'])) return 'a binding is { verifier, policy }'
+  if (typeof binding['verifier'] !== 'string' || !REGISTRY_NAME.test(binding['verifier'])) return `unknown verifier ${String(binding['verifier'])}`
+  const policy = binding['policy']
+  if (policy !== 'none') {
+    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])) return 'malformed policy'
+    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'keys'])) return 'malformed policy signers'
+  }
+  return settlementPolicyProblem(policy as SettlementPolicy)
+}
+
+/** Why `privacy` is not a domain privacy record (every field, nothing else), or null. */
+export function domainPrivacyProblem(privacy: unknown): string | null {
+  if (!isPlainObject(privacy) || !onlyKeys(privacy, ['content', 'authorTime', 'author', 'hostView', 'disclosure'])) return 'malformed privacy'
+  const content = privacy['content']
+  if (content !== 'public') {
+    if (!isPlainObject(content) || !onlyKeys(content, ['group']) || typeof content['group'] !== 'string' || !GROUP_LABEL.test(content['group'])) {
+      return "content is 'public' or { group } with a key-group label"
+    }
+  }
+  if (privacy['authorTime'] !== 'shown' && privacy['authorTime'] !== 'sealed') return "authorTime is 'shown' or 'sealed'"
+  if (privacy['author'] !== 'shown' && privacy['author'] !== 'pseudonym') return "author is 'shown' or 'pseudonym'"
+  if (privacy['hostView'] !== 'store-and-relay' && privacy['hostView'] !== 'opaque') return "hostView is 'store-and-relay' or 'opaque'"
+  const disclosure = privacy['disclosure']
+  if (!isPlainObject(disclosure) || !onlyKeys(disclosure, ['exports']) || !['none', 'consented', 'public'].includes(disclosure['exports'] as string)) {
+    return "disclosure is { exports: 'none' | 'consented' | 'public' }"
+  }
+  return null
+}
+
+/**
+ * Why `uses` is not a list of registry names a domain uses, or null: at most 64, ascending and
+ * distinct (one encoding per set, as the authority registers commit it).
+ */
+export function usesProblem(uses: unknown): string | null {
+  if (!Array.isArray(uses) || uses.length > MAX_USES || !uses.every(n => typeof n === 'string' && REGISTRY_NAME.test(n))) {
+    return `uses is a list of at most ${MAX_USES} registry names`
+  }
+  for (let i = 1; i < uses.length; i++) {
+    if (!((uses[i - 1] as string) < (uses[i] as string))) return 'uses is ascending and distinct'
+  }
+  return null
+}
+
+/**
+ * Why a genesis binding cannot start a domain, or null: its verifier must be a standard 'finality'
+ * entry (a log's own entries come after its genesis) the domain lists.
+ */
+function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[]): string | null {
+  if (STANDARD_REGISTRY.get(binding.verifier)?.registry !== 'finality') return `REGISTRY_NAME_UNKNOWN: no finality verifier ${binding.verifier}`
+  if (!uses.includes(binding.verifier)) return `REGISTRY_NAME_UNLISTED: ${binding.verifier} is not listed`
+  return null
+}
+
+/** Why `fuel` cannot be a domain's `factFuel` (`DOMAIN_FACT_FUEL_INVALID`), or null. */
+export function factFuelProblem(fuel: unknown): string | null {
+  if (fuel === undefined) return null
+  if (typeof fuel !== 'number' || !Number.isSafeInteger(fuel) || fuel <= 0 || fuel > MAX_FACT_FUEL) {
+    return `DOMAIN_FACT_FUEL_INVALID: factFuel must be an integer in 1..${MAX_FACT_FUEL}`
+  }
+  return null
+}
+
+/** Why `record` is not a valid domain record, or null (prefixed with its refusal code). */
+export function domainRecordProblem(record: unknown): string | null {
+  if (!isPlainObject(record) || !onlyKeys(record, ['domain', 'topics', 'isDefaultDomain', 'lane', 'finality', 'privacy', 'factFuel', 'uses'])) {
+    return 'DOMAIN_RECORD_INVALID: malformed domain record'
+  }
+  const { domain, topics } = record
+  if (typeof domain !== 'string' || !DOMAIN_NAME.test(domain)) return `DOMAIN_RECORD_INVALID: domain name ${String(domain)}`
+  if (!Array.isArray(topics) || topics.length > MAX_TOPICS || !topics.every(t => typeof t === 'string' && TOPIC_NAME.test(t)) || new Set(topics).size !== topics.length) {
+    return `DOMAIN_RECORD_INVALID: topics of ${domain}`
+  }
+  if (typeof record['isDefaultDomain'] !== 'boolean') return `DOMAIN_RECORD_INVALID: isDefaultDomain of ${domain}`
+  const lane = laneProblem(record['lane'])
+  if (lane !== null) return lane
+  const finality = verifierBindingProblem(record['finality'])
+  if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${domain}: ${finality}`
+  const privacy = domainPrivacyProblem(record['privacy'])
+  if (privacy !== null) return `DOMAIN_PRIVACY_INVALID: ${domain}: ${privacy}`
+  const uses = usesProblem(record['uses'])
+  if (uses !== null) return `DOMAIN_RECORD_INVALID: ${domain}: ${uses}`
+  return factFuelProblem(record['factFuel'])
+}
+
+/**
+ * Why a genesis's records cannot start a log, or null: each domain record valid, names distinct and
+ * not the authority domain's, topics in one domain each, the rule set the standard one, and the
+ * authority domain's finality a valid binding.
+ */
+export function genesisRecordsProblem(genesis: {
+  readonly authorityRules: unknown
+  readonly authorityFinality: unknown
+  readonly domains: unknown
+}, authorityDomain: string): string | null {
+  if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
+  const finality = verifierBindingProblem(genesis.authorityFinality)
+  if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
+  const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
+  if (authorityBinding !== null) return authorityBinding
+  if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
+  const names = new Set<string>([authorityDomain])
+  const topics = new Set<string>()
+  for (const record of genesis.domains as unknown[]) {
+    const problem = domainRecordProblem(record)
+    if (problem !== null) return problem
+    const r = record as DomainRecord
+    const binding = genesisBindingProblem(r.finality, r.uses)
+    if (binding !== null) return binding
+    if (names.has(r.domain)) return `DOMAIN_RECORD_INVALID: domain ${r.domain} is named twice or is reserved`
+    names.add(r.domain)
+    for (const t of r.topics) {
+      if (topics.has(t)) return `DOMAIN_RECORD_INVALID: topic ${t} is in two domains`
+      topics.add(t)
+    }
+  }
+  return null
+}
+
+/** Throw the refusal `genesisRecordsProblem` names, if any. */
+export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsProblem>[0], authorityDomain: string): void {
+  const problem = genesisRecordsProblem(genesis, authorityDomain)
+  if (problem !== null) throw new Error(problem)
+}
+
+/** A domain's record from `createLog`'s options: defaults filled in, then checked (throws its refusal code). */
+const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'lane', 'finality', 'privacy', 'factFuel', 'uses'])
+const DOMAIN_PRIVACY_OPTIONS = optionKeys<DomainPrivacy>()(['content', 'authorTime', 'author', 'hostView', 'disclosure'])
+const CONTENT_GROUP_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
+const DISCLOSURE_OPTIONS = optionKeys<DomainPrivacy['disclosure']>()(['exports'])
+
+/** Refuse a domain's options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
+function assertDomainOptions(options: DomainOptions): void {
+  const where = `domain ${String(options?.domain)}`
+  assertKnownOptions(options, DOMAIN_OPTIONS, where)
+  assertSettlementOptions(options.finality, `${where} finality`)
+  assertKnownOptions(options.privacy, DOMAIN_PRIVACY_OPTIONS, `${where} privacy`)
+  assertKnownOptions(options.privacy?.content, CONTENT_GROUP_OPTIONS, `${where} privacy.content`)
+  assertKnownOptions(options.privacy?.disclosure, DISCLOSURE_OPTIONS, `${where} privacy.disclosure`)
+}
+
+export function domainRecordOf(options: DomainOptions, finality: SettlementPolicy = DEFAULT_SETTLEMENT): DomainRecord {
+  assertDomainOptions(options)
+  const record: DomainRecord = {
+    domain: options.domain,
+    topics: [...options.topics],
+    isDefaultDomain: options.isDefaultDomain ?? false,
+    lane: options.lane ?? 'authored-order',
+    finality: anchorBinding(options.finality ?? finality),
+    privacy: {
+      ...DEFAULT_DOMAIN_PRIVACY,
+      ...options.privacy,
+      disclosure: { ...(options.privacy?.disclosure ?? DEFAULT_DOMAIN_PRIVACY.disclosure) },
+    },
+    ...(options.factFuel !== undefined ? { factFuel: options.factFuel } : {}),
+    uses: [...(options.uses ?? STANDARD_USES)],
+  }
+  const problem = domainRecordProblem(record)
+  if (problem !== null) throw new Error(problem)
+  return record
+}
+
+/** `createLog`'s options for a domain that starts as `record` does (a copy of a log keeps its domains). */
+export function domainOptionsOf(record: DomainRecord): DomainOptions {
+  return {
+    domain: record.domain,
+    topics: record.topics,
+    isDefaultDomain: record.isDefaultDomain,
+    lane: record.lane,
+    finality: record.finality.policy,
+    privacy: record.privacy,
+    ...(record.factFuel !== undefined ? { factFuel: record.factFuel } : {}),
+    uses: record.uses,
+  }
+}
+
+/** The fact label a domain's content travels under: `public`, or its key group. */
+export function domainLabel(record: Pick<DomainRecord, 'privacy'>): FactLabel
+export function domainLabel(record: Pick<DomainRecord, 'privacy'> | undefined): FactLabel | undefined
+export function domainLabel(record: Pick<DomainRecord, 'privacy'> | undefined): FactLabel | undefined {
+  if (record === undefined) return undefined
+  const content = record.privacy.content
+  return content === 'public' ? 'public' : content.group
+}
+
+/** A domain's per-fact fuel budget. */
+export function factFuelOf(record: Pick<DomainRecord, 'factFuel'> | undefined): number {
+  return record?.factFuel ?? DEFAULT_FACT_FUEL
+}
+
+/**
+ * What a domain's fold engine is built from: its name, label and topics, its log (and the log's
+ * family root, once its genesis is known), and a cost schedule whose per-fact cap admits the
+ * domain's `factFuel` (the default schedule while it fits).
+ */
+export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId: string; readonly familyRootLogId?: string }): {
+  readonly domain: string
+  readonly label: FactLabel
+  readonly isDefaultDomain: boolean
+  readonly topics: readonly string[]
+  readonly logId: string
+  readonly familyRootLogId?: string
+  readonly costSchedule?: CostSchedule
+} {
+  const fuel = factFuelOf(record)
+  return {
+    domain: record.domain,
+    label: domainLabel(record),
+    isDefaultDomain: record.isDefaultDomain,
+    topics: record.topics,
+    logId: log.logId,
+    ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
+    ...(fuel > DEFAULT_COST_SCHEDULE.perFactMaxFuel ? {
+      costSchedule: {
+        ...DEFAULT_COST_SCHEDULE,
+        perFactMaxFuel: fuel,
+        perStatementMaxFuel: Math.max(DEFAULT_COST_SCHEDULE.perStatementMaxFuel, fuel),
+      },
+    } : {}),
+  }
+}
+
+/** The segment in force at `position`: the last starting at or before it (the first one before any). */
+export function segmentAt<S extends { readonly from: number }>(segments: readonly S[] | undefined, position: number): S | undefined {
+  if (segments === undefined || segments.length === 0) return undefined
+  let found = segments[0]!
+  for (const s of segments) {
+    if (s.from > position) break
+    found = s
+  }
+  return found
+}
+
+export type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }

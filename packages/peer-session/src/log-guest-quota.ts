@@ -1,5 +1,5 @@
 /**
- * Guest write limits (`guest_writes.limits`), decided from the facts themselves: every replica and
+ * Guest write limits (`guest_limits`), decided from the facts themselves: every replica and
  * the service count each guest's facts per key, per signed-in account and for all guests of the log
  * together, in windows of the facts' author time (`floor(authorTime / windowMs)`), in authored order
  * `(authorTime, factId)`; a key new to the log at a fact's time counts against `perNewKey`. A fact past a limit is excluded (refused as `quota`) and counts toward
@@ -7,8 +7,8 @@
  * not on when or how they arrived (service, peer link, restore), nor on any service clock.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { encodeSignedFact, type SignedFact } from '@chronolog/kernel'
-import { guestLimitsOf, guestStanding, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
+import { encodeSignedFact, importedFactOf, type SignedFact } from '@chronolog/kernel'
+import { guestLimitsOf, guestStanding, opensGuestWrites, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
 
 /** One guest fact as the limits count it. */
 export interface GuestQuotaItem {
@@ -29,32 +29,38 @@ export interface GuestQuotaItem {
 export const GUEST_QUOTA_CODE = 'quota'
 
 /**
- * `fact` as the guest limits count it, or null when they do not: it carries no command, the log
- * takes no guest writes at its time, its author may write there as a member, or it lacks guest
- * standing for one of its commands (the fold refuses it as unauthorized; it is not a guest write).
- * `regs` are the authority registers through the fact's author time; `isWriter` whether its author
- * may write a topic then.
+ * `fact` as the guest limits count it, or null when they do not: it carries no command, no grant
+ * opens a topic to non-members at its time (`opensGuestWrites`), or for one of its commands its
+ * author has no guest standing (`guestStanding`: a joined device writes as itself, a member, and an
+ * unjoined key without `write` is refused by the fold as unauthorized) or its write joins an open
+ * page (`joins`: `write` on the page itself, a member's write). As the fold judges it: a guest is
+ * a key that has not joined whose `write` comes only from a grant below the page, so a topic grant
+ * to `@anyone` or `@signed-in` never makes it a member. `regs` are the authority registers through
+ * the fact's author time. An import (`importedFactOf`) counts as the command it carries, written
+ * by that command's author at the import's author time.
  */
 export function guestQuotaItem(
   id: string,
   fact: SignedFact,
-  genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>,
-  regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
-  isWriter: (authorHex: string, topic: string) => boolean,
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
 ): GuestQuotaItem | null {
-  if (regs.guestWrites === null) return null
-  const topics = fact.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
+  if (!opensGuestWrites(regs)) return null
+  // An import counts as its command's author writing here, at the import's place: in the window of
+  // the import's author time, like any guest write dated then (the original's window is long closed)
+  const imported = importedFactOf(fact)
+  const writing: SignedFact = imported === null ? fact : { ...imported, target: fact.target }
+  const topics = writing.parts.flatMap(p => (p.kind === 'command' ? [p.topic] : []))
   if (topics.length === 0) return null
-  const key = bytesToHex(fact.author)
-  if (isWriter(key, topics[0]!)) return null
+  const key = bytesToHex(writing.author)
   const t = fact.authorTime ?? 0
   let account: string | null = null
   for (const topic of topics) {
-    const standing = guestStanding(genesis, regs, fact, topic, t)
-    if (standing === undefined) return null
+    const standing = guestStanding(genesis, regs, writing, topic, t)
+    if (standing === undefined || standing.joins !== undefined) return null
     account = standing.account
   }
-  return { id, t, key, account, bytes: encodeSignedFact(fact).byteLength, limits: guestLimitsOf(regs.guestWrites) }
+  return { id, t, key, account, bytes: encodeSignedFact(imported ?? fact).byteLength, limits: guestLimitsOf(regs.guestLimits) }
 }
 
 const compare = (a: GuestQuotaItem, b: GuestQuotaItem) => a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)

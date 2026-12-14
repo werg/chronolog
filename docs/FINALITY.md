@@ -1,9 +1,7 @@
 # Order and finality without a trusted clock
 
 Status: design for page logs (`LogSession`, `LogApplicationSession`, `LogService`), implemented on
-the `optional-notary` branch. It replaces the timestamp-receipt notary (`a070a4d6`). The last part of
-this page keeps the input-settlement rules of the older `ApplicationSession`, which were in
-`FINALITY_DESIGN.md`.
+the `optional-notary` branch. It replaces the timestamp-receipt notary (`a070a4d6`).
 
 A page log needs no server to order, fold or finalize its facts. The order is the one the authors
 sign. Finality is optional evidence from signers that the log names in its genesis. A service can
@@ -60,8 +58,8 @@ of them, but doesn't have to be.
 
 Authored order is `(authorTime, factId)` for every domain, including the authority domain. A fact's
 author time is part of what its author signs. Envelopes of a private domain carry the inner fact's
-author time in clear unless metadata is hardened. With hardened metadata a replica learns it only by
-decrypting the envelope, and a blind signer doesn't learn it.
+author time in clear unless the domain's privacy seals it (`privacy.authorTime: 'sealed'`). Then a
+replica learns it only by decrypting the envelope, and a blind signer doesn't learn it.
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
 anchor time it holds for the domain + 1, newest fact time it holds in the domain or the authority
@@ -88,8 +86,8 @@ again on a later sync.
 **Arrival order is removed.** `order: 'arrival'` made the notary's receipt times the order, so it
 needed a trusted clock by definition. Anchors already bound backdating, which is what arrival order
 was used for. A domain that needs an order agreed by others, not the order its authors signed, needs
-consensus on a sequence. That is the `ApplicationSession` consensus contract described at the end
-of this page, not a page-log mode. `DomainSpec.order` is deleted.
+consensus on a sequence: a `settled-sequence` lane ([sovereign domains](SOVEREIGN_DOMAINS.md#2-ordering-lanes)),
+not arrival order. `DomainSpec.order` is deleted.
 
 ## Anchor statements
 
@@ -160,10 +158,13 @@ every replica that holds them, and it never changes.
 
 A fact authored before the genesis (`authorTime < genesis.createdAtMs`, a missing time counting as 0)
 is **refused** (`before_genesis`) with no vote at all: it is no fact of this log, every replica
-refuses it the moment it holds it, and a listing of it holds nothing back. A session will not author
-one (`AUTHOR_TIME_BEFORE_GENESIS`, and its own clock is clamped up to the genesis), and a service
-refuses to store one (`BEFORE_GENESIS`). A family import of a parent's fact dated before a copy was
-created is refused the same way: the copy's signers could only have vetoed it as late.
+refuses it the moment it holds it, and a listing of it holds nothing back. The anchor-quorum
+verifier applies this rule from its context's `genesisMs`, which a session passes from its genesis.
+A session will not author one (`AUTHOR_TIME_BEFORE_GENESIS`, and its own clock is clamped up to the
+genesis), and a service refuses to store one (`BEFORE_GENESIS`). A family import of a parent's
+fact dated before a copy was created is refused the same way: the copy's base holds it already.
+An import itself is dated when the copy's device signs it, so it is never late, however old the
+command it carries ([forks](FORKS.md#fork-families-following-and-merging)).
 
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
@@ -174,7 +175,7 @@ A signer equivocates when it shows two replicas different chains. Replicas detec
 meet and ignore that signer from the fork on, but until then each replica decides from the chain it
 holds. With `v = n - q + 1`, an accepting and a refusing quorum overlap in one signer, so a single
 equivocator could have one replica accept a fact (it listed it in time there) and another refuse it
-(it passed the window without it there). TLC found this (`specs/tla/AnchorFinality.tla`,
+(it passed the window without it there). TLC found this (`specs/tla/VerifierFinality.tla`,
 `DecisionAgreement`); each tolerated equivocator therefore adds one veto to the refusal quorum.
 
 | Policy | Tolerated `e` (default) |
@@ -238,7 +239,8 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ### Guest limits
 
-A log that takes guest writes (`guest_writes`) limits them per window of `limits.windowMs`: each
+A log that takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`) limits
+them by its `guest_limits` per window of `limits.windowMs`: each
 guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
 (`perLog`), and each fact's size (`maxFactBytes`). A key new to the log writes at most `perNewKey`
 per window (default 5, never more than `perKey`) while `newKeyMs` is set (default 0, off; at most
@@ -260,6 +262,23 @@ link or by restore. A quota refusal is a decision like `late`: the fact does not
 the cut (a signer listing it does not hold the cut back), and a member signing anchor statements
 does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
 so while a log takes guest writes its public domains share one final cut: the least of theirs.
+
+**The closed window.** A quota decision is made for good only at or before the shared cut. There,
+every timely fact of every public domain is held and decided, so the count is a function of the
+evidence alone. Past the cut a guest fact counted now may still be displaced by an earlier-authored
+one that arrives late in a domain whose cut lags. So each replica keeps two views:
+- **Provisional:** counted over every held fact. A fact past a limit is kept out of the live fold
+  and of listings, and `refusalOf` reports it as `quota` at once. This is how a guest's third write
+  in a window is refused immediately, before any cut.
+- **Committed:** the provisional refusals at or before the shared cut. These go to the verifier,
+  which never proposes them, and into the decision map as `refused`. The limits count in authored
+  order, and a fact's standing depends only on the facts authored before it in its window. So for a
+  fact at or before the cut, this equals counting the closed window alone.
+
+A guest fact past the shared cut stays undecided in the decision map, whatever a leading domain's
+verifier decided, and its status shows `provisional`. It is never shown accepted and then refused,
+or refused and then accepted. Replicas that received the facts in different orders reach the same
+decisions. A change in the provisional count folds the other public domains again.
 
 The quota decision is made before any fold and only removes facts from what folds, so every way a
 device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
@@ -307,8 +326,12 @@ happened: it does not fold when delivered again, and the service never sequences
 
 ## Policies
 
-The genesis carries the policy. `settlement` applies to every domain, including the authority
-domain, and `DomainSpec.settlement` can override it for one application domain:
+Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
+so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis seeds each
+domain's binding and the authority domain's (`authorityFinality`), and an admin rotates one with a
+`domain_finality` authority fact, which `seal` with action `finality` can freeze
+([sovereign domains](SOVEREIGN_DOMAINS.md)). `createLog`'s `finality` option is the policy of the
+authority domain and of every domain that names none of its own (`DomainOptions.finality`):
 
 ```ts
 type SettlementPolicy =
@@ -430,7 +453,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Checkpoints | `NotaryCheckpoint` at a receipt cut, plus `lastAuthorKey` to detect reinsertion | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen and `lastAuthorKey` is gone |
 | Persistence | Receipted entries, notary cursors and bases | Facts, anchor statements, service cursors and checkpoint bases |
 | Recovery (`restoreHost`) | Notary identity required, receipts replayed | An owner or admin pushes the facts and statements it holds to an empty service, each signer's latest statement with the opening (`completeRestore`), so a service that signs for the log resumes its own chain after it and never signs a position twice. A device that boots hands the service each signer's latest statement it lacks, which a restored service also resumes after. A device with a service signs nothing before it has read the service's statements once (a boot or a pull), so the same key on an emptied store resumes its chain too |
-| Family imports (`importFamilyFacts`) | Folded at receipt time, so an author admitted before the import could write | Folded at the fact's own author time, under the copy's authority at that time. `admitAuthors: role` admits each refused author from just before its earliest refused fact. A fact behind the copy's closed window is refused as late, so a copy follows its parent within the window |
+| Family imports (`importFamilyFacts`) | Folded at receipt time, so an author admitted before the import could write | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | Two Negentropy sets (receipted, unreceipted) | One set of facts per domain, items `(authorTime, id)`, plus anchor statements |
 | Guest attestation clock | Authority fold at receipt time, data fold at author time | Author time in both. Expiry is bounded by the open window |
 | Exported views and foreign imports | Cut signed by the source's notary at service time | Cut `(logId, domain, viewName, cutTimeMs, viewRoot)` signed by the source log's creator (the key its genesis names, so an importer checks it without the source's authority). The service computes the root (`draftExportedView`), the creator signs it, and the service stores the signed cut |
@@ -564,7 +587,7 @@ An observation may also cite an anchor statement (by its hash) to show the facts
 known to that signer by the statement's `atMs`. That citation adds evidence about time, bounded by
 the signer's trust as described above. It is optional, and leaving it out changes nothing about what
 the observation covers. An anchor statement's `covers` list is itself such a coverage statement, made
-by a settlement signer. A verifier that wants finality checks the domain's policy and the statements
+by a signer of the domain's finality policy. A verifier that wants finality checks the domain's policy and the statements
 as `LogSession.finality` does. A verifier that only wants coverage checks the fact ids or the
 frontier digest.
 
@@ -574,8 +597,12 @@ Chronolog OS and Tendriller migrate as follows.
 
 | Removed or changed | Replacement |
 | --- | --- |
-| `DomainLogGenesis.notaryPublicKeyHex`, `watermarkLagMs` | `settlement: SettlementPolicy` (log level), `DomainSpec.settlement` |
-| `CreateDomainLogOptions.watermarkLagMs` | `settlement` |
+| `DomainLogGenesis.notaryPublicKeyHex`, `watermarkLagMs` | `authorityFinality` and each `DomainRecord.finality` (`VerifierBinding`), rotated by `domain_finality` |
+| `CreateDomainLogOptions.watermarkLagMs` | `finality` (and `DomainOptions.finality`) |
+| `DomainLogGenesis.settlement`, `DomainSpec.settlement`, `settlementOf` | `authorityFinality`, `DomainRecord.finality`, `finalityOf(registers, domain)` |
+| `DomainLogGenesis.admissionPreset`, `CreateDomainLogOptions.admissionPreset` | `authorityRules` (a `STANDARD_RULES` ref), `CreateDomainLogOptions.rules` |
+| `DomainLogGenesis.trustAxes`, `LogSessionOptions.trustAxes` and `hideMetadata`, `LogSession.trustAxes` | `DomainRecord.privacy` (`authorTime: 'sealed'`, `author: 'pseudonym'`, `hostView`), `metadataHiddenAt`, `LogSession.privacyAt` |
+| `DomainSpec` (`label`) | `DomainRecord` (`privacy.content`), `domainLabel(record)` |
 | `DomainSpec.order` (`'arrival'` and `'authored'`) | Removed: every domain is authored |
 | `LogServiceInfo.notaryPublicKeyHex` | `anchorKeyHex?` (a service's anchoring key) and `issuerPublicKeyHex?` (guest join attestations). `trustedIssuers` defaults to the service's issuer key |
 | `NotaryReceipt`, `signNotaryReceipt`, `verifyNotaryReceipt`, `compareReceipt`, `validReceiptedEntry`, `evaluateNotaryAuthority`, `notaryTimeKey`, `DEFAULT_NOTARY_WATERMARK_LAG_MS` | `AnchorStatement`, `signAnchorStatement`, `verifyAnchorStatement`, `validLogEntry`, `evaluateLogAuthority` (authored order), `logTimeKey`, `DEFAULT_SETTLEMENT`, `notaryPolicy`, `committeePolicy` |
@@ -601,43 +628,74 @@ Chronolog OS and Tendriller migrate as follows.
 
 ## Verification
 
-- **Model.** [`AnchorFinality.tla`](../specs/tla/AnchorFinality.tla) is a bounded model of signers'
-  chains, facts with author times, delivery in any order to two replicas, and late injection. Its
-  invariants: decisions agree across replicas and never change, final prefixes agree, a fact injected
-  after `v` signers passed its window is never accepted, no fact is both accepted and refused, and the
-  cut never moves back (`CutMonotone`). One signer equivocates (`Byz`, tolerated with `E = 1`): the
-  replica sees one chain of it, and any other replica may see that signer vote either way. Its named
-  mutations cover coverage counted after the deadline, refusal with fewer than `v` vetoes, a refusal
-  quorum without the tolerated equivocators (`DecisionAgreement`), a final cut past an undecided
-  fact, a cut sealed by fewer than `v` signers, and a refused fact's late listing holding the cut
-  (`CutMonotone`). The model checks one replica against what the chains allow elsewhere (2 facts
-  would exceed the checker's state bound, so the registered bound uses 1 fact, 3 signers, quorum 2).
-  `before_genesis` is a function of the fact alone and adds no transition. `PeerFactDelivery.tla` has no notary or watermark:
-  peers carry facts and statements, and a member's final cut comes from the statements it holds.
-  [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer: three
-  facts of one account in one window, two of them in one millisecond, submitted to the service in any
-  order, pulled by two replicas or handed to them over links. No replica folds more than the limit,
-  every final prefix is the service log's counted facts, and the service stores only facts that count
-  unless an earlier-authored one reached it later. Its mutations: a fold that ignores the limits, a
-  refused fact counted over a link, and a service that stores past the limit.
+- **Model.** [`VerifierFinality.tla`](../specs/tla/VerifierFinality.tla) is a bounded model of the
+  finality verifier runtime in two modes. The `abs` mode has an adversarial verifier per binding
+  segment that may propose anything, an authority cut that moves up, and a rotation that applies once
+  that cut reaches it. The guard keeps each cut monotone and behind the authority cut. A refused
+  fact stays refused, only held facts are decided, and every decision stands in the segment whose
+  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier (the former
+  `AnchorFinality.tla`, whole), a refinement check. It models signers' chains, facts with author
+  times, delivery in any order to a replica and late injection. One signer equivocates (`Byz`,
+  tolerated with `E = 1`): the replica sees one chain of it, and any other replica may see that
+  signer vote either way. The replica evaluates the verifier on each delivery through the guard.
+  Decisions agree with what any other replica may decide, final prefixes never change and are held,
+  a fact injected after `v` signers passed its window is accepted nowhere, no fact is both accepted
+  and refused, and the cut never moves back (`CutMonotone`). The guard never drops the proposal and
+  the record is the replica's view (`RecordIsView`).
+  - Named mutations of the anchor-quorum instance: coverage counted after the deadline, refusal with
+    fewer than `v` vetoes, a refusal quorum without the tolerated equivocators (`DecisionAgreement`),
+    a final cut past an undecided fact, a cut sealed by fewer than `v` signers, a refused fact's late
+    listing holding the cut (`CutMonotone`), and an evaluation that applies no acceptance
+    (`RecordIsView`).
+  - Named mutations of the guard: a cut moving back or passing the authority cut, an accepted fact
+    refused, a fact not held decided, the old binding deciding past a rotation not final yet, and a
+    rotation applied ahead of the authority cut.
+  - Bound: the `aq` mode checks one replica against what the chains allow elsewhere with 1 fact,
+    3 signers and quorum 2 (2 facts would exceed the checker's state bound); at least 100,000
+    states. `before_genesis` is a function of the fact alone and adds no transition.
+  - `PeerFactDelivery.tla` has no notary or watermark: peers carry facts and statements, and a
+    member's final cut comes from the statements it holds.
+  - [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer:
+    three facts of one account in one window, two of them in one millisecond, submitted to the
+    service in any order, pulled by two replicas or handed to them over links. No replica folds more
+    than the limit, every final prefix is the service log's counted facts, and the service stores
+    only facts that count unless an earlier-authored one reached it later. Its mutations: a fold that
+    ignores the limits, a refused fact counted over a link, and a service that stores past the limit.
+  - [`GuestQuotaCuts.tla`](../specs/tla/GuestQuotaCuts.tla) models [the closed window](#guest-limits):
+    two public domains whose signers seal their cuts independently, one account with one fact
+    counted per window, an earlier fact in the lagging domain, and two replicas that receive the
+    facts over links in any order. A committed decision, once shown, never changes (`NoFlip`); only
+    facts at or before the shared cut are committed accepted or quota (`CommittedInCut`); and the
+    replicas show the same committed decisions (`Agreement`). Its mutations: a quota refusal
+    committed past the shared cut, a cut passing listed facts the replica does not hold, a fact
+    refused as late still counted, and a replica breaking same-millisecond ties the other way.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
   batch in program order, finality kept across a reopen from the device store, and a committee
   policy. A late minority listing of a refused fact keeps the cut, warm and after a reopen; with four
   committee members (one equivocator tolerated), a fact whose votes split two and two stays
-  provisional and the cut waits before it; facts dated before the genesis are refused
-  (`before_genesis`) at once on every replica and after a reopen, and a service refuses to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  provisional and the cut waits before it; a finality program body only a linked peer holds is fetched
+  from it (a silent source asked alongside holds nothing up), kept and served on, and one nobody
+  holds is unavailable at once while its domain's writes still fold; facts dated before the genesis
+  are refused (`before_genesis`) at once on every replica and after a reopen, and a service refuses
+  to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
   `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
-  in more than `e` signers), one equivocator of four, and cuts, including late and hidden listings. `log-peer-facts.test.ts` rejects
-  forged facts and statements from a peer. The `guest limits in the fold` tests in
-  `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
+  in more than `e` signers), one equivocator of four, cuts with late and hidden listings, and facts
+  before the genesis. Each decision there is checked against the same call over the verifier's state
+  (`AnchorChains`). `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
+  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in
+  the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
   a third write is re-authored and lands in the next window, also when the device restarts between
   the refusal and the re-author; the service keeps refusing after a
   reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
-  writing offline at once converge on the account's earliest facts. `on every fold path` compares
+  writing offline at once converge on the account's earliest facts. `guest limits across public domains whose cuts
+  differ`: an earlier guest fact arriving late in the lagging domain displaces a later one the
+  leading domain's verifier already passed, and one the lagging domain refuses as late releases it.
+  In both, the later fact is refused provisionally at once, stays undecided until the shared cut
+  passes it, is never decided both ways, and a replica that got the facts in another order ends equal. `on every fold path` compares
   the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
   write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
   device booted from a checkpoint reopening from its kept fold.
@@ -645,172 +703,11 @@ Chronolog OS and Tendriller migrate as follows.
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
   refused fact being folded, a signer back from offline vetoing what reached it meanwhile, a write
   dated ahead of the service dropped instead of kept queued, a refused fact's listing or a hidden
-  listing holding the cut, a refusal quorum without the tolerated equivocators, and a fact dated
-  before the genesis voted on or stored. The session's cut ratchet has no mutation: with the rules
-  above the cut is already monotone (`CutMonotone`), so removing it changes no outcome. The `guests` group covers the
-  fold ignoring the limits, counting in arrival order, the service not checking or not rebuilding its
-  index on restore, a signer listing a refused fact, a listing blocking the cut, a checkpoint not
-  carrying counted facts, a dropped refusal, a service refusal not recorded or not read back after a
-restart, a write re-authored twice, and a re-authored write in the same window.
-
-## Input settlement in ApplicationSession
-
-The rest of this page describes `ApplicationSession` (v2 sessions), which has its own optional
-consensus contract. Page logs don't use it.
-
-Chronolog has one application execution path. `ApplicationSession` authenticates original facts,
-feeds the log's on-log admission rule, and executes the eligible history through `TopicKernel`.
-Consensus is an optional provider of input-settlement evidence. It does not execute another copy
-of the application, replace original signatures, or certify an application state root.
-
-An ordinary log has no consensus contract. Its chronological input index, suffix folding, local
-queries and eventual replication continue without a consensus engine or signing journal.
-
-### The on-log contract
-
-The optional authenticated genesis field `$admission.consensus` contains:
-
-```ts
-interface ConsensusContract {
-  format: 'chronolog-consensus-contract/v1'
-  epoch: number
-  partition: 'public' | 'log'
-  verifier: { module: string; export: string }
-  config: JsonValue
-}
-```
-
-The module is an exact public CAS reference. Its pure query receives configuration, the proposed
-statement, proof, phase, previous frontier and receipt delta in the existing sandbox. A standard
-quorum module checks distinct ML-DSA-65 signatures. A custom contract can choose a different
-verification rule. The generic settlement type contains no Raft or BFT protocol enumeration.
-Those profiles belong to the optional driver configuration.
-
-The initial contract is fixed by genesis. A successor contract takes effect only through a
-verified predecessor settlement. Editing the current `$admission` topic or supplying a static
-host object cannot replace the verifier for an already certified epoch. The standard
-`$admission.admit()` consumes the verified settlement at its existing admission boundary;
-ordinary authorization and reducer acceptance still run afterward. Existing replay checkpoints
-remain computation/retention evidence, with their own explicitly scoped admission rules. They
-are not silently promoted into an opaque-input settlement or a stable effect release.
-
-Implementation: [contract](../packages/authority/src/settlement.ts),
-[common evaluator](../packages/materializer/src/settlement-admission.ts),
-[session API](../packages/peer-session/src/session-settlement.ts),
-[standard verifier](../packages/peer-session/src/settlement-program.ts).
-
-### Receipt selection and authored time
-
-Every settlement binds the log, exact contract identity, epoch, monotonically increasing height,
-predecessor, inclusive `throughMs`, public CAS receipt delta, optional successor contract and
-verifier-owned context. A delta names only newly received public operation IDs or opaque encrypted
-envelope digests. It never contains a cumulative copy of application history.
-
-For successive boundaries T0 and T1, the first interval containing an operation's signed author
-time decides its eligibility. Receipt inclusion and author time have different jobs:
-
-- A selected original received by that interval is eligible. Its ordinary authorization and
-  execution can still reject it.
-- An omitted original in the closed interval stays excluded when it arrives later.
-- A future-dated envelope received early remains a candidate for its own later interval.
-- Equal timestamp boundaries are allowed for read challenges and governance barriers. They close
-  no additional authored-time interval and cannot reopen an earlier one.
-
-A rewrapped envelope can establish timely inclusion only if an authenticated representation of
-that same original was selected in the applicable prefix. Selected representations remain
-recoverable through raw facts or authenticated packs. Local rewrapping cannot discard the only
-selected representation, and public compaction cannot discard selected originals needed by this
-settlement path.
-
-The evaluator keeps parent-plus-delta certificates and an incremental receipt index. Normal
-advancement processes the new delta. Captured coverage bounds its lookups by the captured height,
-so a later receipt cannot change an older view. It detects valid conflicting siblings and stops
-advancing; a durably pinned session does not rewind across the conflict. This exposes equivocation,
-not a promise that a faulty single authority can never show disconnected clients conflicting cuts.
-
-### Availability and private execution
-
-A certificate is evidence of membership, not evidence that the replica has the bytes. A settled
-read remains pending until the selected originals are available and the actual final kernel has
-completed their computation. Whole-log private computation additionally requires authenticated
-opening of the selected encrypted inputs. Possessing opaque bytes while missing an epoch key is
-insufficient: acquiring that key later must not change a result already labeled stable.
-
-Blind committees validate and order opaque envelopes without application keys. Authorized readers
-open the selected originals and execute them through the same kernel. A blind host can know the
-settlement chain without claiming a completed private application read. Partial private group
-holders continue to use explicitly local/scoped computation; a whole-log stable capture currently
-requires the complete selected private cut. Per-group stable reads require an explicit qualified
-scope, rather than an implicit global state claim.
-
-The current delta format is bounded to 65,536 inputs and 8 MiB canonical bytes. This is a declared
-capacity, not an unbounded paged receipt journal. Committee configuration/signing messages have
-explicit 2 MiB canonical limits; verifier fuel and memory still apply independently. Large data
-and long application histories stay in ordinary fact/CAS storage rather than protocol proposals.
-
-### Stable meaning requires a closed execution environment
-
-Settled membership alone cannot make arbitrary retrospective interpretation irreversible. Nor
-can an empty observation cache prove that future evidence will never change an earlier command.
-
-The immutable genesis option `executionEnvironment: 'on-log'` closes external execution inputs.
-Attempts to use observations, key-exposure inputs or external mount evaluation reject
-permanently, including attempts caught inside user code or reached through a nested authorization
-query. Host-provided interpreter views, proposal context and observation values cannot enter this
-mode. The ordinary dependency-capable mode remains available for applications that need it.
-
-`session.settledReadView()` captures the verified admission frontier, included operation IDs,
-exact topic bindings and final kernel view together. It distinguishes:
-
-| Stability | Meaning |
-| --- | --- |
-| `membership` | The selected input set is certified; future interpretation dependencies may still affect its meaning. |
-| `prefix` | Exact chronological interpretation, immutable on-log execution environment and complete covered inputs provide a closed execution prefix. |
-
-A captured query uses the retained kernel computation. It does not rebuild the log from genesis
-on every read. The capture is a process-local verified capability; copying its fields does not
-produce another verified capture. Release it when finished.
-
-### Epoch rollover and fresh reads
-
-A transition statement contains the complete next contract. The old contract verifies the commit;
-the next contract verifies a separate readiness proof over that same statement. Both are required
-before activation. Readiness does not independently install the new committee. A backdated
-ordinary control command cannot rewrite the accepted epoch chain.
-
-The optional [Rust drivers](CONSENSUS_ENGINES.md) stage successor readiness and durably close old
-signing before publishing the terminal commit share. Restart recovery finishes the exact pending
-share/delivery rather than reopening old signing. New epochs can select a different committee,
-profile or pinned engine. Application computation and input selection continue through the session.
-
-Local reads remain explicit and available without quorum. An attached driver supplies fresh reads:
-Raft uses ReadIndex plus an applied settlement watermark; BFT orders an invocation-bound read
-challenge. Both return the session's captured prefix view only after the actual barrier has been
-satisfied. Losing quorum leaves the fresh read pending and does not change local read semantics.
-
-### Shared-authority transactions and effects
-
-[ApplicationSpace](OWNER_SPACES.md) hosts independent ordinary sessions. Its optional shared
-transaction domain signs one joint settlement intent and atomically publishes ordinary admission
-evidence for every participating owner. A fenced multi-owner read captures those exact session
-frontiers. Independent committees need a separate distributed commit protocol before claiming
-this guarantee.
-
-An irreversible effect requires an accepted release command from an exact sealed on-log release
-program within a qualified prefix capture. Delivery uses the existing stable effect identity and
-one durable supervisor. A cooperating destination commits its business mutation and deduplication
-receipt atomically after independently obtaining the source release. An arbitrary HTTP endpoint
-still needs an explicit idempotency/reconciliation contract; source consensus cannot make an
-uncooperative destination perform one business effect.
-
-### Verification scope
-
-Actual session tests cover late omitted facts, early future receipts, missing originals, epoch
-readiness, joint owner publication, lost acknowledgments and captured-view retention. Driver tests
-exercise real Rust cores, persistence barriers, partitions, restart, fresh reads and epoch changes.
-Browser qualification uses the same reactor through IndexedDB in a real browser restart.
-
-[Verification](VERIFICATION.md) records the exact model and proof boundaries. Replay witnesses
-establish computation for a selected input cut; they do not prove freshness or general succinct
-computation. Topic-level independent consensus domains and externally certified dependency vectors
-remain a separate execution-isolation extension described in [partition boundaries](PARTITION_CONSENSUS.md).
+  listing holding the cut, a refusal quorum without the tolerated equivocators, a fact dated before
+  the genesis voted on or stored, and the jet's cut moving back. The session's cut ratchet has no
+  mutation: with the rules above the cut is already monotone (`CutMonotone`), so removing it changes
+  no outcome. The `guests` group covers the fold ignoring the limits, counting in arrival order, the
+  service not checking or not rebuilding its index on restore, a signer listing a refused fact, a
+  listing blocking the cut, a checkpoint not carrying counted facts, a dropped refusal, a service
+  refusal not recorded or not read back after a restart, a write re-authored twice, and a
+  re-authored write in the same window.

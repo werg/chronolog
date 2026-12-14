@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
+import { domainOptionsOf } from './domain-records.js'
 import {
   createPageProofObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation,
   type PageProofCertificate,
@@ -78,12 +79,14 @@ describe('page-fact proofs', () => {
     // The public domain has another label than the ballots' key group
     await expect(verify({ ...certificate, page: { ...certificate.page, domain: 'app' } })).rejects.toThrow('PAGE_SEQUENCE_STATEMENT_MISMATCH')
     // An authentication receipt in the projection's place, or a projection without its authentication
-    await expect(verify({ ...certificate, proof: { ...certificate.proof, projection: certificate.proof.authentication[0]! } })).rejects.toThrow()
+    const authReceipt = certificate.proof.authentication[0]!
+    if ('commitment' in authReceipt) throw new Error('the fixture authenticates its batch by receipt, not by signature rows')
+    await expect(verify({ ...certificate, proof: { ...certificate.proof, projection: authReceipt } })).rejects.toThrow()
     await expect(createPageProofObservation({ genesis: source.genesis, domain: source.domain, program: source.program, bundle: { ...bundle, authentication: [bundle.projection] } })
       .then(p => verifyPageObservation(p, { verifierWasm: wasm }))).rejects.toThrow()
     // The proof names its source: another page's genesis is not it
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const other = await createLog(service, { creator: createLogIdentity(), domains: source.genesis.domains })
+    const other = await createLog(service, { creator: createLogIdentity(), domains: source.genesis.domains.map(domainOptionsOf) })
     await expect(createPageProofObservation({ genesis: other, domain: source.domain, program: source.program, bundle })).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
   }, 120_000)
 

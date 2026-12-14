@@ -42,8 +42,8 @@ async function page(context: TestContext) {
   const now = () => ms
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const { logId, domains } = await createLog(host, { creator: owner, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
-    { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
+  const { logId, domains } = await createLog(host, { creator: owner, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
+    { domain: 'd', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
   ] })
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
@@ -289,7 +289,7 @@ describe('lazy replicas', () => {
   it('refuses a malformed verification policy or grace', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
     const owner = createLogIdentity()
-    const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['t'] }] })
+    const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['t'] }] })
     const open = (derive: object) => LogSession.open({ logId, domains, identity: owner, host,
       modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox(), derive: { policy: TRUST, ...derive } } })
     for (const verify of ['sometimes', { sample: 0 }, { sample: 1.5 }, { sample: 2, seed: 7 }, { sample: 2, extra: 1 }, { topics: { t: 'often' } }, { default: 'never', other: {} }, []]) {

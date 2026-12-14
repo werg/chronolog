@@ -4,8 +4,8 @@ import type { AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
-import type { DomainSpec, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
-import { computeGenesisLogId } from './log-session-genesis.js'
+import type { DomainRecord, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
+import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
@@ -25,7 +25,7 @@ export interface LogSessionPersistenceAccess {
   genesis: DomainLogGenesis | null
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
-  readonly domainSpecs: Map<string, DomainSpec>
+  readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
@@ -58,6 +58,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
   const genesis = loaded.genesis as DomainLogGenesis
+  assertGenesisV2(genesis)
   if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.genesis = genesis
   for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)

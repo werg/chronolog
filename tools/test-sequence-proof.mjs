@@ -15,25 +15,28 @@ import console from 'node:console'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const { values } = parseArgs({ options: { package: { type: 'string' } } })
 const packageRoot = values.package === undefined ? undefined : resolve(values.package)
-const dir = `${root}proofs/sequence/fixtures`
+const dir = `${root}proofs/sequence/page/fixtures`
 const output = `${root}artifacts/sequence-proof${packageRoot ? '-package' : ''}`
 const wasmDir = packageRoot ? `${packageRoot}/wasm` : `${root}packages/materializer/assets`
 await mkdir(output, { recursive: true })
 const getProof = async name => ({ receipt: [...await readFile(`${dir}/${name}.receipt`)], journal: [...await readFile(`${dir}/${name}.journal`)] })
+const witness = async name => JSON.parse(await readFile(`${dir}/${name}.json`, 'utf8'))
+const requirement = async name => { const w = await witness(name); return { source: w.source, label: w.label, program: JSON.parse(w.program) } }
+const records = JSON.parse(await readFile(`${dir}/page-records.expected.json`, 'utf8'))
 const input = {
   wasm: [...await readFile(`${wasmDir}/sequence-verifier.wasm`)],
-  metered: [...await readFile(`${wasmDir}/sequence-verifier-metered.wasm`)],
-  authentication: await getProof('authenticate'), attribute: await getProof('attribute'), authorization: await getProof('authorization'), snapshot: await getProof('snapshot'),
-  external: {...await getProof('external'),signatures:JSON.parse(await readFile(`${dir}/external.signatures.json`,'utf8'))},
-  unresolved: { receipt: [...await readFile(`${dir}/authenticate-unresolved.receipt`)], journal: [...await readFile(`${dir}/authenticate.journal`)] },
-  state: JSON.parse(await readFile(`${dir}/expected-state.json`, 'utf8')),
-  salt: JSON.parse(await readFile(`${dir}/snapshot.json`, 'utf8')).snapshot_salt,
+  authentication: await getProof('page-authenticate'), other: await getProof('page-authenticate-other'),
+  tally: await getProof('page-tally'), sum: await getProof('page-sum'), authorization: await getProof('page-authorization'), snapshot: await getProof('page-snapshot'),
+  unresolved: { receipt: [...await readFile(`${dir}/page-authenticate-unresolved.receipt`)], journal: [...await readFile(`${dir}/page-authenticate.journal`)] },
+  facts: (await witness('page-tally')).batches[0].facts.map(f => ({ payload: f.payload, signature: f.signature })),
+  requirements: { tally: await requirement('page-tally'), sum: await requirement('page-sum'), authorization: await requirement('page-authorization'), snapshot: await requirement('page-snapshot') },
+  expected: { tally: JSON.parse(await readFile(`${dir}/page-tally.expected.json`, 'utf8')), sum: records.sum, authorization: records.authorization, state: records.state, snapshotSalt: records.snapshotSalt },
 }
 const entry = `${root}test/sequence-proof/probe.ts`
 const plugins = packageRoot ? [{
   name: 'packed-sequence-api',
   setup(b) {
-    b.onResolve({ filter: /\/(sequence-proof(-artifact)?|wasm-sandbox)\.js$/ }, args =>
+    b.onResolve({ filter: /\/(page-sequence-proof|sequence-proof-artifact|wasm-sandbox)\.js$/ }, args =>
       args.importer === entry ? { path: `${packageRoot}/kernel.mjs` } : undefined)
   },
 }] : []
@@ -41,7 +44,8 @@ for (const platform of ['node', 'browser']) {
   await build({ entryPoints: [entry], bundle: true, platform, format: 'esm', target: 'es2022', plugins, outfile: `${output}/${platform}.mjs` })
 }
 const { probe } = await import(pathToFileURL(`${output}/node.mjs`).href)
-const report = { node: await probe(input), static: await probe(input, await globalThis.WebAssembly.compile(Uint8Array.from(input.metered))) }
+const metered = await readFile(`${wasmDir}/sequence-verifier-metered.wasm`)
+const report = { node: await probe(input), static: await probe(input, await globalThis.WebAssembly.compile(metered)) }
 const js = await readFile(`${output}/browser.mjs`)
 const server = createServer((req, res) => {
   if (req.url === '/probe.mjs') { res.setHeader('content-type', 'text/javascript'); res.end(js) }

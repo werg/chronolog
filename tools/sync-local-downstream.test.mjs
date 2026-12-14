@@ -18,21 +18,21 @@ test('sync-local-downstream copies latest tarballs, updates pins, and prunes old
     await mkdir(join(sourceDir, 'tools/lib'), { recursive: true })
     await copyFile(join(root, 'tools/sync-local-downstream.mjs'), scriptPath)
     await copyFile(join(root, 'tools/lib/npm-cli.mjs'), join(sourceDir, 'tools/lib/npm-cli.mjs'))
-    for (const key of ['peer-session', 'signals', 'pack']) {
-      const dir = join(sourceDir, 'artifacts', key)
-      await mkdir(dir, { recursive: true })
-      await writeFile(join(dir, `chronolog-${key}-11111111.tgz`), key)
+    // Builders write artifacts/<key>; standalone packages (kernel) artifacts/standalone/<key>
+    for (const [key, dir] of [['peer-session', 'artifacts/peer-session'], ['kernel', 'artifacts/standalone/kernel'], ['pack', 'artifacts/pack']]) {
+      await mkdir(join(sourceDir, dir), { recursive: true })
+      await writeFile(join(sourceDir, dir, `chronolog-${key}-11111111.tgz`), key)
     }
     await mkdir(join(targetDir, 'test/artifacts'), { recursive: true })
     await writeFile(join(targetDir, 'test/artifacts/chronolog-peer-session-00000000.tgz'), 'old-tarball', 'utf8')
-    await writeFile(join(targetDir, 'test/artifacts/chronolog-signals-00000000.tgz'), 'old-tarball', 'utf8')
+    await writeFile(join(targetDir, 'test/artifacts/chronolog-kernel-00000000.tgz'), 'old-tarball', 'utf8')
     await writeFile(
       join(targetDir, 'package.json'),
       `${JSON.stringify({
         name: 'downstream-fixture',
         private: true,
         dependencies: {
-          '@chronolog/signals': 'file:test/artifacts/chronolog-signals-00000000.tgz',
+          '@chronolog/kernel': 'file:test/artifacts/chronolog-kernel-00000000.tgz',
         },
         devDependencies: {
           '@chronolog/peer-session': 'file:test/artifacts/chronolog-peer-session-00000000.tgz',
@@ -44,33 +44,45 @@ test('sync-local-downstream copies latest tarballs, updates pins, and prunes old
     // 1) Dry run must not mutate package.json or prune files
     const dryOut = execFileSync(
       process.execPath,
-      [scriptPath, targetDir, '--packages', 'peer-session,signals', '--skip-build', '--no-install', '--prune', '--dry-run'],
+      [scriptPath, targetDir, '--packages', 'peer-session,kernel', '--skip-build', '--no-install', '--prune', '--dry-run'],
       { cwd: root, encoding: 'utf8' },
     )
     assert.match(dryOut, /\[dry-run\] pinned @chronolog\/peer-session -> file:test\/artifacts\/chronolog-peer-session-/u)
     const afterDry = JSON.parse(await readFile(join(targetDir, 'package.json'), 'utf8'))
     assert.equal(afterDry.devDependencies['@chronolog/peer-session'], 'file:test/artifacts/chronolog-peer-session-00000000.tgz')
 
+    // The default package list names only packages that build (peer-session, pack)
+    const defaultOut = execFileSync(process.execPath, [scriptPath, targetDir, '--skip-build', '--no-install', '--dry-run'], { cwd: root, encoding: 'utf8' })
+    assert.match(defaultOut, /\[dry-run\] pinned @chronolog\/peer-session -> /u)
+    assert.match(defaultOut, /\[dry-run\] pinned @chronolog\/pack -> /u)
+
+    // A package the workspace no longer has (signals, deleted) is refused before anything changes
+    assert.throws(
+      () => execFileSync(process.execPath, [scriptPath, targetDir, '--packages', 'peer-session,signals', '--skip-build', '--no-install', '--prune'], { cwd: root, encoding: 'utf8', stdio: 'pipe' }),
+      (err) => /UNKNOWN_PACKAGE:signals/u.test(String(err.stderr)),
+    )
+    assert.equal(JSON.parse(await readFile(join(targetDir, 'package.json'), 'utf8')).devDependencies['@chronolog/peer-session'], 'file:test/artifacts/chronolog-peer-session-00000000.tgz')
+
     // 2) Real sync with --prune updates existing dependency sections and removes old tarballs
     const syncOut = execFileSync(
       process.execPath,
-      [scriptPath, targetDir, '--packages', 'peer-session,signals,pack', '--skip-build', '--no-install', '--prune'],
+      [scriptPath, targetDir, '--packages', 'peer-session,kernel,pack', '--skip-build', '--no-install', '--prune'],
       { cwd: root, encoding: 'utf8' },
     )
     assert.match(syncOut, /pruned test\/artifacts\/chronolog-peer-session-00000000\.tgz/u)
     assert.match(syncOut, /pinned @chronolog\/pack -> file:test\/artifacts\/chronolog-pack-/u)
 
     const updatedPkg = JSON.parse(await readFile(join(targetDir, 'package.json'), 'utf8'))
-    assert.match(updatedPkg.dependencies['@chronolog/signals'], /^file:test\/artifacts\/chronolog-signals-.*\.tgz$/u)
-    assert.equal(updatedPkg.devDependencies['@chronolog/signals'], undefined)
+    assert.match(updatedPkg.dependencies['@chronolog/kernel'], /^file:test\/artifacts\/chronolog-kernel-.*\.tgz$/u)
+    assert.equal(updatedPkg.devDependencies['@chronolog/kernel'], undefined)
     assert.match(updatedPkg.devDependencies['@chronolog/peer-session'], /^file:test\/artifacts\/chronolog-peer-session-.*\.tgz$/u)
     assert.match(updatedPkg.devDependencies['@chronolog/pack'], /^file:test\/artifacts\/chronolog-pack-.*\.tgz$/u)
 
     const artifactFiles = await readdir(join(targetDir, 'test/artifacts'))
     assert.equal(artifactFiles.includes('chronolog-peer-session-00000000.tgz'), false)
-    assert.equal(artifactFiles.includes('chronolog-signals-00000000.tgz'), false)
+    assert.equal(artifactFiles.includes('chronolog-kernel-00000000.tgz'), false)
     assert.equal(artifactFiles.length, 3)
-    for (const key of ['peer-session', 'signals', 'pack']) {
+    for (const key of ['peer-session', 'kernel', 'pack']) {
       assert.equal(await readFile(join(targetDir, 'test/artifacts', `chronolog-${key}-11111111.tgz`), 'utf8'), key)
     }
   } finally {

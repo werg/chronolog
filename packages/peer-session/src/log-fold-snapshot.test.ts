@@ -26,8 +26,8 @@ async function page() {
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    settlement: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -53,11 +53,11 @@ async function withoutKeptFolds(store: MemoryBytesStore): Promise<MemoryBytesSto
   return copy
 }
 
-/** Everything a fold leaves in an engine that a reader can see: state, outcomes, effects. */
+/** Everything a fold leaves in an engine that a reader can see: state, outcomes. */
 function foldOf(app: LogApplicationSession) {
   const engine = app.session.getEngine('app')
   const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.partIndex}`.localeCompare(`${b.factId}:${b.partIndex}`))
-  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes, effects: engine.listEffects() }
+  return { root: engine.computeStateRoot(), state: engine.exportState(), outcomes }
 }
 
 describe('a device keeps its own fold across reopen', () => {

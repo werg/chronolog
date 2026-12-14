@@ -17,7 +17,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
 import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
 const PAYMENTS = `export default {
@@ -51,7 +51,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const now = () => ms
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 60_000, intervalMs: 0 }, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }] })
+      const genesis = await createLog(host, { creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 60_000, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }] })
       const device = new MemoryBytesStore()
       const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, now, syncIntervalMs: 0 })
       let app = await open()
@@ -136,7 +136,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       value: fc.oneof({ depthSize: 'small' }, fc.constant(null), fc.boolean(), fc.integer(), fc.string({ maxLength: 8 }),
         fc.array(tie('value'), { maxLength: 3 }), fc.dictionary(fc.stringMatching(/^[a-z]{1,6}$/u), tie('value'), { maxKeys: 3 })),
     })).value
-    const base = { module: `cas:sha256-${'a'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {} }
+    const base = { module: `cas:sha256-${'a'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF }
     const reorder = (v: unknown): unknown => Array.isArray(v) ? v.map(reorder)
       : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reorder(x)])) : v
     fc.assert(fc.property(json, json, (a, b) => {
@@ -152,7 +152,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.array(json, { minLength: 1, maxLength: 3 }), fc.array(fc.integer({ min: 0, max: 9 }), { minLength: 1, maxLength: 4 }), async (configs, writes) => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity(), reader = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }] })
+      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
       await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()

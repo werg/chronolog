@@ -23,6 +23,22 @@ interface ProcessRow {
   readonly stdout: string
 }
 
+/**
+ * A write's local outcome, which must come from the provisional fold: within SLACK_MS, before the
+ * write could even be final. An outcome that waits for finality fails here by assertion instead of
+ * hanging the test.
+ */
+async function provisionally<T>(outcome: Promise<T>): Promise<T> {
+  // Abandoned when late: its later settling (or the session's close) must not surface
+  void outcome.catch(() => undefined)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<typeof LATE>(resolve => { timer = setTimeout(() => resolve(LATE), SLACK_MS) })
+  const result = await Promise.race([outcome, late]).finally(() => clearTimeout(timer))
+  expect(result, `no local outcome within ${SLACK_MS} ms: it waits for finality`).not.toBe(LATE)
+  return result as T
+}
+const LATE = Symbol('late')
+
 function fence(row: ProcessRow) {
   const { stepId, incarnation, checkpointRoot } = row.pendingContinuation
   return { consumedStepId: stepId, expectedCheckpointRoot: checkpointRoot, incarnation }
@@ -46,8 +62,8 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -75,7 +91,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   async function send(command: string, args: Record<string, JsonValue> = {}, authorTimeMs?: number) {
     const op = await submitOnly(command, args, authorTimeMs)
     await app.sync()
-    return op.materialized()
+    return provisionally(op.materialized())
   }
   type Signer = { readonly publicKeyHex: string }
   /** The delivering fact signs the receipt, which names that device as `signer`. */
@@ -104,7 +120,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     async function submit(command: string, args: Record<string, JsonValue> = {}) {
       const op = await replica.submit({ updates: [{ topic: 'procs', input: { command, arguments: { pid: 'a', ...args } } }] })
       await replica.sync()
-      return op.materialized()
+      return provisionally(op.materialized())
     }
     return { who, replica, submit }
   }
@@ -168,7 +184,7 @@ describe('proc-tree observations', () => {
     // The delivery acts on the provisional state: its outcome and the exited row are visible before it is final
     const delivered = await submitOnly('deliver', deliver)
     await sync()
-    const provisional = await delivered.materialized()
+    const provisional = await provisionally(delivered.materialized())
     expect(provisional).toMatchObject({ outcome: 'accepted' })
     expect((await delivered.inspect()).finalized).toBe(false)
     const done = await get()
@@ -429,7 +445,7 @@ describe('process capability attenuation', () => {
         { topic, input: { command: 'applyFrom', arguments: { topic: 'procs' } } },
       ] })
       await app.sync()
-      return op.materialized()
+      return provisionally(op.materialized())
     }
     expect(await write('other')).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('vfs:topic_denied') })
     expect(await get()).toBeNull()

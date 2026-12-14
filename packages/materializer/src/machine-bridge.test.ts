@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
+import { perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
+import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, ZERO_USAGE } from '@chronolog/kernel'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
+import { clearMachineEmulatorModules, MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
+import { BuiltinRuntime } from './builtin-runtime.js'
 
 const missing = (h: string): never => { throw new Error(`missing ${h}`) }
 const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url)))
@@ -35,10 +36,11 @@ export default {
 };
 `
 
-async function setup() {
+/** `withEmulator: false`: the emulator is granted and named, but not in the store. */
+async function setup(withEmulator = true) {
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
-  const emulator = await cas.put(EMULATOR, [], 'public')
+  const emulator = withEmulator ? await cas.put(EMULATOR, [], 'public') : computeCasHash(EMULATOR)
   const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
   ram.writeFrom(0, COUNTER_PROGRAM)
   const ramRoot = ram.commit()
@@ -309,9 +311,14 @@ export default {
     const jetSandbox = new QuickJsSandbox({ jetRegistry: registry })
     const auditSandbox = new QuickJsSandbox({ jetRegistry: registry, auditMode: true })
 
-    const jetted = await jetSandbox.invoke(invocation(env, null, [1000]))
-    const audited = await auditSandbox.invoke(invocation(env, null, [1000]))
+    // What the call reads is part of what both engines must agree on: the roots it reports
+    const jetReads: string[] = []
+    const auditReads: string[] = []
+    const jetted = await jetSandbox.invoke(invocation(env, null, [1000], { onCasRead: h => { jetReads.push(h) } }))
+    const audited = await auditSandbox.invoke(invocation(env, null, [1000], { onCasRead: h => { auditReads.push(h) } }))
     expect(jetted).toEqual(audited)
+    expect(jetReads).toEqual(auditReads)
+    expect(jetReads).toContain(env.emulator)
     expect(jetOpens).toBe(1)
     expect(jetCloses).toBe(1)
 
@@ -322,5 +329,91 @@ export default {
     const fallback = await jetSandbox.invoke(invocation(env, null, [1000]))
     expect(fallback).toEqual(audited)
     expect(jetOpens).toBe(1)
+
+    // A store without the emulator: both engines stop at the same missing node, though this thread
+    // compiled the emulator for the canonical runs above
+    registry.unquarantine(manifest.jetId)
+    const bare = await setup(false)
+    const outcome = (p: Promise<unknown>) => p.then(value => ({ value }), (error: Error) => ({ error: error.name, message: error.message }))
+    const jetMissing = await outcome(jetSandbox.invoke(invocation(bare, null, [1000])))
+    const auditMissing = await outcome(auditSandbox.invoke(invocation(bare, null, [1000])))
+    expect(jetMissing).toEqual(auditMissing)
+    expect(JSON.stringify(jetMissing)).toContain(bare.emulator)
+    expect(jetOpens).toBe(1)
+  })
+
+  it('every sandbox with a machine provider loads the machine through its own runtime, also after another sandbox ran it', async () => {
+    const env = await setup()
+    const runtime = () => {
+      const loads: string[] = []
+      const rt = new BuiltinRuntime({ prefetch: false, providers: [{ builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine', load: async () => { loads.push('load'); return { builtinId: MACHINE_BUILTIN_ID } } }] })
+      return { rt, loads }
+    }
+    const results: unknown[] = []
+    const runtimes = [runtime(), runtime(), runtime()]
+    for (const { rt } of runtimes) {
+      const sandbox = new QuickJsSandbox({ builtins: rt })
+      try { results.push(await sandbox.invoke(invocation(env, null, [100]))) } finally { sandbox.dispose() }
+    }
+    for (const [i, { rt, loads }] of runtimes.entries()) {
+      expect([i, loads, rt.ready('chronolog:machine') !== undefined, rt.usedBy('a'.repeat(64))]).toEqual([i, ['load'], true, ['chronolog:machine']])
+    }
+    // Same output and fuel (usage is reported) whether phase 1 was built or restored from the shared image
+    expect(results[1]).toEqual(results[0])
+    expect(results[2]).toEqual(results[0])
+    // A runtime that already loaded the machine runs from the warm image, and still records the use on this log
+    const loaded = runtime()
+    await loaded.rt.load('chronolog:machine', { reason: 'explicit' })
+    const sandbox = new QuickJsSandbox({ builtins: loaded.rt })
+    try { expect(await sandbox.invoke(invocation(env, null, [100]))).toEqual(results[0]) } finally { sandbox.dispose() }
+    expect([loaded.loads, loaded.rt.usedBy('a'.repeat(64))]).toEqual([['load'], ['chronolog:machine']])
+  })
+
+  it('a sandbox whose runtime cannot load the machine never runs it from an image another sandbox built', async () => {
+    const env = await setup()
+    const warm = new QuickJsSandbox()
+    const ran = await warm.invoke(invocation(env, null, [100]))
+    warm.dispose()
+    expect(ran.ok).toBe(true)
+    const failing = new BuiltinRuntime({ prefetch: false, providers: [{ builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine', load: async () => { throw new Error('MACHINE_UNAVAILABLE_HERE') } }] })
+    const refused = new QuickJsSandbox({ builtins: failing })
+    try {
+      await expect(refused.invoke(invocation(env, null, [100]))).rejects.toThrow('UNSUPPORTED_REDUCER_RUNTIME: chronolog:machine not loaded yet')
+      expect(failing.ready('chronolog:machine')).toBeUndefined()
+    } finally {
+      refused.dispose()
+    }
+    // The nearest accepted run: a sandbox without a provider takes the machine as built in, from the image
+    const plain = new QuickJsSandbox()
+    try { expect(await plain.invoke(invocation(env, null, [100]))).toEqual(ran) } finally { plain.dispose() }
+  })
+})
+
+describe('chronolog:machine: a large emulator compiles asynchronously, never in the call', () => {
+  it('a call reaching an emulator this thread never compiled stops to compile it asynchronously, then runs; result and usage match the sync-only path', async () => {
+    const env = await setup()
+    expect(EMULATOR.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+    const run = async () => {
+      clearMachineEmulatorModules()
+      resetWasmCompileCounters()
+      resetPerfCounters()
+      const sandbox = new QuickJsSandbox()
+      try {
+        // A call that ends in an error is recorded as one, so the comparison reports it
+        const result = await sandbox.invoke(invocation(env, null, [3000])).catch((error: unknown) => ({ error: String(error) }))
+        return { result, counters: { ...wasmCompileCounters }, restarts: perfCounters()['vm.compile-restart'] ?? 0 }
+      } finally { sandbox.dispose() }
+    }
+    const prepared = await run()
+    expect(prepared.result).toMatchObject({ ok: true })
+    expect(prepared.counters).toMatchObject({ async: 1, sync: 0, syncLarge: 0 })
+    expect(prepared.restarts).toBe(1)
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.counters).toMatchObject({ async: 0, sync: 1, syncLarge: 1 })
+    expect(syncOnly.restarts).toBe(0)
+    // Tier-1: the same state, output and usage (fuel, cycles) either way
+    expect(syncOnly.result).toEqual(prepared.result)
   })
 })

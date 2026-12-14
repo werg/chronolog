@@ -16,6 +16,7 @@ import { utf8 } from '../../packages/canonical/src/index.js'
 import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
+import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { committeePolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { meteredHost, meteredRtcNetwork, newMeter, pushHub, resetMeter, type Meter } from './page-harness.js'
@@ -57,12 +58,16 @@ describe('no normal flow waits for finality', () => {
     const secretKey = generateEpochKey()
     const genesis = await createLog(service, {
       creator: identities[0]!,
-      settlement: committeePolicy([absentSigner.publicKeyHex], 1),
+      finality: committeePolicy([absentSigner.publicKeyHex], 1),
       domains: [
-        { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
+        { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+        { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
       ],
-      initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+      // The secret group is the writers' (1 and 2): a cut keeps page readers out of its keys
+      initialAuthority: [
+        { relation: 'target_policy', target: `keys:${SECRET}`, inherit: false },
+        ...[1, 2].map(i => ({ relation: 'grant' as const, subject: deviceSubjectOf(identities[i]!.publicKeyHex), role: 'writer', target: `keys:${SECRET}` })),
+      ],
       initialGroups: [groupEpoch(SECRET, secretKey)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -134,6 +139,8 @@ describe('no normal flow waits for finality', () => {
       // Admission: a new writer joins and should read the private domain
       const newcomer = createLogIdentity()
       await a.admitMember({ principalHex: newcomer.publicKeyHex, role: 'writer' })
+      // The secret group's keys sit under a cut: a writer reads them only through its grant there, as writers 1 and 2 do
+      await a.grant({ subject: newcomer.publicKeyHex, role: 'writer', target: `keys:${SECRET}` })
       const n = await LogApplicationSession.open({ genesis, identity: newcomer, host: meteredHost(service, watchers, meters[3]!), store: stores[3]!, syncIntervalMs: 0 })
       apps.push(n)
       await n.sync()

@@ -4,10 +4,11 @@
  * notices the name (`isReducerWorkerScope`) and serves the reducer protocol instead of an owner
  * (`serveTabWorkerOwner` does this itself), so no extra asset or bundle entry is needed.
  */
-import { createWorkerReducerHost, type ReducerLane, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
 
-/** Name prefix of a reducer worker (`<prefix><lane>`). */
+/** Name prefix of a reducer worker (`<prefix><pool index>`). */
 export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'
 
 /** True inside a reducer worker started by `createBrowserReducerHost`. */
@@ -22,6 +23,12 @@ export interface BrowserReducerHostOptions {
   readonly sqliteWasmModule?: WebAssembly.Module
   /** Start the workers only at `host.start()` (see `WorkerReducerHostOptions.deferStart`). */
   readonly deferStart?: boolean
+  /** See `WorkerReducerHostOptions.maxWorkers` (default hardwareConcurrency − 1, 1 on a phone). */
+  readonly maxWorkers?: number
+  /** See `WorkerReducerHostOptions.nestedWorkers`. */
+  readonly nestedWorkers?: number
+  /** See `WorkerReducerHostOptions.agingMs`. */
+  readonly agingMs?: number
 }
 
 /** Wrap a browser `Worker` as a reducer endpoint. */
@@ -37,13 +44,19 @@ export function browserReducerEndpoint(worker: Worker): ReducerWorkerEndpoint {
   }
 }
 
+const BROWSER_REDUCER_HOST_OPTIONS = optionKeys<BrowserReducerHostOptions>()(['url', 'sqliteWasmModule', 'deferStart', 'maxWorkers', 'nestedWorkers', 'agingMs'])
+
 export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}): WorkerReducerHost {
+  assertKnownOptions(options, BROWSER_REDUCER_HOST_OPTIONS, 'createBrowserReducerHost')
   const url = options.url ?? (globalThis as { readonly location?: { readonly href: string } }).location?.href
   if (url === undefined) throw new Error('REDUCER_WORKER_URL_REQUIRED')
   return createWorkerReducerHost({
-    spawn: (lane: ReducerLane) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${lane}` })),
+    spawn: (index: number) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${index}` })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
+    ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
+    ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
   })
 }
 

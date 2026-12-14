@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -20,7 +20,7 @@ import {
   type ChronologProgramLimits,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
   digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
@@ -290,6 +290,11 @@ export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly outpu
   pureMemoCache.set(drvHash, entry)
 }
 
+/** Tests: forget every compiled module (the next run compiles its modules again). */
+export function clearCompiledWasiProcV3Modules(): void {
+  compiledV3Cache.clear()
+}
+
 export function clearPureWasiProcV3Memo(): void {
   pureMemoCache.clear()
 }
@@ -301,6 +306,7 @@ interface CompiledV3Module {
   /** A dynamic main: it imports the host's `dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
   readonly dynamic: boolean
   module?: WebAssembly.Module
+  compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
 }
 const compiledV3Cache = new Map<string, CompiledV3Module>()
@@ -316,6 +322,23 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number):
   if (compiledSideCache.size >= MAX_COMPILED_CACHE) compiledSideCache.delete(compiledSideCache.keys().next().value!)
   compiledSideCache.set(key, module)
   return module
+}
+
+/**
+ * `mod`'s compiled module, compiling a small one here. A large one not compiled yet stops the run
+ * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again.
+ */
+function v3Module(mod: CompiledV3Module): WebAssembly.Module {
+  if (mod.module !== undefined) return mod.module
+  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod), () => { mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3') })
+  return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
+}
+
+/** Compile `mod` asynchronously (one compile however many runs wait on it). */
+async function compileV3Async(mod: CompiledV3Module): Promise<void> {
+  if (mod.module !== undefined) return
+  mod.compiling ??= compileWasm(mod.bytes, 'wasi-proc-v3')
+  try { mod.module ??= await mod.compiling } finally { mod.compiling = undefined }
 }
 
 function compileV3Module(
@@ -1906,9 +1929,9 @@ function runSingleWasmInstance(
   }
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
-  const linked = mod.dynamic ? completeWasiImports(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), imports) : imports
+  const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
   const inst = shared.instantiate === undefined
-    ? new WebAssembly.Instance(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), linked)
+    ? instantiateWasm(v3Module(mod), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
   runtime.memory = exports.memory as WebAssembly.Memory
@@ -1947,8 +1970,8 @@ function runSingleWasmInstance(
     } catch (err) {
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
-      } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError ||
-          err instanceof ProgramFuelLimitError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+      } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError ||
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
@@ -1986,7 +2009,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   // Fix 2: global pure-derivation memo hit (context-free!)
   if (drvHash !== undefined && auditMode !== true) {
     const memo = lookupPureWasiProcV3Memo(drvHash)
-    if (memo !== undefined) return memo
+    if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
   }
 
   if (!isRecord(inputs)) {
@@ -2006,7 +2029,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       const memory = wasiProgramMemory(descriptor, limits)
       const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1)
       return {
-        module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults,
+        module: v3Module(mod), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
         // A dynamic child runs to completion inside its parent's step, so it loads side modules
         // as a one-shot run does.
@@ -2056,6 +2079,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     : descriptor.maxFuel
   const programHash = parseCasRef(descriptor.program)
   const runCanonical = async (instantiate?: WasiProcV3Instantiate): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
+    // The program runs (a jet's engine or the canonical one): counted on the thread that runs it
+    perfCount(instantiate === undefined ? 'wasi-proc-v3.run.canonical' : 'wasi-proc-v3.run.engine')
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
     const treeRoot = wasiDriveRoot(context)
 
@@ -2127,11 +2152,13 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0])
+          // The root program compiles before the run starts, not by stopping it
+          if (instantiate === undefined) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))
           } catch (error) {
-            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof ZkVerifierPendingError)) observeReads(options.observer, vfs, shared)
+            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof ZkVerifierPendingError) && !(error instanceof PendingWasmCompileError)) observeReads(options.observer, vfs, shared)
             throw error
           }
           // The program used the budget its package sets: the run ends as when the run's fuel is out.
@@ -2180,6 +2207,11 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           if (err instanceof ZkVerifierPendingError && zkVerifier === undefined && options.zkVerifier !== undefined) {
             const source = options.zkVerifier
             zkVerifier = await wasiProcessReceiptVerifier(typeof source === 'function' ? await source() : source)
+            continue
+          }
+          if (err instanceof PendingWasmCompileError) {
+            perfCount('wasi-proc-v3.compile-restart')
+            await err.compile()
             continue
           }
           if (err instanceof PendingProcQueryError) {

@@ -103,8 +103,8 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const genesis = await createLog(host, {
           creator: owner,
           // The service signs the anchors: writes are final SLACK_MS after their author time
-          settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }],
+          finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+          domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }],
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
         const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })

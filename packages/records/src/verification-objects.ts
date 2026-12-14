@@ -47,8 +47,7 @@ export interface VerifyObligationResult {
 
 /**
  * Canonical JSON CAS node produced by every deterministic verification derivation.
- * Stored as canonical JSON so QuickJS control reducers (`$builders`, `attestedReducers`)
- * can decode and inspect it directly without CBOR overhead.
+ * Stored as canonical JSON so QuickJS programs can decode and inspect it directly without CBOR overhead.
  *
  * Privacy invariant: when `targetRef` or `specRef` is a `salted:sha256-<hex>` commitment
  * (private derivation inputs), `counterexampleRef` MUST be `null` in public CAS so private
@@ -82,16 +81,17 @@ export interface ChronologTraceNode {
   readonly steps: readonly TraceStepNode[]
 }
 
-export interface ChronologProofCertNode {
-  readonly format: 'chronolog-proof-cert/v1'
-  readonly translatorRef: string
-  readonly srcRef: string
-  readonly exportName: string
+export interface ChronologProofCertV2Node {
+  readonly format: 'chronolog-proof-cert/v2'
+  readonly target:
+    | { readonly kind: 'js-reducer'; readonly translatorRef: string; readonly srcRef: string;
+        readonly exportName: string; readonly bodyLeanRef: string }
+    | { readonly kind: 'crl-program'; readonly astRef: string; readonly astDeclName: string;
+        readonly semanticsEnvHash: string }
   readonly contractHash: string
-  readonly bodyLeanRef: string
   readonly leanExportRef: string
   readonly axioms: readonly string[]
-  readonly theorems: readonly string[]
+  readonly theorems: readonly { readonly name: string; readonly propositionHash: string }[]
 }
 
 function isCasOrSaltedRef(value: unknown): value is string {
@@ -260,62 +260,83 @@ export async function putTraceNode(
   return { hash, ref: casRef(hash) }
 }
 
-export function assertValidProofCertNode(raw: unknown): ChronologProofCertNode {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('PROOF_CERT_INVALID')
-  const obj = raw as Record<string, unknown>
-  const allowed = new Set([
-    'format', 'translatorRef', 'srcRef', 'exportName', 'contractHash',
-    'bodyLeanRef', 'leanExportRef', 'axioms', 'theorems',
-  ])
-  for (const k of Object.keys(obj)) {
-    if (!allowed.has(k)) throw new Error(`PROOF_CERT_UNKNOWN_KEY:${k}`)
-  }
-  if (
-    obj.format !== 'chronolog-proof-cert/v1' ||
-    typeof obj.translatorRef !== 'string' || !CAS_REF_RE.test(obj.translatorRef) ||
-    !isCasOrSaltedRef(obj.srcRef) ||
-    typeof obj.exportName !== 'string' || obj.exportName.length === 0 || obj.exportName.length > 128 ||
-    typeof obj.contractHash !== 'string' || !HEX32.test(obj.contractHash) ||
-    typeof obj.bodyLeanRef !== 'string' || !CAS_REF_RE.test(obj.bodyLeanRef) ||
-    typeof obj.leanExportRef !== 'string' || !CAS_REF_RE.test(obj.leanExportRef) ||
-    !Array.isArray(obj.axioms) || !obj.axioms.every(a => typeof a === 'string' && a.length > 0 && a.length <= 128) ||
-    !Array.isArray(obj.theorems) || obj.theorems.length === 0 || !obj.theorems.every(t => typeof t === 'string' && t.length > 0 && t.length <= 256)
-  ) {
-    throw new Error('PROOF_CERT_INVALID')
-  }
-  return {
-    format: 'chronolog-proof-cert/v1',
-    translatorRef: obj.translatorRef,
-    srcRef: obj.srcRef,
-    exportName: obj.exportName,
-    contractHash: obj.contractHash,
-    bodyLeanRef: obj.bodyLeanRef,
-    leanExportRef: obj.leanExportRef,
-    axioms: [...new Set(obj.axioms as string[])].sort(),
-    theorems: [...new Set(obj.theorems as string[])].sort(),
+function certRecord(raw: unknown): Record<string, unknown> {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('PROOF_CERT_V2_INVALID')
+  return raw as Record<string, unknown>
+}
+
+function exactKeys(obj: Record<string, unknown>, keys: readonly string[]): void {
+  if (Object.keys(obj).length !== keys.length || keys.some(k => !Object.hasOwn(obj, k))) {
+    throw new Error('PROOF_CERT_V2_INVALID_KEYS')
   }
 }
 
-export function encodeProofCertNode(node: ChronologProofCertNode): Uint8Array {
-  const valid = assertValidProofCertNode(node)
-  return utf8(canonicalJson(valid as unknown as JsonValue))
+function certString(raw: unknown, pattern: RegExp): string {
+  if (typeof raw !== 'string' || !pattern.test(raw)) throw new Error('PROOF_CERT_V2_INVALID_FIELD')
+  return raw
 }
 
-export function decodeProofCertNode(bytes: Uint8Array): ChronologProofCertNode {
-  return assertValidProofCertNode(JSON.parse(new TextDecoder().decode(bytes)))
+const LEAN_NAME = /^[^\s.]+(?:\.[^\s.]+)*$/u
+function leanName(raw: unknown): string {
+  const name = certString(raw, LEAN_NAME)
+  if (name.length > 256 || name.includes('\0')) throw new Error('PROOF_CERT_V2_INVALID_NAME')
+  return name
 }
 
-export async function putProofCertNode(
-  cas: ContentAddressedStore,
-  node: ChronologProofCertNode,
-  partition: CasPartition = 'public',
+function proofTarget(raw: unknown): ChronologProofCertV2Node['target'] {
+  const t = certRecord(raw)
+  if (t.kind === 'crl-program') {
+    exactKeys(t, ['kind', 'astRef', 'astDeclName', 'semanticsEnvHash'])
+    return { kind: t.kind, astRef: certString(t.astRef, CAS_REF_RE), astDeclName: leanName(t.astDeclName),
+      semanticsEnvHash: certString(t.semanticsEnvHash, HEX32) }
+  }
+  if (t.kind === 'js-reducer') {
+    exactKeys(t, ['kind', 'translatorRef', 'srcRef', 'exportName', 'bodyLeanRef'])
+    if (!isCasOrSaltedRef(t.srcRef)) throw new Error('PROOF_CERT_V2_INVALID_SOURCE')
+    return { kind: t.kind, srcRef: t.srcRef, translatorRef: certString(t.translatorRef, CAS_REF_RE),
+      exportName: certString(t.exportName, /^\S{1,128}$/u), bodyLeanRef: certString(t.bodyLeanRef, CAS_REF_RE) }
+  }
+  throw new Error('PROOF_CERT_V2_INVALID_TARGET')
+}
+
+export function parseProofTheorems(raw: unknown): ChronologProofCertV2Node['theorems'] {
+  if (!Array.isArray(raw) || !raw.length) throw new Error('PROOF_CERT_V2_INVALID_THEOREMS')
+  const theorems = Array.from(raw as unknown[], rawTheorem => {
+    const t = certRecord(rawTheorem)
+    exactKeys(t, ['name', 'propositionHash'])
+    return { name: leanName(t.name), propositionHash: certString(t.propositionHash, HEX32) }
+  }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  if (new Set(theorems.map(t => t.name)).size !== theorems.length) throw new Error('PROOF_CERT_V2_DUPLICATE')
+  return theorems
+}
+
+export function assertValidProofCertV2Node(raw: unknown): ChronologProofCertV2Node {
+  const obj = certRecord(raw)
+  exactKeys(obj, ['format', 'target', 'contractHash', 'leanExportRef', 'axioms', 'theorems'])
+  if (obj.format !== 'chronolog-proof-cert/v2' || !Array.isArray(obj.axioms)) throw new Error('PROOF_CERT_V2_INVALID')
+  const axioms = Array.from(obj.axioms as unknown[], leanName).sort()
+  if (new Set(axioms).size !== axioms.length) throw new Error('PROOF_CERT_V2_DUPLICATE')
+  const theorems = parseProofTheorems(obj.theorems)
+  return { format: obj.format, target: proofTarget(obj.target), contractHash: certString(obj.contractHash, HEX32),
+    leanExportRef: certString(obj.leanExportRef, CAS_REF_RE), axioms, theorems }
+}
+
+export function encodeProofCertV2Node(node: ChronologProofCertV2Node): Uint8Array {
+  return utf8(canonicalJson(assertValidProofCertV2Node(node) as unknown as JsonValue))
+}
+
+export function decodeProofCertV2Node(bytes: Uint8Array): ChronologProofCertV2Node {
+  const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  return assertValidProofCertV2Node(raw)
+}
+
+export async function putProofCertV2Node(
+  cas: ContentAddressedStore, node: ChronologProofCertV2Node, partition: CasPartition = 'public',
 ): Promise<{ readonly hash: string; readonly ref: string }> {
-  const valid = assertValidProofCertNode(node)
-  const links = [
-    parseCasRef(valid.bodyLeanRef),
-    parseCasRef(valid.leanExportRef),
-  ]
-  if (CAS_REF_RE.test(valid.srcRef)) links.push(parseCasRef(valid.srcRef))
-  const hash = await cas.put(encodeProofCertNode(valid), links, partition)
+  const valid = assertValidProofCertV2Node(node)
+  const t = valid.target
+  const refs = t.kind === 'crl-program' ? [t.astRef] : [t.translatorRef, t.bodyLeanRef, t.srcRef]
+  const links = [...refs, valid.leanExportRef].filter(r => CAS_REF_RE.test(r)).map(r => parseCasRef(r))
+  const hash = await cas.put(encodeProofCertV2Node(valid), links, partition)
   return { hash, ref: casRef(hash) }
 }

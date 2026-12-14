@@ -1,3 +1,4 @@
+import { perfCount } from '@chronolog/canonical'
 import type { FactLabel, FactPart, FactTarget } from './codec.js'
 import { USAGE_COUNTER_KINDS, type UsageVector } from './fuel.js'
 
@@ -9,12 +10,13 @@ export type ExecutionProfileId =
   | 'esm-quickjs'
   | 'wasm-pure'
   | 'wasi-cas-v1'
-  | 'wasi-proc-v1'
   | 'wasi-proc-v2'
   | 'wasi-proc-v3'
   | 'wasm-continuation-v1'
   | 'datalog-v1'
   | 'riscv-linux-v1'
+  /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */
+  | 'finality-verifier-v1'
 
 /**
  * Metering policy separated from execution semantics and local host policy.
@@ -169,7 +171,37 @@ export interface ChronologJet<TInput = unknown, TContext = unknown, TResult = un
   readonly version: string
   readonly programHash: string
   readonly profileId?: ExecutionProfileId
+  /** How a pool worker builds this jet (`JetWorkerEntry`); without one its runs stay on the session thread. */
+  readonly worker?: JetWorkerEntry
   invoke(input: TInput, ctx: TContext): JetOutcome<TResult> | Promise<JetOutcome<TResult>>
+}
+
+/**
+ * How a reducer pool worker builds the same jet (docs/KERNEL_WORKER.md "Jets on workers"): it
+ * imports `module` (a URL or specifier the worker resolves) and calls its export `export` (default
+ * `registerJets`) with a registry of its own followed by `args` (structured-cloneable); the jet
+ * registered there under the same `jetId`, program and profile answers the worker's runs. Only a
+ * binding that loads in a worker thread, and in several at once, says `workerSafe: true`: plain
+ * JavaScript, WebAssembly, or a context-aware N-API addon (napi-rs, `napi_register_module_v1` /
+ * `NAPI_MODULE_INIT`; never a legacy `NODE_MODULE`). Otherwise the jet's runs stay on the session thread.
+ */
+export interface JetWorkerEntry {
+  readonly module: string
+  readonly export?: string
+  readonly args?: readonly unknown[]
+  readonly workerSafe: boolean
+}
+
+/** The registry's deterministic audit sampling: whether the run keyed `sampleKey` is audited at `rate`. */
+export function auditSampled(rate: number, sampleKey: string): boolean {
+  if (rate <= 0) return false
+  if (rate >= 1) return true
+  let h = 2166136261
+  for (let i = 0; i < sampleKey.length; i++) {
+    h ^= sampleKey.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return ((h >>> 0) / 0x1_0000_0000) < rate
 }
 
 /** True when `value` has the `JetOutcome` shape with a well-formed usage vector. */
@@ -187,7 +219,13 @@ export function isJetOutcome(value: unknown): value is JetOutcome {
 
 export const JET_MANIFEST_FORMAT = 'chronolog-jet-manifest/v1' as const
 
-export type JetAbi = 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1'
+/**
+ * `host-js`: a TypeScript accelerator running in the host's own JS engine (portable everywhere the host runs).
+ * `stark-verifier-wasm-v1` is a proving form: a zero-import wasm verifier of proofs that the canonical
+ * program accepted inputs it never sees. It runs nothing, so its equivalence is audited by the prover
+ * (`auditProvingForm`), the one party holding the inputs.
+ */
+export type JetAbi = 'host-js' | 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1' | 'stark-verifier-wasm-v1'
 
 /**
  * Signed/shareable descriptor advertising a conforming accelerator for a canonical program.
@@ -307,6 +345,9 @@ export function detectHostJetAbi(): JetAbi | null {
   return 'wasm-aot-v1'
 }
 
+/** Divergence records a `JetRegistry` keeps (`divergences()`), the latest. */
+export const MAX_DIVERGENCE_RECORDS = 256
+
 export class JetRegistry {
   readonly #byKey = new Map<string, ChronologJet>()
   readonly #quarantined = new Map<string, QuarantinedJetInfo>()
@@ -333,14 +374,7 @@ export class JetRegistry {
 
   /** Deterministic audit sampling decision for an invocation key (e.g. factId or derivation key). */
   shouldAudit(sampleKey: string): boolean {
-    if (this.#auditSampleRate <= 0) return false
-    if (this.#auditSampleRate >= 1) return true
-    let h = 2166136261
-    for (let i = 0; i < sampleKey.length; i++) {
-      h ^= sampleKey.charCodeAt(i)
-      h = Math.imul(h, 16777619)
-    }
-    return ((h >>> 0) / 0x1_0000_0000) < this.#auditSampleRate
+    return auditSampled(this.#auditSampleRate, sampleKey)
   }
 
   register<TInput, TContext, TResult>(jet: ChronologJet<TInput, TContext, TResult>): void {
@@ -355,6 +389,7 @@ export class JetRegistry {
   }
 
   quarantine(jetId: string, reason: string, nowMs = Date.now()): void {
+    perfCount('jet.quarantine')
     this.#quarantined.set(jetId, { jetId, reason, quarantinedAtMs: nowMs })
   }
 
@@ -373,8 +408,19 @@ export class JetRegistry {
       detectedAtMs: nowMs,
     }
     this.#divergences.push(record)
+    // The latest ones only: a long-lived registry (a pool worker's) never grows without bound
+    if (this.#divergences.length > MAX_DIVERGENCE_RECORDS) this.#divergences.shift()
     this.#onDivergence?.(record)
     return record
+  }
+
+  /**
+   * Pass a divergence another registry recorded to this one's `onDivergence` (a registry that
+   * answers on this one's behalf, such as a finality runtime's own standard jets). Nothing here
+   * is quarantined: the jet is not registered here.
+   */
+  notifyDivergence(record: JetDivergenceRecord): void {
+    this.#onDivergence?.(record)
   }
 
   divergences(): readonly JetDivergenceRecord[] {
@@ -397,19 +443,28 @@ export class JetRegistry {
     programHash: string,
     options?: { readonly profileId?: ExecutionProfileId; readonly disableJets?: boolean },
   ): ChronologJet | null {
+    perfCount('jet.resolve')
     if (options?.disableJets === true) return null
     const exact = options?.profileId !== undefined
       ? this.#byKey.get(JetRegistry.#key(programHash, options.profileId))
       : undefined
     const candidate = exact ?? this.#byKey.get(JetRegistry.#key(programHash))
     if (candidate === undefined) return null
-    if (this.#quarantined.has(candidate.jetId)) return null
+    if (this.#quarantined.has(candidate.jetId)) { perfCount('jet.quarantined-skip'); return null }
     this.#hits++
+    perfCount('jet.hit')
     return candidate
   }
 
   recordAudit(): void {
     this.#audits++
+    perfCount('jet.audit')
+  }
+
+  /** Count jet runs and audits a pool worker made for this registry (`applyWorkerJetReport`; its own perf counters came with its reply). */
+  recordWorkerRuns(hits: number, audits: number): void {
+    this.#hits += hits
+    this.#audits += audits
   }
 
   list(): readonly ChronologJet[] {
@@ -433,6 +488,34 @@ export class JetRegistry {
       audits: this.#audits,
     }
   }
+}
+
+/**
+ * Prover-side audit of a proving-form jet. Before proving that the canonical program decided `claimed`
+ * on `inputs`, a sampled prover (`registry.shouldAudit(sampleKey)`) re-runs the canonical program on each
+ * input. Any disagreement quarantines the jet with a `JetDivergenceRecord`. Returns whether the proving
+ * form may be used, which is false once the jet is quarantined.
+ */
+export async function auditProvingForm<TInput>(
+  registry: JetRegistry,
+  jet: Pick<ChronologJet, 'jetId' | 'programHash' | 'profileId'>,
+  sampleKey: string,
+  inputs: readonly TInput[],
+  claimed: readonly boolean[],
+  canonical: (input: TInput) => boolean | Promise<boolean>,
+): Promise<boolean> {
+  if (registry.isQuarantined(jet.jetId)) return false
+  if (inputs.length !== claimed.length) throw new Error('JET_AUDIT_LENGTH_MISMATCH')
+  if (!registry.shouldAudit(sampleKey)) return true
+  registry.recordAudit()
+  for (let i = 0; i < inputs.length; i++) {
+    const expected = await canonical(inputs[i]!)
+    if (expected !== claimed[i]) {
+      registry.recordDivergence(jet, `proving form claimed ${claimed[i]} for input ${i}; canonical program decided ${expected}`)
+      return false
+    }
+  }
+  return true
 }
 
 let defaultJetRegistry: JetRegistry | null = null

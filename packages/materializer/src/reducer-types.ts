@@ -35,6 +35,7 @@ export interface ReducerEvent {
 
 export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue> {
   readonly opId: string
+  readonly factId?: string
   readonly author: string
   readonly authorTimestampMs: number
   readonly operationId: string
@@ -50,7 +51,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly attestation?: { readonly payload: ReducerJsonValue; readonly signature: string }
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
-   * Present when the author wrote without joining (a page log's `guest_writes`): the account its
+   * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
    * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
    * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
    */
@@ -74,14 +75,10 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   topic<T extends ReducerJsonValue = ReducerJsonValue>(name: string): T | undefined
   /** Execute a nested read-only query against another visible topic. */
   query<T extends ReducerJsonValue = ReducerJsonValue>(topic: string, input?: ReducerJsonValue): T
-  /** Check whether `actor` (defaults to `tx.author`) holds a capability in `$admission`. */
+  /** Check whether `actor` (defaults to `tx.author`) holds a capability in the log's authority grants. */
   can(capability: ReducerCapability, actor?: string): boolean
   /** Immediately reject the current operation with a deterministic machine code. */
   reject(code: string, detail?: string): never
-  /** Read a verified cross-log mount descriptor by mount name. */
-  mount(name: string): ReducerJsonValue
-  /** Execute a read-only query against a mounted log's pinned snapshot. */
-  mountQuery<T extends ReducerJsonValue = ReducerJsonValue>(name: string, topic: string, input?: ReducerJsonValue): T
   /** Look up a prior operation's committed outcome in the visible partition. */
   opOutcome(opId: string): 'accepted' | 'rejected' | null
   /** Look up the last accepted operation ID that mutated `topic`. */
@@ -92,10 +89,8 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   authorLastOpTime(author: string): number | null
   /** Derive a deterministic, idempotent effect identifier for `(slot, generation)`. */
   effectId(slot: string, generation?: number): string
-  /** Read a verified cross-log observation value by key. */
-  observe(key: string): ReducerJsonValue
-  /** Read verified key-exposure evidence visible to this invocation. */
-  keyExposures(): ReducerJsonValue
+  /** Read a device-local view from an ephemeral topic. */
+  importLocalView<T extends ReducerJsonValue = ReducerJsonValue>(domain: string, viewName: string, key: string): T | undefined
 }
 
 export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
@@ -261,14 +256,6 @@ export interface InterpretationFact {
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
 }
 
-export interface OrderKeyInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
-  orderKey(fact: InterpretationFact, ctx: ReducerContext<TConfig>): readonly ReducerJsonPrimitive[] | null
-}
-
-export interface AppendOnlyInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
-  orderBatch(facts: readonly InterpretationFact[], ctx: ReducerContext<TConfig>): readonly string[]
-}
-
 export interface DeriveInterpretation<TConfig extends ReducerJsonValue = ReducerJsonValue> {
   derive(
     input: {
@@ -281,30 +268,6 @@ export interface DeriveInterpretation<TConfig extends ReducerJsonValue = Reducer
     readonly order: readonly string[]
     readonly context?: ReducerJsonValue
   }
-}
-
-export interface AdmissionModule<
-  TState extends ReducerJsonValue = ReducerJsonValue,
-  TConfig extends ReducerJsonValue = ReducerJsonValue,
-> extends ReducerModule<TState, ReducerJsonValue, ReducerJsonValue, ReducerJsonValue, TConfig> {
-  authorize?(state: TState | null, tx: ReducerTx, ctx: ReducerContext<TConfig>): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  authorizeLogTarget?(state: TState | null, tx: ReducerTx, ctx: ReducerContext<TConfig>): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  verify?(
-    before: Readonly<Record<string, ReducerJsonValue>>,
-    after: Readonly<Record<string, ReducerJsonValue>>,
-    tx: ReducerTx,
-    ctx: ReducerContext<TConfig>,
-  ): { readonly ok: boolean; readonly code?: string; readonly detail?: string }
-  admit?(
-    state: TState | null,
-    input: {
-      readonly logId: string
-      readonly ops: readonly InterpretationFact[]
-      readonly evidence?: readonly ReducerJsonValue[]
-      readonly pinnedFrontier?: ReducerJsonValue
-    },
-    ctx: ReducerContext<TConfig>,
-  ): ReducerJsonValue
 }
 
 /**

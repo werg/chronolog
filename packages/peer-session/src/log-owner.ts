@@ -6,7 +6,8 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
-import type { AuthorityRole, InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
+import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
 import type {
   LogApplicationSession,
@@ -355,13 +356,14 @@ export function serveLogApplication(
     'operation.finalized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).finalized(),
     members: () => session.members(),
     invites: () => session.invites(),
-    createInvite: (params: { role: AuthorityRole; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
+    createInvite: (params: { role: string; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
     revokeInvite: (inviteId: string) => session.revokeInvite(inviteId),
     join: (how: LogJoin) => session.join(how),
-    admitMember: (params: { principalHex: string; role: AuthorityRole; accountId?: string }) => session.admitMember(params),
+    admitMember: (params: { principalHex: string; role: string; accountId?: string }) => session.admitMember(params),
     removeMember: (principalHex: string) => session.removeMember(principalHex),
     setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
     bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
+    rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
     sync: () => session.sync(),
     setOnline: (online: boolean) => session.setOnline(online),
     'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
@@ -576,15 +578,17 @@ export interface RemoteLogApplication {
   publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
   unpublishRelease(branch: string): Promise<void>
   setRoute(key: string, branch: string | null): Promise<void>
-  createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
+  createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
   revokeInvite(inviteId: string): Promise<void>
   join(how: LogJoin): Promise<void>
-  admitMember(params: { readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string }): Promise<void>
+  admitMember(params: { readonly principalHex: string; readonly role: string; readonly accountId?: string }): Promise<void>
   removeMember(principalHex: string): Promise<void>
   /** Name this member for the others (`LogApplicationSession.setDisplayName`). */
   setDisplayName(displayName: string | null): Promise<void>
   /** Bind a topic to a pinned module on-log (`LogApplicationSession.bindTopic`). */
   bindTopic(params: Parameters<LogApplicationSession['bindTopic']>[0]): Promise<void>
+  /** Rebind a bound topic to another pinned program, keeping its state (`LogApplicationSession.rebindTopic`). */
+  rebindTopic(params: Parameters<LogApplicationSession['rebindTopic']>[0]): ReturnType<LogApplicationSession['rebindTopic']>
   /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
   forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
   /** A live branch the owner holds (`LogApplicationSession.branch`): local in-memory or shared child log. */
@@ -681,7 +685,12 @@ function abortable<R>(signal: AbortSignal | undefined, start: () => Promise<R>):
   })
 }
 
-export async function connectLogApplication(port: LogOwnerPort, options: { readonly timeoutMs?: number } = {}): Promise<RemoteLogApplication> {
+export interface ConnectLogApplicationOptions { readonly timeoutMs?: number }
+
+const CONNECT_LOG_APPLICATION_OPTIONS = optionKeys<ConnectLogApplicationOptions>()(['timeoutMs'])
+
+export async function connectLogApplication(port: LogOwnerPort, options: ConnectLogApplicationOptions = {}): Promise<RemoteLogApplication> {
+  assertKnownOptions(options, CONNECT_LOG_APPLICATION_OPTIONS, 'connectLogApplication')
   let nextId = 1
   const lifetime = new AbortController()
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
@@ -1005,6 +1014,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
               const stop = onChange(done)
               params.signal?.addEventListener('abort', done, { once: true })
               lifetime.signal.addEventListener('abort', done, { once: true })
+              // An abort during the read above has already fired: never wait for it
+              if (lifetime.signal.aborted || params.signal?.aborted === true) done()
             })
           }
         },
@@ -1032,6 +1043,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     removeMember: principalHex => call('removeMember', principalHex),
     setDisplayName: displayName => call('setDisplayName', displayName),
     bindTopic: params => call('bindTopic', params),
+    rebindTopic: params => call('rebindTopic', params),
     async forkSql(topic) {
       const opened = await call<{ id: number; topic: string; baseRoot: string | null; baseLastOpId: string | null; root: string | null }>('sqlBranch.open', topic)
       let root = opened.root

@@ -1,13 +1,8 @@
-import { applicationEffectId, commandRequestKey, operationRequestIdentity, type CommandRequestIdentity, type OperationCore } from '@chronolog/protocol'
+import { applicationEffectId, type CommandRequestIdentity } from '@chronolog/protocol'
 
 export interface InvocationEffectIdentity {
   readonly request: CommandRequestIdentity
   readonly prefix: string
-}
-
-/** A pure identity derived from the exact executing command and optional imported contribution. */
-export function invocationEffectIdentity(core: OperationCore, source?: OperationCore): InvocationEffectIdentity {
-  return { request: operationRequestIdentity(core), prefix: source === undefined ? '' : `import/${commandRequestKey(operationRequestIdentity(source))}/` }
 }
 
 /** Shared by emitted intentions, retained application rows and the sandbox context. */

@@ -4,20 +4,7 @@ import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
 } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import {
-  assertCanonicalCbor,
-  base64ToBytes,
-  bytesToBase64,
-  bytesToHex,
-  concatBytes,
-  decodeUtf8,
-  DEFAULT_DECODE_LIMITS,
-  encodeCanonicalCbor,
-  equalBytes,
-  sha256Sync,
-  utf8,
-  type CborValue,
-} from '@chronolog/canonical'
+import { assertCanonicalCbor, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -37,7 +24,7 @@ import {
   digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
   readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
-import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
   chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
@@ -1196,7 +1183,7 @@ function buildQuantumWasiHost(init: {
           wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
           ...(program.compileSide !== undefined ? { env: dl.env } : {}),
         }
-        const instance = new WebAssembly.Instance(program.module,
+        const instance = instantiateWasm(program.module,
           program.compileSide !== undefined ? completeWasiImports(program.module, childImports) : childImports)
         const { exports } = instance
         if (typeof exports._start !== 'function') throw new Error('WASM_CONTINUATION_CHILD_ENTRY')
@@ -2159,6 +2146,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       try {
         return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers)
       } catch (error) {
+        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }
         if (error instanceof PendingProcQueryError) {
           if (options.queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
           answers.set(canonicalJson([error.topic, error.query]), await options.queryTopic(error.topic, error.query))
@@ -2414,7 +2402,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevCheckpointCbor,
     )
   } catch (err) {
-    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError) throw err
+    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError || err instanceof PendingWasmCompileError) throw err
     // The engine's own stack ran out below the program's metered depth limit: how deep a host
     // can go depends on the engine and the thread, so this is the device's failure, never the
     // process's recorded outcome.

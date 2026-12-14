@@ -1,67 +1,64 @@
 /**
  * Deterministic algorithmic & hot-path regression guard (`pnpm bench:check`).
  *
- * Uses exact counters (`perfCounters()`, jet evaluation `steps`, SQL/DBSP page writes, CAS reads) to
+ * Uses exact counters (`perfCounters()`, Datalog `sqlSteps`, SQL/DBSP page writes, CAS reads) to
  * assert that core Chronolog invariants never silently regress to O(N) or O(N^2). Every algorithmic
  * assertion is a counter, so it does not flake on noisy CI runners. Timings in the report are
- * informational only. Two coarse, deliberately generous ceilings are not counters and only catch
- * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s) and the JS heap
- * growth across 100 repeated jet evaluations (<= 64 MiB, a GC-dependent measurement):
- *   1. Chronological steady-state append: O(1) reducer calls & bounded SHA-256 work per appended op.
- *   2. `order-key` incremental append: O(1) `vm.orderKey` and `vm.reduce` calls per appended op.
- *   3. `append-only` settled-batch append: 0 rewinds of settled heights, O(1) batch execution.
- *   4. `SortedInputIndex` incremental merge: sub-quadratic scaling at N=200 + 10.
- *   5. SQLite-CAS clean-fork (`clean: true`) reconstruction scaling + zero deleted-secret leakage.
- *   6. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
- *      and 100-iteration repeated evaluation heap/RSS stability.
- *   7. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
- *   8. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) steps in the
- *      jet (<= 10k at 501 nodes, < 2.5x per doubling), and the jet's steps equal the reference's `sqlSteps`.
- *   9. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
+ * informational only. One coarse, deliberately generous ceiling is not a counter and only catches
+ * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s):
+ *   1. Appending a signed fact invokes QuickJS once with bounded hashing work.
+ *   2. A retry of the original request runs no reducer.
+ *   3. Duplicate peer delivery leaves the fold untouched.
+ *   4. A single Prolly mutation rewrites only the affected paths.
+ *   5. SQLite-CAS clean-fork reconstruction scaling + zero deleted-secret leakage.
+ *   6. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) reference
+ *      `sqlSteps` (<= 10k at 501 nodes, < 2.5x per doubling), and a 10k-member roster takes <= 5N.
+ *   7. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
  *      members (counter), and its wall time stays flat (ratio < 2.5, generous absolute ceiling).
  */
+import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
-  WasmAuthorityJet,
+  delegationWorkloadFacts,
+  delegationWorkloadProgram,
   evaluateProgram,
   evaluateSqlDbsp,
-  getStandardJetAnalyzedProgram,
-  standardJetInputToFacts,
   vInt,
   vString,
 } from '@chronolog/datalog'
-import type { JetGrantInput, WasmJetInput } from '@chronolog/datalog'
+import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
   encodeKernelCbor,
 } from '@chronolog/kernel'
-import type { DomainProgram, NegentropyItem } from '@chronolog/kernel'
+import type { NegentropyItem } from '@chronolog/kernel'
 import {
+  ANYONE,
+  PAGE,
+  SIGNED_IN,
+  STANDARD_AUTHORITY_RULES_REF,
+  STANDARD_ROLES_REF,
+  admitAs,
+  evaluationOf,
   LogApplicationSession,
   LogService,
-  LogSession,
-  createApplicationSession,
+  type LogSession,
   generateEpochKey,
   groupEpoch,
-  createLogGenesis,
   createLogIdentity,
-  openApplicationDevice,
-  admitPrincipal,
+  notaryPolicy,
   applyAuthorityFact,
   AuthorityRegisters,
   createAuthorityFact,
   createLog,
-  evaluateAuthority,
-  publishCheckpointClaim,
   publishExportedView,
   evaluateNotificationRules,
   readDelegationImport,
   replayAuthority,
   delegationViewEntries,
 } from '@chronolog/peer-session'
-import { notaryPolicy } from '@chronolog/peer-session/log-service'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'
 import {
   buildProllyTree,
@@ -70,211 +67,56 @@ import {
   setProllyEntry,
 } from '@chronolog/prolly'
 import type { ProllyEntry } from '@chronolog/prolly'
-import {
-  AUTHORITY_INTERPRETATION_REF,
-  generateSigningKeyPair,
-  genesisLogId,
-  operationIdDigest,
-  type JsonValue,
-  type LogGenesis,
-  type OperationCore,
-} from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import {
-  CAS_BUILTIN_ID,
-  CRYPTO_BUILTIN_ID,
-  QUICKJS_RUNTIME_ID,
-  TopicKernel,
-  seedStandardModules,
-  type KernelOperationInput,
-} from '@chronolog/materializer'
+import type { JsonValue } from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { seedStandardModules } from '@chronolog/materializer'
+import { reconstructCleanForkDb } from '@chronolog/derivations'
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(`BENCH_REGRESSION: ${message}`)
 }
 
-function makeOp(
-  logId: Uint8Array,
-  author: Uint8Array,
-  operationId: string,
-  authorTimestampMs: bigint,
-  payload: JsonValue,
-  nonce: number,
-): KernelOperationInput {
-  const core: OperationCore = {
-    version: 1,
-    logId,
-    author,
-    operationId,
-    authorTimestampMs,
-    nonce: new Uint8Array(16).fill(nonce & 0xff),
-    visibility: 'public',
-    updates: [{ topic: 'kv', input: payload }],
-  }
-  return { opId: operationIdDigest(core), core, verified: true }
+const kvProgram = await readFile(new URL('./lib/log-bench-kv.mjs', import.meta.url))
+
+async function openBenchLog(topic: string) {
+  const identity = createLogIdentity()
+  const host = new LogService()
+  const genesis = await createLog(host, {
+    creator: identity, domains: [{ domain: 'app', topics: [topic], isDefaultDomain: true }],
+  })
+  const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  await app.sync()
+  return app
 }
 
-const KV_MOD = `
-export default {
-  reduce(state, tx) {
-    const next = Object.assign({}, state || {});
-    next[tx.payload.k] = tx.payload.v;
-    return { ok: true, state: next };
-  },
-};
-`
-
-const ORDER_KEY_MOD = `
-export default {
-  mode: 'order-key',
-  primary: 'authorTimestampMs',
-  orderKey(fact) {
-    const t = Number(fact.authorTimestampMs);
-    return [t, fact.author, fact.id];
-  },
-};
-`
-
-async function checkChronologicalO1Append(): Promise<Record<string, number>> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const stdImports = await seedStandardModules(cas)
-  const modHash = await cas.put(utf8(KV_MOD), [], 'public')
-  const author = await generateSigningKeyPair()
-  const authorHex = bytesToHex(author.publicKeyBytes)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: false,
-    salt: new Uint8Array(16).fill(1),
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports: { ...stdImports, '@app/kv': `cas:sha256-${modHash}` },
-        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, kv: { module: '@app/kv' } },
-      },
-      $admission: { members: { [authorHex]: { publicKey: authorHex, reader: true, writer: true, administrator: true, publisher: true } } },
-      kv: {},
-    },
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-  }
-  const logId = genesisLogId(genesis)
-  const kernel = new TopicKernel({ genesis, cas })
+async function checkLogAppend(): Promise<Record<string, number>> {
+  const app = await openBenchLog('kv')
   try {
-    const ops: KernelOperationInput[] = []
+    const hash = await app.cas.put(kvProgram, [], 'public')
+    await app.bindTopic({ topic: 'kv', module: `cas:sha256-${hash}`, initialState: {} })
+    app.setOnline(false)
     for (let i = 0; i < 60; i++) {
-      ops.push(makeOp(logId, author.publicKeyBytes, `op-${i}`, BigInt(1000 + i), { k: `k${i}`, v: i }, i))
+      const op = await app.write('kv', 'set', { k: `k${i}`, v: i })
+      assert((await op.materialized()).outcome === 'accepted', 'kv prefix write failed')
     }
-    await kernel.materialize(ops)
-
-    // Append 1 new op at the tip: must execute O(1) reducer calls, never O(N)!
+    const append = () => app.write('kv', 'set', { k: 'tip', v: 999 }, { operationId: 'op-tip' })
     resetPerfCounters()
     const t0 = performance.now()
-    ops.push(makeOp(logId, author.publicKeyBytes, 'op-tip', 2000n, { k: 'tip', v: 999 }, 99))
-    await kernel.materialize(ops)
+    const tip = await append()
     const ms = Math.round((performance.now() - t0) * 100) / 100
-    const c = perfCounters()
-    assert((c['vm.reduce'] ?? 0) === 1, `chronological tip append expected vm.reduce=1, got ${c['vm.reduce'] ?? 0}`)
-    assert((c['vm.authorize'] ?? 0) <= 1, `chronological tip append expected vm.authorize<=1, got ${c['vm.authorize'] ?? 0}`)
-    assert((c['sha256Sync'] ?? 0) <= 64, `chronological tip append expected sha256Sync<=64 (O(change)), got ${c['sha256Sync'] ?? 0}`)
-    return { ms, vmReduce: c['vm.reduce'] ?? 0, vmAuthorize: c['vm.authorize'] ?? 0, sha256Sync: c['sha256Sync'] ?? 0 }
-  } finally {
-    kernel.dispose()
-  }
-}
-
-async function checkOrderKeyO1Append(): Promise<Record<string, number>> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const stdImports = await seedStandardModules(cas)
-  const modHash = await cas.put(utf8(KV_MOD), [], 'public')
-  const interpHash = await cas.put(utf8(ORDER_KEY_MOD), [], 'public')
-  const author = await generateSigningKeyPair()
-  const authorHex = bytesToHex(author.publicKeyBytes)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: false,
-    salt: new Uint8Array(16).fill(2),
-    interpretation: { module: `cas:sha256-${interpHash}`, export: 'default', config: null, mode: 'order-key', primary: 'authorTimestampMs' },
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports: { ...stdImports, '@app/kv': `cas:sha256-${modHash}` },
-        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, kv: { module: '@app/kv' } },
-      },
-      $admission: { members: { [authorHex]: { publicKey: authorHex, reader: true, writer: true, administrator: true, publisher: true } } },
-      kv: {},
-    },
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-  }
-  const logId = genesisLogId(genesis)
-  const kernel = new TopicKernel({ genesis, cas })
-  try {
-    const ops: KernelOperationInput[] = []
-    for (let i = 0; i < 60; i++) {
-      ops.push(makeOp(logId, author.publicKeyBytes, `ok-${i}`, BigInt(1000 + i), { k: `k${i}`, v: i }, i))
-    }
-    await kernel.materialize(ops)
-
-    // Append 1 new op: orderKey must be called ONCE (O(1) cached keying), NOT 61 times!
+    const counters = perfCounters()
+    assert(app.topic<Record<string, number>>('kv')?.tip === 999, 'tip missing from fold')
+    assert(counters['vm.reduce'] === 1, 'tip append must run exactly one reducer')
+    assert((counters.sha256Sync ?? 0) <= 64, 'tip append exceeded 64 hashes')
+    const { facts } = await app.session.peerFacts('app', [tip.id])
     resetPerfCounters()
-    const t0 = performance.now()
-    ops.push(makeOp(logId, author.publicKeyBytes, 'ok-tip', 2000n, { k: 'tip', v: 999 }, 99))
-    await kernel.materialize(ops)
-    const ms = Math.round((performance.now() - t0) * 100) / 100
-    const c = perfCounters()
-    assert((c['vm.orderKey'] ?? 0) === 1, `order-key tip append expected vm.orderKey=1, got ${c['vm.orderKey'] ?? 0}`)
-    assert((c['vm.reduce'] ?? 0) === 1, `order-key tip append expected vm.reduce=1, got ${c['vm.reduce'] ?? 0}`)
-    return { ms, vmOrderKey: c['vm.orderKey'] ?? 0, vmReduce: c['vm.reduce'] ?? 0 }
+    assert((await append()).id === tip.id, 'retry changed the signed fact')
+    const duplicate = await app.session.ingestPeerFacts('app', facts)
+    assert(duplicate.accepted[0] === tip.id && duplicate.added.length === 0, 'duplicate delivery changed the log')
+    assert((perfCounters()['vm.reduce'] ?? 0) === 0, 'retry or duplicate delivery ran a reducer')
+    return { ms, vmReduce: counters['vm.reduce'] ?? 0, sha256Sync: counters.sha256Sync ?? 0 }
   } finally {
-    kernel.dispose()
-  }
-}
-
-async function checkAppendOnlyZeroSettledRewind(): Promise<Record<string, number>> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const stdImports = await seedStandardModules(cas)
-  const modHash = await cas.put(utf8(KV_MOD), [], 'public')
-  const author = await generateSigningKeyPair()
-  const authorHex = bytesToHex(author.publicKeyBytes)
-  const genesis: LogGenesis = {
-    version: 1,
-    privateLog: false,
-    salt: new Uint8Array(16).fill(3),
-    interpretation: { module: AUTHORITY_INTERPRETATION_REF, export: 'settlementOrder', config: null, mode: 'append-only' },
-    initialTopics: {
-      $reducers: {
-        runtime: { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID } },
-        imports: { ...stdImports, '@app/kv': `cas:sha256-${modHash}` },
-        topics: { $admission: { module: 'chronolog/admission', export: 'attestedAdmission' }, kv: { module: '@app/kv' } },
-      },
-      $admission: { members: { [authorHex]: { publicKey: authorHex, reader: true, writer: true, administrator: true, publisher: true } } },
-      kv: {},
-    },
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, maxTopicStateBytes: 512 * 1024, maxUpdatesPerOp: 16, maxFuel: 2_000_000 },
-  }
-  const logId = genesisLogId(genesis)
-  const kernel = new TopicKernel({ genesis, cas, fold: { high: 16, keep: 4, checkpoint: 4 } })
-  try {
-    const ops: KernelOperationInput[] = []
-    const batches: { partition: string; height: number; opIds: string[] }[] = []
-    for (let h = 1; h <= 20; h++) {
-      const op = makeOp(logId, author.publicKeyBytes, `ao-${h}`, BigInt(5000 - h), { k: `h${h}`, v: h }, h)
-      ops.push(op)
-      batches.push({ partition: 'public', height: h, opIds: [bytesToHex(op.opId)] })
-    }
-    await kernel.materialize(ops, { settlementBatches: batches })
-
-    // Append settled height 21 with an EARLIER authorTimestampMs: zero rewinds of heights 1..20!
-    resetPerfCounters()
-    const t0 = performance.now()
-    const nextOp = makeOp(logId, author.publicKeyBytes, 'ao-21', 100n, { k: 'h21', v: 21 }, 21)
-    ops.push(nextOp)
-    batches.push({ partition: 'public', height: 21, opIds: [bytesToHex(nextOp.opId)] })
-    await kernel.materialize(ops, { settlementBatches: batches })
-    const ms = Math.round((performance.now() - t0) * 100) / 100
-    const c = perfCounters()
-    assert((c['vm.reduce'] ?? 0) === 1, `append-only settled height append expected vm.reduce=1 (0 rewinds), got ${c['vm.reduce'] ?? 0}`)
-    return { ms, vmReduce: c['vm.reduce'] ?? 0 }
-  } finally {
-    kernel.dispose()
+    await app.close()
   }
 }
 
@@ -318,9 +160,9 @@ async function checkProllyOlogNMutationAndDiff(): Promise<Record<string, number>
   }
 }
 
-async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, number>> {
-  const analyzed = getStandardJetAnalyzedProgram()
-  const grants: JetGrantInput[] = Array.from({ length: 500 }, (_, i) => ({
+async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>> {
+  const analyzed = delegationWorkloadProgram()
+  const grants: WorkloadGrant[] = Array.from({ length: 500 }, (_, i) => ({
     hash: `g_${i}`,
     issuer: 'root',
     subject: `u_${i}`,
@@ -329,7 +171,7 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
     from: 1n,
     until: 1000n,
   }))
-  const input: WasmJetInput = {
+  const input: DelegationWorkloadInput = {
     evalPos: 50n,
     grants,
     revokes: [],
@@ -338,7 +180,7 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
       { parentCap: 'write', childCap: 'read' },
     ],
   }
-  const sqlEval = evaluateSqlDbsp(analyzed, { facts: standardJetInputToFacts(input) })
+  const sqlEval = evaluateSqlDbsp(analyzed, { facts: delegationWorkloadFacts(input) })
   try {
     // Incremental 1-member grant & revoke delta must write O(1) pages (never recompute 500-row `can`!)
     const t0 = performance.now()
@@ -356,11 +198,11 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
     assert(ins.usage.pageWrites <= 6, `SQL/DBSP 1-member grant expected pageWrites<=6 (O(1)), got ${ins.usage.pageWrites}`)
     assert(rev.usage.pageWrites <= 6, `SQL/DBSP 1-member revoke expected pageWrites<=6 (O(1)), got ${rev.usage.pageWrites}`)
 
-    // Semi-naive indexed Rust WASM jet on a delegation tree (root -> lead -> teams -> 49 workers each)
+    // Semi-naive indexed evaluation of a delegation tree (root -> lead -> teams -> 49 workers each)
     // must take O(|E| + |can|) steps, never O(N^2): <= 10k at 501 nodes, and doubling the tree at most
-    // ~doubles them. Both evaluators run one algorithm, so the jet's steps are the reference's `sqlSteps`.
-    const delegation = (teams: number): JetGrantInput[] => {
-      const out: JetGrantInput[] = [
+    // ~doubles them.
+    const delegation = (teams: number): WorkloadGrant[] => {
+      const out: WorkloadGrant[] = [
         { hash: 'g_root', issuer: 'root', subject: 'lead', cap: 'admin', resource: 'doc1', from: 1n, until: 1000n },
       ]
       for (let t = 0; t < teams; t++) {
@@ -371,25 +213,42 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
       }
       return out
     }
-    const jet = await WasmAuthorityJet.create()
     const t1 = performance.now()
-    const jetRes = jet.evaluate({ ...input, grants: delegation(10) })
-    const jet501Ms = Math.round((performance.now() - t1) * 100) / 100
-    assert(jetRes.can.length === 501 * 3, `expected 1503 can tuples, got ${jetRes.can.length}`)
-    assert(jetRes.steps <= 10_000, `WASM jet semi-naive expected steps<=10000 on 501-node delegation, got ${jetRes.steps}`)
-    const jet1001 = jet.evaluate({ ...input, grants: delegation(20) })
-    assert(jet1001.can.length === 1001 * 3, `expected 3003 can tuples, got ${jet1001.can.length}`)
-    const doubling = jet1001.steps / jetRes.steps
-    assert(doubling < 2.5, `WASM jet steps must grow linearly: steps(1001)/steps(501) = ${jet1001.steps}/${jetRes.steps} = ${doubling.toFixed(2)} >= 2.5`)
-    const ref501 = evaluateProgram(getStandardJetAnalyzedProgram(), { facts: standardJetInputToFacts({ ...input, grants: delegation(10) }) })
-    assert(ref501.usage.sqlSteps === jetRes.steps, `jet steps ${jetRes.steps} != reference sqlSteps ${ref501.usage.sqlSteps} on the same program`)
+    const ref501 = evaluateProgram(analyzed, { facts: delegationWorkloadFacts({ ...input, grants: delegation(10) }) })
+    const delegation501Ms = Math.round((performance.now() - t1) * 100) / 100
+    const can501 = ref501.query('can').length
+    assert(can501 === 501 * 3, `expected 1503 can tuples, got ${can501}`)
+    assert(ref501.usage.sqlSteps <= 10_000, `semi-naive expected sqlSteps<=10000 on 501-node delegation, got ${ref501.usage.sqlSteps}`)
+    const ref1001 = evaluateProgram(analyzed, { facts: delegationWorkloadFacts({ ...input, grants: delegation(20) }) })
+    const can1001 = ref1001.query('can').length
+    assert(can1001 === 1001 * 3, `expected 3003 can tuples, got ${can1001}`)
+    const doubling = ref1001.usage.sqlSteps / ref501.usage.sqlSteps
+    assert(doubling < 2.5, `sqlSteps must grow linearly: steps(1001)/steps(501) = ${ref1001.usage.sqlSteps}/${ref501.usage.sqlSteps} = ${doubling.toFixed(2)} >= 2.5`)
+
+    // A 10,000-member roster: semi-naive evaluation derives each `can` tuple once, and the steps count
+    // each grant read, its indexed `config` probe, and each derived tuple read once as the delta of the
+    // one rule that can join it (`implies`; the delegation rules skip an empty `delegate_edge`) plus its
+    // probe: 5N here, never N^2.
+    const N = 10_000
+    const roster: WorkloadGrant[] = Array.from({ length: N }, (_, i) => ({
+      hash: `g_${i}`, issuer: 'root', subject: `user-${i}`, cap: 'write', resource: 'doc', from: 1n, until: 1000n,
+    }))
+    const t2 = performance.now()
+    const ref10k = evaluateProgram(analyzed, {
+      facts: delegationWorkloadFacts({ evalPos: 50n, grants: roster, revokes: [], implies: [{ parentCap: 'write', childCap: 'read' }] }),
+    })
+    const roster10kMs = Math.round((performance.now() - t2) * 100) / 100
+    assert(ref10k.query('can').length === N * 2, `10k-member roster expected ${N * 2} can tuples, got ${ref10k.query('can').length}`)
+    assert(ref10k.usage.sqlSteps <= 5 * N, `10k-member roster expected sqlSteps<=${5 * N} (O(|can|)), got ${ref10k.usage.sqlSteps}`)
     return {
       deltaMs,
       insPageWrites: ins.usage.pageWrites,
       revPageWrites: rev.usage.pageWrites,
-      jetDelegationSteps: jetRes.steps,
-      jetDelegation1001Steps: jet1001.steps,
-      jetDelegation501Ms: jet501Ms,
+      delegationSteps: ref501.usage.sqlSteps,
+      delegation1001Steps: ref1001.usage.sqlSteps,
+      delegation501Ms,
+      roster10kSteps: ref10k.usage.sqlSteps,
+      roster10kMs,
     }
   } finally {
     sqlEval.close()
@@ -398,7 +257,7 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
 
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
- * admission facts end to end (`evaluateAuthority` + `applyAuthorityFact`, signature check included)
+ * admission facts end to end (`evaluationOf` + `applyAuthorityFact`, signature check included)
  * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
@@ -409,10 +268,10 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     logId,
     creatorPublicKeyHex: owner.publicKeyHex,
     creatorAccountId: 'acct:owner',
-    admissionPreset: 'attestedAdmission',
+    authorityRules: STANDARD_AUTHORITY_RULES_REF,
+    roles: STANDARD_ROLES_REF,
+    grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }],
     trustedIssuers: [],
-    defaultSelfAdmitRole: 'writer',
-    openRoles: ['writer', 'reader'],
     maxAttestationSkewMs: 300_000,
   }
   const device = (i: number): string => {
@@ -427,7 +286,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     t += 1
     const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: t, assertions })
     const start = performance.now()
-    const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
     const ms = performance.now() - start
     assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
     if (!res.ok) throw new Error('unreachable')
@@ -437,12 +296,12 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   }
   const bulk = members - samples
   for (let i = 0; i < bulk; i += 50) {
-    submit(Array.from({ length: Math.min(50, bulk - i) }, (_, k) => ({ relation: 'admit' as const, principalHex: device(i + k), role: 'writer' as const })))
+    submit(Array.from({ length: Math.min(50, bulk - i) }, (_, k) => admitAs(device(i + k), 'writer')).flat())
   }
   const times: number[] = []
   const fuels: number[] = []
   for (let i = bulk; i < members; i++) {
-    const r = submit([{ relation: 'admit', principalHex: device(i), role: 'writer' }])
+    const r = submit(admitAs(device(i), 'writer'))
     times.push(r.ms)
     fuels.push(r.fuel)
   }
@@ -451,7 +310,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   const r0 = performance.now()
   const replayed = replayAuthority(genesis, history)
   const replayMs = performance.now() - r0
-  assert(replayed.rejected === 0 && replayed.registers.roles.size === members + 1, 'authority replay must reproduce every admission')
+  assert(replayed.rejected === 0 && replayed.registers.devices.size === members + 1, 'authority replay must reproduce every admission')
   return { medianMs: times[times.length >> 1]!, fuel: fuels[fuels.length >> 1]!, replayMs }
 }
 
@@ -490,7 +349,7 @@ async function measureDelegationImport(size: number): Promise<{
 }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const homeOwner = createLogIdentity({ accountId: 'acct:home' })
-  const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
+  const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
   const home = await createLog(host, { creator: homeOwner, domains })
   const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
     publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body })
@@ -501,7 +360,7 @@ async function measureDelegationImport(size: number): Promise<{
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
     logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-    admissionPreset: 'attestedAdmission', trustedIssuers: [], defaultSelfAdmitRole: 'writer', openRoles: [], maxAttestationSkewMs: 300_000,
+    authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
   let t = 1_000
@@ -530,7 +389,7 @@ async function measureDelegationImport(size: number): Promise<{
       })
       bytes += encodeKernelCbor(fact).length
       const start = performance.now()
-      const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, t)
       ms += performance.now() - start
       assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
       if (res.ok) regs = res.registers
@@ -577,11 +436,12 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const owner = createLogIdentity()
   const group = 'd'.repeat(64)
   const key = generateEpochKey()
-  // Keys go out on the final authority only (log-application.ts #recipients): the service anchors
-  // alone with a short window, so the admissions become final within the check
+  // Keys go out on the authority as the admin folds it, provisional admissions included
+  // (log-application.ts #recipients): delivery never waits for finality. The log uses the
+  // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
-    creator: owner, settlement: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
-    domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
+    creator: owner, finality: notaryPolicy(service.info().anchorKeyHex),
+    domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
@@ -595,14 +455,12 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   }
   for (let i = 0; i < members; i += 50) {
     const batch = Array.from({ length: Math.min(50, members - i) }, (_, k) => device(i + k))
-    const res = await admin.session.submitAuthority(batch.flatMap(p => [{ relation: 'admit' as const, principalHex: p, role: 'reader' as const }, { relation: 'member_wrap_key' as const, principalHex: p, wrapKeyHex }]))
+    const res = await admin.session.submitAuthority(batch.flatMap(p => [...admitAs(p, 'reader'), { relation: 'member_wrap_key' as const, principalHex: p, wrapKeyHex }]))
     assert(res.ok, `bench admission at ${members} rejected`)
   }
   take()
-  // Delivery waits for the admissions to be final, then goes out in the sync after (counted together)
+  // Delivery goes out in the next sync, on the provisional admissions
   const start = performance.now()
-  await admin.sync()
-  await admin.whenFinal('authority')
   await admin.sync()
   const deliverMs = performance.now() - start
   const deliver = take()
@@ -611,7 +469,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   again.session.setGroupKey(group, 1, key)
   await again.sync()
   const fresh = take()
-  // The removal's rotation seals to every remaining member once their admissions are final (they are)
+  // The removal's rotation seals to every remaining member
   await again.removeMember(device(0))
   const rotate = take()
   await again.close()
@@ -631,7 +489,7 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   assert(n(at1000.deliver, 'storeLockboxes') <= 6, `delivering 1,000 lockboxes took ${n(at1000.deliver, 'storeLockboxes')} uploads`)
   assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
   assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
-  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates (with the 1 s settlement window)
+  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
   assert(at1000.deliverMs <= 15_000, `delivering keys to 1,000 members took ${Math.round(at1000.deliverMs)} ms (> 15 s)`)
   return {
     deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),
@@ -734,115 +592,79 @@ function checkNegentropyO1PrefixFingerprints(): Record<string, number> {
 }
 
 async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> {
-  const host = new LogService()
-  const alice = createLogIdentity({ accountId: 'acct:alice' })
-  const bob = createLogIdentity({ accountId: 'acct:bob' })
-  let reduceCalls = 0
-  const counterProg: DomainProgram = {
-    hash: bytesToHex(sha256Sync(utf8('reg/counter/v1'))),
-    reduce(state) {
-      reduceCalls += 1
-      return { state: (typeof state === 'number' ? state : 0) + 1 }
-    },
-  }
+  let clock = 1_700_000_000_000
+  const now = () => clock
+  const host = new LogService({ now, autoAnchor: false })
+  const identity = createLogIdentity()
   const genesis = await createLog(host, {
-    creator: alice,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
+    creator: identity,
+    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+  const options = { host, genesis, now, syncIntervalMs: 0 }
+  const writer = await LogApplicationSession.open({ ...options, identity, store: new MemoryBytesStore() })
+  const batchSize = 15
+  const appendBatch = async (start: number) => {
+    for (let i = start; i < start + batchSize; i++) {
+      clock++
+      await writer.write('kv', 'set', { k: 'value', v: i + 1 })
+    }
+    await writer.sync()
+    await host.anchor()
+    clock += 1_001
+    await host.anchor()
+    await writer.sync()
+    await writer.sync()
+  }
+  try {
+    await writer.sync()
+    const hash = await writer.cas.put(kvProgram, [], 'public')
+    await writer.bindTopic({ topic: 'kv', module: `cas:sha256-${hash}`, initialState: {} })
+    await appendBatch(0)
+    assert((await writer.publishCheckpoint('app')).length === 1, 'checkpoint was not published')
+    await appendBatch(batchSize)
+  } finally {
+    await writer.close()
+  }
 
-  const aliceS = new LogSession({
-    logId: genesis.logId,
-    identity: alice,
-    host,
-    domains: genesis.domains,
-    programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
-  })
-  // 15 commands, a checkpoint at the height that settles them, then 15 more after it. A statement
-  // settles a whole submitted batch, so the checkpoint height is read from the settled entries.
-  // Author times are current: once a device has published anchors, a fact dated before them is
-  // refused as late, so backdated commands would leave the second batch out of every fold
-  const N = 30
-  const T0 = Date.now()
-  const author = async (from: number, to: number) => {
-    for (let i = from; i < to; i++) {
-      await aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: T0 + i })
+  // Compare a cold checkpoint read with a reader explicitly requesting full replay.
+  const read = async (trust: 'admins' | 'none') => {
+    resetPerfCounters()
+    const reader = await LogApplicationSession.open({
+      ...options, identity: createLogIdentity(), store: new MemoryBytesStore(), checkpoints: { trust },
+    })
+    try {
+      await reader.sync()
+      const session: LogSession = reader.session
+      assert((session.checkpointBaseOf('app') !== undefined) === (trust === 'admins'), 'unexpected checkpoint selection')
+      assert(reader.topic<{ value: number }>('kv')?.value === 2 * batchSize, 'catch-up lost the tip')
+      const reductions = () => perfCounters()['vm.reduce'] ?? 0
+      const count = reductions()
+      await reader.sync()
+      assert(reductions() === count, 'a repeated sync refolded the batch')
+      return { count, root: session.computeStateRoot() }
+    } finally {
+      await reader.close()
     }
   }
-  await author(0, 15)
-  await aliceS.syncWithHost()
-  const settled = await host.pullAfter(genesis.logId, 'app', '')
-  const throughMs = Math.max(...settled.entries.map(e => e.authorTime))
-  const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, stateRoot: cpRoot, signer: alice })
-  await author(15, N)
-  await aliceS.syncWithHost()
-
-  // A boot takes only delta entries that continue the session's verified chain: these 15 follow a
-  // checkpoint it has not installed, so it skips that delta and catches up with its own pull from
-  // the session's cursor (a boot pulls every domain), folding the chain ONCE per entry (30), NEVER
-  // O(k^2). The sync after it brings nothing new, yet folds the provisional suffix again: at most N
-  // (docs/PERFORMANCE.md, Track Q finding on idle syncs); the target is 0
-  const bobBoot = new LogSession({
-    logId: genesis.logId,
-    identity: bob,
-    host,
-    domains: genesis.domains,
-    programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 15 }],
-  })
-  reduceCalls = 0
-  await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([alice.publicKeyHex]) })
-  const bootReduceCalls = reduceCalls
-  assert(bootReduceCalls === N, `a boot must fold its catch-up once per entry, expected reduceCalls=${N}, got ${bootReduceCalls}`)
-  reduceCalls = 0
-  await bobBoot.syncWithHost()
-  const bootSyncReduceCalls = reduceCalls
-  assert(bootSyncReduceCalls <= N, `the sync after a boot brings nothing new: expected reduceCalls<=${N}, got ${bootSyncReduceCalls}`)
-
-  // Full sequenced pullAfter of 30 entries must run reduce ONCE per entry (30), NEVER O(N^2) = 465!
-  const bobPull = new LogSession({
-    logId: genesis.logId,
-    identity: bob,
-    host,
-    domains: genesis.domains,
-    programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
-  })
-  reduceCalls = 0
-  await bobPull.syncWithHost()
-  const pullReduceCalls = reduceCalls
-  assert(pullReduceCalls === N, `sequenced pull of ${N} entries expected reduceCalls=${N} (batched O(N)), got ${pullReduceCalls}`)
-
-  return { bootReduceCalls, bootSyncReduceCalls, pullReduceCalls }
+  const boot = await read('admins')
+  const replay = await read('none')
+  assert(boot.root === replay.root, 'checkpoint catch-up diverged from genesis replay')
+  assert(boot.count === batchSize, `checkpoint tail ran ${boot.count} reducers`)
+  assert(replay.count === 2 * batchSize, `full replay ran ${replay.count} reducers`)
+  return { bootReduceCalls: boot.count, bootSyncReduceCalls: boot.count, pullReduceCalls: replay.count }
 }
 
 async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>> {
   const sqliteDriver = await createSqliteCasDriver()
   const measureCleanFork = async (rowsCount: number) => {
-    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const created = await createLogGenesis({
-      creator: {
-        publicKey: device.identity.publicKey,
-        wrapKey: device.wrapKey.publicKey,
-        reader: true,
-        writer: true,
-        administrator: true,
-      },
-      privateLog: false,
-      topics: { db: { module: 'chronolog/sql' } },
-    })
-    const session = await createApplicationSession({
-      device,
-      genesis: created.genesisBytes,
-      casNodes: created.casNodes,
-      sqliteDriver,
-    })
+    const session = await openBenchLog('db')
     const secret = `CLEAN_FORK_SECRET_${rowsCount}_NEVER_LEAK`
     try {
+      const imports = await seedStandardModules(session.cas)
+      await session.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })
+      session.setOnline(false)
       const m = await session.submit({
-        visibility: 'public',
         updates: [{
           topic: 'db',
           input: {
@@ -868,13 +690,11 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
         stmts.push({ sql: 'INSERT INTO docs_fts (body) VALUES (?)', params: [body] })
       }
       const ins = await session.submit({
-        visibility: 'public',
         updates: [{ topic: 'db', input: { command: 'exec', arguments: { statements: stmts } } }],
       })
       assert((await ins.materialized()).outcome === 'accepted', 'clean-fork bench insert failed')
 
       const del = await session.submit({
-        visibility: 'public',
         updates: [{
           topic: 'db',
           input: {
@@ -892,29 +712,32 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
 
       resetPerfCounters()
       const t0 = performance.now()
-      const fork = await session.fork({ clean: true })
+      const source = session.topic<{ dbRoot: string }>('db')
+      if (!source) throw new Error('Missing source database')
+      const targetCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const { cleanDbRoot } = reconstructCleanForkDb({
+        driver: sqliteDriver, cas: session.cas, sourceDbRoot: parseCasRef(source.dbRoot), targetCas,
+      })
       const ms = Math.round((performance.now() - t0) * 100) / 100
       const sha = perfCounters()['sha256Sync'] ?? 0
-
       const needle = Buffer.from(secret, 'utf8')
-      for (const node of fork.casNodes) {
+      const nodes = await targetCas.collectSubgraph([cleanDbRoot], { allowedPartition: 'public' })
+      assert(nodes.length > 0, 'clean fork has no reachable database pages')
+      for (const node of nodes) {
         assert(!Buffer.from(node.bytes).includes(needle), `clean-fork leaked deleted secret in CAS node ${node.hash}`)
       }
-      const childDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-      const child = await createApplicationSession({
-        device: childDevice,
-        genesis: fork.genesisBytes,
-        casNodes: fork.casNodes,
-        sqliteDriver,
+      const child = sqliteDriver.openDb({
+        dbRoot: cleanDbRoot, cas: targetCas, partition: 'public', readOnly: true,
+        actor: 'bench', opId: 'read', opTimeMs: 0n,
+        onMissingCas(hash) { throw new Error(`Missing child page ${hash}`) },
       })
       try {
-        const res = await child.query('db', { query: 'sql', arguments: { sql: 'SELECT COUNT(*) FROM docs' } })
-        const count = ((res.value as { rows: unknown[][] }).rows[0]?.[0]) as number
-        assert(count === rowsCount, `clean-fork child expected ${rowsCount} rows, got ${count}`)
+        const count = child.query('SELECT COUNT(*) FROM docs').rows[0]?.[0]
+        assert(count === rowsCount, `clean-fork child expected ${rowsCount} rows, got ${typeof count === 'bigint' || typeof count === 'number' ? count.toString() : JSON.stringify(count)}`)
       } finally {
-        await child.close()
+        child.close()
       }
-      return { ms, sha, nodes: fork.casNodes.length }
+      return { ms, sha, nodes: nodes.length }
     } finally {
       await session.close()
     }
@@ -929,82 +752,11 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
   return { smallMs: small.ms, largeMs: large.ms, smallSha: small.sha, largeSha: large.sha, shaRatio: Math.round(shaRatio * 100) / 100 }
 }
 
-async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<string, number>> {
-  const tInst0 = performance.now()
-  const jet = await WasmAuthorityJet.create()
-  const instantiateMs = Math.round((performance.now() - tInst0) * 100) / 100
-
-  // 10,000-member roster evaluation inside authority-jet.wasm (Worker CPU & 128 MiB isolate ceiling)
-  const N = 10_000
-  const grants: JetGrantInput[] = Array.from({ length: N }, (_, i) => ({
-    hash: `g_${i}`,
-    issuer: 'root',
-    subject: `user-${i}`,
-    cap: 'write',
-    resource: 'doc',
-    from: 1n,
-    until: 1000n,
-  }))
-  const input10k: WasmJetInput = {
-    evalPos: 50n,
-    grants,
-    revokes: [],
-    implies: [{ parentCap: 'write', childCap: 'read' }],
-  }
-  const tEval0 = performance.now()
-  const res10k = jet.evaluate(input10k)
-  const eval10kMs = Math.round((performance.now() - tEval0) * 100) / 100
-  assert(res10k.can.length === N * 2, `10k-member authority-jet.wasm expected ${N * 2} can tuples, got ${res10k.can.length}`)
-
-  const wasmMemAfter10kBytes = jet.linearMemoryBytes
-  // Cloudflare Workers enforce a 128 MiB total isolate limit; keep authority-jet linear memory well under 32 MiB!
-  const MAX_JET_LINEAR_BYTES = 32 * 1024 * 1024
-  assert(
-    wasmMemAfter10kBytes <= MAX_JET_LINEAR_BYTES,
-    `authority-jet.wasm linearMemoryBytes=${wasmMemAfter10kBytes} exceeded 32 MiB Worker budget`,
-  )
-  // Semi-naive evaluation derives each `can` tuple once, and the steps (the reference's `sqlSteps`) count
-  // each grant read, its indexed `config` probe, and each derived tuple read once as the delta of the
-  // one rule that can join it (`implies`; the delegation rules skip an empty `delegate_edge`) plus its
-  // probe: 5N here, never N^2. Counter-based (the jet reports exact steps), so it cannot flake.
-  assert(res10k.steps <= 5 * N, `authority-jet.wasm 10k-member eval expected steps<=${5 * N} (O(|can|)), got ${res10k.steps}`)
-
-  // Repeated evaluation leak check: 100 consecutive evaluations must not steadily grow WASM memory or leak JS heap
-  const smallInput: WasmJetInput = {
-    evalPos: 50n,
-    grants: grants.slice(0, 200),
-    revokes: [],
-    implies: [{ parentCap: 'write', childCap: 'read' }],
-  }
-  jet.evaluate(smallInput)
-  const memBeforeLoop = jet.linearMemoryBytes
-  const heapBeforeMiB = process.memoryUsage().heapUsed / (1024 * 1024)
-  for (let i = 0; i < 100; i++) {
-    const r = jet.evaluate(smallInput)
-    assert(r.can.length === 400, `repeated jet eval ${i} failed`)
-  }
-  const memAfterLoop = jet.linearMemoryBytes
-  const heapDeltaMiB = Math.round((process.memoryUsage().heapUsed / (1024 * 1024) - heapBeforeMiB) * 100) / 100
-  assert(memAfterLoop === memBeforeLoop, `authority-jet.wasm linear memory grew during repeated small evals: ${memBeforeLoop} -> ${memAfterLoop}`)
-  assert(heapDeltaMiB <= 64, `JS heap grew by ${heapDeltaMiB} MiB across 100 small jet evals`)
-
-  return {
-    instantiateMs,
-    eval10kMs,
-    eval10kSteps: res10k.steps,
-    wasmLinearMiB: Math.round((wasmMemAfter10kBytes / (1024 * 1024)) * 100) / 100,
-    heapDelta100EvalsMiB: heapDeltaMiB,
-    peakRssMiB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100,
-  }
-}
-
 const report = {
   ok: true,
-  chronologicalO1Append: await checkChronologicalO1Append(),
-  orderKeyO1Append: await checkOrderKeyO1Append(),
-  appendOnlyZeroSettledRewind: await checkAppendOnlyZeroSettledRewind(),
+  logAppend: await checkLogAppend(),
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
-  datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
+  datalogO1DeltaAndSemiNaive: await checkDatalogO1DeltaAndSemiNaive(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   delegationImportScaling: await checkDelegationImportScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
@@ -1012,7 +764,6 @@ const report = {
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),
-  wasmAuthorityJetMemoryAndWorkerEnvelope: await checkWasmAuthorityJetMemoryAndWorkerEnvelope(),
 }
 console.log(JSON.stringify(report, null, 2))
 process.exit(0)
