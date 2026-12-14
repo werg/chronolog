@@ -267,9 +267,9 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       clearPinnedWasmCache()
       clearAuthorityHooks()
       const reader = await open(writer)
-      const record = encodeKernelCbor(reader.authority!.latest().registers.toRecord() as never)
-      admin.close()
-      reader.close()
+      const record = encodeKernelCbor(reader.authority!.latest().registers.toRecord())
+      await admin.close()
+      await reader.close()
       return { codes, record, serviceLarge, sessionLarge: wasmCompileCounters.syncLarge - serviceLarge }
     }
     const prepared = await run()
