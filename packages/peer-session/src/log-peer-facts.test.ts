@@ -105,6 +105,13 @@ describe('program bodies on a link', () => {
     for await (const frame of lane.frames(signal)) return decodePeerFactMessage(frame)
     throw new Error('lane closed')
   }
+  /** What a fetch gave within `ms`, or 'waiting': an answer owed at once never waits out a timeout. */
+  const within = <T>(fetched: Promise<T>, ms = 2_000) => Promise.race([fetched, new Promise<'waiting'>(resolve => setTimeout(() => resolve('waiting'), ms))])
+  /** The violations a link has reported, waiting at most `ms` for the first, for a plain assertion. */
+  const reported = async (client: { readonly violations: readonly string[] }, ms = 2_000) => {
+    for (const end = Date.now() + ms; client.violations.length === 0 && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 10))
+    return [...client.violations]
+  }
 
   it('a peer serves a body its registry names, checked against the ref, within the budget only', async () => {
     const { a, b, body, ref } = await pageWithBody()
@@ -115,9 +122,9 @@ describe('program bodies on a link', () => {
     expect(client.link.stats.bodyBytesReceived).toBe(1000)
     expect(server.link.stats.bodyBytesSent).toBe(1000)
     // The budget is spent: the peer answers that it has none, at once
-    expect(await client.link.fetchBody(ref, { timeoutMs: 600_000 })).toBeNull()
+    expect(await within(client.link.fetchBody(ref, { timeoutMs: 600_000 }))).toBeNull()
     // A ref the registry does not name is not served
-    expect(await client.link.fetchBody(programRef(new Uint8Array([1, 2, 3])), { timeoutMs: 600_000 })).toBeNull()
+    expect(await within(client.link.fetchBody(programRef(new Uint8Array([1, 2, 3])), { timeoutMs: 600_000 }))).toBeNull()
     expect([...server.violations, ...client.violations]).toEqual([])
     server.stop.abort()
     client.stop.abort()
@@ -135,8 +142,8 @@ describe('program bodies on a link', () => {
       const wrong = body.slice()
       wrong[0] = wrong[0]! ^ 1
       await theirs.send(encodePeerFactMessage({ v: 2, t: 'body', ref, at: 0, total: wrong.byteLength, bytes: wrong }))
-      expect(await fetched).toBeNull()
-      await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_BODY_MISMATCH'])
+      expect(await within(fetched)).toBeNull()
+      expect(await reported(client)).toEqual(['PEER_FACT_BODY_MISMATCH'])
       client.stop.abort()
     }
     // A body larger than a link carries
@@ -146,8 +153,8 @@ describe('program bodies on a link', () => {
       const fetched = client.link.fetchBody(ref)
       await next(theirs, stop.signal)
       await theirs.send(encodePeerFactMessage({ v: 2, t: 'body', ref, at: 0, total: PEER_BODY_MAX_BYTES + 1, bytes: body }))
-      expect(await fetched).toBeNull()
-      await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_BODY_INVALID'])
+      expect(await within(fetched)).toBeNull()
+      expect(await reported(client)).toEqual(['PEER_FACT_BODY_INVALID'])
       client.stop.abort()
     }
     // A peer without the body: unavailable as soon as it says so (no wait for the timeout)
@@ -157,8 +164,7 @@ describe('program bodies on a link', () => {
       const fetched = client.link.fetchBody(ref, { timeoutMs: 600_000 })
       await next(theirs, stop.signal)
       await theirs.send(encodePeerFactMessage({ v: 2, t: 'body-none', ref }))
-      const outcome = await Promise.race([fetched, new Promise(resolve => setTimeout(() => resolve('waiting'), 2_000))])
-      expect(outcome).toBeNull()
+      expect(await within(fetched)).toBeNull()
       expect(client.violations).toEqual([])
       client.stop.abort()
     }

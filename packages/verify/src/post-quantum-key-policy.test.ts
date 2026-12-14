@@ -9,9 +9,15 @@ import {
   type GroupLockbox,
 } from '@chronolog/peer-session'
 
+/** What opening a lockbox gave: its epoch key, or the code or message it was refused with. */
+const outcome = (opening: Promise<{ readonly epochKey: Uint8Array }>) => opening.then(
+  opened => ({ epochKey: opened.epochKey }),
+  (error: unknown) => ({ refused: (error as { code?: string }).code ?? (error as Error).message }),
+)
+
 describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-768', () => {
   it('fast-check: group lockboxes bind the log, recipient, group, epoch, key commitment and complete encapsulation', async () => {
-    await fc.assert(fc.asyncProperty(
+    const run = await fc.check(fc.asyncProperty(
       fc.uint8Array({ minLength: 64, maxLength: 64 }),
       fc.uint8Array({ minLength: 32, maxLength: 32 }),
       fc.nat({ max: 1_000_000 }),
@@ -27,26 +33,30 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
         expect(sealed.suite).toBe(KEY_BOX_SUITE_MLKEM)
         expect(sealed.encapsulatedKey).toHaveLength(1088)
         const open = (lockbox: GroupLockbox, identity = recipient, id = logId) => openGroupLockbox({ logId: id, lockbox, identity })
-        expect((await open(sealed)).epochKey).toEqual(epochKey)
+        expect(await outcome(open(sealed))).toEqual({ epochKey })
         expect(recipient.wrapSecretKey).toEqual(originalSecret)
-        // Another log, group or epoch, or a substituted key commitment, does not open
-        await expect(open(sealed, recipient, 'ef'.repeat(32))).rejects.toBeDefined()
-        await expect(open({ ...sealed, group: `${group}:other` })).rejects.toBeDefined()
-        await expect(open({ ...sealed, epoch: epoch + 1 })).rejects.toBeDefined()
-        await expect(open({ ...sealed, keyCommitment: (await seal({ epochKey: epochKey.map(b => b ^ 1) })).keyCommitment })).rejects.toBeDefined()
+        // Another log, group or epoch, or a substituted key commitment, does not open: the box fails authentication
+        const unauthentic = { refused: 'INVALID_SIGNATURE' }
+        expect(await outcome(open(sealed, recipient, 'ef'.repeat(32)))).toEqual(unauthentic)
+        expect(await outcome(open({ ...sealed, group: `${group}:other` }))).toEqual(unauthentic)
+        expect(await outcome(open({ ...sealed, epoch: epoch + 1 }))).toEqual(unauthentic)
+        expect(await outcome(open({ ...sealed, keyCommitment: (await seal({ epochKey: epochKey.map(b => b ^ 1) })).keyCommitment }))).toEqual(unauthentic)
         // Mutate both boundaries and a generated position in the complete ML-KEM ciphertext
         for (const index of new Set([0, 1087, mutationIndex])) {
           const damaged = sealed.encapsulatedKey.slice()
           damaged[index]! ^= 1
-          await expect(open({ ...sealed, encapsulatedKey: damaged })).rejects.toBeDefined()
+          expect(await outcome(open({ ...sealed, encapsulatedKey: damaged }))).toEqual(unauthentic)
         }
         // Another recipient cannot open it, under its own name or the recipient's
         const otherSeed = wrapSeed.slice()
         otherSeed[0]! ^= 1
         const other = createLogIdentity({ wrapSeed: otherSeed })
-        await expect(open(sealed, other)).rejects.toThrow('LOCKBOX_RECIPIENT_MISMATCH')
-        await expect(open(sealed, { ...other, publicKeyHex: recipient.publicKeyHex })).rejects.toBeDefined()
+        expect(await outcome(open(sealed, other))).toEqual({ refused: 'LOCKBOX_RECIPIENT_MISMATCH' })
+        expect(await outcome(open(sealed, { ...other, publicKeyHex: recipient.publicKeyHex }))).toEqual(unauthentic)
       }), { seed: 20261203, numRuns: 12 })
+    // A counterexample fails by the assertion it broke; anything else (a crash) is no evidence and escapes as it is
+    if (run.failed && (run.errorInstance as Error | null)?.name !== 'AssertionError') throw run.errorInstance
+    expect(run.failed ? `seed ${run.seed} path ${run.counterexamplePath}: ${String(run.errorInstance)}` : null).toBeNull()
   })
 
   it('binds a group lockbox to its suite: a box moved to another suite is refused', async () => {
@@ -57,9 +67,9 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     })
     const open = (lockbox: GroupLockbox) => openGroupLockbox({ logId: 'ab'.repeat(32), lockbox, identity: recipient })
     // The nearest accepted case: the box opens under the suite it was sealed for
-    expect((await open(sealed)).epochKey).toEqual(new Uint8Array(32).fill(7))
+    expect(await outcome(open(sealed))).toEqual({ epochKey: new Uint8Array(32).fill(7) })
     const moved = { ...sealed, suite: 'hpke-x25519-aes256gcm' } as unknown as GroupLockbox
-    await expect(open(moved)).rejects.toThrow('LOCKBOX_SUITE_UNSUPPORTED')
+    expect(await outcome(open(moved))).toEqual({ refused: 'LOCKBOX_SUITE_UNSUPPORTED' })
   })
 
   it('rejects classical key sizes and PKCS#8 private material', async () => {
