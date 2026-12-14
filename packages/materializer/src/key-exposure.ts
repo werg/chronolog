@@ -32,7 +32,7 @@ export function signKeyExposure(logId:string,group:string,epochKey:Uint8Array,re
   try {
     exposure={kind:'key-exposure',payload,data:{signature:bytesToHex(signMLDSA65Sync(signer.seed,message(payload)))}}
   } finally { signer.seed.fill(0) }
-  if (verifiedKeyExposures([exposure as unknown as EvidenceRecord],logId).length!==1) throw new Error('KEY_EXPOSURE_INVALID')
+  if (verifiedKeyExposures([exposure],logId).length!==1) throw new Error('KEY_EXPOSURE_INVALID')
   return exposure
 }
 

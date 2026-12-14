@@ -418,7 +418,7 @@ async function serveHostRead(pending: Pending | undefined, read: HostRead): Prom
   if (pending === undefined) return { error: { kind: 'error', name: 'Error', message: 'REDUCER_CALL_GONE' } }
   try {
     const handler = HOST_READS[read.kind] as HostReadHandler<HostReadKind>
-    return { value: await handler.serve(pending.context, read.payload as never) }
+    return { value: await handler.serve(pending.context, read.payload) }
   } catch (error) {
     const wire = toWireError(error)
     pending.hostFailure = { wire, error }
@@ -1446,11 +1446,11 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
       const part = items.slice(i, i + size)
       const run: ComputeRunOptions = { ...(options.priority === undefined ? {} : { priority: options.priority }), ...(options.jets === undefined ? {} : { jets: options.jets }) }
       parts.push(this.runTask<readonly O[]>(kind, part, run).then(out => {
-        if (!Array.isArray(out) || out.length !== part.length) throw new Error(`COMPUTE_BATCH_SHAPE: ${kind} returned ${Array.isArray(out) ? out.length : typeof out} for ${part.length}`)
+        assertBatchShape(kind, out, part.length)
         return out
       }))
     }
-    return (await Promise.all(parts)).flat() as O[]
+    return (await Promise.all(parts)).flat()
   }
 
   useSqliteWasm(module: WebAssembly.Module | undefined): void {
@@ -1473,4 +1473,9 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
 export function createWorkerReducerHost(options: WorkerReducerHostOptions = {}): WorkerReducerHost {
   return new WorkerReducerHost(options)
+}
+
+/** A batch task's answer must be one result per item (a task answering anything else is refused). */
+function assertBatchShape(kind: string, out: unknown, expected: number): void {
+  if (!Array.isArray(out) || out.length !== expected) throw new Error(`COMPUTE_BATCH_SHAPE: ${kind} returned ${Array.isArray(out) ? out.length : typeof out} for ${expected}`)
 }

@@ -91,7 +91,7 @@ describe('the author register is keyed by principal id', () => {
     expect(state.authorLastOps).toEqual([[principal, computeFactId(second), 2]])
     const restored = engine()
     restored.importState(state)
-    const fork = fold.fork({ parentLogId: 'a'.repeat(64), lifetime: 'in-memory', scope: 'log', baseCut: 'settled', following: 'none' })
+    const fork = fold.fork({ parentLogId: 'a'.repeat(64), lifetime: 'in-memory', scope: 'log', baseCut: 'current', following: 'none' })
     for (const copy of [fold, restored, fold.clone(), fork.engine]) {
       const heads = copy.foldHeads()
       expect([...heads.authors.keys()]).toEqual([principal])

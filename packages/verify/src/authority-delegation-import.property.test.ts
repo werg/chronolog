@@ -244,9 +244,9 @@ describe('incremental delegation imports (Layer 3)', () => {
         const rows = (r: AuthorityRegisters) => delegatedGrants(r).map(g => JSON.stringify(g)).sort()
         expect(rows(page.regs), label).toEqual(rows(whole.regs))
         // Each entry holds its role on the page until its source expiry, and nothing else does
-        const want = cuts[current]!.grants.map(g => JSON.stringify([g.accountId !== undefined ? `acct:${g.accountId}` : deviceSubjectOf(g.deviceHex!), g.role, 'page', g.expiresAtMs ?? NEVER])).sort()
+        const want = cuts[current]!.grants.map(g => JSON.stringify([g.accountId !== undefined ? `acct:${g.accountId}` : deviceSubjectOf(g.deviceHex), g.role, 'page', g.expiresAtMs ?? NEVER])).sort()
         expect(rows(page.regs), label).toEqual(want)
-        expect(rows(page.regs).some(r => r.includes(INTRUDER.accountId!)), label).toBe(false)
+        expect(rows(page.regs).some(r => r.includes(INTRUDER.accountId)), label).toBe(false)
         for (const d of DEVICES) {
           for (const c of ['read', 'write', 'courier', 'admit']) expect(capable(genesis, page.regs, d, c, 'page', lastOk), `${label}: ${c}`).toBe(capable(genesis, whole.regs, d, c, 'page', lastOk))
         }

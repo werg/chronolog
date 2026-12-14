@@ -4,7 +4,7 @@
  * them (`test.jet.invoke`; a worker's counters reach the session with its reply).
  */
 import { perfCount } from '@chronolog/canonical'
-import type { ChronologJet, ExecutionProfileId, JetRegistry } from '@chronolog/kernel'
+import type { ChronologJet, JetRegistry } from '@chronolog/kernel'
 import type { WasiProcV3JetInput, WasiProcV3Output } from '../../materializer/src/wasi-proc-v3.js'
 
 export interface SpinJetOptions {
@@ -17,7 +17,7 @@ export interface SpinJetOptions {
 /** A `wasi-proc-v3` jet for `programHash`: the program through `runWithEngine` on a plain WebAssembly instance. */
 export function registerSpinJet(registry: JetRegistry, programHash: string, options: SpinJetOptions = {}): ChronologJet {
   const jet: ChronologJet<WasiProcV3JetInput, undefined, unknown> = {
-    jetId: 'spin-v3', version: '1', profileId: 'wasi-proc-v3' as ExecutionProfileId, programHash,
+    jetId: 'spin-v3', version: '1', profileId: 'wasi-proc-v3', programHash,
     ...(options.sessionOnly === true ? {} : { worker: { module: import.meta.url, export: 'registerSpinJet', args: [programHash, options], workerSafe: true } }),
     async invoke({ runWithEngine }) {
       perfCount('test.jet.invoke')
@@ -28,13 +28,13 @@ export function registerSpinJet(registry: JetRegistry, programHash: string, opti
     },
   }
   registry.register(jet)
-  return jet as ChronologJet
+  return jet
 }
 
 /** A `riscv-linux-v1` machine jet a plain write never opens; `workerSafe` as given. */
 export function registerIdleMachineJet(registry: JetRegistry, workerSafe: boolean): ChronologJet {
   const jet: ChronologJet = {
-    jetId: 'riscv-test', version: '1', profileId: 'riscv-linux-v1' as ExecutionProfileId, programHash: 'ef'.repeat(32),
+    jetId: 'riscv-test', version: '1', profileId: 'riscv-linux-v1', programHash: 'ef'.repeat(32),
     worker: { module: import.meta.url, export: 'registerIdleMachineJet', args: [workerSafe], workerSafe },
     invoke: () => { throw new Error('never opened by this program') },
   }

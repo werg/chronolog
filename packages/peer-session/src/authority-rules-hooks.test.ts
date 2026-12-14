@@ -196,7 +196,7 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       resetWasmCompileCounters()
       if (prepare) await prepareAuthorityHooks({ facts: facts.map(f => f.fact) })
       const replayed = replayAuthority(rules, facts)
-      return { rejected: replayed.rejected, record: encodeKernelCbor(replayed.registers.toRecord() as never), counters: { ...wasmCompileCounters } }
+      return { rejected: replayed.rejected, record: encodeKernelCbor(replayed.registers.toRecord()), counters: { ...wasmCompileCounters } }
     }
     const prepared = await run(true)
     expect(prepared.rejected).toBe(1)

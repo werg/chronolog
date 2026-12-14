@@ -1493,7 +1493,7 @@ export class LogSession {
     if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
     if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
     const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } }])
-    return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res as Extract<AuthorityFactResult, { readonly ok: false }>
+    return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res
   }
 
   /** Relay a signed signal frame on the signal stream (the frame authenticates it: no request signature). */
@@ -2215,7 +2215,7 @@ export class LogSession {
     this.#assertOpen()
     const branch = await openBranch(this.#branchesAccess, domain, options)
     // The session closes it on `close` unless its holder did first
-    const close = branch.close
+    const close = branch.close.bind(branch)
     branch.close = () => { this.#openBranches.delete(branch); close() }
     if (this.#closing !== null) branch.close()
     this.#assertOpen()

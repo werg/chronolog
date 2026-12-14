@@ -2255,7 +2255,7 @@ export class LogApplicationSession {
    * grants none: the device holds whatever its account and the page's grants give it, now and later,
    * and nothing once they stop. A request with no role to grant is approved as `'inherit'`.
    */
-  async approveJoin(principalHex: string, role?: string | 'inherit'): Promise<void> {
+  async approveJoin(principalHex: string, role?: string): Promise<void> {
     const request = this.session.authority?.latest().registers.joinRequests.get(principalHex)
     if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
     const fixed = role === 'inherit' ? null : (role ?? this.#requestedRole(request))
@@ -4184,5 +4184,6 @@ function subjectOf(subject: string): string {
 function defaultDelegationMap(max: string, roles: readonly RoleDefinition[]): Record<string, string> {
   const cap = roles.find(r => r.name === max)
   if (cap === undefined) throw Object.assign(new Error(`AUTHORITY_MALFORMED: no role ${max}`), { code: 'AUTHORITY_MALFORMED' })
-  return Object.fromEntries(roles.filter(r => r.caps.every(c => cap.caps.includes(c))).map(r => [r.name, r.name]).sort(([a], [b]) => (a! < b! ? -1 : 1)))
+  const names = roles.filter(r => r.caps.every(c => cap.caps.includes(c))).map(r => r.name).sort((a, b) => (a < b ? -1 : 1))
+  return Object.fromEntries(names.map((name): [string, string] => [name, name]))
 }

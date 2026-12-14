@@ -1,5 +1,5 @@
 import { hexToBytes, perfCounters, principalIdHexSync, resetPerfCounters } from '@chronolog/canonical'
-import { authorHeadKey, type SignedFact } from '@chronolog/kernel'
+import { authorHeadKey } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'

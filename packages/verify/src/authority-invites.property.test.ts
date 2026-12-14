@@ -135,7 +135,7 @@ describe('key groups follow their target (Layer 3)', () => {
         members.forEach(({ role, direct }, i) => {
           const subject = direct === 'key' ? deviceSubjectOf(devices[i]!.publicKeyHex) : `acct:${ACCOUNTS[i]!}`
           expect(submit([
-            ...admitAs(devices[i]!.publicKeyHex, role, ACCOUNTS[i]!),
+            ...admitAs(devices[i]!.publicKeyHex, role, ACCOUNTS[i]),
             ...(direct !== 'none' ? [{ relation: 'grant' as const, subject, role: 'reader', target: `keys:${G}` }] : []),
           ])).toBe(true)
         })
@@ -353,7 +353,7 @@ describe('quorum governance (Layer 3)', () => {
         return res
       }
       const admins = [...devices, issuer]
-      expect(submit(owner, admins.flatMap((d, i) => admitAs(d.publicKeyHex, 'admin', ACCOUNT_OF[i]!))).ok).toBe(true)
+      expect(submit(owner, admins.flatMap((d, i) => admitAs(d.publicKeyHex, 'admin', ACCOUNT_OF[i]))).ok).toBe(true)
       expect(submit(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold, approvers: 'holders:admit' } }]).ok).toBe(true)
 
       // The model: who is in, and each proposal's endorsers and fate (only actors 0-4 ever approve)

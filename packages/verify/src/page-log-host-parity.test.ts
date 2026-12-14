@@ -251,12 +251,17 @@ function fresh(c: FoldCase): FoldCase {
     ...c,
     payload: (s: Setup): JsonValue => {
       const payload = typeof c.payload === 'function' ? c.payload(s) : c.payload
-      if (payload === null || typeof payload !== 'object' || Array.isArray(payload) || payload['which'] !== 0) return payload
+      if (!isJsonObject(payload) || payload['which'] !== 0) return payload
       const inputs = payload['inputs']
-      if (inputs === null || typeof inputs !== 'object' || Array.isArray(inputs) || typeof inputs['intentId'] !== 'string') return payload
+      if (inputs === undefined || !isJsonObject(inputs) || typeof inputs['intentId'] !== 'string') return payload
       return { ...payload, inputs: { ...inputs, intentId: salt } }
     },
   }
+}
+
+/** A JSON object (`Array.isArray` does not narrow a readonly array out of `JsonValue`). */
+function isJsonObject(v: JsonValue): v is { readonly [key: string]: JsonValue } {
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
 }
 
 /**

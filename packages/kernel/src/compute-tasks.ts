@@ -34,7 +34,7 @@ export const signatureReceiptsTask: ComputeTask<readonly SignatureCheck[], reado
 }
 
 /** Every task the kernel defines (what a compute worker serves). */
-export const kernelComputeTasks: readonly ComputeTask[] = [signatureReceiptsTask as ComputeTask]
+export const kernelComputeTasks: readonly ComputeTask[] = [signatureReceiptsTask]
 
 /** Fewer checks than this are not prewarmed: the caller checks them about as fast as a worker round trip. */
 export const PREWARM_MIN_CHECKS = 8

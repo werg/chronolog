@@ -108,7 +108,7 @@ function instrumentPinned(ref: string, bytes: Uint8Array, options: PinnedWasmOpt
     return instrumentWasmModule(bytes, {
       memoryMaxBytes: options.memoryMaxBytes,
       ...(options.forbidFloats === true ? { forbidFloats: true } : {}),
-    }).bytes as Uint8Array<ArrayBuffer>
+    }).bytes
   } catch (err) {
     throw new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
   }

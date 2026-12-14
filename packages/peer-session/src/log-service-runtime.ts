@@ -554,7 +554,6 @@ export class LogService {
       throw new Error(`RETAIN_INVALID: at most ${MAX_FORK_RETAINED_ROOTS} root hashes`)
     }
     const logId = genesis.logId
-    const createdAtMs = genesis.createdAtMs
 
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
     const log: HostLogState = {

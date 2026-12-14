@@ -1595,7 +1595,7 @@ describe('keyrings', () => {
     // admitAs's own parts, with the admit's tuple replaced
     const admitOf = (tuple: unknown[], time: number) => {
       const { signature: _signature, ...fact } = createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: time, assertions: admitAs(keyring.publicKeyHex, 'reader') })
-      return signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) } as never, s.owner.signingSeed)
+      return signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) }, s.owner.signingSeed)
     }
     const apply = (tuple: unknown[], time: number) => applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), admitOf(tuple, time), time)
     // An ordinary admit and a keyring's admit both encode three elements

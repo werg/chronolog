@@ -390,7 +390,6 @@ export class FinalityRuntime {
   }
 
   #run(domain: string, inst: Instance, call: { readonly context: Uint8Array; readonly contextObj: unknown; readonly ceiling: number; readonly held: readonly VerifierHeldFact[]; readonly commit: boolean; readonly excluded: ReadonlySet<string> }): void {
-    const program = inst.program!
     const proposal = call.held.filter(f => !inst.accepted.has(f.id) && !inst.refused.has(f.id) && !call.excluded.has(f.id)).map(f => f.id).sort()
     if (call.commit) inst.trial = null
     const items = inst.pending

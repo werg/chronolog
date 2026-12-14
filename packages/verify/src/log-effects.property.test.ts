@@ -17,7 +17,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
 import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
 const PAYMENTS = `export default {
@@ -136,7 +136,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       value: fc.oneof({ depthSize: 'small' }, fc.constant(null), fc.boolean(), fc.integer(), fc.string({ maxLength: 8 }),
         fc.array(tie('value'), { maxLength: 3 }), fc.dictionary(fc.stringMatching(/^[a-z]{1,6}$/u), tie('value'), { maxKeys: 3 })),
     })).value
-    const base = { module: `cas:sha256-${'a'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {} }
+    const base = { module: `cas:sha256-${'a'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF }
     const reorder = (v: unknown): unknown => Array.isArray(v) ? v.map(reorder)
       : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reorder(x)])) : v
     fc.assert(fc.property(json, json, (a, b) => {

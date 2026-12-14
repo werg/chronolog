@@ -370,7 +370,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         if (!loopback) { perf = perfCounters(); resetPerfCounters() }
         const task = COMPUTE_TASKS.get(message.kind)
         post({ t: 'done', id: message.id, ...(error === undefined ? { value } : { error }), puts: [], reads: [], perf, ...(report === undefined ? {} : { jets: report }) },
-          loopback || error !== undefined ? [] : task?.transferOut?.(value as never) ?? [])
+          loopback || error !== undefined ? [] : task?.transferOut?.(value) ?? [])
         return
       }
       case 'job': {

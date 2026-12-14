@@ -164,8 +164,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   const refused: { domain: string; reason: string }[] = []
   const installed: string[] = []
   // Everything checked here is on this device (the claim, the authority at its cut, the bundle):
-  // a replica with no service (peers only) installs a checkpoint a peer handed it alike
-  const genesis = await session.logGenesis()
+  // a replica with no service (peers only) installs a checkpoint a peer handed it alike. The log's
+  // genesis is loaded and checked against its id before anything is installed
+  await session.logGenesis()
   for (const { checkpoint, bundle } of candidates) {
       let domain = '?'
       try {

@@ -25,13 +25,11 @@ import {
   STANDARD_ROLES_REF,
   subjectKind,
   subjectsOf,
-  sv,
   targetKind,
   undominated,
   type AuthorityInputData,
   type AuthorityRuleSet,
   type AuthorityState,
-  type GrantVerdict,
   type RoleDefinition,
   type Until,
 } from '@chronolog/authority'
@@ -1976,7 +1974,7 @@ export function parseDelegation(raw: unknown): DelegationRegister | null {
   if (entries.length === 0 || entries.length > 64 || !entries.every(([k, r]) => isRoleName(k) && isRoleName(r))) return null
   const map = Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : 1))) as Record<string, string>
   if (v.maxStalenessMs !== undefined && (!isInt(v.maxStalenessMs) || v.maxStalenessMs < 1)) return null
-  return { map, max: v.max, ...(v.maxStalenessMs !== undefined ? { maxStalenessMs: v.maxStalenessMs as number } : {}) }
+  return { map, max: v.max, ...(v.maxStalenessMs !== undefined ? { maxStalenessMs: v.maxStalenessMs } : {}) }
 }
 
 function canonicalDelegation(d: DelegationRegister): DelegationRegister {
@@ -2135,13 +2133,6 @@ function applyViewChanges(
   }
   VIEW_TREES.set(grants, { viewName, tree })
   return grants
-}
-
-/** The earliest expiry of `grants` (undefined: none expires). */
-function nextExpiry(grants: Iterable<DelegationGrant>): number | undefined {
-  let min: number | undefined
-  for (const g of grants) if (g.expiresAtMs !== undefined && (min === undefined || g.expiresAtMs < min)) min = g.expiresAtMs
-  return min
 }
 
 /** The entries of a `chronolog-delegation-view/v1` view, for `publishExportedView` (with `keyMode: 'order-keyed'`). */
