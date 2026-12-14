@@ -622,5 +622,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-retention.test.ts",
     "test": "a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from"
+  },
+  {
+    "id": "peers-checkpoint-reinstall-forgets-folds",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "        const { header, nodes, headerText, claim } = checkPublished(session, genesis, trustedRoles, candidate, d => { domain = d })\n",
+    "replace": "        const { header, nodes, headerText, claim } = checkPublished(session, genesis, trustedRoles, candidate, d => { domain = d })\n        session.forgetFolds(domain)\n",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold"
   }
 ]

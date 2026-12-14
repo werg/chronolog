@@ -218,7 +218,9 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
         }
         session.settledEngines.delete(domain)
         // A fold that went on from the base it leaves goes no further (one holding no fact past it
-        // would otherwise pass for the new base's)
+        // would otherwise pass for the new base's). Only an install that changes the base gets
+        // here: an empty domain takes its first base, and a rebase a later cut; the same checkpoint
+        // again is refused above, and a reopen restores its base and kept fold without installing
         session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
