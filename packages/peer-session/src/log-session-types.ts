@@ -241,7 +241,7 @@ export type SubmitEntryResult =
     }
   | {
       readonly ok: false
-      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE'
+      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
       readonly reason: string
     }
   /**
@@ -317,7 +317,7 @@ export interface OpenLogParams {
 
 export type AuthorityFactResult =
   | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
 export interface LogSessionSnapshot {

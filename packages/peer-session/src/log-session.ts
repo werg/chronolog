@@ -1426,6 +1426,7 @@ export class LogSession {
     /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
     readonly authorTimeMs?: number
   }): Promise<AuthorityFactResult> {
+    if (options?.authorTimeMs !== undefined) this.#assertAfterGenesis(options.authorTimeMs)
     const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
     if (!this.host) {
       if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
@@ -2120,12 +2121,15 @@ export class LogSession {
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
     const refused = this.#refusedWrites.get(factId)
     if (refused !== undefined) return refused
-    // Refused as late by its domain's signers (docs/FINALITY.md): it never enters the log
+    // Refused as late by its domain's signers, or as dated before the log's genesis (docs/FINALITY.md): it never enters the log
     for (const [domain, decided] of this.#decisions) {
       if (decided.decisions.get(factId) !== 'refused') continue
-      return this.#quotaRefused.has(factId)
-        ? { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
-        : { domain, code: 'late', reason: 'authored before a closed window' }
+      if (this.#quotaRefused.has(factId)) return { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
+      const fact = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts().get(factId) : this.#knownFacts.get(domain)?.get(factId)
+      if (fact !== undefined && this.#genesis !== null && (fact.authorTime ?? 0) < this.#genesis.createdAtMs) {
+        return { domain, code: 'before_genesis', reason: 'authored before the log was created' }
+      }
+      return { domain, code: 'late', reason: 'authored before a closed window' }
     }
     return undefined
   }
@@ -2461,8 +2465,10 @@ export class LogSession {
     if (domain === AUTHORITY_DOMAIN) return authority
     if (this.#settlement(domain) === null) return null
     if (this.#domainSpecs.get(domain)?.label === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)
-    const out = this.#decideRaw(domain, authority, null)
-    if (out !== null) this.#decisions.set(domain, out)
+    const raw = this.#decideRaw(domain, authority, null)
+    if (raw === null) return null
+    const out = this.#ratchet(domain, raw)
+    this.#decisions.set(domain, out)
     return out
   }
 
@@ -2487,6 +2493,7 @@ export class LogSession {
       signersKnownThrough: policy.roles.length > 0 ? authorityFinal : Number.POSITIVE_INFINITY,
       ceiling: authorityFinal,
       ...(base ? { floor: base.throughMs } : {}),
+      ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
     })
     let decisions = result.decisions
     if (excluded !== null) {
@@ -2496,6 +2503,22 @@ export class LogSession {
     }
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
     return { ...result, decisions, finalThroughMs }
+  }
+
+  /** The highest cut each domain reached in this session (`#ratchet`). */
+  readonly #cutReached = new Map<string, number>()
+
+  /**
+   * A domain's cut never moves back. Every fact at or before a cut once reached was decided and
+   * held, and decisions never change, so a cut reached stays final (specs/tla/AnchorFinality.tla
+   * checks that the cut itself is monotone; this keeps a fold from ever going back should a view
+   * of the statements still compute a lower one).
+   */
+  #ratchet(domain: string, decided: DomainDecisions): DomainDecisions {
+    const reached = this.#cutReached.get(domain)
+    if (reached !== undefined && (decided.finalThroughMs === null || decided.finalThroughMs < reached)) return { ...decided, finalThroughMs: reached }
+    if (decided.finalThroughMs !== null) this.#cutReached.set(domain, decided.finalThroughMs)
+    return decided
   }
 
   /** Whether the log takes guest writes (or did, as a checkpoint this device started from says). */
@@ -2559,7 +2582,7 @@ export class LogSession {
     let out: DomainDecisions | null = null
     for (const [d, r] of results) {
       const floor = this.#checkpointBases.get(d)?.throughMs ?? null
-      const decided = { ...r, finalThroughMs: cut === null ? floor : floor === null ? cut : Math.max(cut, floor) }
+      const decided = this.#ratchet(d, { ...r, finalThroughMs: cut === null ? floor : floor === null ? cut : Math.max(cut, floor) })
       this.#decisions.set(d, decided)
       if (d === domain) out = decided
     }
@@ -2731,6 +2754,7 @@ export class LogSession {
       result = decideDomain({
         book, policy, facts, segments: view.signerSegments(policy.roles, policy.keys),
         signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: policy.roles.length > 0,
+        ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       })
       this.#decisions.set(AUTHORITY_DOMAIN, result)
       const refused = new Set([...result.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
@@ -2738,7 +2762,11 @@ export class LogSession {
       this.#settledEngines.clear()
       this.#liveFolds.clear()
     }
-    return result ?? null
+    if (result === undefined) return null
+    // Only the fixpoint's cut counts towards the ratchet
+    result = this.#ratchet(AUTHORITY_DOMAIN, result)
+    this.#decisions.set(AUTHORITY_DOMAIN, result)
+    return result
   }
 
   /** A fact's standing here: final, accepted (inclusion certain), provisional, refused (late) or unknown. */
@@ -3042,11 +3070,20 @@ export class LogSession {
   readonly #pendingAnchors: AnchorStatement[] = []
 
   /** The author time this device signs a new fact of `domain` with: its clock, kept above the newest anchor and its last write. */
+  /** An explicit author time must not precede the genesis: every replica would refuse the fact (`before_genesis`). */
+  #assertAfterGenesis(authorTimeMs: number): void {
+    const genesis = this.#genesis
+    if (genesis !== null && authorTimeMs < genesis.createdAtMs) {
+      throw new Error(`AUTHOR_TIME_BEFORE_GENESIS: ${authorTimeMs} precedes the log's creation at ${genesis.createdAtMs}`)
+    }
+  }
+
   #authorNow(domain: string): number {
     const newest = this.#anchors.get(domain)?.newestAtMs() ?? Number.NEGATIVE_INFINITY
     // After every authority fact this device holds too: a write right after its author's admission
     // (or a key rotation) sorts after it, whatever the clocks
-    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1)
+    // and never before the genesis, whatever this device's clock says (a fact dated before it is refused)
+    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1, this.#genesis?.createdAtMs ?? 0)
     this.#lastAuthored = t
     return t
   }
@@ -4023,6 +4060,7 @@ export class LogSession {
         this.#emitPeerFacts({ domain, factIds: [factId], source: 'author' })
       },
       authorNow: domain => this.#authorNow(domain),
+      assertAfterGenesis: authorTimeMs => this.#assertAfterGenesis(authorTimeMs),
       get trustAxes() { return session.trustAxes },
       pseudonymFor: (...args) => this.#pseudonymFor(...args),
       modulePrograms: this.#modulePrograms,

@@ -5,8 +5,10 @@
  * "at my time `atMs` I hold these entries". Each signer votes on each fact through its own chain:
  * it accepts a fact it listed no later than its first statement dated `slackMs` after the fact's
  * author time, and vetoes a fact it had not listed by then. A fact is accepted with `q` accepting
- * signers and refused (`late`) with `n - q + 1` vetoing ones; the quorums intersect, so no fact is
- * both, and every replica holding the same statements decides the same. Nothing here reads a clock.
+ * signers and refused (`late`) with `n - q + 1 + e` vetoing ones, `e` the equivocating signers the
+ * policy tolerates: an accepting and a refusing quorum share `e + 1` signers, at least one honest, so
+ * no fact is both on two replicas even when `e` signers show them different chains, and every
+ * replica holding the same statements decides the same. Nothing here reads a clock.
  */
 import { bytesToHex, concatBytes, equalBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -27,6 +29,16 @@ export type SettlementPolicy =
       readonly intervalMs?: number
       /** Facts and statements dated further ahead of a replica's clock are held until due. */
       readonly maxFutureSkewMs?: number
+      /**
+       * Signers that may equivocate (show two replicas different chains) without the replicas
+       * deciding a fact differently (`equivocatorsOf`; default 0, `committeePolicy` declares
+       * `floor((n - 1) / 3)`). Each one tolerated raises the refusal quorum by one: a fact needs
+       * more vetoes to be refused, the cut needs more signers past its windows, and a fact whose
+       * votes split with fewer than `q` accepts and fewer than the refusal quorum of vetoes stays
+       * undecided for good (votes never change), holding the cut before it
+       * (docs/FINALITY.md#equivocating-signers).
+       */
+      readonly equivocators?: number
     }
 
 export interface ResolvedSettlement {
@@ -36,6 +48,8 @@ export interface ResolvedSettlement {
   readonly slackMs: number
   readonly intervalMs: number
   readonly maxFutureSkewMs: number
+  /** Declared tolerated equivocators, or null for the default (`equivocatorsOf`). */
+  readonly equivocators: number | null
 }
 
 export const DEFAULT_SETTLEMENT = Object.freeze({
@@ -51,9 +65,13 @@ export function notaryPolicy(keyHex: string, options: Omit<Exclude<SettlementPol
   return { ...options, signers: { keys: [keyHex] }, quorum: 1 }
 }
 
-/** A fixed committee of keys with a quorum of them. */
+/**
+ * A fixed committee of keys with a quorum of them. It tolerates `floor((n - 1) / 3)` equivocating
+ * members unless `options.equivocators` says otherwise (as a consensus engine's validators do;
+ * capped at `q - 1` by `equivocatorsOf`).
+ */
 export function committeePolicy(keys: readonly string[], quorum: SettlementQuorum, options: Omit<Exclude<SettlementPolicy, 'none'>, 'signers' | 'quorum'> = {}): SettlementPolicy {
-  return { ...options, signers: { keys: [...keys] }, quorum }
+  return { equivocators: Math.floor((keys.length - 1) / 3), ...options, signers: { keys: [...keys] }, quorum }
 }
 
 const HEX_KEY = /^[0-9a-f]{3904}$/u
@@ -74,6 +92,7 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   for (const [name, value] of [['slackMs', policy.slackMs], ['intervalMs', policy.intervalMs], ['maxFutureSkewMs', policy.maxFutureSkewMs]] as const) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 365 * 86_400_000)) return `${name} must be a non-negative integer of at most a year`
   }
+  if (policy.equivocators !== undefined && (!Number.isSafeInteger(policy.equivocators) || policy.equivocators < 0)) return 'equivocators must be a non-negative integer'
   return null
 }
 
@@ -89,16 +108,39 @@ export function resolveSettlement(policy: SettlementPolicy | undefined): Resolve
     slackMs: p.slackMs ?? DEFAULT_SETTLEMENT.slackMs,
     intervalMs: p.intervalMs ?? DEFAULT_SETTLEMENT.intervalMs,
     maxFutureSkewMs: p.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs,
+    equivocators: p.equivocators ?? null,
   }
 }
 
-/** The accept quorum `q` among `n` signers (`n - q + 1` vetoes refuse). */
+/** The accept quorum `q` among `n` signers (`refuseQuorumOf` vetoes refuse). */
 export function quorumOf(quorum: SettlementQuorum, n: number): number {
   if (n <= 0) return 1
   if (quorum === 'all') return n
   if (quorum === 'any') return 1
   if (quorum === 'majority') return Math.floor(n / 2) + 1
   return Math.min(quorum, n)
+}
+
+/**
+ * The equivocating signers `e` among `n` that the policy tolerates: as declared, else none (a notary
+ * and the default owners-and-admins policy; `committeePolicy` declares `floor((n - 1) / 3)`). At most
+ * `q - 1`, so that a fact no signer listed can still be refused. With none tolerated, one signer
+ * showing two replicas different chains can have them decide a fact two ways (it is detected once
+ * both chains meet, and that signer's later statements are ignored).
+ */
+export function equivocatorsOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, n: number): number {
+  if (n <= 0) return 0
+  const declared = policy.equivocators ?? 0
+  return Math.max(0, Math.min(declared, quorumOf(policy.quorum, n) - 1))
+}
+
+/**
+ * The refusal quorum among `n` signers: `n - q + 1 + e`. An accepting quorum (`q`) and a refusing
+ * one share at least `e + 1` signers, so `e` equivocators cannot have two replicas decide a fact two
+ * ways. It is also how many signers must be past a time's window for the cut to pass it.
+ */
+export function refuseQuorumOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, n: number): number {
+  return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)
 }
 
 // --- Statements ---
@@ -338,6 +380,19 @@ export class AnchorBook {
     return cover <= deadline ? 'accept' : 'veto'
   }
 
+  /**
+   * Through which author time `signer` vetoes `id` whatever time it carries: up to its last window
+   * if it never listed `id` (-Infinity with no statement), else up to the window its statement
+   * before the listing closed (a listing counts only from the first statement past a window).
+   */
+  vetoesThrough(signer: string, id: string, slackMs: number): number {
+    const u = this.#usable(signer)
+    if (u === null || u.length === 0) return Number.NEGATIVE_INFINITY
+    const at = u.c.listed.get(id)
+    const before = at !== undefined && at.seq < u.length ? at.seq - 1 : u.length - 1
+    return before < 0 ? Number.NEGATIVE_INFINITY : u.c.statements[before]!.atMs - slackMs
+  }
+
   /** The first usable seq with `atMs >= at` (statements' times never decrease), or null. */
   #deadline(c: Chain, length: number, at: number): number | null {
     let lo = 0, hi = length
@@ -366,6 +421,29 @@ export class AnchorBook {
 }
 
 // --- Decisions and the final cut ---
+
+/**
+ * For an entry listed with a hidden time: through which time it is refused whatever its time, so a
+ * listing of it holds the cut only after that. Per signer segment, a time is refused once the
+ * refusal quorum vetoes it (`AnchorBook.vetoesThrough`); times at or before a checkpoint floor and
+ * before the genesis block nothing either.
+ */
+function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0], slack: number): (id: string) => number {
+  const { book, policy, segments } = input
+  const free = Math.max(input.floor ?? Number.NEGATIVE_INFINITY, (input.genesisMs ?? Number.NEGATIVE_INFINITY) - 1)
+  return id => {
+    let through = Number.NEGATIVE_INFINITY
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!
+      const end = i + 1 < segments.length ? segments[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
+      const n = seg.signers.length
+      const bound = n === 0 ? Number.NEGATIVE_INFINITY : seg.signers.map(s => book.vetoesThrough(s, id, slack)).sort((a, b) => b - a)[refuseQuorumOf(policy, n) - 1]!
+      if (Math.max(bound, free) < end) { through = Math.max(bound, seg.from - 1); break }
+      through = end
+    }
+    return Math.max(through, free)
+  }
+}
 
 /** A fact a replica holds: its id, every id it is known by (inner id, envelope ids) and its author time. */
 export interface HeldFact {
@@ -416,6 +494,11 @@ export function decideDomain(input: {
    * the service admitted before an earlier-authored one reached it never stalls finality.
    */
   readonly decidedElsewhere?: ReadonlySet<string>
+  /**
+   * The genesis time (`DomainLogGenesis.createdAtMs`): a fact authored before it is refused
+   * (`before_genesis`) whatever its votes, the same on every replica, and a listing of one blocks nothing
+   */
+  readonly genesisMs?: number
 }): DomainDecisions {
   const { book, policy, segments } = input
   const slack = policy.slackMs
@@ -430,7 +513,7 @@ export function decideDomain(input: {
   const sealedBound = (seg: SignerSegment): number => {
     const n = seg.signers.length
     if (n === 0) return Number.NEGATIVE_INFINITY
-    const v = n - quorumOf(policy.quorum, n) + 1
+    const v = refuseQuorumOf(policy, n)
     const latest = seg.signers.map(s => book.latestAtMs(s)).sort((a, b) => b - a)
     return latest[v - 1]! - slack
   }
@@ -444,24 +527,29 @@ export function decideDomain(input: {
     if (bound < end) { sealedThrough = Math.min(sealedThrough, Math.max(bound, seg.from - 1)); break }
   }
 
+  const tally = (seg: SignerSegment, aliases: readonly string[], t: number) => {
+    let accepts = 0, vetoes = 0
+    for (const s of seg.signers) {
+      const vote = book.vote(s, aliases, t, slack)
+      if (vote === 'accept') accepts++
+      else if (vote === 'veto') vetoes++
+    }
+    return { accepts, vetoes }
+  }
   const decisions = new Map<string, FactDecision>()
   let cut = sealedThrough
   let prefixDecided = true
+  const beforeGenesis = (t: number) => input.genesisMs !== undefined && t < input.genesisMs
   for (const f of facts) {
+    if (beforeGenesis(f.t)) { decisions.set(f.id, 'refused'); continue }
     let decision: FactDecision = 'undecided'
     const seg = segmentAt(f.t)
     const determined = seg !== null && (!input.selfDetermined || (prefixDecided && f.t - 1 <= sealedThrough))
     if (determined) {
       const n = seg.signers.length
-      const q = quorumOf(policy.quorum, n)
-      let accepts = 0, vetoes = 0
-      for (const s of seg.signers) {
-        const vote = book.vote(s, f.aliases, f.t, slack)
-        if (vote === 'accept') accepts++
-        else if (vote === 'veto') vetoes++
-      }
-      if (n > 0 && accepts >= q) decision = 'accepted'
-      else if (n > 0 && vetoes >= n - q + 1) decision = 'refused'
+      const { accepts, vetoes } = tally(seg, f.aliases, f.t)
+      if (n > 0 && accepts >= quorumOf(policy.quorum, n)) decision = 'accepted'
+      else if (n > 0 && vetoes >= refuseQuorumOf(policy, n)) decision = 'refused'
     }
     decisions.set(f.id, decision)
     if (decision === 'undecided') {
@@ -469,13 +557,24 @@ export function decideDomain(input: {
       prefixDecided = false
     }
   }
-  // A listed entry this replica does not hold blocks the cut at its listed time (any time, if hidden)
+  // A listed entry this replica does not hold blocks the cut at its listed time until it is
+  // fetched, unless it is refused already: a refused fact never folds, so a late listing of one (a
+  // minority signer's, after the others' windows closed) moves nothing, and the cut never goes back
   const held = new Set(facts.flatMap(f => f.aliases))
+  const refusedThrough = hiddenRefusedThrough(input, slack)
   for (const [id, times] of book.listed()) {
     if (held.has(id) || input.decidedElsewhere?.has(id) === true) continue
     for (const t of times) {
-      if (t !== null && input.floor !== undefined && t <= input.floor) continue
-      cut = Math.min(cut, t === null ? Number.NEGATIVE_INFINITY : t - 1)
+      if (t === null) {
+        // A hidden time: it blocks the cut after the times at which it is refused whatever it is
+        cut = Math.min(cut, refusedThrough(id))
+        continue
+      }
+      if (input.floor !== undefined && t <= input.floor) continue
+      if (beforeGenesis(t)) continue
+      const seg = segmentAt(t)
+      if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue
+      cut = Math.min(cut, t - 1)
     }
   }
   const finalThroughMs = Number.isFinite(cut) ? cut : null

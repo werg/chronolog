@@ -20,9 +20,13 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   AnchorFinality: [
     // A signer's listing counted after its window closed: a backdated fact injected late is accepted
     ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
-    ['refusal with fewer than V vetoes', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= V', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= 1', 'DecisionAgreement'],
+    ['refusal with fewer than R vetoes', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= R', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= 1', 'DecisionAgreement'],
+    // The refusal quorum n - q + 1 meets an accepting quorum in one signer: an equivocator decides both ways
+    ['a refusal quorum that ignores the tolerated equivocators', 'R == Cardinality(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1', 'DecisionAgreement'],
     ['a final cut past an undecided fact', '/\\ (Accepted(f) \\/ Refused(f) \\/ (~Listed(f) /\\ f \\notin held))', '/\\ TRUE', 'FinalStable'],
-    ['a final cut sealed by fewer than V signers', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= V', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= 1', 'FinalStable'],
+    ['a final cut sealed by fewer than R signers', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= R', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= 1', 'FinalStable'],
+    // A late minority listing of a refused fact the replica never fetched pulls the cut back
+    ['a refused fact\'s listing that holds the cut', '/\\ ((Listed(f) /\\ ~Refused(f)) => f \\in held)', '/\\ (Listed(f) => f \\in held)', 'CutMonotone'],
   ],
   AuthorityAndTakeover: [
     [
@@ -283,7 +287,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
-  AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
+  AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },
   BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },

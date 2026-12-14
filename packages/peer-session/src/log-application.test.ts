@@ -181,7 +181,7 @@ describe('the application session over a log service', () => {
     expect((await second.finalized()).outcome).toBe('accepted')
     expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
     // A time behind a window the signer closed: refused as late (the time was signed as asked)
-    const old = await app.write('notes', 'add', 'old', { authorTimeMs: Date.now() - 60_000 })
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: genesis.createdAtMs + 1 })
     await app.sync()
     expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
     expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
