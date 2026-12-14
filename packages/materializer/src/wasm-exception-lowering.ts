@@ -25,7 +25,7 @@ import {
   encodeS64, encodeU32, skipImmediates, WasmModuleRejectedError, WasmReader, type InstrumentationPolicy,
 } from './wasm-instrumentation.js'
 
-const EH_POLICY: InstrumentationPolicy = { native: false, allowExceptions: true }
+const PLAIN: InstrumentationPolicy = { native: false }
 const EXNREF = 0x69
 const NOEXN = 0x74
 const I32 = 0x7f
@@ -325,7 +325,7 @@ function scanBody(body: Uint8Array): BodyScan {
     else if (op === 0x12 || op === 0x13) reject('tail_call')
     else if (op === 0xd0) r.byte()
     else if (op === 0x1c) { for (let n = r.u32(), i = 0; i < n; i++) readValtype(r) }
-    else if (op !== 0x05 && op !== 0x0b && op !== 0x19) skipImmediates(r, op, EH_POLICY, 2 ** 31, 2 ** 31)
+    else if (op !== 0x05 && op !== 0x0b && op !== 0x19) skipImmediates(r, op, PLAIN)
   }
   return { throws, indirect, callees, tries }
 }
@@ -591,7 +591,7 @@ function lowerBody(body: Uint8Array, ctx: {
         break
       }
       default:
-        skipImmediates(r, op, EH_POLICY, ctx.tags.length, 2 ** 31)
+        skipImmediates(r, op, PLAIN)
         out.append(r.bytes.subarray(at, r.pos))
     }
   }

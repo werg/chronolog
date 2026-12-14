@@ -18,6 +18,7 @@ import {
   type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
@@ -58,8 +59,8 @@ const caughtThrow = [0x02, 0x40, 0x1f, 0x40, 1, 0, 0, 0, 0x08, 0, 0x0b, 0x00, 0x
 
 function expectValidEhWasm(source: Uint8Array<ArrayBuffer>): void {
   expect(WebAssembly.validate(source)).toBe(true)
-  expect(WebAssembly.validate(instrumentWasmModule(source, {
-    allowWasiImports: true, allowProcImports: true, allowExceptions: true,
+  expect(WebAssembly.validate(instrumentWasmModule(lowerWasmExceptions(source), {
+    allowWasiImports: true, allowProcImports: true,
   }).bytes)).toBe(true)
 }
 
@@ -667,14 +668,12 @@ it('admits only exact wasi_ext signatures, including every unused duplicate, in 
   ])
   const valid = imports('pipe', [0x7f])
   expect(() => instrumentWasmModule(valid, { allowWasiImports: true })).toThrow(/import_forbidden/)
-  for (const allowExceptions of [false, true]) {
-    const options = { allowProcImports: true, allowExceptions }
-    expect(WebAssembly.validate(instrumentWasmModule(valid, options).bytes)).toBe(true)
-    for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e]), imports('pipe', []),
-      imports('pipe', [0x7f], 0x7e), imports('mmap', Array<number>(7).fill(0x7f))]) {
-      expect(WebAssembly.validate(invalid)).toBe(true)
-      expect(() => instrumentWasmModule(invalid, options)).toThrow(/wasi_ext/)
-    }
+  const options = { allowProcImports: true }
+  expect(WebAssembly.validate(instrumentWasmModule(valid, options).bytes)).toBe(true)
+  for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e]), imports('pipe', []),
+    imports('pipe', [0x7f], 0x7e), imports('mmap', Array<number>(7).fill(0x7f))]) {
+    expect(WebAssembly.validate(invalid)).toBe(true)
+    expect(() => instrumentWasmModule(invalid, options)).toThrow(/wasi_ext/)
   }
 })
 

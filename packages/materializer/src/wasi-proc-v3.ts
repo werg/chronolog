@@ -793,21 +793,6 @@ class WasiExitSignal extends Error {
 
 class WasiGuestTrap extends Error {}
 
-let trapHostInterrupt: (() => never) | undefined
-
-function trapInterruptedWasm(): never {
-  // A Wasm trap crosses the import boundary without becoming a catchable JS exception.
-  // (module (func (export "abort") unreachable))
-  trapHostInterrupt ??= new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.of(
-    0, 97, 115, 109, 1, 0, 0, 0,
-    1, 4, 1, 0x60, 0, 0,
-    3, 2, 1, 0,
-    7, 9, 1, 5, 97, 98, 111, 114, 116, 0, 0,
-    10, 5, 1, 3, 0, 0x00, 0x0b,
-  ))).exports.abort as () => never
-  return trapHostInterrupt()
-}
-
 interface OpenFd {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
   readonly path: string
@@ -1700,24 +1685,12 @@ function runSingleWasmInstance(
     },
   }
 
+  // Exceptions are lowered to plain Wasm, so no guest handler can catch an import's error.
   const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1
-  let hostInterrupt: { error: unknown } | undefined
-  const protectImports = (table: typeof wasi): typeof wasi => {
-    if (!allowExceptions) return table
-    return Object.fromEntries(Object.entries(table).map(([name, fn]) => [name, (...args: never[]) => {
-      if (hostInterrupt !== undefined) return trapInterruptedWasm()
-      try {
-        return fn(...args)
-      } catch (error) {
-        hostInterrupt = { error }
-        return trapInterruptedWasm()
-      }
-    }]))
-  }
   const imports: WebAssembly.Imports = {
-    wasi_snapshot_preview1: protectImports(wasi),
-    chronolog_proc: protectImports(chronologProc),
-    wasi_ext: protectImports(ext.imports),
+    wasi_snapshot_preview1: wasi,
+    chronolog_proc: chronologProc,
+    wasi_ext: ext.imports,
   }
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
@@ -1736,10 +1709,8 @@ function runSingleWasmInstance(
     const start = exports._start
     if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
     ;(start as () => void)()
-    if (hostInterrupt !== undefined) throw hostInterrupt.error
     syncFuelFromWasm()
-  } catch (error) {
-    const err = hostInterrupt === undefined ? error : hostInterrupt.error
+  } catch (err) {
     if (err instanceof WasiExitSignal) {
       exitCode = err.code
     } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
@@ -1749,12 +1720,9 @@ function runSingleWasmInstance(
       const remaining = runtime.fuelGlobal.value as bigint
       if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw new FuelExhaustedError()
       if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
-      if (allowExceptions && hostInterrupt === undefined &&
+      if (allowExceptions && err instanceof WebAssembly.RuntimeError &&
           (exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === 0) {
-        const Exception = (WebAssembly as typeof WebAssembly & { Exception?: typeof Error }).Exception
-        if (err instanceof WebAssembly.RuntimeError || (Exception !== undefined && err instanceof Exception)) {
-          throw new WasiGuestTrap()
-        }
+        throw new WasiGuestTrap()
       }
       throw err
     }
