@@ -512,6 +512,14 @@
     "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
   },
   {
+    "id": "wasm-passed-non-pipe-fd-made-a-process",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (passed.length > MAX_PASSED_FDS || passed.some(fd => fd < FIRST_PASSED_FD || !child.handles.has(fd))) return null",
+    "replace": "if (passed.length > MAX_PASSED_FDS) return null",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",

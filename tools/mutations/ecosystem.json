@@ -232,6 +232,14 @@
     "test": "passes a child process a pipe end above its standard streams that its spawn names, and closes the others"
   },
   {
+    "id": "ecosystem-given-up-first-step-loses-stdio",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(proc.checkpointRoot === null && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),",
+    "replace": "...(proc.step === 0 && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",

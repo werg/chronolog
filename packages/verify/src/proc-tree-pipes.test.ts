@@ -146,6 +146,48 @@ function pass(keep: boolean): Uint8Array {
       (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
 }
 
+// Passes its preopened root (fd 3) to `/pkg/hello` as fd 6 (dup2(3, 6)), waits for it and exits with its code.
+const ROOT = wasm(`(module ${IMPORTS}
+  (memory (export "memory") 1)
+  (data (i32.const 100) "/pkg/hello")
+  (func (export "_start") (local $rc i32)
+    (i32.store (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.const 3)) (i32.store (i32.const 40) (i32.const 6))
+    (local.set $rc (call $spawn (i32.const 100) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const 1) (i32.const 16)))
+    (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
+    (if (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)) (then (call $exit (i32.const 220))))
+    (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
+
+// Runs `/pkg/rd` with its own descriptors, waits for it and exits with its code.
+const RUN_RD = wasm(`(module ${IMPORTS}
+  (memory (export "memory") 1)
+  (data (i32.const 100) "/pkg/rd")
+  (func (export "_start") (local $rc i32)
+    (local.set $rc (call $spawn (i32.const 100) (i32.const 7) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 16)))
+    (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
+    (if (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)) (then (call $exit (i32.const 220))))
+    (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
+
+// Starts `/pkg/runrd` with a pipe's read end as its stdin, writes a line to the pipe, runs a few
+// slices, closes the pipe, waits for it and exits with its code.
+const FEED = wasm(`(module ${IMPORTS}
+  (memory (export "memory") 2)
+  (data (i32.const 90) "a\\n")
+  (data (i32.const 100) "/pkg/runrd")
+  (func (export "_start") (local $rc i32) (local $i i32)
+    (drop (call $pipe (i32.const 0)))
+    (i32.store (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.load (i32.const 0))) (i32.store (i32.const 40) (i32.const 0))
+    (i32.store (i32.const 44) (i32.const 2)) (i32.store (i32.const 48) (i32.load (i32.const 0))) (i32.store (i32.const 52) (i32.const 0))
+    (i32.store (i32.const 56) (i32.const 2)) (i32.store (i32.const 60) (i32.load (i32.const 4))) (i32.store (i32.const 64) (i32.const 0))
+    (local.set $rc (call $spawn (i32.const 100) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const 3) (i32.const 16)))
+    (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
+    (drop (call $close (i32.load (i32.const 0))))
+    (i32.store (i32.const 200) (i32.const 90)) (i32.store (i32.const 204) (i32.const 2))
+    (drop (call $write (i32.load (i32.const 4)) (i32.const 200) (i32.const 1) (i32.const 208)))
+    (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 120000))))
+    (drop (call $close (i32.load (i32.const 4))))
+    (if (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)) (then (call $exit (i32.const 220))))
+    (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
+
 // Writes a line to fd 5 and exits with the write's error (0, or 8 when fd 5 is not open).
 const FD5 = wasm(`(module ${IMPORTS}
   (memory (export "memory") 1)
@@ -234,13 +276,13 @@ async function fixture(context: TestContext) {
   const packages: Record<string, string> = {
     hello: await pkg('hello', HELLO), inline: await pkg('inline', HELLO, false), slow: await pkg('slow', SLOW),
     flood: await pkg('flood', FLOOD), loop: await pkg('loop', LOOP), rd: await pkg('rd', READ, false),
-    fd5: await pkg('fd5', FD5),
+    fd5: await pkg('fd5', FD5), runrd: await pkg('runrd', RUN_RD),
   }
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries({
     hello: capture('hello', 'print'), inline: capture('inline', 'print'), slow: capture('slow', 'print'),
     flood: capture('flood', 'count'), loop: capture('loop', 'print'), relay: relay(true), early: relay(false),
-    pass: pass(true), closed: pass(false),
+    pass: pass(true), closed: pass(false), root: ROOT, feed: FEED,
   })) {
     descriptors[name] = await putWasiProcV3Descriptor(app.cas, {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
@@ -354,6 +396,14 @@ describe('pipes between processes', () => {
     expect(await spawn('early', 'early')).toMatchObject({ outcome: 'accepted' })
     await stepWhileBusy('early.2')
     expect(await row('early')).toMatchObject({ status: 'exited', exitCode: 106 })
+    // A child process whose first step is given up gets its pipe stdin again when that step runs again.
+    expect(await spawn('feed', 'feed')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('feed.2')).toMatchObject({ command: 'runrd', status: 'waiting', waitReason: 'pipe' })
+    expect(await get('feed.2')).toMatchObject({ checkpointRoot: null })
+    await stepWhileBusy('feed')
+    expect(await row('feed.2')).toMatchObject({ status: 'exited', exitCode: 5 })
+    expect(await row('feed')).toMatchObject({ status: 'exited', exitCode: 5 })
+    expect(await get('feed')).toMatchObject({ stdout: 'got:a\r\n' })
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })
@@ -370,6 +420,10 @@ describe('pipes between processes', () => {
     expect(await row('closed.2')).toMatchObject({ command: 'fd5', status: 'exited', exitCode: 8 })
     expect(await row('closed')).toMatchObject({ status: 'exited', exitCode: 8 })
     expect(await get('closed')).toMatchObject({ stdout: 'got:' })
+    // Passed a descriptor that is not a pipe end (its root, as fd 6): the child runs inside the step.
+    expect(await spawn('root', 'root')).toMatchObject({ outcome: 'accepted' })
+    expect(await row('root')).toMatchObject({ status: 'exited', exitCode: 3 })
+    expect(await row('root.2')).toBeUndefined()
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })
