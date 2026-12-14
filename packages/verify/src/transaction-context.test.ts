@@ -66,7 +66,6 @@ describe('one immutable transaction context for every part of a write', () => {
           expect(outcomes.every(o => o?.status === 'rejected')).toBe(true)
           expect(outcomes.map(o => o?.reason ?? '').join(' ')).toContain(scenario.code)
           expect(engine.getTopicState('gate')).toBeNull()
-          expect(engine.listEffects()).toEqual([])
         }
         expect(engine.getTopicState('result')).toBe(scenario.code === null ? 'reviewed' : null)
       } finally { sandbox.dispose() }

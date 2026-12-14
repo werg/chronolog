@@ -1,4 +1,3 @@
-import type { InputSettlement, SettlementOperation } from './settlement.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -59,9 +58,6 @@ export interface AdmissionEquivocation {
 }
 
 export interface AdmissionDecision {
-  /** All active partition-scoped input settlements keyed by `partitionKey(scope)`. */
-  readonly settlements?: ReadonlyMap<string, InputSettlement>
-
   readonly closedThroughMs: bigint | null
   readonly includedOpIds: ReadonlySet<string>
   readonly excludedOpIds: ReadonlySet<string>
@@ -92,10 +88,6 @@ export interface AdmissionEvaluatorInput {
 }
 
 export interface RawAdmissionEvaluation {
-  /** Attached by the kernel only after the on-log verifier and admit program agree. */
-  readonly settlements?: ReadonlyMap<string, InputSettlement>
-  readonly settlementIds?: Readonly<Record<string, string>>
-
   readonly closedThroughMs?: number | string | bigint | null
   readonly includedOpIds?: readonly string[]
   readonly excludedOpIds?: readonly string[]
@@ -251,15 +243,9 @@ export async function evaluateAdmission(options: {
   // An excluded fact cannot also enter the finalized view.
   for (const id of excludedOpIds) includedOpIds.delete(id)
 
-  const settlements = raw?.settlements
-  const hasSettlement = settlements !== undefined && settlements.size > 0
-
   // A policy closes only the facts in its scope. A blind-readable public checkpoint cannot
   // attest or exclude private histories its signers may not possess; explicit local pins below can.
-  // When input settlement is active, each scope classifies only its own in-scope operations: a
-  // fact outside every settled scope (or not yet settled in its own) stays open, never closed by
-  // another scope's window.
-  if (closedThroughMs !== null && !hasSettlement) {
+  if (closedThroughMs !== null) {
     for (const op of options.policyOps ?? options.ops) {
       if (op.authorTimestampMs <= closedThroughMs && !includedOpIds.has(op.opId)) {
         excludedOpIds.add(op.opId)
@@ -267,26 +253,7 @@ export async function evaluateAdmission(options: {
     }
   }
 
-  // Overlapping scopes (for example `log` and a topic partition) must all accept an operation: one
-  // scope's exclusion is final and no other scope can re-include it, whatever the iteration order.
-  if (hasSettlement) {
-    const active = [...settlements.values()]
-    for (const op of options.ops as readonly SettlementOperation[]) {
-      let included = false
-      let excluded = false
-      for (const settlement of active) {
-        const status = settlement.classify(op)
-        if (status === 'excluded') { excluded = true; break }
-        if (status === 'included') included = true
-      }
-      if (excluded) { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
-      else if (included) { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
-    }
-  }
-
-  // The locally pinned frontier is applied last (surgical, non-rewinding descent): it is the
-  // verifier's own explicit decision, so neither evidence, a policy window nor any settlement can
-  // re-include an operation it closed out or un-include one it pinned.
+  // Apply local pins last so evidence cannot override a pinned inclusion or exclusion.
   if (options.pinnedFrontier !== undefined && options.pinnedFrontier !== null) {
     const pf = options.pinnedFrontier
     const pinnedIds = new Set(pf.includedOpIds)
@@ -306,7 +273,6 @@ export async function evaluateAdmission(options: {
   }
 
   return {
-    ...(settlements === undefined || settlements.size === 0 ? {} : { settlements }),
     closedThroughMs,
     includedOpIds,
     excludedOpIds,

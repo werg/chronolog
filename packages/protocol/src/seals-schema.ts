@@ -173,10 +173,7 @@ export function hasFaultedEngine(buildersRaw: JsonValue | undefined, engineRef: 
   return Array.isArray(challenges) && challenges.length > 0
 }
 
-/**
- * Single canonical kernel-enforced `$seals` monotonicity validator (shared across `@chronolog/protocol`,
- * `TopicKernel`, and verification tests).
- */
+/** Check that a transition preserves all existing `$seals` commitments. */
 //@ requires true
 //@ ensures res.ok => Object.keys(normalizeSealsState(beforeRaw).reducers).every(t => normalizeSealsState(afterRaw).reducers[t] === true)
 export function checkSealsMonotonicity(

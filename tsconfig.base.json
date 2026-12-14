@@ -100,9 +100,6 @@
       "@chronolog/records/indexeddb-browser": [
         "packages/records/src/indexeddb-bytes-store.ts"
       ],
-      "@chronolog/signals": [
-        "packages/signals/src/index.ts"
-      ],
       "@chronolog/transport-webrtc": [
         "packages/transport-webrtc/src/index.ts"
       ],

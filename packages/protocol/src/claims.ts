@@ -154,3 +154,10 @@ export function createDerivationChallenge(claim: SignedClaim, recomputedOutput: 
     claim: structuredClone(claim),
   }
 }
+
+export type ReplayPartition = 'log' | 'public'
+
+/** Public replays certify control state. Whole-log replays certify application state. */
+export function replayClaimKind(partition: ReplayPartition): 'state' | 'control' {
+  return partition === 'public' ? 'control' : 'state'
+}

@@ -15,12 +15,6 @@ import {
 } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createWrapKeyPair, importWrapPrivateKey } from '@chronolog/peer-session'
-import {
-  firstMatchingSignalRule,
-  signalRulesAllow,
-  signalTopicMatches,
-  type ResolvedSignalRule,
-} from '../../signals/src/rules.js'
 
 interface TestTreeMember {
   readonly publicKey: string
@@ -44,7 +38,7 @@ async function createTreeMembers(count: number): Promise<TestTreeMember[]> {
   return out
 }
 
-describe('Verification Islands 3 and 5 — Key-Tagged TreeKEM & Signal Rules', () => {
+describe('Verification Island 3 — Key-Tagged TreeKEM', () => {
   it.each([KEY_TREE_SUITE_MLKEM])(
     'fast-check: TreeKEM (%s) satisfies active-member availability, removed-member forward secrecy, CAS round-trip, and junk-box resilience',
     async suite => {
@@ -181,43 +175,4 @@ describe('Verification Islands 3 and 5 — Key-Tagged TreeKEM & Signal Rules', (
     },
     30_000,
   )
-
-  it('fast-check: signal rule grammar is strictly fail-closed, first-match, and rejects multi-wildcard globs', () => {
-    const topicArb = fc.stringMatching(/^[a-z0-9._-]{1,20}$/u)
-    const patternArb = fc.oneof(
-      fc.constant('*'),
-      topicArb,
-      topicArb.map(p => `${p}*`),
-      fc.tuple(topicArb, topicArb).map(([a, b]) => `${a}*${b}*`),
-      fc.constant(''),
-    )
-    const ruleArb: fc.Arbitrary<ResolvedSignalRule> = fc.record({
-      topicPattern: patternArb,
-      effect: fc.constantFrom<'allow' | 'deny'>('allow', 'deny'),
-    })
-
-    fc.assert(
-      fc.property(fc.array(ruleArb, { maxLength: 15 }), topicArb, fc.array(ruleArb, { maxLength: 5 }), (rules, topic, tail) => {
-        // 1. Empty rules ALWAYS deny (fail-closed)
-        expect(signalRulesAllow([], topic)).toBe(false)
-
-        // 2. First-match semantics
-        const first = firstMatchingSignalRule(rules, topic)
-        expect(signalRulesAllow(rules, topic)).toBe(first?.effect === 'allow')
-
-        // 3. Monotonic prefix stability: once a matching rule exists in `rules`, appending `tail` can NEVER flip the verdict!
-        if (first !== null) {
-          expect(signalRulesAllow([...rules, ...tail], topic)).toBe(first.effect === 'allow')
-        }
-
-        // 4. Prepending a matching deny rule ALWAYS forces deny regardless of trailing allow rules!
-        expect(signalRulesAllow([{ topicPattern: '*', effect: 'deny' }, ...rules], topic)).toBe(false)
-
-        // 5. Multi-wildcard patterns like `a*b*` never match as globs (only literal equality)
-        expect(signalTopicMatches('chat*room*', 'chat1room2')).toBe(false)
-        expect(signalTopicMatches('chat*room*', 'chat*room*')).toBe(true)
-      }),
-      { seed: 20261130, numRuns: 500 },
-    )
-  })
 })

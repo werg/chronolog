@@ -7,8 +7,7 @@
     "./codec": "./src/codec.ts",
     "./definition": "./src/definition.ts",
     "./admission": "./src/admission.ts",
-    "./interpretation": "./src/interpretation.ts",
-    "./settlement": "./src/settlement.ts"
+    "./interpretation": "./src/interpretation.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

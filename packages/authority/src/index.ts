@@ -8,7 +8,7 @@ export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_S
 
 export * from './interpretation.js'
 
-// Unified Prolly tree, Datalog authority, and kernel codecs/fuel/settlement/crypto-suite exports.
+// Unified Prolly tree, Datalog authority, and kernel codecs/fuel/crypto-suite exports.
 export * from '@chronolog/prolly'
 export * from '@chronolog/datalog'
 export * from '@chronolog/kernel'

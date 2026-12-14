@@ -55,7 +55,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
 - [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
 - [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.
-- [`@chronolog/signals`](../packages/signals/README.md): signed ephemeral live messages.
 - [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md): WebRTC data-channel and media transport.
 - [`@chronolog/pack`](../packages/pack/README.md): deterministic reducer packing, the determinism linter, npm/JSR ingestion and the registry client.
 - [`@chronolog/verify`](../packages/verify/README.md): the shared verification engines used by Chronolog's own test suite.

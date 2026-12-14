@@ -91,7 +91,6 @@ export interface DomainProgram {
     ctx: DomainFoldContext,
   ): MaybePromise<{
     readonly state: unknown
-    readonly effects?: readonly DomainEffect[]
     readonly continuation?: DurableContinuation
   }>
   migrate?(
@@ -100,13 +99,6 @@ export interface DomainProgram {
     ctx: DomainFoldContext,
   ): MaybePromise<unknown>
   verify?(before: unknown, after: unknown, ctx: DomainFoldContext): MaybePromise<boolean>
-}
-
-export interface DomainEffect {
-  readonly effectId: string
-  readonly kind: string
-  readonly targetLogId?: string
-  readonly payload: unknown
 }
 
 /** An author's last accepted write in a domain fold: its fact id and effective time. Kept by principal id (`authorHeadKey`). */
@@ -510,7 +502,6 @@ export class DomainFoldEngine {
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
   readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
   readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
-  readonly #effects: DomainEffect[] = []
   readonly #pathSeals: PathSealRule[] = []
   #costSchedule: CostSchedule
   #verificationMaxFuel: number | undefined
@@ -630,13 +621,9 @@ export class DomainFoldEngine {
     return [...this.#outcomes.values()]
   }
 
-  listEffects(): readonly DomainEffect[] {
-    return [...this.#effects]
-  }
-
   /**
    * The domain's settled state as data: each topic's binding and state, and the settled height.
-   * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes and effects of
+   * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes of
    * the facts before it are history, not state, and stay out.
    */
   exportState(): DomainFoldState {
@@ -665,7 +652,6 @@ export class DomainFoldEngine {
     this.#outcomes.clear()
     this.#lastOps.clear()
     this.#authorLastOps.clear()
-    this.#effects.length = 0
     for (const [topic, factId] of state.lastOps) this.#lastOps.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
       if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')
@@ -791,11 +777,10 @@ export class DomainFoldEngine {
         }
 
         // Stage all parts of a multi-part SignedFact before committing so failure in any later part
-        // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
+        // rolls back earlier parts atomically (zero partial state or binding commits).
         const stagedState = new Map<string, unknown>()
         const stagedBindings = new Map<string, string>()
         const stagedDynamicTopics = new Set<string>()
-        const stagedEffects: DomainEffect[] = []
         const stagedOutcomes: CommandOutcomeRecord[] = []
         let factFailed = false
 
@@ -1015,9 +1000,6 @@ export class DomainFoldEngine {
                 throw new ProgramRejectedError(`POSTCONDITION_FAILED:${part.topic}`)
               }
               stagedState.set(part.topic, res.state)
-              if (res.effects) {
-                for (const eff of res.effects) stagedEffects.push(eff)
-              }
               outcome = {
                 factId,
                 partIndex,
@@ -1060,11 +1042,10 @@ export class DomainFoldEngine {
         }
 
         if (!factFailed) {
-          // Commit all staged dynamic topics, topic states, bindings, and emitted effects atomically
+          // Commit all staged dynamic topics, topic states and bindings atomically
           for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
           for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
           for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
-          for (const eff of stagedEffects) this.#effects.push(eff)
           let wrote = false
           for (const part of fact.parts) if (part.kind !== 'assertion') { this.#lastOps.set(part.topic, factId); wrote = true }
           if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
@@ -1124,7 +1105,6 @@ export class DomainFoldEngine {
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
     for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
-    copy.#effects.push(...this.#effects)
     copy.#pathSeals.push(...this.#pathSeals)
     copy.#settledHeight = this.#settledHeight
     return copy

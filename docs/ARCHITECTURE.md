@@ -298,7 +298,7 @@ On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, 
 - **Page-log checkpoints:** a page-log reader starts each domain from the newest checkpoint an owner or admin claimed. It verifies the checkpoint against the sequencer's statement and the signed authority root, and folds only the facts after it. Replay from the genesis is opt-in (CRDT contract §4, "Page-log checkpoints").
 - **Kernel snapshots (`TopicKernel`):** a replica can stage a materialized snapshot while independently replaying its original facts. The candidate must match that replay before supplying verified reads or permissions. Explicit provisional UI views may present application data using verified code and controls. See the [CRDT contract](CRDT_CONTRACT.md).
 - **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation, over a v2 session or a page log's `LogApplicationSession`), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
-- **Signals:** `@chronolog/signals` is a signed, bounded, ephemeral live lane governed by the `$admission` signal rules.
+- **Signals:** a page log's signed, bounded, ephemeral live lane (`log-signals.ts`), carried by the peer mesh and governed by the log's signal rules.
 
 ---
 
@@ -474,7 +474,6 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`@chronolog/authority`](../packages/authority/README.md) | Signed records, application input schemas, admission evidence, host attestations, and portable `/interpretation` contracts. |
 | [`@chronolog/materializer`](../packages/materializer/README.md) | `TopicKernel`, pinned interpretation, isolated candidate execution, `QuickJsSandbox`, `WasmSandbox`, durable protocol journals, revision adoption and standard modules. |
 | [`chronolog-db`](../packages/sqlite-cas/README.md) | Deterministic SQLite + FTS5 + `sqlite-vec` WASM over a 4 KiB Merkle-paged CAS VFS. |
-| [`@chronolog/signals`](../packages/signals/README.md) | Signed, bounded, ephemeral live messages. |
 | [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md) | WebRTC data-channel and media transport with in-band negotiation. |
 | [`@chronolog/prolly`](../packages/prolly/src/index.ts) | History-independent prolly trees, O(Δ) diffs, and `hash-keyed` / `order-keyed` inclusion and absence proofs. |
 | [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, prolly commitments and `authority-jet.wasm`. |
@@ -499,7 +498,6 @@ Standalone tarballs:
 ```sh
 pnpm package:authority   # @chronolog/authority
 pnpm package:session     # @chronolog/peer-session (zero native builds)
-pnpm package:signals     # @chronolog/signals
 pnpm package:pack        # @chronolog/pack
 ```
 
