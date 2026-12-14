@@ -345,7 +345,13 @@ and worker start (`preloadMLDSA65`). Authority hook bodies (inline in `authority
 256 KiB) compile asynchronously before the authority fold takes the facts that bind them
 (`prepareAuthorityHooks`: a session's ingest and local authoring, the service's submit and stored
 facts, recovery, page observations); only a body that stands for its ref is compiled, since the
-cache is keyed by ref.
+cache is keyed by ref. A reducer call that reaches a large module it has not compiled (a machine
+emulator at `open`, a `chronolog:wasm` module or a pure-WASM reducer) throws
+`PendingWasmCompileError`. The program cannot catch it (it latches like a missing node). The
+sandbox compiles the module asynchronously and runs the call again from the start (`vm.compile-restart`,
+at most 16 per call); only the final attempt's meter and result count. A `chronolog:wasm` module
+whose asynchronous compile fails compiles synchronously on the next attempt, so its refusal reads the
+same as on the sync-only path.
 
 The bytes decide the module's behaviour however it was compiled, so none of this changes an
 outcome, a fuel count or a receipt: `setSyncWasmCompiles(true)` puts every compile back on the

@@ -77,7 +77,7 @@ import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type Deriv
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
-import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -197,6 +197,8 @@ export { WASM_BUILTIN_ID }
 const MAX_REPEAT_FAULTS = 256
 /** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
 const MAX_DERIVATIONS_PER_INVOCATION = 64
+/** Large modules an invocation may stop to compile asynchronously (each is cached once compiled). */
+const MAX_COMPILES_PER_INVOCATION = 16
 /** Host reads one invocation may wait on (`HostReadPendingError`: each fetched once, then answered from the worker). */
 const MAX_HOST_READS_PER_INVOCATION = 1024
 
@@ -1218,6 +1220,7 @@ export class QuickJsSandbox {
     // Machine calls across the attempts: a missing node costs the reducer's JS again, never the guest's cycles
     this.#machineLogs.set(input, new MachineCallLog())
     let diverged = 0
+    let compiles = 0
     try {
       for (let repeats = 0; repeats < MAX_REPEAT_FAULTS;) {
         const fuel = this.#meterFor(input)
@@ -1292,6 +1295,13 @@ export class QuickJsSandbox {
             throw err
           }
           if (err instanceof MachineReplayDivergedError && ++diverged <= 1) continue
+          if (err instanceof PendingWasmCompileError && ++compiles <= MAX_COMPILES_PER_INVOCATION) {
+            // A large module (an emulator) this thread never compiled: compile it asynchronously and
+            // run the call again from the start, as after a missing node (only the final attempt counts)
+            perfCount('vm.compile-restart')
+            await err.compile()
+            continue
+          }
           if (err instanceof DerivationPendingError && input.derive !== undefined) {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
             // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
@@ -1494,7 +1504,7 @@ export class QuickJsSandbox {
     let openPageFiles: Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null = null
     let nextPageFileId = 1
     let openMachines: Map<number, MachineInstance> | null = null
-    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | HostReadPendingError | MachineReplayDivergedError | null = null
+    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | HostReadPendingError | MachineReplayDivergedError | PendingWasmCompileError | null = null
     /**
      * Every host bridge (`callHost`, `callMember`, `callView`, nested queries, the module loader and
      * normalizer, SQL's host functions) passes what it caught through here: a missing node, an
@@ -1503,7 +1513,7 @@ export class QuickJsSandbox {
      * cannot catch it.
      */
     const latchInterruption = (error: unknown): void => {
-      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError) interruption ??= error
+      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error
       else {
         const fault = hostFaultOf(error)
         if (fault !== null) stack.hostFault ??= fault

@@ -1,5 +1,6 @@
+import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -337,5 +338,76 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
     try {
       expect(await reduce(sandbox, cas, first.outputRef, { v: 21 })).toBe(42)
     } finally { sandbox.dispose() }
+  })
+})
+
+describe('chronolog:wasm: a large module compiles asynchronously, never in the call', () => {
+  const wat = (text: string): Uint8Array => {
+    const module = binaryen.parseText(text)
+    try { return new Uint8Array(module.emitBinary()) } finally { module.dispose() }
+  }
+  // 70 KB of data on the second page: past the limit, and never under the input `alloc` hands out
+  const PADDING = `(data (i32.const 65536) "${'x'.repeat(70_000)}")`
+  const RESPONSE = '{"ok":true,"state":{"fromWasm":42}}'
+  const largeAdd = wat(`(module (memory 3 3) ${PADDING}
+  (func (export "add") (param i32 i32) (result i32) (i32.add (local.get 0) (local.get 1))))`)
+  const largeReducer = wat(`(module (memory (export "memory") 3 3) ${PADDING}
+  (data (i32.const 16) "${RESPONSE.replaceAll('"', '\\"')}")
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "reduce") (param i32 i32) (result i64) (i64.const ${(16n << 32n) | BigInt(RESPONSE.length)})))`)
+
+  it('a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path', async () => {
+    expect(largeAdd.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+    expect(largeReducer.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const addHash = await cas.put(largeAdd, [], 'public')
+    const hybrid = await putPackageDag(cas, {
+      name: 'large-wasm-call',
+      runtime: 'hybrid',
+      files: { 'index.js': `
+          import { invoke } from 'chronolog:wasm';
+          // The compile signal is the host's, never the program's: catching around the call changes nothing
+          export default { reduce(state, tx) {
+            try { return { ok: true, state: invoke('${casRef(addHash)}', 'add', [state || 0, tx.payload.delta]) }; } catch (e) { return { ok: true, state: 'caught' }; }
+          } };
+        ` },
+      builtins: ['chronolog:wasm'],
+    })
+    const pure = await putPackageDag(cas, {
+      name: 'large-wasm-reducer',
+      runtime: 'wasm-pure',
+      files: { 'reducer.wasm': largeReducer },
+      wasm: { entry: 'reducer.wasm', abi: 'chronolog-wasm/v1' },
+      builtins: [],
+    })
+    const run = async () => {
+      resetWasmCompileCounters()
+      resetPerfCounters()
+      const sandbox = new QuickJsSandbox()
+      const call = (ref: string) => sandbox.invoke({
+        imports: { 'app/main': ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID },
+        moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
+        tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 },
+        state: 19, payload: { delta: 23 }, topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null,
+        maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000, reportUsage: true,
+        // A call that ends in an error is recorded as one, so the comparison reports it
+      }).catch((error: unknown) => ({ error: String(error) }))
+      try {
+        const results = [await call(hybrid.ref), await call(pure.ref)]
+        return { results, syncLarge: wasmCompileCounters.syncLarge, restarts: perfCounters()['vm.compile-restart'] ?? 0 }
+      } finally { sandbox.dispose() }
+    }
+    const prepared = await run()
+    expect(prepared.results[0]).toMatchObject({ ok: true, value: { state: 42 } })
+    expect(prepared.results[1]).toMatchObject({ ok: true, value: { state: { fromWasm: 42 } } })
+    expect(prepared.syncLarge).toBe(0)
+    expect(prepared.restarts).toBe(2)
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.syncLarge).toBe(2)
+    expect(syncOnly.restarts).toBe(0)
+    // Tier-1: the same values and usage (fuel included) either way
+    expect(syncOnly.results).toEqual(prepared.results)
   })
 })

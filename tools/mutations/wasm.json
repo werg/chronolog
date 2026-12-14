@@ -342,5 +342,37 @@
     "replace": "    void compileAuthorityHookAsync\n",
     "suite": "packages/peer-session/src/authority-rules-hooks.test.ts",
     "test": "a large hook body bound by the facts compiles before the fold, which compiles nothing; outcomes match the sync-only path"
+  },
+  {
+    "id": "wasm-machine-emulator-compiled-sync",
+    "source": "packages/materializer/src/machine-bridge.ts",
+    "find": "  if (compileAsyncFirst(node.bytes)) {",
+    "replace": "  if (false) {",
+    "suite": "packages/materializer/src/machine-bridge.test.ts",
+    "test": "a call reaching an emulator this thread never compiled stops to compile it asynchronously, then runs; result and usage match the sync-only path"
+  },
+  {
+    "id": "wasm-sandbox-large-module-compiled-sync",
+    "source": "packages/materializer/src/wasm-sandbox.ts",
+    "find": "    if (compileAsyncFirst(instrumented.bytes) && !this.#compileSync.has(key)) {",
+    "replace": "    if (false) {",
+    "suite": "packages/materializer/src/packages-and-wasm.test.ts",
+    "test": "a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path"
+  },
+  {
+    "id": "wasm-sandbox-compile-not-restarted",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "          if (err instanceof PendingWasmCompileError && ++compiles <= MAX_COMPILES_PER_INVOCATION) {",
+    "replace": "          if (false) {",
+    "suite": "packages/materializer/src/packages-and-wasm.test.ts",
+    "test": "a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path"
+  },
+  {
+    "id": "wasm-call-compile-signal-catchable",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": " || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error",
+    "replace": " || error instanceof MachineReplayDivergedError) interruption ??= error",
+    "suite": "packages/materializer/src/packages-and-wasm.test.ts",
+    "test": "a JS call into a large module and a large pure-WASM reducer each stop to compile it, then run; results and usage match the sync-only path"
   }
 ]

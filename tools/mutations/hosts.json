@@ -10,8 +10,8 @@
   {
     "id": "hosts-pending-read-catchable",
     "source": "packages/materializer/src/quickjs-sandbox.ts",
-    "find": "error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError) interruption ??= error",
-    "replace": "error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError) interruption ??= error",
+    "find": "error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error",
+    "replace": "error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "outcome, state and fuel agree for writes, derivations, local-view reads and their refusals"
   },

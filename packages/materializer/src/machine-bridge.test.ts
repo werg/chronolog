@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, ZERO_USAGE } from '@chronolog/kernel'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
+import { clearMachineEmulatorModules, MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 import { BuiltinRuntime } from './builtin-runtime.js'
 
@@ -386,5 +386,34 @@ export default {
     // The nearest accepted run: a sandbox without a provider takes the machine as built in, from the image
     const plain = new QuickJsSandbox()
     try { expect(await plain.invoke(invocation(env, null, [100]))).toEqual(ran) } finally { plain.dispose() }
+  })
+})
+
+describe('chronolog:machine: a large emulator compiles asynchronously, never in the call', () => {
+  it('a call reaching an emulator this thread never compiled stops to compile it asynchronously, then runs; result and usage match the sync-only path', async () => {
+    const env = await setup()
+    expect(EMULATOR.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+    const run = async () => {
+      clearMachineEmulatorModules()
+      resetWasmCompileCounters()
+      resetPerfCounters()
+      const sandbox = new QuickJsSandbox()
+      try {
+        // A call that ends in an error is recorded as one, so the comparison reports it
+        const result = await sandbox.invoke(invocation(env, null, [3000])).catch((error: unknown) => ({ error: String(error) }))
+        return { result, counters: { ...wasmCompileCounters }, restarts: perfCounters()['vm.compile-restart'] ?? 0 }
+      } finally { sandbox.dispose() }
+    }
+    const prepared = await run()
+    expect(prepared.result).toMatchObject({ ok: true })
+    expect(prepared.counters).toMatchObject({ async: 1, sync: 0, syncLarge: 0 })
+    expect(prepared.restarts).toBe(1)
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.counters).toMatchObject({ async: 0, sync: 1, syncLarge: 1 })
+    expect(syncOnly.restarts).toBe(0)
+    // Tier-1: the same state, output and usage (fuel, cycles) either way
+    expect(syncOnly.result).toEqual(prepared.result)
   })
 })

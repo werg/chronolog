@@ -1,6 +1,7 @@
-import { bytesToHex, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry } from '@chronolog/kernel'
 import { MerklePageFile, type CasPartition, type ContentAddressedStore, type ReadMerklePageFileResult } from '@chronolog/records'
+import { PendingWasmCompileError } from './sandbox-errors.js'
 
 /**
  * Host half of the `chronolog:machine` builtin: a pinned machine emulator (a WebAssembly reactor) that
@@ -235,17 +236,32 @@ class WasmMachineReactorBackend implements MachineReactorBackend {
   commit(): Uint8Array { return this.#out(this.#x.cm_commit()) }
 }
 
-const compiled = new Map<string, WebAssembly.Module>()
+const EMULATORS = new WasmModuleCache('machine-emulator')
 
-/** The emulator module CAS node `hash` names, compiled once per process. Throws `missing(hash)` when absent. */
-export function machineEmulatorModule(cas: Pick<ContentAddressedStore, 'getSync'> & { getSyncView?: ContentAddressedStore['getSyncView'] }, hash: string, missing: (hash: string) => never): WebAssembly.Module {
-  const cached = compiled.get(hash)
+/** Tests: forget the compiled emulator modules. */
+export function clearMachineEmulatorModules(): void {
+  EMULATORS.clear()
+}
+
+/**
+ * The emulator module CAS node `hash` names, compiled once per process. Throws `missing(hash)` when
+ * absent. A module past `WASM_SYNC_COMPILE_LIMIT` not compiled yet is never compiled here: it goes
+ * is thrown as a `PendingWasmCompileError` (the caller compiles it asynchronously and runs again).
+ */
+export function machineEmulatorModule(
+  cas: Pick<ContentAddressedStore, 'getSync'> & { getSyncView?: ContentAddressedStore['getSyncView'] },
+  hash: string,
+  missing: (hash: string) => never,
+): WebAssembly.Module {
+  const cached = EMULATORS.get(hash)
   if (cached !== undefined) return cached
   const node = cas.getSyncView !== undefined ? cas.getSyncView(hash, 'any') : cas.getSync(hash, 'any')
   if (node === null) return missing(hash)
-  const mod = compileWasmSync(node.bytes, 'machine-emulator')
-  compiled.set(hash, mod)
-  return mod
+  if (compileAsyncFirst(node.bytes)) {
+    const bytes = node.bytes.slice()
+    throw new PendingWasmCompileError(async () => { await EMULATORS.compile(hash, () => bytes) })
+  }
+  return EMULATORS.compileSync(hash, () => node.bytes)
 }
 
 export interface MachineStepResult {

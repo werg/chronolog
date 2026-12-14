@@ -11,7 +11,7 @@ export {
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 
-import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   isJetOutcome,
@@ -32,7 +32,7 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, isHostAllocationFailure } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, PendingWasmCompileError } from './sandbox-errors.js'
 
 export const WASM_BUILTIN_ID = 'wasm@1'
 
@@ -456,6 +456,19 @@ export class WasmSandbox {
 
   clearCache(): void {
     this.#moduleCache.clear()
+    this.#compileSync.clear()
+  }
+
+  /** Keys whose asynchronous compile failed: compiled synchronously, so the refusal reads the same. */
+  readonly #compileSync = new Set<string>()
+
+  #remember(key: string, entry: CompiledWasmEntry): void {
+    this.#moduleCache.set(key, entry)
+    while (this.#moduleCache.size > this.#maxCachedModules) {
+      const oldest = this.#moduleCache.keys().next().value
+      if (oldest === undefined) break
+      this.#moduleCache.delete(oldest)
+    }
   }
 
   #compileOrGet(wasmHash: string, host: WasmCallHostContext): CompiledWasmEntry {
@@ -472,6 +485,20 @@ export class WasmSandbox {
     }
     const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
     const instrumented = instrumentWasmModule(bytes, { forbidFloats })
+    if (compileAsyncFirst(instrumented.bytes) && !this.#compileSync.has(key)) {
+      // Never compiled in the call: a `PendingWasmCompileError`, whose `compile()` the caller awaits
+      // before running the call again (which finds the entry here)
+      const byteLength = bytes.byteLength
+      const pending = new PendingWasmCompileError(async () => {
+        try {
+          const module = await compileWasm(instrumented.bytes, 'wasm-sandbox')
+          this.#remember(key, { module, byteLength, maxMemoryBytes: instrumented.maxMemoryBytes })
+        } catch {
+          this.#compileSync.add(key)
+        }
+      })
+      throw pending
+    }
     let mod: WebAssembly.Module
     try {
       mod = compileWasmSync(instrumented.bytes, 'wasm-sandbox')
@@ -479,12 +506,7 @@ export class WasmSandbox {
       throw new WasmModuleRejectedError(`invalid:${err instanceof Error ? err.message : String(err)}`)
     }
     const entry: CompiledWasmEntry = { module: mod, byteLength: bytes.byteLength, maxMemoryBytes: instrumented.maxMemoryBytes }
-    this.#moduleCache.set(key, entry)
-    while (this.#moduleCache.size > this.#maxCachedModules) {
-      const oldest = this.#moduleCache.keys().next().value
-      if (oldest === undefined) break
-      this.#moduleCache.delete(oldest)
-    }
+    this.#remember(key, entry)
     return entry
   }
 
@@ -696,6 +718,8 @@ export class WasmSandbox {
       if (err !== null && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'MISSING_DEPENDENCY') {
         throw err
       }
+      // A module to compile asynchronously first: the call runs again after it
+      if (err instanceof PendingWasmCompileError) throw err
       // The device failed (storage, or memory the host could not allocate): never the program's outcome
       if (err instanceof HostFaultError) throw err
       if (isHostAllocationFailure(err)) throw new HostFaultError(`wasm: ${(err as Error).message}`, { cause: err })
