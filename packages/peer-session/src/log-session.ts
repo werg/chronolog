@@ -2232,6 +2232,8 @@ export class LogSession {
      *   asynchronously via `publishAttestations()`. Falls back to normal local fold when offline.
      */
     readonly attest?: boolean | 'deferred'
+    /** Abort while the write is prepared here, before it is stored (`authorCommand`). */
+    readonly signal?: AbortSignal
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string

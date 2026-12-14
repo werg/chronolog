@@ -116,7 +116,7 @@ const READ_METHODS = new Set([
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
-  'releases', 'routes', 'history', 'exportHistory', 'simulate',
+  'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
   'jetDiagnostics',
@@ -197,6 +197,14 @@ export function serveLogApplication(
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
     return found
+  }
+  /** This client's calls that it may abort, by its token. */
+  const aborts = new Map<number, AbortController>()
+  const withAbort = async <T>(token: unknown, run: (signal: { readonly signal?: AbortSignal }) => Promise<T>): Promise<T> => {
+    if (typeof token !== 'number') return run({})
+    const controller = new AbortController()
+    aborts.set(token, controller)
+    try { return await run({ signal: controller.signal }) } finally { aborts.delete(token) }
   }
   const methods: Record<string, (...args: never[]) => unknown> = {
     snapshot: (): Snapshot => {
@@ -314,7 +322,7 @@ export function serveLogApplication(
       await b?.close()
       return true
     },
-    submit: async (submission: LogSubmission) => wire(await session.submit(submission)),
+    submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...submission, ...signal }))),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
@@ -359,7 +367,13 @@ export function serveLogApplication(
     releases: () => session.releases(),
     history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
     exportHistory: (request: LogHistoryRequest) => session.exportHistory(request),
-    simulate: (submission: Parameters<LogApplicationSession['simulate']>[0]) => session.simulate(submission),
+    simulate: (submission: Parameters<LogApplicationSession['simulate']>[0], token?: number) =>
+      withAbort(token, signal => session.simulate({ ...submission, ...signal })),
+    // A client's AbortSignal for a submit or simulate it made with `token` (a port cannot carry one).
+    'call.abort': (token: number) => {
+      aborts.get(token)?.abort(new DOMException('The operation was aborted.', 'AbortError'))
+      return true
+    },
     routes: () => session.routes(),
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
     unpublishRelease: (branch: string) => session.unpublishRelease(branch),
@@ -663,6 +677,24 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     })
   }
 
+  /**
+   * A submit or simulate with an AbortSignal: an abort asks the owner to abort it, and the call
+   * still answers as the owner ends it, so an abort that came too late (the write is stored) is no
+   * failure.
+   */
+  let nextAbort = 1
+  const abortableCall = <T>(method: string, payload: { readonly signal?: AbortSignal }): Promise<T> => {
+    const { signal, ...rest } = payload
+    if (signal === undefined) return call<T>(method, rest)
+    if (signal.aborted) return Promise.reject(signal.reason)
+    const token = nextAbort++
+    const onAbort = () => { void call('call.abort', token).catch(() => undefined) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    return call<T>(method, rest, token)
+      .catch((error: unknown) => { throw signal.aborted ? signal.reason : error })
+      .finally(() => signal.removeEventListener('abort', onAbort))
+  }
+
   const timeoutMs = options.timeoutMs ?? 30_000
   let timer: ReturnType<typeof setTimeout> | undefined
   const first = await Promise.race([
@@ -834,7 +866,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       }
     },
     onChange,
-    submit: async submission => operation(await call('submit', submission))!,
+    submit: async submission => operation(await abortableCall<WireOperation>('submit', submission))!,
     write: async (topic, command, input, writeOptions) =>
       operation(await call('submit', { updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }))!,
     operations: {
@@ -880,7 +912,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
     exportHistory: request => call('exportHistory', request),
-    simulate: submission => call('simulate', submission),
+    simulate: submission => abortableCall<LogSimulation>('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: branch => call('unpublishRelease', branch),

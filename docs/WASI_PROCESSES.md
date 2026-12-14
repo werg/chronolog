@@ -332,7 +332,7 @@ This profile supplies the current WASI Preview 1 file/process subset and `chrono
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
 
 - `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
-- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2.
+- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). In a job compiled with `polls: 'io+fuel'`, a package command with a stoppable build runs as a [child process](#child-processes) instead: `waitpid` then waits for it, and with `WNOHANG` answers `EAGAIN` while it runs. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2.
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not the terminal answers `NOTTY` (59), a closed one `BADF`. Only proc-tree processes with a `tty` have a terminal: their standard descriptors and `/dev/tty` (`NXIO` without one). The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL` and `VEOF`, `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. `VTIME`, `VLNEXT`, `VREPRINT`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters and proc-tree `signal`/`resize` deliveries), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
@@ -474,6 +474,95 @@ the run stays unavailable on that device. A `posix/v1` process proof commits eac
 limits in its pre-state and the reference engine applies them as the runtime does, so a proven
 run is proven under its limits; adoption requires them to be the packages' own
 ([process proofs](WASI_PROCESS_PROOFS.md)).
+
+## Stopping a runaway program
+
+Every runaway program must be stoppable, so no page waits on a run it cannot stop.
+
+- **Jobs run in slices.** A resident process (a job) compiled with `polls: 'io+fuel'`
+  ([continuations](WASM_CONTINUATIONS.md)) stops where it waits and also at the first fuel check
+  once its step's `quantumFuel` is used. A program that never waits (`while True: pass`, a C
+  infinite loop) then runs as a series of short steps, each a fact of its own. Give a job a slice
+  well below its `maxFuel` (`halt.quantumFuel`, for instance 500 M fuel with `fuelPolicy:
+  'per-transition'`). Resuming slice after slice gives the same output, fuel and memory as one
+  long step. The stop is a fuel count, never a clock, so every replica stops at the same point.
+- **Signals land at the next boundary.** A boundary is where a step resumes the program and where
+  it stops. A queued signal (a proc-tree `signal`, or Ctrl-C at the terminal) takes effect at the
+  next one: a program that exports `raise` runs its handler there (CPython raises
+  KeyboardInterrupt), a program that takes signals itself through `sig_next` keeps them queued
+  until it asks, and any other program gets the default action: SIGHUP, SIGINT, SIGQUIT,
+  SIGTERM, SIGUSR1, SIGUSR2 and every other signal whose default ends a process end it with exit
+  status `128 + n` (the step's output names `signal: n`); SIGCHLD, SIGCONT, SIGURG, SIGWINCH and
+  the stop signals stay queued and change nothing. SIGKILL always ends the process at once. The
+  signal is a recorded input of the step and the boundary is a fuel count, so the executing
+  replica, a trusting one and a reopened one agree on where it landed. A signal to a process that
+  has ended is refused (`proc:already_terminated`). Under `polls: 'fuel'` and `'io'` the same
+  default actions apply at their stops.
+- **A sliced job's children are processes.** See [child processes](#child-processes). A child
+  that runs inside the step instead (no stoppable build, a pipe, a one-shot run) cannot stop at a
+  slice: a signal queued for the job reaches it only when the step ends, and its own budget
+  (`tool.limits.maxFuel`, [program limits](#program-limits)) bounds it.
+- **A run this device prepares can be aborted.** `LogApplicationSession.submit` and `simulate`
+  (also through a page's owner port) take an `AbortSignal`. An abort while the device prepares
+  the write, including running its derivations before signing (`attest: true`), rejects with the
+  signal's reason and leaves no fact and no claim: nothing it computed is recorded, so nothing
+  needs to be deterministic about it. A run in progress finishes before the abort takes effect,
+  because Wasm cannot be interrupted on its own thread; a sliced job step is bounded by its
+  slice. Once the write is stored the abort has no effect.
+- **Proofs.** A `posix/v1` [process proof](WASI_PROCESS_PROOFS.md) proves a whole one-shot run
+  and refuses a step (`WASI_PROCESS_QUANTUM_UNSUPPORTED`), so no proof can place a signal at
+  another point. Proving a sliced job means proving each step from its checkpoint and recorded
+  inputs; the boundaries are fuel counts, so such proofs would agree with every replica.
+
+The bounded model [QuantumSignals](../specs/tla/QuantumSignals.tla) checks that a step does at
+most one slice of work, that a signal lands only at a boundary, that no signal waits behind
+running code unless the program takes its signals itself, that an ignored signal ends nothing
+and that a finished process takes no signals. Tests:
+`wasm-continuation-slices.test.ts` and `proc-tree-interrupt.test.ts`.
+
+### Child processes
+
+A job compiled with `polls: 'io+fuel'` runs a package command it spawns (`posix_spawn` of
+`/pkg/<name>`) as a process of its own when the package has a stoppable build of that command:
+`tool.continuation` maps a command name to a stored continuation program compiled with
+`polls: 'io+fuel'` from its `bin` file. Nothing is compiled when the job runs. The child is the
+proc-tree process `<job pid>.<child pid>` (`command` names what it runs), runs under the job's
+descriptor, packages and capabilities, in slices of the job's `quantumFuel`, and starts in the
+fact where the job spawned it.
+
+- **Waiting.** `posix_spawn` returns at once. Under `polls: 'io+fuel'`, `waitpid` is a wait
+  point: a job waiting for a running child stops (`waitReason: 'child'`, `waitPid`), and in the
+  fact where the child ends the job learns its wait status (the exit code, or the signal that
+  stopped it) and goes on. A short child is then a single fact. With `WNOHANG`, `waitpid`
+  answers `EAGAIN` while the child runs. One fact runs at most 8 such chained quanta; the rest
+  wait for the next step.
+- **Fuel.** At the spawn the child's budget is its package's `tool.limits.maxFuel` when that is
+  less than what the job has left, else the rest, as for a child inside the step. A job with a
+  lifetime budget (`capabilities.fuelBudget`, or `fuelPolicy: 'lifetime'`) sets that much aside
+  (`reserved`) while the child runs and pays what the child used when it ends. A job whose
+  budget renews each step (`per-transition`) gives a child at most its `maxFuel`. A child that
+  uses its own budget ends with SIGXCPU and the job's `waitpid` reports it; one that uses a
+  budget it shared with the job leaves the job none, and both end with SIGXCPU.
+- **Terminal and signals.** Input to a job (`deliver`) reaches its foreground process: the child
+  it waits for, down the chain. A signal to a job is queued for every process in that chain, each
+  taking it at its next boundary, and `step: true` runs the one in front. Ctrl-C typed at a
+  child's terminal reaches the processes waiting for it too. SIGKILL ends a job and the child
+  processes it started. A job that ends on its own leaves its children running.
+- **Output.** A child writes to the standard output and error it shares with the job: what it
+  writes shows in the job's `stdoutDelta` in the same fact and joins the job's streams when the
+  job next runs.
+- **What stays inside the step.** A command without a stoppable build, a program file, a child
+  whose descriptors 0 to 2 are not the job's own standard streams (a pipe or a socket, as
+  `subprocess.run(capture_output=True)` uses), a child's own children run inside its step, and
+  every child of a one-shot run. A child process gets no pipe or socket of the job's.
+- **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
+  trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
+
+The bounded model [ChildProcesses](../specs/tla/ChildProcesses.tla) checks that a job and its
+child never use more than the job's budget and that the job's ledger counts the child's fuel,
+that the reservation covers a running child and is released when it ends, that a job never
+waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
+that used a shared budget ends the job. Test: `proc-tree-children.test.ts`.
 
 ## Optional execution engines for wasi-proc-v3
 

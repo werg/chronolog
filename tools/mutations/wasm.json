@@ -272,6 +272,110 @@
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   },
   {
+    "id": "wasm-slices-every-function-unstoppable",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "      if (!current.runs) for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())",
+    "replace": "      for (const stop of current.stops) api('BlockSetChildAt', stop, 1, module.nop())",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-mark-never-set",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "  if (slice instanceof WebAssembly.Global) slice.value = threshold\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-mark-checkpointed",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": " || global.name === WASM_CONTINUATION_SLICE) continue",
+    "replace": ") continue",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "slices a never-waiting program into quanta and resumes it to the same output, fuel and memory"
+  },
+  {
+    "id": "wasm-slices-no-raise-at-boundary",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "signals === null ? poll() : module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))])",
+    "replace": "poll())])",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
+  },
+  {
+    "id": "wasm-slices-signal-after-the-resumed-slice",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "functionExport(instance, 'asyncify_stop_rewind')(); boundary(); return }",
+    "replace": "functionExport(instance, 'asyncify_stop_rewind')(); return }",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "ends a program without a handler at the next boundary by the signal's default action"
+  },
+  {
+    "id": "wasm-slices-signal-not-at-the-stop",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    if (remaining > threshold && options.shouldYield?.() !== true) return\n    boundary()\n",
+    "replace": "    if (remaining > threshold && options.shouldYield?.() !== true) return\n",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "ends a program without a handler at the next boundary by the signal's default action"
+  },
+  {
+    "id": "wasm-slices-default-action-over-own-handling",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    !WebAssembly.Module.imports(module).some(i => i.module === 'wasi_ext' && i.name === 'sig_next')",
+    "replace": "    true",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
+  },
+  {
+    "id": "wasm-slices-ignored-signal-ends",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (!(signo > 0 && signo < 65) || SIGNALS_NOT_ENDING.has(signo)) continue",
+    "replace": "      if (!(signo > 0 && signo < 65)) continue",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "ends a program without a handler at the next boundary by the signal's default action"
+  },
+  {
+    "id": "wasm-slices-proof-of-a-step",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "  if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "leaves a sliced step out of process proofs, which prove a whole run"
+  },
+  {
+    "id": "wasm-children-waitpid-not-a-wait",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": " ?? (sliced ? SLICED_WAIT_IMPORTS.get(`${info.module}.${info.base}`) : undefined)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-always-inline",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "init.processes !== undefined && sharesStdio(child)",
+    "replace": "init.processes !== undefined && false",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-wait-does-not-stop",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "if (!(options & 1)) this.host.waitChild?.(pid)",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
+    "id": "wasm-children-output-dropped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (typeof d.data === 'string') (d.fd === 2 ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-children.test.ts",
+    "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",

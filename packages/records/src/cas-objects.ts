@@ -67,6 +67,13 @@ export interface ChronologPackageToolMeta {
    * fuel the spawning process has left.
    */
   readonly limits?: ChronologProgramLimits
+  /**
+   * Stoppable builds of commands, by command name: a stored continuation program compiled with
+   * `polls: 'io+fuel'` from the command's `bin` file. A job compiled the same way runs a command
+   * that has one as a process of its own (docs/WASI_PROCESSES.md), which a signal stops between
+   * two fuel slices; a command without one runs to completion inside the job's step.
+   */
+  readonly continuation?: Readonly<Record<string, string>>
 }
 
 /** A package's per-program limits (`tool.limits`). */
@@ -951,6 +958,14 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       description = raw.description
     }
     const limits = raw.limits === undefined ? undefined : normalizeProgramLimits(raw.limits)
+    let continuation: Record<string, string> | undefined
+    if (raw.continuation !== undefined) {
+      continuation = {}
+      for (const [cmdName, ref] of Object.entries(raw.continuation).sort(compareEntryKeys)) {
+        if (bin === undefined || !Object.hasOwn(bin, cmdName)) throw new Error(`PKG_TOOL_CONTINUATION_INVALID:${cmdName}`)
+        continuation[cmdName] = casRef(parseCasRef(ref))
+      }
+    }
     tool = {
       ...(raw.schema === undefined ? {} : { schema: normalizeToolSchema(raw.schema) }),
       ...(bin !== undefined ? { bin } : {}),
@@ -958,6 +973,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       ...(env !== undefined ? { env } : {}),
       ...(description !== undefined ? { description } : {}),
       ...(limits !== undefined ? { limits } : {}),
+      ...(continuation !== undefined ? { continuation } : {}),
     }
   }
 
@@ -1033,6 +1049,14 @@ export function encodePackageNode(pkg: ChronologPackageNode): {
       if (clean.tool.limits.maxMemoryBytes !== undefined) limitsMap.set('maxMemoryBytes', BigInt(clean.tool.limits.maxMemoryBytes))
       toolMap.set('limits', limitsMap)
     }
+    if (clean.tool.continuation !== undefined) {
+      const builds = new Map<CborMapKey, CborValue>()
+      for (const [k, v] of Object.entries(clean.tool.continuation)) {
+        builds.set(k, v)
+        linkSet.add(parseCasRef(v))
+      }
+      toolMap.set('continuation', builds)
+    }
     map.set('tool', toolMap)
   }
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
@@ -1105,6 +1129,8 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       const rawDesc = toolMap.get('description')
       const rawSchema = toolMap.get('schema')
       const rawLimits = toolMap.get('limits')
+      const rawBuilds = toolMap.get('continuation')
+      if (rawBuilds !== undefined && !(rawBuilds instanceof Map)) return null
       if (rawBin !== undefined && !(rawBin instanceof Map)) return null
       if (rawLimits !== undefined && !(rawLimits instanceof Map)) return null
       if (rawLibRoot !== undefined && typeof rawLibRoot !== 'string') return null
@@ -1117,6 +1143,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
         ...(rawEnv instanceof Map ? { env: toStringRecord(rawEnv as ReadonlyMap<CborMapKey, CborValue>) } : {}),
         ...(typeof rawDesc === 'string' ? { description: rawDesc } : {}),
         ...(rawLimits instanceof Map ? { limits: limitsRecord(rawLimits as ReadonlyMap<CborMapKey, CborValue>) } : {}),
+        ...(rawBuilds instanceof Map ? { continuation: toStringRecord(rawBuilds as ReadonlyMap<CborMapKey, CborValue>) } : {}),
       }
     }
     return assertValidPackageNode({

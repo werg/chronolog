@@ -289,6 +289,14 @@ export interface LogSubmission {
    * here a `cas:` reference it should read (one whose node is on the log).
    */
   readonly content?: readonly string[]
+  /**
+   * Abort this write while this device prepares it: before signing, and after each local run of
+   * its derivations (`attest: true`). It then rejects with the signal's reason and leaves no fact
+   * and no claim; nothing it computed is recorded. A run in progress finishes before the abort
+   * takes effect: a job step is bounded by its slice (`polls: 'io+fuel'`). Once the write is
+   * stored the signal has no effect. Never part of the fact.
+   */
+  readonly signal?: AbortSignal
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -1281,6 +1289,7 @@ export class LogApplicationSession {
 
   async #submit(submission: LogSubmission): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
+    submission.signal?.throwIfAborted()
     const operationId = submission.operationId
     if (operationId !== undefined) {
       if (!COMMAND_ID_RE.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
@@ -1330,6 +1339,7 @@ export class LogApplicationSession {
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     this.#hints?.authored([first, ...rest])
     const record: StoredOperation = {
@@ -1357,10 +1367,12 @@ export class LogApplicationSession {
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
    * No fact is stored or sent. With explicit `operationId` and `authorTimeMs`, a matching submit
-   * reuses this simulation’s intent and any still-valid local derivation answers.
+   * reuses this simulation’s intent and any still-valid local derivation answers. With `signal`,
+   * an abort rejects it with the signal's reason once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
+    submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !COMMAND_ID_RE.test(submission.operationId)) {
       throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
     }
@@ -1381,6 +1393,7 @@ export class LogApplicationSession {
       ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
     })
+    submission.signal?.throwIfAborted()
     return {
       outcomes: outcomes.map((o, i) => ({
         topic: o.topic, command: parts[i]?.command ?? null,

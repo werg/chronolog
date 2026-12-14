@@ -126,6 +126,13 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    *   asynchronously via `publishAttestations()`. Falls back to normal local fold when offline.
    */
   readonly attest?: boolean | 'deferred'
+  /**
+   * Abort this write while it is prepared on this device: checked before signing and after each
+   * local run of its derivations (`attest: true`), before anything is stored or sent. An aborted
+   * write rejects with the signal's reason and leaves no fact and no claim. A run in progress
+   * finishes first (a sliced job step is bounded by its slice); its answer is dropped.
+   */
+  readonly signal?: AbortSignal
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -180,6 +187,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
     ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.signal !== undefined ? { signal: params.signal } : {}),
   })
 }
 
@@ -192,6 +200,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly overrideNoticeTags?: readonly string[]
   /** Content ids declared beyond what the parts carry (`#declarations`). */
   readonly content?: readonly string[]
+  /** Abort before the fact is stored (`authorCommand`'s `signal`). */
+  readonly signal?: AbortSignal
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -203,6 +213,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     const content = declarations(session, u, additionalContent)
     return content.length > 0 ? { ...u, content } : u
   }
+  options.signal?.throwIfAborted()
   const deferExecution = options.attest === 'deferred' && session.service !== null && session.online
   // The preflight and final fold see the same canonical key order. Otherwise a reducer
   // deriving from JSON.stringify(input) could attest a different run than readers request.
@@ -249,6 +260,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
         }
       }
     }
+    // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
+    options.signal?.throwIfAborted()
     // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
     // in canonical order), never the caller's objects
     fact = decodeSignedFact(encodeSignedFact(fact))
