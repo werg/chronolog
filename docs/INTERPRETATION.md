@@ -142,19 +142,6 @@ must be unique. For a retained feed, declare that same slot on the emitted event
 
 The runtime never silently creates a new signed request after a later authority change.
 
-## Prepared candidates
-
-`prepareInterpretationProposal` authenticates original facts and evaluates the production kernel in
-an isolated CAS overlay. Published proposals retain a bounded private dependency DAG, including
-code, observation references, original history and fork seeds. Receiving code validates the
-published closure and recomputes the plan and execution. Mere local possession of an unlinked CAS
-object cannot repair an incomplete publication.
-
-A complete candidate can export a bounded private continuation, be extended with additional original
-facts, or produce execution/query witnesses. Publication makes authenticated bytes available and
-retains them; it does not install an application frontier or grant consensus authority. A receiver
-reconstructs the candidate through the same production executor.
-
 ## Consensus engines
 
 The Raft and Malachite cores are kept as future producers for a domain on the `settled-sequence`
