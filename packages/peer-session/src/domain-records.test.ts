@@ -19,7 +19,7 @@ import {
   type AuthorityAssertion,
   type AuthorityApplyResult,
 } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL } from './domain-records.js'
+import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
@@ -171,6 +171,8 @@ describe('genesis v2', () => {
 
 describe('domain relations', () => {
   it('seeds each register at the genesis position', () => {
+    // A domain that names no list uses every standard name
+    expect(domainRecordOf({ domain: 'plain', topics: ['t'] }).uses).toEqual(STANDARD_USES)
     const { base, genesis } = authority()
     expect(base.domainLane.get('notes')).toEqual([{ from: GENESIS_POSITION, lane: 'authored-order' }])
     expect(base.domainPrivacy.get('team')).toEqual([{ from: GENESIS_POSITION, privacy: genesis.domains[1]!.privacy }])

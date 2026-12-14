@@ -208,10 +208,10 @@
     "test": "seeds each register at the genesis position"
   },
   {
-    "id": "domains-uses-default-empty",
+    "id": "domains-uses-default-incomplete",
     "source": "packages/peer-session/src/domain-records.ts",
     "find": "    uses: [...(options.uses ?? STANDARD_USES)],",
-    "replace": "    uses: [...(options.uses ?? [])],",
+    "replace": "    uses: [...(options.uses ?? STANDARD_USES.filter(name => name !== 'quickjs'))],",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "seeds each register at the genesis position"
   },
