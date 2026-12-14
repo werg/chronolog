@@ -336,6 +336,14 @@
     "test": "ends a program without a handler at the next boundary by the signal's default action"
   },
   {
+    "id": "wasm-slices-proof-of-a-step",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "  if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "leaves a sliced step out of process proofs, which prove a whole run"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",

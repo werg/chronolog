@@ -6,6 +6,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import type { WasmContinuationProgram } from './wasm-continuation-prototype.js'
+import { normalizeWasiProcessInvocation } from './wasi-process-proof.js'
 
 // A job compiled with `polls: 'io+fuel'` stops where it waits and at fuel slices, so a program that
 // never waits still runs in bounded quanta, and a queued signal lands at the next boundary.
@@ -178,5 +179,12 @@ describe('fuel slices of a program compiled to stop where it waits', () => {
     const busy = await own({ quantumFuel: QUANTUM })
     expect(await own({ quantumFuel: QUANTUM, checkpointRoot: busy.checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGINT' }] }))
       .toMatchObject({ status: 'suspended', waitReason: 'quantum', remainingInbox: 1 })
+  })
+
+  it('leaves a sliced step out of process proofs, which prove a whole run', () => {
+    // A proof that agreed on a different boundary would prove another run: steps are refused.
+    const descriptor = { maxFuel: 50_000_000, maxMemoryBytes: limits.maxMemoryBytes }
+    expect(() => normalizeWasiProcessInvocation(descriptor, { quantum: { entry: '_start', quantumFuel: QUANTUM } })).toThrow('WASI_PROCESS_QUANTUM_UNSUPPORTED')
+    expect(normalizeWasiProcessInvocation(descriptor, { args: ['a'] })).toBeTruthy()
   })
 })
