@@ -154,6 +154,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
+  noticeTag,
 } from './log-session-wire-limits.js'
 import { type LogCheckpointBundle, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -286,6 +287,9 @@ export {
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   LOG_CHANGED_SIGNAL,
   NOTICE_MAX_ENTRIES,
+  NOTICE_TAG_HEX,
+  noticeTag,
+  noticeForGuest,
   type LogChangeNotice,
 } from './log-session-wire-limits.js'
 export {
@@ -365,6 +369,20 @@ function assertLogSessionOptions(options: LogSessionOptions): void {
 const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
 /** Lockboxes from links kept while their epoch is not on this device's authority yet. */
 const MAX_HELD_PEER_LOCKBOXES = 256
+
+/** A public domain's facts by id, which notes each new id (`LogSession.#holdTag`) as it is first set. */
+class TaggedFacts extends Map<string, SignedFact> {
+  readonly #onNew: (id: string) => void
+  constructor(onNew: (id: string) => void) {
+    super()
+    this.#onNew = onNew
+  }
+
+  override set(id: string, fact: SignedFact): this {
+    if (!super.has(id)) this.#onNew(id)
+    return super.set(id, fact)
+  }
+}
 
 export class LogSession {
   readonly logId: string
@@ -564,7 +582,8 @@ export class LogSession {
         engine.registerProgram(prog)
       }
       this.#engines.set(spec.domain, engine)
-      this.#knownFacts.set(spec.domain, new Map())
+      // A public fact's id is the one the service keeps; a private fact's envelope id is noted apart
+      this.#knownFacts.set(spec.domain, domainLabel(spec) === 'public' ? new TaggedFacts(id => this.#holdTag(spec.domain, id)) : new Map<string, SignedFact>())
       this.#settledHistory.set(spec.domain, [])
       this.#settledFactIds.set(spec.domain, new Set())
     }
@@ -1020,7 +1039,7 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      this.#authorityView = new LogAuthorityView(genesis)
+      this.#authorityView = new LogAuthorityView(genesis, id => this.#holdTag(AUTHORITY_DOMAIN, id))
       // Folds made without the log's authority are redone under it
       this.#settledEngines.clear()
       this.#liveFolds.clear()
@@ -2486,8 +2505,19 @@ export class LogSession {
     epoch: number,
     epochKey: Uint8Array,
   ): Promise<EncryptedFactEnvelope> {
-    return wrapFactForEpoch(this.#authoringAccess, item, group, epoch, epochKey)
+    // One envelope per write and epoch, for its upload and for its links alike (even while both
+    // wrap it at once): the service then stores the entry by the id the linked members hold it by
+    // (`holdsTag`), and a change notice of it asks none of them to sync
+    const kept = this.#wrapped.get(item)
+    if (kept !== undefined && kept.group === group && kept.epoch === epoch) return kept.envelope
+    const envelope = wrapFactForEpoch(this.#authoringAccess, item, group, epoch, epochKey)
+    this.#wrapped.set(item, { group, epoch, envelope })
+    envelope.catch(() => { if (this.#wrapped.get(item)?.envelope === envelope) this.#wrapped.delete(item) })
+    return envelope
   }
+
+  /** Per outbox item, the envelope it was last wrapped in (`#wrapFactForEpoch`). */
+  readonly #wrapped = new WeakMap<PendingOutboxItem, { readonly group: string; readonly epoch: number; readonly envelope: Promise<EncryptedFactEnvelope> }>()
 
   #pseudonymFor(group: string, epoch: number): Uint8Array {
     const seed = this.#pseudonymSeeds.get(`${group}@${epoch}`)
@@ -3039,23 +3069,33 @@ export class LogSession {
     if (ids === undefined) this.#entryIds.set(domain, ids = new Map<string, Set<string>>())
     let set = ids.get(innerId)
     if (set === undefined) ids.set(innerId, set = new Set())
+    if (!set.has(entryId)) this.#holdTag(domain, entryId)
     set.add(entryId)
-    let held = this.#heldEntryIds.get(domain)
-    if (held === undefined) this.#heldEntryIds.set(domain, held = new Set())
-    held.add(entryId)
   }
 
-  /** Per domain, the envelope ids of the private facts held (`#noteEntryId`), for `holdsEntry`. */
-  readonly #heldEntryIds = new Map<string, Set<string>>()
+  /**
+   * The `noticeTag` of every entry this device took, by the id the service keeps it as: a public
+   * fact's or authority fact's id (`TaggedFacts`, `LogAuthorityView`), a private fact's envelope id
+   * (`#noteEntryId`). One hash and one insert when an entry is first held; a reopened device builds
+   * it again as it takes its stored entries. Never shrinks: a tag once held stays held.
+   */
+  readonly #heldTags = new Set<string>()
+
+  #holdTag(domain: string, entryId: string): void {
+    this.#heldTags.add(noticeTag(this.logId, domain, entryId))
+  }
 
   /**
-   * Whether this device holds the entry the service keeps as `entryId` in `domain` (a change
-   * notice names them): a fact by its id, a private fact by its envelope's, or a write the log
-   * refused. A member with links that holds every entry a notice names need not sync for it.
+   * Whether this device took the entry a change notice names by `tag` (`noticeTag`). A member with
+   * links that holds every tag a notice names need not sync for it: its links carried them.
    */
-  holdsEntry(domain: string, entryId: string): boolean {
-    if (domain === AUTHORITY_DOMAIN) return this.#authorityView?.has(entryId) === true
-    return this.#knownFacts.get(domain)?.has(entryId) === true || this.#heldEntryIds.get(domain)?.has(entryId) === true || this.#refusedWrites.has(entryId)
+  holdsTag(tag: string): boolean {
+    return this.#heldTags.has(tag)
+  }
+
+  /** How many tags `holdsTag` knows. */
+  get heldTagCount(): number {
+    return this.#heldTags.size
   }
 
   /** Every id a held fact is known by: its own and its envelopes'. */

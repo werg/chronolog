@@ -33,8 +33,8 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, type LogChangeNotice } from './log-session-wire-limits.js'
+import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, checkPresenceChain, decodePresenceTick, isPresenceTick, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -434,15 +434,16 @@ export class LogService {
 
   readonly #appended = new Set<string>()
   /**
-   * Per log, what its next notice names (`LogChangeNotice`): the entries stored since the last one
-   * (`null` once more than `NOTICE_MAX_ENTRIES`, or after a restore: a listener then syncs), and
-   * whether lockboxes were stored. Statements alone name nothing.
+   * Per log, what its next notice names (`LogChangeNotice`): the tags of the entries stored since the
+   * last one, public ones apart from the others (by domain), each part `null` once more than
+   * `NOTICE_MAX_ENTRIES` or after a restore (a listener then syncs), and whether lockboxes were
+   * stored. Statements alone name nothing.
    */
-  readonly #announced = new Map<string, { entries: [string, string][] | null; lockboxes: boolean }>()
+  readonly #announced = new Map<string, Announced>()
 
-  #announce(logId: string): { entries: [string, string][] | null; lockboxes: boolean } {
+  #announce(logId: string): Announced {
     let a = this.#announced.get(logId)
-    if (a === undefined) this.#announced.set(logId, a = { entries: [], lockboxes: false })
+    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: false })
     return a
   }
 
@@ -470,9 +471,10 @@ export class LogService {
         mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
         // Statements alone name nothing: links pass them on, and the next sync takes the rest
         entries: announced === undefined ? [] : announced.entries,
+        ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
       }
-      this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
+      this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() }, log)
     }
   }
 
@@ -920,9 +922,22 @@ export class LogService {
     this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + entry.factId, key)
     this.#appended.add(logId)
     const announced = this.#announce(logId)
-    if (announced.entries !== null) {
-      if (announced.entries.length < NOTICE_MAX_ENTRIES) announced.entries.push([entry.domain, entry.factId])
-      else announced.entries = null
+    const tag = noticeTag(logId, entry.domain, entry.factId)
+    const genesis = this.#logs.get(logId)?.genesis
+    const spec = genesis === undefined ? undefined : genesisRecordOf(genesis, entry.domain)
+    if (spec !== undefined && domainLabel(spec) === 'public') {
+      if (announced.entries !== null) {
+        if (announced.entries.length < NOTICE_MAX_ENTRIES) announced.entries.push(tag)
+        else announced.entries = null
+      }
+    } else if (announced.sealed !== null) {
+      // Only readers of the log hear of these (`noticeForGuest`)
+      if (announced.sealedCount < NOTICE_MAX_ENTRIES) {
+        const tags = announced.sealed.get(entry.domain)
+        if (tags === undefined) announced.sealed.set(entry.domain, [tag])
+        else tags.push(tag)
+        announced.sealedCount += 1
+      } else announced.sealed = null
     }
     return entry
   }
@@ -2654,7 +2669,9 @@ export class LogService {
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
       this.#appended.add(logId)
-      this.#announce(logId).entries = null
+      const restored = this.#announce(logId)
+      restored.entries = null
+      restored.sealed = null
       const log = await this.#getLog(logId)
       // The guest facts the limits count, indexed again (log-guest-quota.ts)
       for (const spec of genesis.domains) {
@@ -3039,13 +3056,23 @@ export class LogService {
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
   readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: string; readonly push: (signal: RelayedSignal) => void }>()
 
-  #emitSignal(logId: string, signal: RelayedSignal): void {
+  /** A relayed signal to the host's listener and to in-process watchers: a change notice as each watcher may see it (`#signalFor`). */
+  #emitSignal(logId: string, signal: RelayedSignal, log?: HostLogState): void {
     try {
       this.signalListener?.(logId, signal)
     } catch {
       // A host's push failure is its own
     }
-    for (const w of this.#watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push(signal)
+    for (const w of this.#watchers) {
+      if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
+      w.push(log === undefined ? signal : this.#signalFor(log, w.signerHex, signal))
+    }
+  }
+
+  /** A change notice as `principalHex` may see it: whole for a reader of the log, `noticeForGuest` otherwise. */
+  #signalFor(log: HostLogState, principalHex: string, signal: RelayedSignal): RelayedSignal {
+    if (signal.topic !== LOG_CHANGED_SIGNAL || signal.payload === null || this.#allows(log, principalHex, 'read', log.genesis.logId)) return signal
+    return { ...signal, payload: noticeForGuest(signal.payload as LogChangeNotice) }
   }
 
   /**
@@ -3101,11 +3128,31 @@ export class LogService {
     return this.#run(async () => this.#canUseSignals(await this.#getLog(logId), principalHex, 'signal_poll'))
   }
 
+  /**
+   * Operator: a signal `signalListener` reported, as the host pushes it to `principalHex`'s socket:
+   * `null` when it may no longer receive signals on `logId`; a change notice without what only
+   * readers of the log may learn (`noticeForGuest`) when it may not read the log.
+   */
+  async signalFor(logId: string, principalHex: string, signal: RelayedSignal): Promise<RelayedSignal | null> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      return this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+    })
+  }
+
 }
 
 /** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
 export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undefined {
   return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
+}
+
+/** What a log's next change notice names (`LogService.#announced`). */
+interface Announced {
+  entries: string[] | null
+  sealed: Map<string, string[]> | null
+  sealedCount: number
+  lockboxes: boolean
 }
 
 interface SignalRing {

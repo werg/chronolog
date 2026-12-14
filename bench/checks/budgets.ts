@@ -6,31 +6,36 @@
  * makes no request and verifies nothing). Lower a budget when an improvement lands.
  */
 export const BUDGET = {
-  /** Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried. */
+  /**
+   * Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried.
+   * `noticeTags` (2026-12-14, exact): change-notice tags (`noticeTag`, one SHA-256 block each), one
+   * by the service per entry it stores and one by each device per entry it first takes, never one
+   * per notice heard.
+   */
   opCosts: {
-    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0 },
-    uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0 },
-    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0 },
-    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0 },
-    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0 },
-    receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0 },
+    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
+    uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0, noticeTags: 1 },
+    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0, noticeTags: 1 },
+    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
+    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 2 },
+    receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0, noticeTags: 2 },
     // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
-    presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0 },
-    signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 220, wireSent: 8800, wireReceived: 100, linkBytes: 0 },
+    presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
+    signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 220, wireSent: 8800, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
-    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
-    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
+    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
+    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
     // An unchanged presence refresh through the relay, three members refreshing (2026-12-14, hash
     // chains): unsigned ticks, 0 signs and 0 verifications measured; the slack allows one re-anchor.
     // Before, each refresh was a signed frame: 2.5 signs, 608 signed bytes, 4.75 verifications.
-    presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0 },
+    presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
     // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 14900 },
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 14900, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
-    presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240 },
-    signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135 },
-    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, linkBytes: 11700 },
+    presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
+    signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135, noticeTags: 0 },
+    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, linkBytes: 11700, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
   /**
    * A device the service does not answer joining from a linked peer's checkpoint

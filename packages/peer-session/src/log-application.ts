@@ -51,6 +51,7 @@ import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, typ
 import {
   LOG_CHANGED_SIGNAL,
   NOTICE_MAX_ENTRIES,
+  NOTICE_TAG_HEX,
   LogSession,
   familyRootOf,
   createPseudonym,
@@ -535,26 +536,37 @@ export const SIGNAL_STREAM_STABLE_MS = 30_000
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
- * long for its links to bring what the notice names (`LogChangeNotice.entries`), then syncs unless
- * it holds every named entry of a domain it reads: a writer outside the mesh, or a fact no link
- * passed on, is fetched at once. When its links carried the change it syncs at most every
+ * long for its links to bring what the notice names (`LogChangeNotice`, by `noticeTag`), then syncs
+ * unless it holds every tag named (`LogSession.holdsTag`; those of a private domain it cannot read
+ * aside): a writer outside the mesh, or a fact no link passed on, is fetched at once. When its links carried the change it syncs at most every
  * `CHANGE_SYNC_LINKED_MS` (finality comes with the statements its links pass on).
  */
 const CHANGE_LINK_GRACE_MS = 2_000
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
 
 const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-const NOTICE_ENTRY_ID = /^[0-9a-f]{64}$/u
+const NOTICE_TAG = new RegExp(`^[0-9a-f]{${NOTICE_TAG_HEX}}$`, 'u')
+/** Tags the notices of one grace period name at most before the member just syncs. */
+const CHANGE_NAMED_MAX = 4 * NOTICE_MAX_ENTRIES
 
-/** The `[domain, entry id]` pairs a change notice names (`LogChangeNotice`), or `null` when it names none it can vouch for. */
-function noticeEntries(notice: unknown): [string, string][] | null {
-  if (!isRecordLike(notice) || !Array.isArray(notice.entries) || notice.entries.length > NOTICE_MAX_ENTRIES) return null
-  const out: [string, string][] = []
-  for (const e of notice.entries as unknown[]) {
-    if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || typeof e[1] !== 'string' || !NOTICE_ENTRY_ID.test(e[1])) return null
-    out.push([e[0], e[1]])
+const noticeTagList = (tags: unknown): tags is string[] => Array.isArray(tags) && tags.length <= NOTICE_MAX_ENTRIES && tags.every(t => typeof t === 'string' && NOTICE_TAG.test(t))
+
+/**
+ * The tags a change notice names (`LogChangeNotice`), each with its domain when the notice gives one
+ * (`sealed`; `null`: a public domain), or `null` when it does not name all it reports.
+ */
+function noticeTags(notice: unknown): [string | null, string][] | null {
+  if (!isRecordLike(notice) || !noticeTagList(notice.entries)) return null
+  const out: [string | null, string][] = notice.entries.map(tag => [null, tag])
+  if (notice.sealed === undefined) return out
+  if (!Array.isArray(notice.sealed)) return null
+  let count = 0
+  for (const part of notice.sealed as unknown[]) {
+    if (!Array.isArray(part) || part.length !== 2 || typeof part[0] !== 'string' || !noticeTagList(part[1])) return null
+    count += part[1].length
+    for (const tag of part[1]) out.push([part[0], tag])
   }
-  return out
+  return count > NOTICE_MAX_ENTRIES ? null : out
 }
 
 interface StoredOperation {
@@ -3931,7 +3943,7 @@ export class LogApplicationSession {
   /** When the earliest change notice not yet acted on arrived (a member with links), and its check. */
   #changeHeardAt: number | null = null
   /** What the notices heard since then name (`null`: one could not name them all). */
-  #changeNamed: [string, string][] | null = []
+  #changeNamed: [string | null, string][] | null = []
   /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
   #changeSyncAt = Date.now()
 
@@ -3941,10 +3953,11 @@ export class LogApplicationSession {
    */
   #heardChange(notice: unknown): void {
     if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }
-    const named = noticeEntries(notice)
+    const named = noticeTags(notice)
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
     if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#kick(0); return }
-    this.#changeNamed = named === null || this.#changeNamed === null ? null : [...this.#changeNamed, ...named]
+    if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
+    else this.#changeNamed.push(...named)
     if (this.#changeHeardAt !== null) return
     this.#changeHeardAt = Date.now()
     const check = setTimeout(() => {
@@ -3953,7 +3966,8 @@ export class LogApplicationSession {
       this.#changeNamed = []
       if (this.#closed) return
       // Anything named that no link brought (or a notice that could not say) is fetched now
-      if (entries === null || entries.some(([domain, id]) => this.#readable(domain) && !this.session.holdsEntry(domain, id))) { this.#kick(0); return }
+      // (a domain this member cannot read is not fetched by a sync either)
+      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }
       const now = Date.now()
       if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
       this.#kick(this.#changeSyncAt - now)

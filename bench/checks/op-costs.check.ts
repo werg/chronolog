@@ -8,7 +8,7 @@
  *    process, the verifications a deployment does (one per actor and signature) and same-actor
  *    repeats, by call site (`sig-trace.ts`),
  *  - service requests and their HTTP-wire bytes, pushed-stream batches, link frames and bytes,
- *  - device and service store writes (bytes) and reads, SHA-256 bytes, QuickJS calls.
+ *  - device and service store writes (bytes) and reads, SHA-256 bytes, change-notice tags, QuickJS calls.
  * Operations: author a public / private fact (local), its upload (`sync`), its receipt by another
  * member through the service, a presence update, a signal frame, an admission; with the peer mesh,
  * the receipt of a fact over a link while the receiver cannot pull from the service.
@@ -46,6 +46,8 @@ interface Costs {
   readonly serviceStoreWriteBytes: number
   readonly serviceStoreReads: number
   readonly shaBytes: number
+  /** Change-notice tags computed (`noticeTag`): one SHA-256 block each, by the service and by each device as it takes an entry. */
+  readonly noticeTags: number
   readonly vmCalls: number
   readonly ms: number
   readonly byMethod: Record<string, number>
@@ -125,7 +127,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
       linkFrames: per(rtc.links.frames), linkBytes: per(rtc.links.bytes),
       deviceStoreWrites: per(stores.reduce((n, s) => n + s.writes, 0)), deviceStoreWriteBytes: per(stores.reduce((n, s) => n + s.writeBytes, 0)),
       serviceStoreWriteBytes: per(serviceStore.writeBytes), serviceStoreReads: per(serviceStore.reads),
-      shaBytes: per(d('sha256Sync.bytes')), vmCalls: per(vmCalls), ms: Math.round(ms / reps),
+      shaBytes: per(d('sha256Sync.bytes')), noticeTags: per(d('noticeTag')), vmCalls: per(vmCalls), ms: Math.round(ms / reps),
       byMethod: Object.fromEntries(Object.entries(t.byMethod).map(([k, v]) => [k, per(v)])),
     }
   }
@@ -316,7 +318,7 @@ function perFact(c: Costs, n: number): Costs {
     byMethod: Object.fromEntries(Object.entries(c.byMethod).map(([k, v]) => [k, per(v)])),
     requests: per(c.requests), wireSent: per(c.wireSent), wireReceived: per(c.wireReceived), pushedBytes: per(c.pushedBytes),
     linkFrames: per(c.linkFrames), linkBytes: per(c.linkBytes), deviceStoreWrites: per(c.deviceStoreWrites), deviceStoreWriteBytes: per(c.deviceStoreWriteBytes),
-    serviceStoreWriteBytes: per(c.serviceStoreWriteBytes), serviceStoreReads: per(c.serviceStoreReads), shaBytes: per(c.shaBytes), vmCalls: per(c.vmCalls), ms: Math.round(c.ms / n),
+    serviceStoreWriteBytes: per(c.serviceStoreWriteBytes), serviceStoreReads: per(c.serviceStoreReads), shaBytes: per(c.shaBytes), noticeTags: per(c.noticeTags), vmCalls: per(c.vmCalls), ms: Math.round(c.ms / n),
   }
 }
 

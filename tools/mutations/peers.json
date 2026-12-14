@@ -626,10 +626,42 @@
   {
     "id": "peers-linked-defers-unheld-notice",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "if (entries === null || entries.some(([domain, id]) => this.#readable(domain) && !this.session.holdsEntry(domain, id))) { this.#kick(0); return }",
+    "find": "if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }",
     "replace": "if (entries === null) { this.#kick(0); return }",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds"
+  },
+  {
+    "id": "peers-notice-plain-ids",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "const tag = noticeTag(logId, entry.domain, entry.factId)",
+    "replace": "const tag = entry.factId",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took"
+  },
+  {
+    "id": "peers-notice-private-part-to-guest",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (signal.topic !== LOG_CHANGED_SIGNAL || signal.payload === null || this.#allows(log, principalHex, 'read', log.genesis.logId)) return signal",
+    "replace": "return signal",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took"
+  },
+  {
+    "id": "peers-notice-private-tag-unheld",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (!set.has(entryId)) this.#holdTag(domain, entryId)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry"
+  },
+  {
+    "id": "peers-upload-wraps-again",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (kept !== undefined && kept.group === group && kept.epoch === epoch) return kept.envelope\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry"
   },
   {
     "id": "peers-link-live-forgery-delivered",

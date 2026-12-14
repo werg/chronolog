@@ -42,11 +42,17 @@ export interface Gate {
   requests: string[]
 }
 
-/** A host's pushed signal streams (`watchSignals`), as a deployed service serves them over a socket. */
+/**
+ * A host's pushed signal streams (`watchSignals`), as a deployed service serves them over a socket:
+ * each signal as its listener may see it (`LogService.signalFor`).
+ */
 function pushHub(service: LogService) {
   const watchers = new Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
+    for (const w of watchers) {
+      if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
+      void service.signalFor(logId, w.signerHex, signal).then(seen => { if (seen !== null && watchers.has(w)) w.push([seen]) }, () => undefined)
+    }
   }
   return watchers
 }

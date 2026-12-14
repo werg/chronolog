@@ -4,7 +4,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { signHostRequest } from './datalog-authority.js'
 import { verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
 
@@ -278,6 +279,25 @@ describe('signals on the mesh and the relay', () => {
     expect(syncs).toHaveBeenCalled()
   }, 120_000)
 
+  it('a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry', async () => {
+    const page = await meshPage(3)
+    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(3)
+    const reader = page.apps[2]!
+    expect(reader.session.signsAnchors).toBe(false)
+    // The reader cannot pull: each sync it tries is counted as refused
+    page.gates[2]!.paused = true
+    // The writer's upload is slow: its links carry the write meanwhile, wrapped while the upload is
+    const submit = page.service.submitEntries.bind(page.service)
+    vi.spyOn(page.service, 'submitEntries').mockImplementation(async (...args) => {
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+      return submit(...args)
+    })
+    await page.apps[1]!.write('notes', 'add', { text: 'over the links' })
+    await expect.poll(async () => (await reader.query<unknown[]>('notes', null)).length, { timeout: 10_000 }).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 4_000))
+    expect(page.gates[2]!.refused).toBe(0)
+  }, 120_000)
+
   it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
     // The service anchors the log, so no member owes it a sync for its statements
     const page = await meshPage(3, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
@@ -295,6 +315,64 @@ describe('signals on the mesh and the relay', () => {
     // now, not at a sync ten minutes on
     await expect.poll(feed, { timeout: 8_000 }).toEqual(expect.arrayContaining(['over the link', 'only on the service']))
   }, 120_000)
+
+  it('a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took', async () => {
+    const page = await meshPage(2, { mesh: false })
+    const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const logId = owner.session.logId
+    const guest = createLogIdentity()
+    // The notices as the service reports them to its host, as the host pushes them to the guest
+    // (`signalFor`), and as an in-process stream hears them, the guest's and a member's
+    const reported: RelayedSignal[] = []
+    const prior = page.service.signalListener
+    page.service.signalListener = (id, signal) => { prior?.(id, signal); if (signal.topic === LOG_CHANGED_SIGNAL) reported.push(signal) }
+    const heard = { guest: [] as LogChangeNotice[], member: [] as LogChangeNotice[] }
+    const stop = new AbortController()
+    for (const [who, identity] of [['guest', guest], ['member', page.identities[1]!]] as const) {
+      const poll = signHostRequest({ action: 'signal_poll', logId, signer: identity, issuedAtMs: Date.now(), body: {} })
+      void page.service.watchSignals(poll, batch => { for (const s of batch.signals) if (s.topic === LOG_CHANGED_SIGNAL && s.payload !== null) heard[who].push(s.payload as LogChangeNotice) }, stop.signal)
+    }
+    await new Promise(resolve => setTimeout(resolve, 100))
+    reported.length = 0
+    const published = await writer.write('feed', 'add', 'public')
+    await writer.write('notes', 'add', { text: 'private 1' })
+    await writer.write('notes', 'add', { text: 'private 2' })
+    await writer.sync()
+    await expect.poll(() => heard.member.flatMap(n => n.sealed ?? []).flatMap(([, tags]) => tags).length, { timeout: 10_000 }).toBe(2)
+    stop.abort()
+    const pushed = await Promise.all(reported.map(s => page.service.signalFor(logId, guest.publicKeyHex, s)))
+    const guestViews = [...heard.guest, ...pushed.map(s => s!.payload as LogChangeNotice)]
+    expect(guestViews.length).toBeGreaterThan(1)
+    for (const notice of guestViews) {
+      // A mark and public tags only: no private part, no lockbox news
+      expect(Object.keys(notice).sort()).toEqual(['entries', 'mark'])
+      for (const tag of notice.entries ?? []) expect(tag).toMatch(/^[0-9a-f]{32}$/u)
+      const text = JSON.stringify(notice)
+      expect(text).not.toMatch(/[0-9a-f]{64}/u)
+      expect(text).not.toContain('secret')
+    }
+    // Two private writes and one public: the guest hears of the public one alone
+    const guestTags = heard.guest.flatMap(n => n.entries ?? [])
+    expect(guestTags).toEqual([noticeTag(logId, 'feed', published.id)])
+    expect(pushed.flatMap(s => (s!.payload as LogChangeNotice).entries ?? [])).toEqual(guestTags)
+    // A member hears the private ones as tags of their domain, and the writer holds every tag
+    const sealed = heard.member.flatMap(n => n.sealed ?? [])
+    expect(sealed.map(([domain]) => domain)).toEqual(['secret'])
+    const memberTags = [...heard.member.flatMap(n => n.entries ?? []), ...sealed.flatMap(([, tags]) => tags)]
+    expect(JSON.stringify(heard.member)).not.toMatch(/[0-9a-f]{64}/u)
+    expect(memberTags).toHaveLength(3)
+    expect(memberTags.every(tag => writer.session.holdsTag(tag))).toBe(true)
+    // The owner takes them from the service, and then holds them too
+    await owner.sync()
+    expect(memberTags.every(tag => owner.session.holdsTag(tag))).toBe(true)
+    // Reopened with the service refusing its pulls, it holds them again from its own store
+    const held = owner.session.heldTagCount
+    await owner.close()
+    page.gates[0]!.paused = true
+    const reopened = await page.open(0, false)
+    expect(memberTags.every(tag => reopened.session.holdsTag(tag))).toBe(true)
+    expect(reopened.session.heldTagCount).toBe(held)
+  }, 60_000)
 
   it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
