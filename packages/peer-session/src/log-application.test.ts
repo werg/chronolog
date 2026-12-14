@@ -1713,7 +1713,7 @@ describe('delegation from a Home log', () => {
     const reopened = await open(pageGenesis, pageStore)
     expect(reopened.delegations()).toEqual(state)
     await reopened.setDelegation('home', 'writer')
-    expect(reopened.delegations()).toMatchObject([{ alias: 'home', maxRole: 'writer' }])
+    expect(reopened.delegations()).toMatchObject([{ alias: 'home', max: 'writer' }])
     for (const s of [home, reopened]) await s.close()
   }, 120_000)
   it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
