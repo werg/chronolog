@@ -63,9 +63,10 @@ const WAIT_IMPORTS: ReadonlyMap<string, 'eagain' | 'zero' | 'always'> = new Map(
 ])
 /**
  * Under `polls: 'io+fuel'`, also where it waits for a child: a sliced job's child may run as a
- * process of its own, and `waitpid` would block until it ends.
+ * process of its own, and `waitpid` would block until it ends, as a write to a full pipe between
+ * processes would until its reader takes some.
  */
-const SLICED_WAIT_IMPORTS: ReadonlyMap<string, 'eagain'> = new Map([['wasi_ext.waitpid', 'eagain']])
+const SLICED_WAIT_IMPORTS: ReadonlyMap<string, 'eagain'> = new Map([['wasi_ext.waitpid', 'eagain'], ['wasi_snapshot_preview1.fd_write', 'eagain']])
 const EAGAIN = 6
 const EINTR = 27
 /**

@@ -5,8 +5,10 @@ import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from '.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
 const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PIPE = 64
-// Children run to completion inside posix_spawn, so a pipe holds a child's whole output.
+// Children run to completion inside posix_spawn, so a pipe holds a child's whole output. A pipe
+// between processes (`SharedPipeState`) holds what Linux's does by default.
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, PIPE_CAPACITY = 4 * 1024 * 1024, MAX_DATAGRAMS = 256
+export const SHARED_PIPE_CAPACITY = 65536
 const PAGE = 4096, MAX_MAPPINGS = 128, MAX_MAPPING_BYTES = 16 * 1024 * 1024
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const STREAM = 1, DGRAM = 2
@@ -36,6 +38,34 @@ interface Endpoint {
   buffer: Uint8Array
   start: number
   used: number
+  /** A pipe between processes: its id (`ownerPid:n`). Its bytes live outside this process between steps. */
+  shared?: string
+}
+
+/**
+ * A pipe between processes, as one process's step sees it (docs/WASI_PROCESSES.md#child-processes):
+ * the bytes it holds, and whether processes other than this one hold its read and write ends.
+ */
+export interface SharedPipeState {
+  readonly id: string
+  readonly data: Uint8Array
+  readonly readersElsewhere: boolean
+  readonly writersElsewhere: boolean
+}
+
+/** What a step leaves of a pipe between processes: the bytes it holds, and the ends this process still holds. */
+export interface SharedPipeReport {
+  readonly id: string
+  readonly data: Uint8Array
+  readonly read: boolean
+  readonly write: boolean
+}
+
+/** A process child's standard stream that is an end of a pipe between processes. */
+export interface SharedStdio {
+  readonly fd: 0 | 1 | 2
+  readonly pipe: string
+  readonly end: 'read' | 'write'
 }
 
 interface Mapping<F> {
@@ -53,6 +83,8 @@ export interface StoredWasiExt {
   readonly handles: [number, number][]
   readonly children: [number, number][]
   readonly mappings: Mapping<number>[]
+  /** Descriptors set non-blocking (`O_NONBLOCK`): a pipe between processes answers EAGAIN there instead of waiting. */
+  readonly nonblock?: number[]
 }
 
 // One local namespace for a synchronous process tree. Only numeric references cross a checkpoint.
@@ -80,6 +112,8 @@ class LocalNetwork {
 /** An inherited table copies the slots, not the underlying open file descriptions or endpoints. */
 export class ExtDescriptors<F extends FileDescription> {
   readonly handles = new Map<number, number>()
+  /** Pipe and socket descriptors set non-blocking. */
+  readonly nonblock = new Set<number>()
   constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0) {}
 
   free(start = 4): number {
@@ -96,6 +130,7 @@ export class ExtDescriptors<F extends FileDescription> {
     const id = this.handles.get(fd)
     if (id === undefined) return this.files.delete(fd) ? 0 : BADF
     this.handles.delete(fd)
+    this.nonblock.delete(fd)
     this.net.release(id)
     return 0
   }
@@ -183,14 +218,14 @@ interface ExtHost<F extends FileDescription> {
   readonly waitChild?: (pid: number) => void
 }
 
-const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : PIPE_CAPACITY
+const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : ep.shared !== undefined ? SHARED_PIPE_CAPACITY : PIPE_CAPACITY
 
 function ringCopy(ep: Endpoint, bytes: Uint8Array, write: boolean): void {
   if (!bytes.length) return
   if (write && ep.used + bytes.length > ep.buffer.length) {
     // Sockets keep one fixed ring. Pipes grow, linearizing the queued bytes, up to their capacity.
     const size = ep.kind === 'socket' ? CAPACITY
-      : Math.min(PIPE_CAPACITY, Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + bytes.length))))
+      : Math.min(capacity(ep), Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + bytes.length))))
     const next = new Uint8Array(size)
     if (ep.used) {
       const head = Math.min(ep.used, ep.buffer.length - ep.start)
@@ -234,7 +269,8 @@ export class WasiExt<F extends FileDescription> {
     })
     return { nextId: this.net.nextId, nextPid: this.net.nextPid, endpoints,
       handles: [...this.table.handles], children: [...this.children],
-      mappings: [...this.mappings.values()].map(({ shared, ...m }) => shared ? { ...m, shared: save(shared) } : m) }
+      mappings: [...this.mappings.values()].map(({ shared, ...m }) => shared ? { ...m, shared: save(shared) } : m),
+      ...(this.table.nonblock.size > 0 ? { nonblock: [...this.table.nonblock].sort((a, b) => a - b) } : {}) }
   }
 
   restore(state: StoredWasiExt, load: (id: number) => F | undefined): void {
@@ -251,12 +287,122 @@ export class WasiExt<F extends FileDescription> {
       this.endpoints.set(ep.id, ep)
     }
     for (const [fd, id] of state.handles) this.table.handles.set(fd, id)
+    for (const fd of state.nonblock ?? []) if (this.table.handles.has(fd)) this.table.nonblock.add(fd)
     for (const [pid, status] of state.children) this.children.set(pid, status)
     for (const { shared, ...m } of state.mappings) {
       // A narrowed fork cannot write through a mapping whose file grant was removed.
       const file = shared === undefined ? undefined : load(shared)
       if (shared === undefined || file) this.mappings.set(m.addr, file ? { ...m, shared: file } : m)
     }
+  }
+
+  /** Whether a read or write on `fd` that cannot go on waits for another process: a blocking end of a pipe between processes. */
+  waitsElsewhere(fd: number): boolean {
+    return this.endpoint(fd)?.shared !== undefined && !this.table.nonblock.has(fd)
+  }
+
+  /**
+   * Make the pipes whose ends a process child gets as its standard streams pipes between processes,
+   * named `scope:n`. The child gets only fds 0-2: its other descriptors close as if close-on-exec.
+   * Null when one of its streams is a socket: such a child runs inside the step.
+   */
+  shareStdio(child: ExtDescriptors<F>, scope: string): SharedStdio[] | null {
+    const stdio: SharedStdio[] = []
+    for (const fd of [0, 1, 2] as const) {
+      const id = child.handles.get(fd)
+      if (id === undefined) continue
+      const ep = this.endpoints.get(id)!
+      if (ep.kind === 'socket') return null
+      if (ep.shared === undefined) {
+        const peer = this.peer(ep)
+        ep.shared = `${scope}:${Math.min(ep.id, peer?.id ?? ep.id)}`
+        if (peer !== undefined) peer.shared = ep.shared
+      }
+      stdio.push({ fd, pipe: ep.shared, end: ep.kind })
+    }
+    // Until the step ends the child's ends stay open here: the child holds them from its first step.
+    for (const s of stdio) {
+      const ep = this.endpoints.get(child.handles.get(s.fd)!)!
+      ep.refs++
+      this.#pins.push(ep.id)
+    }
+    return stdio
+  }
+
+  #sharedEnd(pipe: string, kind: 'read' | 'write'): Endpoint | undefined {
+    for (const ep of this.endpoints.values()) if (ep.shared === pipe && ep.kind === kind) return ep
+    return undefined
+  }
+
+  /** The ends held only for other processes while a step runs (released by `closeShared`). */
+  #pins: number[] = []
+
+  /**
+   * Before a step: give a new process child its standard streams (`stdio`), then load each pipe
+   * between processes this process holds an end of (`pipes`): the bytes it holds, and the ends
+   * other processes hold, which keep it open here (a read waits instead of reading end of file,
+   * a write waits instead of failing with EPIPE). An end nobody holds is closed.
+   */
+  openShared(pipes: readonly SharedPipeState[], stdio: readonly SharedStdio[] = []): void {
+    const ids = new Set<string>(stdio.map(s => s.pipe))
+    for (const ep of this.endpoints.values()) if (ep.shared !== undefined) ids.add(ep.shared)
+    for (const pipe of pipes) ids.add(pipe.id)
+    if (this.endpoints.size + 2 * ids.size > MAX_ENDPOINTS) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    const end = (pipe: string, kind: 'read' | 'write'): Endpoint => {
+      const found = this.#sharedEnd(pipe, kind)
+      if (found !== undefined) return found
+      const ep = this.net.create(kind)
+      ep.refs = 0
+      ep.shared = pipe
+      return ep
+    }
+    for (const s of stdio) {
+      const ep = end(s.pipe, s.end)
+      ep.refs++
+      this.table.handles.set(s.fd, ep.id)
+    }
+    const state = new Map(pipes.map(p => [p.id, p]))
+    for (const id of [...ids].sort()) {
+      const pipe = state.get(id)
+      const r = end(id, 'read'), w = end(id, 'write')
+      r.peer = w.id
+      w.peer = r.id
+      if (pipe?.readersElsewhere === true) { r.refs++; this.#pins.push(r.id) }
+      if (pipe?.writersElsewhere === true) { w.refs++; this.#pins.push(w.id) }
+      r.buffer = new Uint8Array(0)
+      r.start = 0
+      r.used = 0
+      if (pipe !== undefined && pipe.data.length > 0) ringCopy(r, pipe.data, true)
+      for (const ep of [r, w]) if (ep.refs === 0) this.endpoints.delete(ep.id)
+    }
+  }
+
+  /**
+   * After a step: what it leaves of each pipe between processes (its bytes, and whether this
+   * process still holds each end). The bytes leave this process with the report, and ends held
+   * only for others close.
+   */
+  closeShared(): SharedPipeReport[] {
+    const ids = new Set<string>()
+    for (const ep of this.endpoints.values()) if (ep.shared !== undefined) ids.add(ep.shared)
+    const pins = new Map<number, number>()
+    for (const id of this.#pins) pins.set(id, (pins.get(id) ?? 0) + 1)
+    this.#pins = []
+    const reports: SharedPipeReport[] = []
+    for (const id of [...ids].sort()) {
+      const r = this.#sharedEnd(id, 'read'), w = this.#sharedEnd(id, 'write')
+      const own = (ep: Endpoint | undefined): boolean => ep !== undefined && ep.refs - (pins.get(ep.id) ?? 0) > 0
+      const data = new Uint8Array(r?.used ?? 0)
+      if (r !== undefined) {
+        ringCopy(r, data, false)
+        r.buffer = new Uint8Array(0)
+        r.start = 0
+        r.used = 0
+      }
+      reports.push({ id, data, read: own(r), write: own(w) })
+    }
+    for (const [id, count] of pins) for (let i = 0; i < count; i++) if (this.endpoints.has(id)) this.net.release(id)
+    return reports
   }
 
   private valid(ptr: number, length: number): boolean {

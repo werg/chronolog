@@ -561,10 +561,20 @@ fact where the job spawned it.
 - **Output.** A child writes to the standard output and error it shares with the job: what it
   writes shows in the job's `stdoutDelta` in the same fact and joins the job's streams when the
   job next runs.
+- **Pipes.** A child's descriptors 0 to 2 may be pipe ends, as `subprocess.run(capture_output=True)`,
+  `Popen` and a shell pipeline give them. Such a pipe becomes a pipe between processes, kept by
+  the process tree (`pipes` query): it holds up to 64 KiB, stored as content between steps, and
+  knows which processes hold its read and write ends. A blocking read of an empty pipe, a write
+  to a full one and a `poll` on such ends wait (`waitReason: 'pipe'`) while another process holds
+  the other end; a read once no writer is left is end of file, and a write once no reader is left
+  fails with `EPIPE`. In the fact where a step changes a pipe (its bytes or who holds it), the
+  processes waiting on it go on (up to the fact's 8 chained quanta; others are left ready to step).
+  A process that ends, by exiting or a signal, lets go of its ends. A descriptor set `O_NONBLOCK`
+  answers `EAGAIN` instead of waiting. Under `polls: 'io+fuel'`, `fd_write` is a wait point like
+  `fd_read`.
 - **What stays inside the step.** A command without a stoppable build, a program file, a child
-  whose descriptors 0 to 2 are not the job's own standard streams (a pipe or a socket, as
-  `subprocess.run(capture_output=True)` uses), a child's own children run inside its step, and
-  every child of a one-shot run. A child process gets no pipe or socket of the job's.
+  whose descriptor 0 to 2 is a socket, a child's own children, and every child of a one-shot run.
+  A child process gets only descriptors 0 to 2: its other descriptors close, as if close-on-exec.
 - **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
   trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
 
@@ -572,7 +582,12 @@ The bounded model [ChildProcesses](../specs/tla/ChildProcesses.tla) checks that 
 child never use more than the job's budget and that the job's ledger counts the child's fuel,
 that the reservation covers a running child and is released when it ends, that a job never
 waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
-that used a shared budget ends the job. Test: `proc-tree-children.test.ts`.
+that used a shared budget ends the job. The bounded model [ProcessPipes](../specs/tla/ProcessPipes.tla)
+checks that a pipe between processes loses and makes up no byte and holds no more than its
+capacity, that no process waits on a pipe that has already changed (a reader on bytes or on its
+writer's end, a writer on room or on its reader's end), that a process that ended holds no end,
+and that end of file comes only once the writer let go and every byte was read. Tests:
+`proc-tree-children.test.ts` and `proc-tree-pipes.test.ts`.
 
 ## Optional execution engines for wasi-proc-v3
 

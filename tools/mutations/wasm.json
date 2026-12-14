@@ -424,6 +424,46 @@
     "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
   },
   {
+    "id": "wasm-pipes-read-does-not-wait",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (rc === 6 && depth === 0 && ext.waitsElsewhere(fd)) {",
+    "replace": "if (false) {",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pipes-child-ends-closed-at-spawn",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "      ep.refs++\n      this.#pins.push(ep.id)\n    }\n    return stdio",
+    "replace": "    }\n    return stdio",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
+    "id": "wasm-pipes-full-write-not-a-wait",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": ", ['wasi_snapshot_preview1.fd_write', 'eagain']",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "wasm-pipes-unbounded",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "ep.shared !== undefined ? SHARED_PIPE_CAPACITY : PIPE_CAPACITY",
+    "replace": "PIPE_CAPACITY",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed"
+  },
+  {
+    "id": "wasm-pipes-writers-elsewhere-ignored",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "      if (pipe?.writersElsewhere === true) { w.refs++; this.#pins.push(w.id) }\n",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "captures a child process's output through a pipe: the reader waits for it, and reads end of file once it exits"
+  },
+  {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",

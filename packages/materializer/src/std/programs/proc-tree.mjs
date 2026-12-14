@@ -24,6 +24,11 @@ import { componentProgram } from 'chronolog/reducer';
  *   slices like its parent. Its budget comes out of what the parent has left, its parent's
  *   `waitpid` waits for it, and its parent goes on in the fact where it ends. Input and signals
  *   sent to a job reach its foreground chain: the children it waits for.
+ * - Pipes between processes (`pipes`): a child process's standard streams may be pipe ends. Each
+ *   pipe holds up to 64 KiB and knows which processes hold its read and write ends. A read of an
+ *   empty pipe, or a write to a full one, waits (`waitReason: 'pipe'`) while another process holds
+ *   the other end, and the processes holding a pipe go on in the fact that changes it. A process
+ *   that ends lets go of its ends: its readers then read end of file.
  */
 
 export const PROC_TREE_FORMAT = 'chronolog-proc-tree/v1';
@@ -34,6 +39,10 @@ const MAX_REMEMBERED = 128;
 const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
 // Quanta one fact may run beyond its first: children started and parents woken by a child's end.
 const MAX_CHAINED_QUANTA = 8;
+const MAX_PIPES = 64;
+const PIPE_ID_RE = /^[A-Za-z0-9._-]{1,64}:[0-9]{1,6}$/u;
+const CAS_REF_RE = /^cas:sha256-[a-f0-9]{64}$/;
+const PIPE_CAPACITY = 65536;
 const SIGXCPU = 24;
 
 const SIGNAL_NUMBERS = {
@@ -83,6 +92,8 @@ function normalizeState(state) {
     procs: { ...(state.procs || {}) },
     order: Array.isArray(state.order) ? state.order.slice() : [],
     driveOutput: null,
+    // Only a tree with pipes between processes keeps them.
+    ...(state.pipes && typeof state.pipes === 'object' && Object.keys(state.pipes).length > 0 ? { pipes: { ...state.pipes } } : {}),
   };
 }
 
@@ -381,15 +392,20 @@ function killProc(existing, sig, signo, nowMs) {
 // Kill a process and the child processes below it; its parent, if it waits, learns how it ended.
 function killGroup(cur, pid, sig, signo, tx, ctx, events, chain) {
   const nowMs = Number(tx.authorTimestampMs || 0);
+  const changed = new Set();
   const kill = p => {
     cur.procs[p.pid] = killProc(p, sig, signo, nowMs);
     events.push({ type: 'proc.killed', payload: { pid: p.pid, signal: sig, exitCode: 128 + signo } });
+    // It lets go of its pipe ends.
+    for (const id of applyPipes(cur, cur.procs[p.pid], null)) changed.add(id);
     for (const c of p.children) {
       const child = cur.procs[c];
       if (child && child.command && !ended(child)) kill(child);
     }
   };
   kill(cur.procs[pid]);
+  const woke = wakePipes(cur, [...changed].sort(), pid, tx, ctx, events, chain);
+  if (!woke.ok) return woke;
   return reap(cur, cur.procs[pid], tx, ctx, events, chain);
 }
 
@@ -422,6 +438,7 @@ function runAndSettle(cur, proc, tx, ctx, opts, events, chain) {
 function afterQuantum(cur, ran, tx, ctx, events, chain) {
   const self = ran.proc;
   const out = ran.out;
+  const pipesChanged = applyPipes(cur, self, out);
   const nowMs = Number(tx.authorTimestampMs || 0);
   if (self.command && self.parentPid !== null && cur.procs[self.parentPid] && !ended(cur.procs[self.parentPid])) {
     const shown = typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '';
@@ -436,10 +453,21 @@ function afterQuantum(cur, ran, tx, ctx, events, chain) {
     cur.procs[parent.pid] = next;
     p = next;
   }
+  // Every child it started holds its pipe ends before any of them runs.
+  const children = [];
   for (const spawn of Array.isArray(out.spawned) ? out.spawned : []) {
     const started = startChild(cur, cur.procs[self.pid], spawn, tx, ctx, events, chain);
     if (!started.ok) return started;
+    if (started.pid !== undefined) children.push(started.pid);
   }
+  for (const pid of children) {
+    const child = cur.procs[pid];
+    if (!child || ended(child) || child.step !== 0) continue;
+    const ran = runChained(cur, child, tx, ctx, events, chain);
+    if (!ran.ok) return ran;
+  }
+  const woke = wakePipes(cur, pipesChanged, self.pid, tx, ctx, events, chain);
+  if (!woke.ok) return woke;
   if (ended(cur.procs[self.pid])) return reap(cur, cur.procs[self.pid], tx, ctx, events, chain);
   return { ok: true };
 }
@@ -480,6 +508,14 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
       (spawn.maxFuel !== undefined && !(Number.isSafeInteger(spawn.maxFuel) && spawn.maxFuel > 0))) {
     return { ok: false, code: 'proc:invalid_spawn' };
   }
+  // Its pipe streams: ends of pipes its parent holds.
+  const stdio = spawn.stdio === undefined ? [] : spawn.stdio;
+  if (!Array.isArray(stdio) || stdio.length > 3 || !stdio.every((s, i) => s && typeof s === 'object' &&
+      (s.fd === 0 || s.fd === 1 || s.fd === 2) && stdio.findIndex(o => o.fd === s.fd) === i &&
+      (s.end === 'read' || s.end === 'write') && typeof s.pipe === 'string' && cur.pipes?.[s.pipe] !== undefined &&
+      (cur.pipes[s.pipe].readers.includes(parent.pid) || cur.pipes[s.pipe].writers.includes(parent.pid) || s.pipe.startsWith(parent.pid + ':')))) {
+    return { ok: false, code: 'proc:invalid_spawn' };
+  }
   const pid = parent.pid + '.' + spawn.pid;
   if (!PID_RE.test(pid)) return { ok: false, code: 'proc:invalid_pid' };
   if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
@@ -518,6 +554,7 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
     cwd: spawn.cwd.startsWith('/') ? spawn.cwd : '/mnt',
     tty: parent.tty,
     initialStdin: '',
+    ...(stdio.length > 0 ? { stdio: stdio.map(s => ({ fd: s.fd, pipe: s.pipe, end: s.end })) } : {}),
     status: 'running',
     waitReason: null,
     waitPid: null,
@@ -552,10 +589,15 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
     reserved: (reservedFuel(parent) + BigInt(child.reservation)).toString() };
   cur.procs[pid] = child;
   cur.order.push(pid);
+  for (const s of stdio) {
+    const pipe = cur.pipes[s.pipe];
+    const list = s.end === 'read' ? pipe.readers : pipe.writers;
+    if (!list.includes(pid)) putPipe(cur, s.pipe, { ...pipe, [s.end === 'read' ? 'readers' : 'writers']: [...list, pid].sort() });
+  }
   events.push({ type: 'proc.spawned', payload: { pid, parentPid: parent.pid, lifecycle: child.lifecycle, haltMode: 'quantum', command: spawn.command } });
   // Nothing left for it: it ends before it starts, as a program over its budget does.
   if (budget <= 0n) return killGroup(cur, pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
-  return runChained(cur, child, tx, ctx, events, chain);
+  return { ok: true, pid };
 }
 
 // A child process ended: its parent learns how (a wait status, as `waitpid` reports it), gets
@@ -613,6 +655,91 @@ function deliverTo(cur, target, kind, input, tx, ctx, nowMs) {
   return stepIf(cur, proc, input, tx, ctx, [{ type: 'proc.delivered', payload: { pid: target.pid, kind, bytes: data.length } }]);
 }
 
+// The pipes between processes `pid` holds an end of, as its next step sees them.
+function pipesFor(cur, pid) {
+  const list = [];
+  for (const id of Object.keys(cur.pipes ?? {}).sort()) {
+    const pipe = cur.pipes[id];
+    if (!pipe.readers.includes(pid) && !pipe.writers.includes(pid)) continue;
+    list.push({ id, dataRef: pipe.data, readersElsewhere: pipe.readers.some(p => p !== pid), writersElsewhere: pipe.writers.some(p => p !== pid) });
+  }
+  return list;
+}
+
+// Store a pipe's next state: gone once no process holds an end of it (unless `keep`: a child
+// started in this step is about to).
+function putPipe(cur, id, pipe, keep = false) {
+  const pipes = { ...(cur.pipes ?? {}) };
+  if (!keep && pipe.readers.length === 0 && pipe.writers.length === 0) delete pipes[id];
+  else pipes[id] = pipe;
+  if (Object.keys(pipes).length > 0) cur.pipes = pipes;
+  else delete cur.pipes;
+}
+
+// What a step of `proc` left of its pipes: their bytes, and the ends it still holds (none once it
+// ended). The ids of the pipes whose bytes or holders changed.
+function applyPipes(cur, proc, out) {
+  const reported = Array.isArray(out?.pipes) ? out.pipes : [];
+  const done = ended(proc);
+  const seen = new Set();
+  const changed = [];
+  // The pipes children it started in this step get ends of.
+  const passed = new Set((Array.isArray(out?.spawned) ? out.spawned : [])
+    .flatMap(sp => Array.isArray(sp?.stdio) ? sp.stdio.map(st => st?.pipe) : []));
+  const update = (id, data, bytes, read, write) => {
+    const before = cur.pipes?.[id] ?? { data: null, bytes: 0, readers: [], writers: [] };
+    const without = list => list.filter(p => p !== proc.pid);
+    const next = {
+      data,
+      bytes,
+      readers: read && !done ? [...without(before.readers), proc.pid].sort() : without(before.readers),
+      writers: write && !done ? [...without(before.writers), proc.pid].sort() : without(before.writers),
+    };
+    if (canonicalJson(next) === canonicalJson(before) && cur.pipes?.[id] !== undefined) return;
+    putPipe(cur, id, next, passed.has(id));
+    changed.push(id);
+  };
+  for (const p of reported) {
+    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !PIPE_ID_RE.test(p.id) || seen.has(p.id) ||
+        !(p.dataRef === null || (typeof p.dataRef === 'string' && CAS_REF_RE.test(p.dataRef))) ||
+        !Number.isSafeInteger(p.bytes) || p.bytes < 0 || p.bytes > PIPE_CAPACITY || (p.bytes === 0) !== (p.dataRef === null)) continue;
+    // A process names only the pipes it holds, or new ones in its own scope.
+    const held = cur.pipes?.[p.id] !== undefined && (cur.pipes[p.id].readers.includes(proc.pid) || cur.pipes[p.id].writers.includes(proc.pid));
+    if (!held && !p.id.startsWith(proc.pid + ':')) continue;
+    if (!held && Object.keys(cur.pipes ?? {}).length >= MAX_PIPES) continue;
+    seen.add(p.id);
+    update(p.id, p.dataRef, p.bytes, p.read === true, p.write === true);
+  }
+  for (const id of Object.keys(cur.pipes ?? {}).sort()) {
+    const pipe = cur.pipes[id];
+    if (!seen.has(id) && (pipe.readers.includes(proc.pid) || pipe.writers.includes(proc.pid))) update(id, pipe.data, pipe.bytes, false, false);
+  }
+  return changed;
+}
+
+// The processes holding a changed pipe that wait on one go on, in the same fact; past the chain's
+// limit they are left ready to step.
+function wakePipes(cur, changed, except, tx, ctx, events, chain) {
+  const holders = new Set();
+  for (const id of changed) {
+    const pipe = cur.pipes?.[id];
+    if (pipe) for (const pid of [...pipe.readers, ...pipe.writers]) if (pid !== except) holders.add(pid);
+  }
+  for (const pid of [...holders].sort()) {
+    const proc = cur.procs[pid];
+    if (!proc || proc.status !== 'waiting' || proc.waitReason !== 'pipe') continue;
+    if (chain.left <= 0) {
+      const ready = { ...proc, status: 'yielded', waitReason: 'quantum' };
+      ready.stateRoot = computeProcRoot(ready);
+      cur.procs[pid] = ready;
+      continue;
+    }
+    const ran = runChained(cur, proc, tx, ctx, events, chain);
+    if (!ran.ok) return ran;
+  }
+  return { ok: true };
+}
+
 function runOneQuantum(cur, proc, tx, ctx, opts) {
   const nowMs = Number(tx.authorTimestampMs || 0);
   const requestedFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
@@ -625,6 +752,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   const quantumFuel = limit === null ? requestedFuel : Math.min(requestedFuel, Number(limit - BigInt(proc.fuelUsed) - reservedFuel(proc)));
   if (!(quantumFuel > 0)) return { ok: false, code: 'proc:fuel_budget' };
   const deliveries = proc.inbox.slice();
+  const pipes = pipesFor(cur, proc.pid);
   const driveState = typeof ctx.topic === 'function' ? ctx.topic(cur.drive) : undefined;
   const context = driveState != null ? { drive: driveState } : {};
   const out = derive({
@@ -637,6 +765,10 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
         args: proc.args,
         ...(proc.command ? { command: proc.command } : {}),
         ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+        // What names the pipes it shares with its children, the pipes it holds, and a new child's pipe streams.
+        ...(proc.wasi ? { pipeScope: proc.pid } : {}),
+        ...(pipes.length > 0 ? { pipes } : {}),
+        ...(proc.step === 0 && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),
         fuelPolicy: proc.halt.fuelPolicy,
         maxFuel: proc.halt.maxFuel,
         quantumFuel,
@@ -691,7 +823,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
     const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
-    const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' ||
+    const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' || out.waitReason === 'pipe' ||
       (out.waitReason === 'child' && Number.isSafeInteger(out.waitPid)) ? out.waitReason : 'quantum';
     const wakeAtMs = http ? null : Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
@@ -1103,6 +1235,11 @@ export const procTreeComponent = {
     if (kind === 'get') {
       return typeof q.pid === 'string' ? (cur.procs[q.pid] ?? null) : null;
     }
+    if (kind === 'pipes') {
+      // Each pipe between processes: the bytes it holds and the processes holding each end.
+      const pipes = cur.pipes ?? {};
+      return Object.keys(pipes).sort().map(id => ({ id, bytes: pipes[id].bytes, readers: pipes[id].readers, writers: pipes[id].writers }));
+    }
     if (kind === 'tree') {
       return Object.values(cur.procs).map(p => ({
         pid: p.pid,
@@ -1171,6 +1308,7 @@ export const procTreeComponent = {
         { name: 'list', description: 'List all processes in the tree', input: anyObj },
         { name: 'get', description: 'Read one process by pid', input: anyObj },
         { name: 'tree', description: 'Read process hierarchy and lifecycle statuses', input: anyObj },
+        { name: 'pipes', description: 'Read the pipes between processes: bytes held and the processes holding each end', input: anyObj },
         { name: 'describe', description: 'Unified chronolog-tool/v1 descriptor', input: anyObj },
       ],
     };
