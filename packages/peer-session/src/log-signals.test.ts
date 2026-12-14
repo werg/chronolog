@@ -383,24 +383,30 @@ describe('signals on the mesh and the relay', () => {
     const page = await meshPage(5, { presenceTtlMs: 60_000 })
     const apps = page.apps
     const keys = page.identities.map(id => id.publicKeyHex)
-    // Distinct presence frames member 0 hears from each other member
-    const heard = new Map<string, Set<number>>()
-    apps[0]!.presence.onChange(entries => {
-      for (const e of entries) if (e.device !== keys[0]) { const s = heard.get(e.device) ?? new Set(); s.add(e.issuedAtMs); heard.set(e.device, s) }
+    // Distinct presence frames of member 1 that any member hears (each frame reaches at least the
+    // members linked to 1 when it goes out)
+    const heard = new Set<number>()
+    for (const [i, app] of apps.entries()) if (i !== 1) app.presence.onChange(entries => {
+      for (const e of entries) if (e.device === keys[1]) heard.add(e.issuedAtMs)
     })
     const want = expectedLinks(page, [0, 1, 2, 3, 4])
     await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 30_000)
     expect(page.network.links()).toEqual(want)
     // The links settle, and their republish goes out
     await new Promise(resolve => setTimeout(resolve, 3_000))
-    // Member 1 loses its four links at once and redials them: the closes and the reopens (within
-    // about a second of each other) are one or two frames, not one per link
-    const heardBefore = heard.get(keys[1]!)?.size ?? 0
-    for (const i of [0, 2, 3, 4]) page.network.cut('1', String(i))
+    // Member 1 loses its four links one after another, half a second apart, and redials each about
+    // a second after it closed: closes and reopens interleave over some 2.5 s, each reopen well
+    // apart from the next. Coalesced, that churn is two frames (one per window); a frame per
+    // opened link would be four or more
+    const heardBefore = heard.size
+    for (const i of [0, 2, 3, 4]) {
+      page.network.cut('1', String(i))
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
     await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 30_000)
     expect(page.network.links()).toEqual(want)
     await new Promise(resolve => setTimeout(resolve, 3_000))
-    expect((heard.get(keys[1]!)?.size ?? 0) - heardBefore).toBeLessThanOrEqual(2)
+    expect(heard.size - heardBefore).toBeLessThanOrEqual(2)
     // A full mesh: every neighbour hears each frame from its author, so nobody forwards
     const forwarded = () => apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
     const before = forwarded()
