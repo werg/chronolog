@@ -928,6 +928,22 @@
     "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
   },
   {
+    "id": "wasm-dl-global-relocs-skipped",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "for (const name of [APPLY_GLOBAL_RELOCS, '__wasm_apply_data_relocs', '__wasm_call_ctors']) {",
+    "replace": "for (const name of ['__wasm_apply_data_relocs', '__wasm_call_ctors']) {",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "runs the internal GOT relocation of a side module's start function, and refuses any other start function"
+  },
+  {
+    "id": "wasm-dl-start-function-unchecked",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "if (!r.done || calls.length !== 2 || !relocates(calls[0]!) || !zeroes(calls[1]!)) throw new DynamicLinkError('unsupported start function')",
+    "replace": "if (calls.length === 0) throw new DynamicLinkError('unsupported start function')",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "runs the internal GOT relocation of a side module's start function, and refuses any other start function"
+  },
+  {
     "id": "wasm-side-build-unchecked",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "      if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken\n",

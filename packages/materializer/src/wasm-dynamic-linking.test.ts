@@ -158,6 +158,57 @@ describe('dynamic linking', () => {
     expect(() => parseSideModule(sideFromText(wat))).toThrow(new DynamicLinkError(reason))
   })
 
+  it('runs the internal GOT relocation of a side module\'s start function, and refuses any other start function', () => {
+    // As wasm-ld links a module whose files reach each other's globals through the GOT: __wasm_start
+    // calls __wasm_apply_global_relocs (internal GOT entries from the bases), then
+    // __wasm_init_memory (zeroes the bss).
+    const lib = (start: string) => sideFromText(`(module
+      (import "env" "memory" (memory 1))
+      (import "env" "__indirect_function_table" (table 1 funcref))
+      (import "env" "__memory_base" (global $mb i32))
+      (import "env" "__table_base" (global $tb i32))
+      (global $data (mut i32) (i32.const 0))
+      (global $fn (mut i32) (i32.const 0))
+      (func $relocs (global.set $data (i32.add (global.get $mb) (i32.const 8)))
+        (global.set $fn (i32.add (global.get $tb) (i32.const 1))))
+      (func $init (memory.fill (i32.add (global.get $mb) (i32.const 12)) (i32.const 0) (i32.const 4)))
+      (func $other (i32.store (global.get $mb) (i32.const 7)))
+      ${start}
+      (func (export "__wasm_call_ctors"))
+      (func (export "read") (result i32) (i32.add (global.get $data) (global.get $fn))))`, 16)
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const table = new WebAssembly.Table({ initial: 3, element: 'anyfunc' })
+    const main = { exports: { memory, __indirect_function_table: table, aligned_alloc: () => 1024 } }
+    new TextEncoder().encodeInto('/lib/x.so\0', new Uint8Array(memory.buffer, 64))
+    const open = (bytes: Uint8Array) => {
+      const linker = new DynamicLinker({
+        readFile: path => path === '/lib/x.so' ? bytes : null, cwd: () => '/', libraryPath: () => [],
+        charge: () => undefined, callGuest: call => call(),
+        compile: side => new WebAssembly.Module(side.prepared as Uint8Array<ArrayBuffer>),
+        compiled: (): never => expect.unreachable('nothing is restored'),
+      }, main)
+      const handle = linker.imports().dlopen!(64, 2)
+      const exports = handle === 0 ? null : linker.instances[0]!.exports as Record<string, () => number>
+      return [handle, linker.state.error, exports?.read!() ?? null, linker.state.modules[0]?.tableBase ?? null]
+    }
+    for (const start of ['(func $start (call $relocs) (call $init)) (start $start)', '(start $relocs)']) {
+      const side = parseSideModule(lib(start))
+      expect(WebAssembly.Module.exports(new WebAssembly.Module(side.prepared as Uint8Array<ArrayBuffer>)).map(e => e.name))
+        .toContain('__wasm_apply_global_relocs')
+      // The data address 1024 + 8 and the function slot at the module's table base + 1, set before
+      // anything of the module runs.
+      const [handle, error, read, tableBase] = open(lib(start))
+      expect([handle, error]).toEqual([2, null])
+      expect(read).toBe(1024 + 8 + (tableBase as number) + 1)
+    }
+    // A start function that only zeroes the bss runs nothing: the host zeroes it.
+    expect(WebAssembly.Module.exports(new WebAssembly.Module(parseSideModule(lib('(start $init)')).prepared as Uint8Array<ArrayBuffer>))
+      .map(e => e.name)).not.toContain('__wasm_apply_global_relocs')
+    for (const start of ['(start $other)', '(func $start (call $init) (call $relocs)) (start $start)']) {
+      expect(() => parseSideModule(lib(start))).toThrow(new DynamicLinkError('unsupported start function'))
+    }
+  })
+
   it('refuses a library beyond the most one process loads', () => {
     const memory = new WebAssembly.Memory({ initial: 1 })
     const main = { exports: { memory, __indirect_function_table: new WebAssembly.Table({ initial: 1, element: 'anyfunc' }) } }

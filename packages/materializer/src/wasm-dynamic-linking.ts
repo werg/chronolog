@@ -7,7 +7,7 @@
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
 import { bytesToHex, instantiateWasm, sha256Sync } from '@chronolog/canonical'
-import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
@@ -73,9 +73,16 @@ export interface SideModule {
   readonly data: readonly { readonly offset: number; readonly bytes: Uint8Array }[]
   readonly imports: readonly SideImport[]
   readonly exports: readonly SideExport[]
-  /** The module without its start function, data segments and custom sections: ready to lower and meter. */
+  /**
+   * The module without its start function, data segments and custom sections: ready to lower and
+   * meter. When the linker relocates internal GOT entries (`__wasm_apply_global_relocs`, which the
+   * start function calls), that function is exported under its own name for the host to call.
+   */
   readonly prepared: Uint8Array
 }
+
+/** The function the host runs first after instantiating a side module: it sets the internal GOT. */
+export const APPLY_GLOBAL_RELOCS = '__wasm_apply_global_relocs'
 
 /**
  * Whether a side module's compiler refused the module itself, as it does on every device, so the
@@ -178,6 +185,72 @@ function dataOffset(r: WasmReader, memoryBase: number): number {
   return offset
 }
 
+/**
+ * What a side module's start function does, from wasm-ld's two synthetic functions: either one of
+ * them, or `__wasm_start`, which calls `__wasm_apply_global_relocs` and then `__wasm_init_memory`.
+ * The first sets internal GOT entries (`global.set g (global.get base + k)`, base being
+ * `__memory_base` or `__table_base`); the host runs it. The second only zeroes the module's bss
+ * (`memory.fill` at the memory base) and drops segments; the host does that itself. Returns the
+ * index of the relocating function, or null. Anything else is refused.
+ */
+function startFunction(start: number, functionImports: number, bodies: readonly Uint8Array[], bases: ReadonlySet<number>,
+  memoryBase: number, globalImports: number): number | null {
+  const body = (index: number): WasmReader => {
+    const code = bodies[index - functionImports]
+    if (index < functionImports || code === undefined) throw new DynamicLinkError('unsupported start function')
+    const r = new WasmReader(code)
+    if (r.u32() !== 0) throw new DynamicLinkError('unsupported start function')
+    return r
+  }
+  const relocates = (index: number): boolean => {
+    const r = body(index)
+    for (;;) {
+      const op = r.byte()
+      if (op === 0x0b) return r.done
+      if (op !== 0x23 || !bases.has(r.u32())) return false
+      if (r.byte() !== 0x41) return false
+      r.skipSleb(5)
+      if (r.byte() !== 0x6a || r.byte() !== 0x24 || r.u32() < globalImports) return false
+    }
+  }
+  const zeroes = (index: number): boolean => {
+    const r = body(index)
+    for (;;) {
+      const op = r.byte()
+      if (op === 0x0b) return r.done
+      if (op === 0x41) r.skipSleb(5)
+      else if (op === 0x23) { if (r.u32() !== memoryBase) return false }
+      else if (op === 0x6a) continue
+      else if (op === 0xfc) {
+        const sub = r.u32()
+        if (sub === 0x0b) { if (r.byte() !== 0) return false }
+        else if (sub === 0x09) r.u32()
+        else return false
+      } else return false
+    }
+  }
+  if (relocates(start)) return start
+  if (zeroes(start)) return null
+  // __wasm_start: call __wasm_apply_global_relocs; call __wasm_init_memory.
+  const r = body(start)
+  const calls: number[] = []
+  for (let op = r.byte(); op !== 0x0b; op = r.byte()) {
+    if (op !== 0x10) throw new DynamicLinkError('unsupported start function')
+    calls.push(r.u32())
+  }
+  if (!r.done || calls.length !== 2 || !relocates(calls[0]!) || !zeroes(calls[1]!)) throw new DynamicLinkError('unsupported start function')
+  return calls[0]!
+}
+
+/** The export section with `name` added for function `index`. */
+function withExport(body: Uint8Array | undefined, name: string, index: number): Uint8Array {
+  const r = new WasmReader(body ?? Uint8Array.of(0))
+  const count = r.u32()
+  const encoded = new TextEncoder().encode(name)
+  return Uint8Array.from([...encodeU32(count + 1), ...(body ?? Uint8Array.of(0)).subarray(r.pos),
+    ...encodeU32(encoded.length), ...encoded, 0, ...encodeU32(index)])
+}
+
 function constExpr(r: WasmReader, globalImports: number): void {
   for (;;) {
     const op = r.byte()
@@ -207,7 +280,11 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
   const exports: SideExport[] = []
   const data: { offset: number; bytes: Uint8Array }[] = []
   let globalImports = 0
+  let functionImports = 0
   let memoryBase = -1
+  const bases = new Set<number>()
+  let start: number | null = null
+  const bodies: Uint8Array[] = []
   for (const s of all) {
     const r = new WasmReader(s.body)
     if (s.id === 2) {
@@ -216,6 +293,7 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
         if (RESERVED_IMPORT.test(name)) throw new DynamicLinkError(`reserved import ${module}.${name}`)
         if (kind === 0) {
           r.u32()
+          functionImports++
           if (module !== 'env') throw new DynamicLinkError(`forbidden import ${module}.${name}`)
           imports.push({ module, name, kind: 'function' })
         } else if (kind === 1) {
@@ -233,6 +311,7 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
           if (module === 'env' && (name === '__memory_base' || name === '__table_base')) {
             if (type !== 0x7f || mutable !== 0) throw new DynamicLinkError(`forbidden import ${module}.${name}`)
             if (name === '__memory_base') memoryBase = index
+            bases.add(index)
           } else if (module === 'GOT.mem' || module === 'GOT.func') {
             if (type !== 0x7f || mutable !== 1) throw new DynamicLinkError(`forbidden import ${module}.${name}`)
             imports.push({ module, name, kind: 'global' })
@@ -273,6 +352,14 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
         constExpr(r, globalImports)
         for (let k = r.u32(), j = 0; j < k; j++) r.u32()
       }
+    } else if (s.id === 8) {
+      start = r.u32()
+    } else if (s.id === 10) {
+      for (let n = r.u32(), i = 0; i < n; i++) {
+        const size = r.u32()
+        bodies.push(s.body.subarray(r.pos, r.pos + size))
+        r.skip(size)
+      }
     } else if (s.id === 11) {
       for (let n = r.u32(), i = 0; i < n; i++) {
         const flags = r.u32()
@@ -288,12 +375,28 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
       }
     }
   }
-  // Keep the sections the host instantiates; the host copies data and runs no start function.
-  const kept = all.filter(s => s.id !== 0 && s.id !== 8 && s.id !== 11 && s.id !== 12)
-  const prepared = new Uint8Array(8 + kept.reduce((n, s) => n + s.end - s.start, 0))
+  // Keep the sections the host instantiates; the host copies data and runs no start function. It
+  // runs the internal GOT relocation the start function would have run, under its own name.
+  const relocs = start === null ? null : startFunction(start, functionImports, bodies, bases, memoryBase, globalImports)
+  const kept: Uint8Array[] = []
+  for (const s of all) {
+    if (s.id === 0 || s.id === 8 || s.id === 11 || s.id === 12) continue
+    if (relocs !== null && s.id > 7 && !all.some(x => x.id === 7) && !kept.some(k => k[0] === 7)) {
+      const body = withExport(undefined, APPLY_GLOBAL_RELOCS, relocs)
+      kept.push(Uint8Array.from([7, ...encodeU32(body.length), ...body]))
+    }
+    if (s.id === 7 && relocs !== null) {
+      if (exports.some(e => e.name === APPLY_GLOBAL_RELOCS)) throw new DynamicLinkError(`exports ${APPLY_GLOBAL_RELOCS}`)
+      const body = withExport(s.body, APPLY_GLOBAL_RELOCS, relocs)
+      kept.push(Uint8Array.from([7, ...encodeU32(body.length), ...body]))
+    } else {
+      kept.push(bytes.subarray(s.start, s.end))
+    }
+  }
+  const prepared = new Uint8Array(8 + kept.reduce((n, s) => n + s.length, 0))
   prepared.set(bytes.subarray(0, 8))
   let at = 8
-  for (const s of kept) { prepared.set(bytes.subarray(s.start, s.end), at); at += s.end - s.start }
+  for (const s of kept) { prepared.set(s, at); at += s.length }
   if (!WebAssembly.validate(prepared)) throw new DynamicLinkError('invalid module')
   return { bytes, hash: bytesToHex(sha256Sync(bytes)), dylink, data, imports, exports, prepared }
 }
@@ -648,7 +751,7 @@ export class DynamicLinker {
     })
     for (let k = 0; k < plan.length; k++) {
       const exports = this.#instances[first + k]!.exports as Record<string, unknown>
-      for (const name of ['__wasm_apply_data_relocs', '__wasm_call_ctors']) {
+      for (const name of [APPLY_GLOBAL_RELOCS, '__wasm_apply_data_relocs', '__wasm_call_ctors']) {
         const fn = exports[name]
         if (isFunction(fn)) this.#call(() => fn())
       }
