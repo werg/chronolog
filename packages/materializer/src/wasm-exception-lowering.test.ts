@@ -78,7 +78,7 @@ const program = wasm(`(module
       (catch $e (i32.add (i32.const 5000)))
       (catch $v (i32.const 77))))
   (func (export "uncaught") (param $x i32) (result i32) (call $raise (local.get $x)))
-  (func (export "null_reference") (result i32) (throw_ref (ref.null exn)))
+  (func (export "null_reference") (result i32) (local $e exnref) (throw_ref (local.get $e)))
 )`)
 
 type Exports = Record<string, (x?: number) => number>
@@ -108,6 +108,11 @@ describe('lowering Wasm exceptions', () => {
     expect(plain.cleanups!()).toBe(3)
     expect(native.cleanups!()).toBe(3)
     expect(outcome(() => plain.null_reference!())).toBe('trap')
+    expect(outcome(() => native.null_reference!())).toBe('trap')
+    // A literal null exnref (binaryen types it noexnref, which V8 before Node 24 refuses as
+    // throw_ref's operand) lowers to plain Wasm that V8 compiles, and traps as the engine would
+    const literal = lowerWasmExceptions(wasm('(module (tag) (func (export "f") (result i32) (throw_ref (ref.null exn))))'))
+    expect(outcome(() => instance(literal).f!())).toBe('trap')
     // The result is plain Wasm: metering admits it without the exception profile.
     expect(() => instrumentWasmModule(program)).toThrow('WASM_MODULE_REJECTED')
     expect(() => instrumentWasmModule(lowered)).not.toThrow()

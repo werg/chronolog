@@ -335,6 +335,9 @@ describe('live page-log traces against the TLA+ specifications', () => {
         released: { paranoid: replicas.paranoid.released, truster: replicas.truster.released },
         reads: false, seen: 0, at: 0, honest: false,
         standing: { holdsDecide: true, viaSignIn: false, verifiedCredential: false, banned: false },
+        // No replica publishes a checkpoint here; both run under the default policies, which
+        // verify a claimed answer before an irreversible release and before a checkpoint
+        published: { paranoid: false, truster: false }, effectVerify: 'always', checkpointVerify: 'always',
       }
     }
     const trace = new DstCluster(4).createTrace('DerivedCommands/page-log/v1', state())
@@ -374,7 +377,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
 
     const options = {
       specModuleName: 'DerivedCommands', specSource: await spec('DerivedCommands'),
-      stateVars: ['out', 'basis', 'missing', 'challenged', 'closed', 'released', 'reads', 'seen', 'at', 'honest', 'standing'],
+      stateVars: ['out', 'basis', 'missing', 'challenged', 'closed', 'released', 'reads', 'seen', 'at', 'honest', 'standing', 'published', 'effectVerify', 'checkpointVerify'],
     }
     const proved = await runTlaTraceValidation({ ...options, trace: trace.build() })
     expect(proved.verdict, proved.reason ?? '').toBe('proved')
