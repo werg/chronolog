@@ -5,6 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chrono
 import { JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, ZERO_USAGE } from '@chronolog/kernel'
 import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
+import { BuiltinRuntime } from './builtin-runtime.js'
 
 const missing = (h: string): never => { throw new Error(`missing ${h}`) }
 const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url)))
@@ -322,5 +323,51 @@ export default {
     const fallback = await jetSandbox.invoke(invocation(env, null, [1000]))
     expect(fallback).toEqual(audited)
     expect(jetOpens).toBe(1)
+  })
+
+  it('every sandbox with a machine provider loads the machine through its own runtime, also after another sandbox ran it', async () => {
+    const env = await setup()
+    const runtime = () => {
+      const loads: string[] = []
+      const rt = new BuiltinRuntime({ prefetch: false, providers: [{ builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine', load: async () => { loads.push('load'); return { builtinId: MACHINE_BUILTIN_ID } } }] })
+      return { rt, loads }
+    }
+    const results: unknown[] = []
+    const runtimes = [runtime(), runtime(), runtime()]
+    for (const { rt } of runtimes) {
+      const sandbox = new QuickJsSandbox({ builtins: rt })
+      try { results.push(await sandbox.invoke(invocation(env, null, [100]))) } finally { sandbox.dispose() }
+    }
+    for (const [i, { rt, loads }] of runtimes.entries()) {
+      expect([i, loads, rt.ready('chronolog:machine') !== undefined, rt.usedBy('a'.repeat(64))]).toEqual([i, ['load'], true, ['chronolog:machine']])
+    }
+    // Same output and fuel (usage is reported) whether phase 1 was built or restored from the shared image
+    expect(results[1]).toEqual(results[0])
+    expect(results[2]).toEqual(results[0])
+    // A runtime that already loaded the machine runs from the warm image, and still records the use on this log
+    const loaded = runtime()
+    await loaded.rt.load('chronolog:machine', { reason: 'explicit' })
+    const sandbox = new QuickJsSandbox({ builtins: loaded.rt })
+    try { expect(await sandbox.invoke(invocation(env, null, [100]))).toEqual(results[0]) } finally { sandbox.dispose() }
+    expect([loaded.loads, loaded.rt.usedBy('a'.repeat(64))]).toEqual([['load'], ['chronolog:machine']])
+  })
+
+  it('a sandbox whose runtime cannot load the machine never runs it from an image another sandbox built', async () => {
+    const env = await setup()
+    const warm = new QuickJsSandbox()
+    const ran = await warm.invoke(invocation(env, null, [100]))
+    warm.dispose()
+    expect(ran.ok).toBe(true)
+    const failing = new BuiltinRuntime({ prefetch: false, providers: [{ builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine', load: async () => { throw new Error('MACHINE_UNAVAILABLE_HERE') } }] })
+    const refused = new QuickJsSandbox({ builtins: failing })
+    try {
+      await expect(refused.invoke(invocation(env, null, [100]))).rejects.toThrow('UNSUPPORTED_REDUCER_RUNTIME: chronolog:machine not loaded yet')
+      expect(failing.ready('chronolog:machine')).toBeUndefined()
+    } finally {
+      refused.dispose()
+    }
+    // The nearest accepted run: a sandbox without a provider takes the machine as built in, from the image
+    const plain = new QuickJsSandbox()
+    try { expect(await plain.invoke(invocation(env, null, [100]))).toEqual(ran) } finally { plain.dispose() }
   })
 })

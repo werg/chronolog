@@ -1039,6 +1039,23 @@ export class QuickJsSandbox {
     }
   }
 
+  /**
+   * Whether this sandbox may run an image whose phase 1 imported `installed`, as a fresh phase 1
+   * would let it: images are shared per engine module, so another sandbox (another session, another
+   * runtime) may have built it. The import of a provided builtin goes through this sandbox's
+   * runtime: `chronolog:machine` must be loaded there (else a fresh phase 1 interrupts and loads it,
+   * so its state and progress show), and every use is noted (prefetch hints read it).
+   */
+  #imageBuiltinsProvided(installed: readonly HostBuiltin[], logId: string | null): boolean {
+    const builtins = this.#builtins
+    if (builtins === undefined) return true
+    for (const name of installed) {
+      if (name === 'chronolog:machine' && builtins.provider('chronolog:machine') !== undefined && builtins.ready('chronolog:machine') === undefined) return false
+    }
+    for (const name of installed) if (name === 'chronolog:machine' || name === 'chronolog:sqlite') builtins.noteUse(name, logId)
+    return true
+  }
+
   get sqliteBuiltinId(): string | null {
     return this.#sqliteDriver?.builtinId ?? null
   }
@@ -1475,6 +1492,7 @@ export class QuickJsSandbox {
     const slot = imageKey === null ? undefined : vmImageSlot(this.#wasmModule, depth)
     let image = slot === undefined ? undefined : touchVmImage<VmShell>(slot, imageKey!)
     if (image !== undefined && !this.#imageModulesAvailable(image.shell.modules, input.cas, input.casPartition === 'public' ? 'public' : 'any')) image = undefined
+    if (image !== undefined && !this.#imageBuiltinsProvided(image.shell.installed, input.logId ?? null)) image = undefined
     if (slot !== undefined) {
       slot.busy = true
       if (image !== undefined) {

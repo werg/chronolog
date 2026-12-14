@@ -102,5 +102,21 @@
     "replace": "              const p256Raw = exactDump(msgH)\n              const msgBytes = typeof p256Raw === 'string' ? utf8(p256Raw) : utf8(JSON.stringify(p256Raw))\n",
     "suite": "packages/materializer/src/quickjs-sandbox.test.ts",
     "test": "takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes"
+  },
+  {
+    "id": "quickjs-image-bypasses-machine-provider",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "      if (name === 'chronolog:machine' && builtins.provider('chronolog:machine') !== undefined && builtins.ready('chronolog:machine') === undefined) return false\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-bridge.test.ts",
+    "test": "a sandbox whose runtime cannot load the machine never runs it from an image another sandbox built"
+  },
+  {
+    "id": "quickjs-image-use-unrecorded",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "    for (const name of installed) if (name === 'chronolog:machine' || name === 'chronolog:sqlite') builtins.noteUse(name, logId)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/machine-bridge.test.ts",
+    "test": "every sandbox with a machine provider loads the machine through its own runtime, also after another sandbox ran it"
   }
 ]
