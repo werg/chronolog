@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/materializer'
 import { MissingDependencyError, UnsupportedReducerRuntimeError } from '../../materializer/src/sandbox-errors.js'
@@ -23,20 +23,17 @@ beforeAll(async () => { driver = await createSqliteCasDriver() })
 describe('SQLite runtime availability is not application meaning', () => {
   it.each([
     "ctx.query('db', null)",
-    "ctx.mountQuery('remote', 'db', null)",
   ])('cannot catch missing SQLite through %s, including a reused VM image', async expression => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const source = `export default {reduce(state,tx,ctx){if(tx.payload){try{${expression}}catch{}}return {ok:true,state:'continued'}}}`
     const app = await cas.put(utf8(source), [], 'public'), sql = await cas.put(utf8(SQL_PROGRAM), [], 'public')
     const imports = { app: `cas:sha256-${app}`, db: `cas:sha256-${sql}` }
-    const mountedTopics = { $reducers: { runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue, imports, topics: { db: { module: 'db' } } }, db: null }
     const sandbox = new QuickJsSandbox({ vmImages: true })
     const input: ReducerInvocationInput = {
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'app', exportName: 'default', method: 'reduce',
       logId: 'ab'.repeat(32), state: null, payload: false,
       tx: { opId: 'cd'.repeat(32), author: 'ef'.repeat(1952), authorTimestampMs: 1, operationId: 'nested' },
-      topics: { db: null, $mounts: { mounts: { remote: { logId: '12'.repeat(32), privateLog: false,
-        stateRoot: '34'.repeat(32), executionState: {}, topics: mountedTopics } } } },
+      topics: { db: null },
       topicBindings: { db: { module: 'db' } },
       executionState: null, publicOnly: false, cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200000,

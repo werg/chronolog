@@ -79,10 +79,6 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   can(capability: ReducerCapability, actor?: string): boolean
   /** Immediately reject the current operation with a deterministic machine code. */
   reject(code: string, detail?: string): never
-  /** Read a verified cross-log mount descriptor by mount name. */
-  mount(name: string): ReducerJsonValue
-  /** Execute a read-only query against a mounted log's pinned snapshot. */
-  mountQuery<T extends ReducerJsonValue = ReducerJsonValue>(name: string, topic: string, input?: ReducerJsonValue): T
   /** Look up a prior operation's committed outcome in the visible partition. */
   opOutcome(opId: string): 'accepted' | 'rejected' | null
   /** Look up the last accepted operation ID that mutated `topic`. */

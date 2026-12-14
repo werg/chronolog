@@ -2,7 +2,7 @@
 
 Chronolog is a **local-first, programmable interpretation and deterministic execution runtime** for JavaScript, WebAssembly and edge runtimes. It turns any deterministic state transition function (a relational SQLite database with FTS5 and vector search, a pure WebAssembly kernel, a static web release) into a strongly eventually consistent, end-to-end encrypted, offline-capable replicated system.
 
-- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), the authority domain (membership and authorization), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases), `$mounts` (cross-log dependencies) and `$builders` (build trust).
+- **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), the authority domain (membership and authorization), `$seals` (irreversible immutability), `$keys` (key groups), `$publications` (static releases) and `$builders` (build trust).
 - **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, TreeKEM key trees, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
 - **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
 - **Challengeable derivations:** builds, page publications, state and control snapshots and notary checkpoints are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by signed claims. Clients independently verify the computation and use their own output on a mismatch, and a quorum-confirmed `$builders` challenge sanctions the dishonest signer or the false challenger. See [Derivations, claims, challenges and sanctions](DERIVATIONS.md).
@@ -146,7 +146,7 @@ Kernel : (State, Operation) -> State
 State is a map of named **topics**. The control topic `$reducers` maps specifiers to hash-pinned ES modules or `chronolog-pkg/v1` packages and binds each topic to its reducer and, on private logs, to its key group.
 
 - **Scoped resolution and attenuation:** QuickJS-NG resolves `pkg:<pkgHash>/<path>`, relative imports and per-package `dependencies` (two packages can depend on incompatible versions of a library). Each package receives only the builtins in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
-- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with immutable plan `ctx.views`, `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (on a log with Datalog authority, the grammar's words as `LOG_PROGRAM_CAPABILITIES` defines them: `reader` and `member` hold `read`, `writer` holds `write`, `publisher` holds `bind` (binds programs, publishes releases), `administrator` holds `bind` or `admin`, and `agent` is an agent account's device; `guardian`, `scope:<name>`, authority action names and any other name throw `capability:unknown`), `ctx.reject()`, `ctx.effectId(slot, generation = 0)`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@5`: SHA-256, HMAC-SHA256, canonical application-effect identity, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
+- **Reducer context:** reducers see deep-frozen inputs and a `ctx` with immutable plan `ctx.views`, `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (on a log with Datalog authority, the grammar's words as `LOG_PROGRAM_CAPABILITIES` defines them: `reader` and `member` hold `read`, `writer` holds `write`, `publisher` holds `bind` (binds programs, publishes releases), `administrator` holds `bind` or `admin`, and `agent` is an agent account's device; `guardian`, `scope:<name>`, authority action names and any other name throw `capability:unknown`), `ctx.reject()` and `ctx.effectId(slot, generation = 0)`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@5`: SHA-256, HMAC-SHA256, canonical application-effect identity, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
 - **One deterministic fuel budget:** each fact part runs under its domain's `factFuel` ([CRDT contract](CRDT_CONTRACT.md)). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
 - **Evolving or frozen rules:** a new `bind` fact changes a topic's program at an exact point in its domain's order ([templates](TEMPLATES.md#upgrade-logs-when-the-template-changes)). A `bind` seal on the topic freezes its program for good ([CRDT contract §7](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals)).
@@ -161,7 +161,6 @@ Publication paths must be relative and have valid components. A host can reserve
 
 ### 5. Cross-Log Mounts, Registry & `@chronolog/pack`
 
-- **Mounts (`$mounts`):** `session.mountLog(name, externalSession)` pins a signed snapshot of another log (a package registry, a reference catalog, a team directory). Reducers read it with `ctx.mount(name)` and `ctx.mountQuery(name, topic, input)`.
 - **Registry (`chronolog/registry`):** package registries are ordinary logs (`createRegistryGenesis()`) on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v2` provenance and signed claims.
 - **`@chronolog/pack`:** bundles TypeScript/JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism, ingests tarballs into `chronolog-tree/v1`, writes `chronolog.lock.json`, and emits ready-to-install `chronolog-pkg/v1` DAGs.
 
@@ -258,7 +257,7 @@ On `privateLog: true`, the control topics (`$reducers`, `$seals`, `$keys`, `$pub
 
 ## Standard Modules
 
-Chronolog pins 23 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade by binding a new program, unless a `bind` seal freezes the topic.
+Chronolog pins 22 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade by binding a new program, unless a `bind` seal freezes the topic.
 
 | Category | Module | Purpose |
 | --- | --- | --- |
@@ -266,7 +265,6 @@ Chronolog pins 23 ES modules into public CAS at genesis. They are defaults, not 
 | | `chronolog/keybox` | Shared lockbox rules: suites, suite ranking, `minSuite` checks and box validation. |
 | | `chronolog/reducer` | `defineReducer`: declarative reducers with schema validation, capability and scope checks, hooks and `describe()`. |
 | | `chronolog/publications` | `signedReleases`: static releases referencing public CAS and a `chronolog-tree/v1` `treeRoot`. |
-| | `chronolog/mounts` | `verifiedMounts`: signed snapshots of other logs, queried with `ctx.mountQuery()`. |
 | | `chronolog/builders` | `attestedBuilders`: builder, auditor and verifier keys, challenges resolved by a verifier quorum, sanctions and faults. |
 | **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
 | | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`, `sealRecipientsPolicy`, `groupBoxPolicy`. |
@@ -351,9 +349,6 @@ await session.installPackage({
   alias: 'app/inventory',
   topics: { stock: {} },
 })
-
-// Mount a verified snapshot of a registry log into $mounts
-await session.mountLog('registry', registrySession)
 
 // Serve public CAS subgraphs, attestations and allowlisted release trees from an edge worker
 const mirrorFetch = createCasMirrorHandler({
@@ -454,10 +449,10 @@ pnpm package:pack        # @chronolog/pack
 
 ## Documentation
 
-- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, mounts, builders, signals and snapshot verification.
+- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
 - [Chronolog Datalog Formal Specification](DATALOG_SPEC.md): normative semantics, canonical encoding, prolly-tree proof keys and multi-evaluator parity law for `@chronolog/datalog`.
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
-- [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
+- [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
 - [Lifecycle of a write](authored-operation-set.md): authoring, the returned operation, ordering, reactive views and checkpoints on a page log.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.

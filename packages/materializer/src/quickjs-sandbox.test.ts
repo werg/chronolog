@@ -110,7 +110,6 @@ describe('QuickJsSandbox ctx', () => {
           outcome: [ctx.opOutcome('a'.repeat(64)), ctx.opOutcome('b'.repeat(64)), ctx.opOutcome('c'.repeat(64))],
           lastOp: [ctx.topicLastOpId('t'), ctx.topicLastOpId('u')],
           query: ctx.query('t', { k: 1 }),
-          mount: [ctx.mount('m1'), ctx.mount('m2')],
           config: ctx.config,
           tx, state,
           coercionThrows: (() => { const err = new TypeError('bad key'); try { ctx.topic({ toString() { throw err } }); return 'no-throw' } catch (e) { return e === err } })(),
@@ -127,7 +126,7 @@ describe('QuickJsSandbox ctx', () => {
     context.onTestFinished(() => sandbox.dispose())
     const out = await value(sandbox, input({
       state: { s: 1 }, payload: { p: 2 }, config: { c: 3 },
-      topics: { t: { v: 1 }, $mounts: { mounts: { m1: { topics: {} } } } },
+      topics: { t: { v: 1 } },
       executionState: {
         private: {
           outcomes: new Map<string, 'accepted' | 'rejected'>([['a'.repeat(64), 'accepted'], ['b'.repeat(64), 'rejected']]),
@@ -137,14 +136,13 @@ describe('QuickJsSandbox ctx', () => {
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
+      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,
       outcome: ['accepted', 'rejected', null],
       lastOp: ['f'.repeat(64), null],
       query: { v: 1 },
-      mount: [{ topics: {} }, null],
       config: { c: 3 },
       tx: { ...TX, payload: { p: 2 } }, state: { s: 1 },
       coercionThrows: true,

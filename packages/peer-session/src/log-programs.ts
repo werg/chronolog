@@ -79,7 +79,6 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  * - `vm:invalid_output`, `vm:invalid_reducer_return`: what the program returned is not a valid answer.
  * - `vm:module_load_error`, `vm:module_rejected`, `vm:missing_method:*`: the pinned module does not
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
- * - `execution:external_dependency`: the program reached for something no on-log program has.
  * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
  *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
  * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
@@ -97,7 +96,6 @@ const DETERMINISTIC_SANDBOX_CODES: ReadonlySet<string> = new Set([
   'vm:invalid_reducer_return',
   'vm:module_load_error',
   'vm:module_rejected',
-  'execution:external_dependency',
   'content:undeclared',
 ])
 
