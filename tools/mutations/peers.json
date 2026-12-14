@@ -50,8 +50,8 @@
   {
     "id": "peers-relay-frame-misaddressed",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "if (f.to !== null && (to === null || f.to !== signalRecipientDigest(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')",
-    "replace": "if (f.to !== null && to === null) throw new Error('SIGNAL_RECIPIENT_INVALID')",
+    "find": "if (f.to !== null && (recipient === null || f.to !== signalRecipientDigest(recipient))) throw new Error('SIGNAL_RECIPIENT_INVALID')",
+    "replace": "if (f.to !== null && recipient === null) throw new Error('SIGNAL_RECIPIENT_INVALID')",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   },
@@ -66,7 +66,7 @@
   {
     "id": "peers-newcomer-unanswered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) this.changed()",
+    "find": "    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) { this.#own = null; this.changed() }",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "presence through the relay: a newcomer hears of a member at once, long before the member's next refresh"
@@ -146,8 +146,8 @@
   {
     "id": "peers-signal-forged-remembered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    if (!this.#remember(frame))",
-    "replace": "    } catch {\n      this.#remember(unchecked)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    if (!this.#remember(frame))",
+    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    return this.#admit(frame, source)",
+    "replace": "    } catch {\n      this.#remember(unchecked)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    return this.#admit(frame, source)",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked"
   },
@@ -270,6 +270,30 @@
     "replace": "      if (!Number.isSafeInteger(part.count) || part.count < 0) return false",
     "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
     "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
+  },
+  {
+    "id": "peers-fold-snapshot-short-history-dropped",
+    "source": "packages/peer-session/src/log-session-fold-snapshot.ts",
+    "find": "export const FOLD_SNAPSHOT_MIN_FACTS = 1",
+    "replace": "export const FOLD_SNAPSHOT_MIN_FACTS = 32",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer"
+  },
+  {
+    "id": "peers-checkpoint-tail-unbounded",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (!withdrawnSince && !overdue && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&",
+    "replace": "      if (!withdrawnSince && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "publishes before the interval once the tail reaches CHECKPOINT_TAIL_BOUND times publishEvery facts"
+  },
+  {
+    "id": "peers-checkpoint-interval-never-wakes",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      this.#scheduleCheckpointDue()",
+    "replace": "      void 0",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "publishes what the interval held back once it ends, with no write or notice then"
   },
   {
     "id": "peers-fold-snapshot-unused",
@@ -602,7 +626,7 @@
   {
     "id": "peers-public-checkpoint-inlines-content",
     "source": "packages/peer-session/src/log-session-checkpoints.ts",
-    "find": "  if (isPublic) return { nodes: [], externalPublicRoots: [...roots].sort() }\n",
+    "find": "    out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))\n    return { nodes: out, externalPublicRoots: [...roots].sort() }\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
@@ -984,6 +1008,398 @@
     "test": "a closing session's offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after"
   },
   {
+    "id": "peers-link-authority-status-unrefreshed",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (this.#closed) return\n    this.#emitStatus()\n    void this.#deliverKeysOverLinks().catch(() => {})",
+    "replace": "    if (this.#closed) return\n    void this.#deliverKeysOverLinks().catch(() => {})",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member a link makes a writer hears it at once and takes its key group's key over the link, with no service request on any side"
+  },
+  {
+    "id": "peers-link-authority-keys-undelivered",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (this.#closed) return\n    this.#emitStatus()\n    void this.#deliverKeysOverLinks().catch(() => {})",
+    "replace": "    if (this.#closed) return\n    this.#emitStatus()",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member a link makes a writer hears it at once and takes its key group's key over the link, with no service request on any side"
+  },
+  {
+    "id": "peers-linked-defers-unheld-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }",
+    "replace": "if (entries === null) { this.#kick(0); return }",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds"
+  },
+  {
+    "id": "peers-notice-plain-ids",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "const tag = noticeTag(logId, entry.domain, entry.factId)",
+    "replace": "const tag = entry.factId",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took"
+  },
+  {
+    "id": "peers-notice-private-part-to-guest",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (signal.topic !== LOG_CHANGED_SIGNAL || signal.payload === null || this.#allows(log, principalHex, 'read', log.genesis.logId)) return signal",
+    "replace": "return signal",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took"
+  },
+  {
+    "id": "peers-notice-private-tag-unheld",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (!set.has(entryId)) this.#holdTag(domain, entryId)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry"
+  },
+  {
+    "id": "peers-upload-wraps-again",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (kept !== undefined && kept.group === group && kept.epoch === epoch) return kept.envelope\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry"
+  },
+  {
+    "id": "peers-fact-echoed-to-source",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "if (link.facts !== event.from) link.facts.push(event.domain, ids)",
+    "replace": "link.facts.push(event.domain, ids)",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member sends no fact back over the link it came by"
+  },
+  {
+    "id": "peers-statement-echoed-to-source",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)",
+    "replace": "for (const d of domains) link.facts.pushAnchors(d)",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "a member sends no anchor statement back over the link it came by"
+  },
+  {
+    "id": "peers-statement-to-its-signer",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "session.peerAnchors(domain, ids).filter(s => s.signer !== this.#o.peerKey)",
+    "replace": "session.peerAnchors(domain, ids)",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "sends a peer no anchor statement it signed itself"
+  },
+  {
+    "id": "peers-presence-not-forwarded",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (from !== null) this.#diag.forwarded += 1\n      linkSends.push(",
+    "replace": "      if (from !== null) continue\n      linkSends.push(",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
+  },
+  {
+    "id": "peers-link-live-forgery-delivered",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "          try { plaintext = await opener.open(record) } catch { plaintext = null }\n          if (plaintext !== null) yield plaintext",
+    "replace": "          try { plaintext = await opener.open(record) } catch { plaintext = record }\n          if (plaintext !== null) yield plaintext",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "the live lane: drops forged and replayed records, takes reordered ones inside the window and none behind it"
+  },
+  {
+    "id": "peers-link-replay-accepted",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "    if (this.#order === 'strict') return seq === state.top + 1",
+    "replace": "    if (this.#order === 'strict') return seq > 0",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "the fact lane: records flow in order; a tampered record, a replay or another link's record closes the lane"
+  },
+  {
+    "id": "peers-link-transcript-unbound-session",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "  const party = (p: LinkParty) => [sha256Sync(hexToBytes(p.key)), hexToBytes(p.session), hexToBytes(p.nonce)]",
+    "replace": "  const party = (p: LinkParty) => [sha256Sync(hexToBytes(p.key)), hexToBytes(p.nonce)]",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "binds both parties, both sessions, both SDPs and the log: a spliced transcript yields keys that open nothing"
+  },
+  {
+    "id": "peers-link-rekey-skipped",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "    if (this.#seq >= this.#records || this.#bytes + plaintext.byteLength > this.#maxBytes) this.#rekey()",
+    "replace": "    if (this.#bytes + plaintext.byteLength > this.#maxBytes) this.#rekey()",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "rekeys after its bound: both ends move to the next key, and a record of an erased key is refused"
+  },
+  {
+    "id": "peers-link-frame-forwarded",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    // A link frame reached its recipient: nobody else may take it on the link's word\n    if (!frame.signed) return",
+    "replace": "    // A link frame reached its recipient: nobody else may take it on the link's word\n    if (frame.signed === null) return",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
+  },
+  {
+    "id": "peers-link-frame-session-unchecked",
+    "source": "packages/peer-session/src/log-signal-frame.ts",
+    "find": "  if (sessionHex !== session) throw new LogSignalFrameError('SIGNAL_FRAME_SESSION')",
+    "replace": "  if (sessionHex === null) throw new LogSignalFrameError('SIGNAL_FRAME_SESSION')",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
+  },
+  {
+    "id": "peers-link-frame-reshared",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      } else if (frame.signed) out.push(frame.bytes)\n",
+    "replace": "      } else out.push(frame.bytes)\n",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
+  },
+  {
+    "id": "peers-link-signs-direct-frames",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "  #directLinks(fields: LogSignalFrameFields, toKey: string | null, announce: boolean): LogSignalRoute[] | null {\n    if (announce) return null",
+    "replace": "  #directLinks(fields: LogSignalFrameFields, toKey: string | null, announce: boolean): LogSignalRoute[] | null {\n    if (announce || fields !== null) return null",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "signals and presence to linked members go unsigned under the link key; a frame some member needs forwarded is signed once"
+  },
+  {
+    "id": "peers-link-direct-when-forwarding-needed",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    for (const member of recipients) if (!this.#routes.has(member)) return null",
+    "replace": "    for (const member of recipients) if (this.#routes.size === 0 && !this.#routes.has(member)) return null",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "signals and presence to linked members go unsigned under the link key; a frame some member needs forwarded is signed once"
+  },
+  {
+    "id": "peers-link-inline-open-unauthenticated",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "        ? aes256GcmOpenSync(state.raw, iv, aad, sealed)",
+    "replace": "        ? sealed.subarray(0, sealed.length - 16)",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "rekeys after its bound: both ends move to the next key, and a record of an erased key is refused"
+  },
+  {
+    "id": "peers-checkpoint-node-unchecked",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "    try { await this.#o.session.takePeerCheckpointNodes(complete) } catch { refuse('PEER_FACT_CHECKPOINT_MISMATCH') }",
+    "replace": "    try { await this.#o.session.takePeerCheckpointNodes(complete) } catch { /* taken */ }",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a checkpoint node that does not hash to its name, and a checkpoint nobody asked for, are violations"
+  },
+  {
+    "id": "peers-checkpoint-served-to-nonreader",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "this.#o.selfReads(domain) && this.#o.peerMayRead(domain)\n      ? await this.#o.session.peerCheckpoint",
+    "replace": "this.#o.selfReads(domain)\n      ? await this.#o.session.peerCheckpoint",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "serves a checkpoint only to a peer that may read its domain, with every node its bundle reaches"
+  },
+  {
+    "id": "peers-checkpoint-bundle-unbound",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "claim.stateRoot !== checkpointStateRoot(headerText) || ",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "refuses a peer's checkpoint whose bundle is not the one its claim signs, and reads the domain from the genesis once the wait is over"
+  },
+  {
+    "id": "peers-held-never-released",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      } else if (this.#serviceWaitOver || this.session.host === null) {",
+    "replace": "      } else if (this.session.host === null) {",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "releases the held domains when the service does not answer, once the wait is over, and reads them from the peer"
+  },
+  {
+    "id": "peers-held-released-before-wait",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      } else if (this.#serviceWaitOver || this.session.host === null) {",
+    "replace": "      } else if (this.#serviceWaitOver || this.session.host !== null) {",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "releases the held domains when the service does not answer, once the wait is over, and reads them from the peer"
+  },
+  {
+    "id": "peers-service-wait-unbounded",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      this.#serviceWaitOver = true\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "releases the held domains when the service does not answer, once the wait is over, and reads them from the peer"
+  },
+  {
+    "id": "peers-released-domain-not-reconciled",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      this.session.holdForCheckpoint(domain, false)\n      this.#mesh?.reconcileDomain(domain)\n",
+    "replace": "      this.session.holdForCheckpoint(domain, false)\n",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-installed-checkpoint-not-offered",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (installed !== undefined) this.notePeerCheckpoint(installed.checkpoint)",
+    "replace": "        void installed",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-envelope-not-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      this.#store?.putReceived({ domain, label: env.label, factId: entryFactId({ encryptedEnvelope: env })!, authorTime: env.authorTime ?? 0, encryptedEnvelope: env })",
+    "replace": "      void entryFactId",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-cold-device-silent",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (author === this.publicKeyHex && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true",
+    "replace": "    void this.#serviceAnswered",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "a device that cannot reach the service cold-joins from a peer's checkpoint and folds only the tail, cold and reopened"
+  },
+  {
+    "id": "peers-keyid-signs-whole-key",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "{ byKeyId: this.#host.resolveKey(this.#selfKeyId) === this.#host.publicKeyHex }",
+    "replace": "{ byKeyId: false }",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "a device sends by key id exactly when its own authority lists it; a guest of an open log sends its key"
+  },
+  {
+    "id": "peers-keyid-resolver-trusted",
+    "source": "packages/peer-session/src/log-signal-frame.ts",
+    "find": "resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2 || signalKeyId(resolved) !== keyId)",
+    "replace": "resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "never trusts a resolver: a key that does not hash to the id is unknown, and a listed id signed by another key is forged"
+  },
+  {
+    "id": "peers-keyid-unknown-not-held",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "        this.#unresolved.push({ bytes, source, expiresAtMs: error.expiresAtMs })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first"
+  },
+  {
+    "id": "peers-keyid-relay-unresolved",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "keyId => log.authority.devices.get(`pid:${keyId}`) ?? null)",
+    "replace": "() => null)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "the service relay resolves an id against the log's authority and refuses one it does not list"
+  },
+  {
+    "id": "peers-keyid-carried-before-sent",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) carried.add(key)\n",
+    "replace": "      if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) { carried.add(key); this.#peerHolds.add(key) }\n",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an id the link never carried is a violation, and a message that was never sent carried nothing"
+  },
+  {
+    "id": "peers-keyid-unknown-id-accepted",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      if (known === undefined) fail('PEER_FACT_KEY_UNKNOWN')",
+    "replace": "      if (known === undefined) return value",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an id the link never carried is a violation, and a message that was never sent carried nothing"
+  },
+  {
+    "id": "peers-keyid-link-keys-unseeded",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "      this.#byId.set(this.#id(key), key)\n      this.#peerHolds.add(key)\n",
+    "replace": "      this.#byId.set(this.#id(key), key)\n",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "a key goes whole once per link, then as its id; the two linked devices' keys never go whole"
+  },
+  {
+    "id": "peers-keyid-seeded-without-peer",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "new LinkKeyIds(options.peerKey === undefined ? [] : [options.session.identity.publicKeyHex, options.peerKey])",
+    "replace": "new LinkKeyIds([options.session.identity.publicKeyHex, ...(options.peerKey === undefined ? [] : [options.peerKey])])",
+    "suite": "packages/peer-session/src/log-peer-checkpoint.test.ts",
+    "test": "serves a checkpoint only to a peer that may read its domain, with every node its bundle reaches"
+  },
+  {
+    "id": "peers-chain-refresh-signs",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (this.#announced && own !== null && own.content === content && own.anchor.chain !== undefined) {",
+    "replace": "if (false as boolean) {",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "unchanged refreshes through the relay are ticks: one signature keeps a member present far past its time to live"
+  },
+  {
+    "id": "peers-chain-tick-unchecked",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) return 'forged'\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "lost and reordered ticks, made-up ones and steps revealed before their time change nothing"
+  },
+  {
+    "id": "peers-chain-early-step-taken",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (tick.step > anchor.chain.steps || at > now + LOG_SIGNAL_MAX_SKEW_MS) return 'forged'",
+    "replace": "if (tick.step > anchor.chain.steps) return 'forged'",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "lost and reordered ticks, made-up ones and steps revealed before their time change nothing"
+  },
+  {
+    "id": "peers-chain-stale-not-dropped",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (tick.step <= chain.step) return 'stale'\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "lost and reordered ticks, made-up ones and steps revealed before their time change nothing"
+  },
+  {
+    "id": "peers-chain-newcomer-gets-tick",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "{ this.#own = null; this.changed() }",
+    "replace": "{ this.changed() }",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a member answers a newcomer with a new anchor, not a tick of a chain the newcomer never saw"
+  },
+  {
+    "id": "peers-chain-snapshot-without-anchor",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (chain !== undefined && chain.anchor.expiresAtMs > now) {\n        out.push(chain.anchor.bytes)\n",
+    "replace": "      if (chain !== undefined && chain.anchor.expiresAtMs > now) {\n",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a tick of a chain the receiver never saw is dropped; the presence snapshot carries the anchor with its newest tick"
+  },
+  {
+    "id": "peers-chain-relay-unchecked",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "the service relay takes a tick only for a chain it carried, once, at its time, hashing back"
+  },
+  {
+    "id": "peers-chain-relay-replayed",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (tick.step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "the service relay takes a tick only for a chain it carried, once, at its time, hashing back"
+  },
+  {
+    "id": "peers-relayed-signal-whole-keys",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "from: signalKeyId(author), to: recipient === null ? null : signalKeyId(recipient),",
+    "replace": "from: author, to: recipient,",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-relayed-signal-watch-by-key",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const signerId = signalKeyId(signerHex)\n",
+    "replace": "    const signerId = signerHex\n",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
     "id": "peers-time-travel-past-checkpoint-unused",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "    for (const c of [...(base ? [base] : []), ...(this.#pastCheckpoints.get(domain) ?? [])]) {",
@@ -1050,15 +1466,15 @@
   {
     "id": "peers-tab-own-frame-not-posted",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)\n    this.#toSiblings(frame)\n",
-    "replace": "    const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)\n",
+    "find": "    const frame = this.#paused ? null : await this.#send(draft, to)\n    this.#toSiblings(draft, frame)\n",
+    "replace": "    const frame = this.#paused ? null : await this.#send(draft, to)\n",
     "suite": "packages/peer-session/src/log-network-pause.test.ts",
     "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
   },
   {
     "id": "peers-tab-hello-unanswered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "      if (frame !== null) this.#siblings?.postMessage({ v: 1, f: frame.bytes })\n",
+    "find": "      const frames = this.presence.siblingFrames()\n      if (frames === null) this.presence.changed()\n      else for (const bytes of frames) this.#postSiblings(bytes)\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-network-pause.test.ts",
     "test": "hear each other's signals and presence over the sibling channel, which a tab never forwards to its links"
@@ -1074,8 +1490,8 @@
   {
     "id": "peers-network-pause-relays-signals",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    if (!this.#paused) await this.#route(frame, null, to)\n",
-    "replace": "    await this.#route(frame, null, to)\n",
+    "find": "    const frame = this.#paused ? null : await this.#send(draft, to)\n",
+    "replace": "    const frame = await this.#send(draft, to)\n",
     "suite": "packages/peer-session/src/log-network-pause.test.ts",
     "test": "pause closes the links, dials no one and keeps writes and signals off the network, and the status says so; resume links, syncs and signals again"
   },
@@ -1134,5 +1550,45 @@
     "replace": "      const flags = 0\n",
     "suite": "packages/transport-webrtc/src/renegotiation.test.ts",
     "test": "sends a message up to the stream limit in packets the peer takes, and receives it whole"
+  },
+  {
+    "id": "peers-tab-link-frame-unsigned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#siblingsHeard) return\n    this.#postSiblings(this.#sign(fields).bytes)\n",
+    "replace": "    if (!this.#siblingsHeard) return\n",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "what went to links alone, unsigned, reaches a sibling tab signed once; a lone tab signs nothing for the channel"
+  },
+  {
+    "id": "peers-tab-lone-signs",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#siblingsHeard) return\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "what went to links alone, unsigned, reaches a sibling tab signed once; a lone tab signs nothing for the channel"
+  },
+  {
+    "id": "peers-addressed-recipient-whole-key",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "id !== null && this.#host.resolveKey(id) === to ? id : to)",
+    "replace": "to)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an addressed frame goes to the relay with a listed recipient's key id, an unlisted one's whole key"
+  },
+  {
+    "id": "peers-addressed-recipient-id-trusted",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "id !== null && this.#host.resolveKey(id) === to ? id : to)",
+    "replace": "id ?? to)",
+    "suite": "packages/peer-session/src/log-key-ids.test.ts",
+    "test": "an addressed frame goes to the relay with a listed recipient's key id, an unlisted one's whole key"
+  },
+  {
+    "id": "peers-relay-recipient-id-unlisted",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (to !== null && recipient === null) throw new Error('SIGNAL_RECIPIENT_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   }
 ]

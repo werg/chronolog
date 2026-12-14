@@ -9,13 +9,25 @@
  * lacks (`facts`, `envelopes`, `anchors`) and asks for what it lacks (`want`).
  *
  * After that, each side pushes new facts and statements as they arrive (its own writes and
- * statements, and what other links gave it), at most once per link and item.
+ * statements, and what other links gave it), at most once per link and item. A member who keys a
+ * group hands the peer the lockboxes it sealed to it (`lockboxes`), so a member a link admitted
+ * reads at once, with no service request.
  *
  * Program bodies (docs/SOVEREIGN_DOMAINS.md §4): a member asks a peer for a body a registry entry
  * names by ref (`body-want`); the peer answers with its bytes in chunks (`body`) or that it has none
  * (`body-none`). A peer serves only bodies its log's registry names and it holds itself (never one
  * it would fetch), within a byte budget per link; the asker checks the bytes against the ref before
  * anything uses them, and a wrong body is a violation.
+ *
+ * Checkpoints (docs/FINALITY.md, "Checkpoints from peers"): a device that holds nothing of a domain
+ * asks a linked peer for the checkpoint it offers (`ckpt-want`); the peer answers with the signed
+ * claim and where its bundle is (`ckpt`), then every content node the bundle's parts reach, in
+ * slices (`ckpt-nodes`: a private domain's bundle as the ciphertext the service holds), or that it
+ * offers none (`ckpt-none`). The asker stores each node only if it hashes to its name, reads the
+ * bundle from its own store and installs it through the same checks as one from the service
+ * (`LogSession.installCheckpoints`): the claim's signature, its cut inside the authority's final
+ * prefix, the claimer an owner or admin there, and the bundle hashing to the claimed root. A peer
+ * is asked only for a domain both may read, and serves only a checkpoint it installed or published.
  *
  * Nothing from a peer is trusted: public facts need their author's signature, private facts travel
  * only as envelopes (ciphertext) and are opened with the group's key, statements need their
@@ -24,7 +36,14 @@
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
  * Wire: each message is `encodeLogWire` JSON, `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
+ *
+ * Key ids (`LinkKeyIds`): a fact's or envelope's author key and a statement's signer key go whole
+ * the first time the link carries them, then as the key's 32-byte id (its principal id). Both ends
+ * start knowing the two linked devices' keys. The receiver puts each key back before anything else
+ * reads the message, so what is checked, stored and re-shared is the fact as signed; an id it never
+ * received is a violation.
  */
+import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import type { PeerFrameLane } from '@chronolog/records'
@@ -32,6 +51,8 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { programRef } from './program-bodies.js'
 import type { LogSession } from './log-session.js'
 import type { AnchorStatement } from './log-anchors.js'
+import type { GroupLockbox } from './log-session-identity.js'
+import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
 
 export const PEER_FACT_PROTOCOL_VERSION = 2
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
@@ -58,6 +79,26 @@ const MAX_BODY_REQUESTS = 4
 /** How long a link waits for a body before taking the peer's silence as `body-none`. */
 export const PEER_BODY_TIMEOUT_MS = 10_000
 
+/** Most content bytes of one checkpoint a link carries (the bundle decoder's own bound). */
+export const PEER_CHECKPOINT_MAX_BYTES = 128 << 20
+/** Checkpoint bytes a link serves its peer per `PEER_BODY_WINDOW_MS`; past it the peer is told `ckpt-none`. */
+export const PEER_CHECKPOINT_BUDGET_BYTES = 128 << 20
+/** How long an asker waits for the next message of a checkpoint before taking the peer's silence as `ckpt-none`. */
+export const PEER_CHECKPOINT_IDLE_MS = 10_000
+/** Most content nodes and bundle parts of one checkpoint. */
+const MAX_CHECKPOINT_NODES = 1 << 18
+const MAX_CHECKPOINT_PARTS = 1024
+/** Bytes of node slices per `ckpt-nodes` message. */
+const CHECKPOINT_SLICE_BYTES = 512 * 1024
+
+/** A slice of one content node of a checkpoint bundle: `bytes` from offset `at` of its `total`. */
+export interface CheckpointNodeSlice {
+  readonly hash: string
+  readonly at: number
+  readonly total: number
+  readonly bytes: Uint8Array
+}
+
 /** `f`: facts; `a`: anchor statements. */
 type ItemSet = 'f' | 'a'
 export type PeerFactMessage =
@@ -74,6 +115,15 @@ export type PeerFactMessage =
   | { readonly v: 2; readonly t: 'body'; readonly ref: string; readonly at: number; readonly total: number; readonly bytes: Uint8Array }
   /** The peer has no body `ref` to give (it holds none, the registry names none, or its budget is spent). */
   | { readonly v: 2; readonly t: 'body-none'; readonly ref: string }
+  /** Group keys sealed to the receiving member (opened and checked against the log there). */
+  | { readonly v: 2; readonly t: 'lockboxes'; readonly lockboxes: readonly GroupLockbox[] }
+  /** Ask for the checkpoint the peer offers of domain `d`. */
+  | { readonly v: 2; readonly t: 'ckpt-want'; readonly d: string }
+  /** The checkpoint of `d`: its claim and bundle location, then `count` content nodes in `ckpt-nodes` messages. */
+  | { readonly v: 2; readonly t: 'ckpt'; readonly d: string; readonly cp: LogCheckpoint; readonly count: number }
+  | { readonly v: 2; readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
+  /** The peer offers no checkpoint of `d` (none held, the domain is not one the asker may read, or the budget is spent). */
+  | { readonly v: 2; readonly t: 'ckpt-none'; readonly d: string }
 
 /** Thrown for a message that breaks the protocol: the link is closed. */
 export class PeerFactProtocolError extends Error {
@@ -148,15 +198,136 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       if (n < 1 || n > PEER_BODY_MAX_BYTES || bytes.byteLength < 1 || bytes.byteLength > PEER_BODY_CHUNK_BYTES || a < 0 || a + bytes.byteLength > n) fail('PEER_FACT_BODY_INVALID')
       return { v: 2, t: 'body', ref, at: a, total: n, bytes }
     }
+    case 'lockboxes': {
+      const lockboxes = list('lockboxes', BATCH_ITEMS)
+      if (!lockboxes.every(lb => isRecord(lb) && lb.encapsulatedKey instanceof Uint8Array && lb.ciphertext instanceof Uint8Array)) fail('PEER_FACT_LOCKBOX_INVALID')
+      return { v: 2, t: 'lockboxes', lockboxes: lockboxes as unknown as GroupLockbox[] }
+    }
+    case 'ckpt-want':
+    case 'ckpt-none':
+      return { v: 2, t: value.t, d: domain() }
+    case 'ckpt': {
+      const d = domain()
+      const { cp, count } = value
+      if (!Number.isSafeInteger(count) || (count as number) < 1 || (count as number) > MAX_CHECKPOINT_NODES || !isLogCheckpoint(cp)) fail('PEER_FACT_CHECKPOINT_INVALID')
+      return { v: 2, t: 'ckpt', d, cp, count: count as number }
+    }
+    case 'ckpt-nodes': {
+      const d = domain()
+      const nodes = list('nodes', BATCH_ITEMS)
+      for (const n of nodes) {
+        if (!isRecord(n) || typeof n.hash !== 'string' || !FACT_ID.test(n.hash) || !(n.bytes instanceof Uint8Array) || !Number.isSafeInteger(n.at) || !Number.isSafeInteger(n.total)) fail('PEER_FACT_CHECKPOINT_INVALID')
+        const at = n.at as number, total = n.total as number
+        if (total < 1 || total > PEER_CHECKPOINT_MAX_BYTES || n.bytes.byteLength < 1 || at < 0 || at + n.bytes.byteLength > total) fail('PEER_FACT_CHECKPOINT_INVALID')
+      }
+      return { v: 2, t: 'ckpt-nodes', d, nodes: nodes as unknown as CheckpointNodeSlice[] }
+    }
     default:
       return fail('PEER_FACT_MESSAGE_UNKNOWN')
   }
+}
+
+/** The shape of a checkpoint a peer sent (its content is checked on install). */
+function isLogCheckpoint(cp: unknown): cp is LogCheckpoint {
+  if (!isRecord(cp) || !isRecord(cp.claim) || !isRecord(cp.bundle) || !Number.isSafeInteger(cp.throughMs) || typeof cp.stateRoot !== 'string') return false
+  const { claim, bundle } = cp
+  if (claim.v !== 1 || typeof claim.logId !== 'string' || typeof claim.domain !== 'string' || !Number.isSafeInteger(claim.throughMs) ||
+    typeof claim.stateRoot !== 'string' || !(claim.signer instanceof Uint8Array) || !(claim.signature instanceof Uint8Array)) return false
+  const { roots, refs } = bundle
+  return Array.isArray(roots) && Array.isArray(refs) && roots.length >= 1 && roots.length <= MAX_CHECKPOINT_PARTS && refs.length === roots.length &&
+    roots.every(r => typeof r === 'string' && FACT_ID.test(r))
 }
 
 export function encodePeerFactMessage(message: PeerFactMessage): Uint8Array {
   const bytes = new TextEncoder().encode(encodeLogWire(message))
   if (bytes.byteLength > PEER_FACT_MAX_MESSAGE_BYTES) fail('PEER_FACT_MESSAGE_TOO_LARGE')
   return bytes
+}
+
+const KEY_BYTES = 1952
+const KEY_ID_BYTES = 32
+/** Keys a link remembers per direction (both ends count alike); past it, keys go whole. */
+const LINK_KEY_IDS = 1024
+
+/**
+ * The keys one link has carried, per direction: a key the other end holds goes as its id. The
+ * lane is reliable and ordered, so both ends agree on what was carried; a message that fails to
+ * encode carries nothing (`compress` returns what to `commit` once it is sent).
+ */
+export class LinkKeyIds {
+  /** Keys (hex) the peer holds: the two linked devices', and each this end sent whole. */
+  readonly #peerHolds = new Set<string>()
+  /** Keys this end received or started with, by id (hex). */
+  readonly #byId = new Map<string, string>()
+  readonly #ids = new Map<string, string>()
+
+  constructor(keys: readonly string[]) {
+    for (const key of new Set(keys)) {
+      this.#byId.set(this.#id(key), key)
+      this.#peerHolds.add(key)
+    }
+  }
+
+  #id(key: string): string {
+    let id = this.#ids.get(key)
+    if (id === undefined) {
+      if (this.#ids.size >= 4096) this.#ids.clear()
+      id = principalIdHexSync(hexToBytes(key))
+      this.#ids.set(key, id)
+    }
+    return id
+  }
+
+  #learn(key: string): void {
+    if (this.#byId.size < LINK_KEY_IDS) this.#byId.set(this.#id(key), key)
+  }
+
+  /** `message` with each key the peer holds as its id, and the keys it carries whole. */
+  compress(message: PeerFactMessage): { readonly message: PeerFactMessage; readonly carried: readonly string[] } {
+    const carried = new Set<string>()
+    // A key goes whole once (its first place in the message), then as its id
+    const short = (key: string): string | null => {
+      if (key.length !== KEY_BYTES * 2) return null
+      if (this.#peerHolds.has(key) || carried.has(key)) return this.#id(key)
+      // The peer remembers as many keys as this end counts, in the order they were carried
+      if (this.#peerHolds.size + carried.size < LINK_KEY_IDS) carried.add(key)
+      return null
+    }
+    const bytes = (key: Uint8Array | null | undefined): Uint8Array | null | undefined => {
+      if (!(key instanceof Uint8Array) || key.length !== KEY_BYTES) return key
+      const id = short(bytesToHex(key))
+      return id === null ? key : hexToBytes(id)
+    }
+    let out: PeerFactMessage = message
+    if (message.t === 'facts') out = { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
+    else if (message.t === 'envelopes') out = { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) ?? null })) }
+    else if (message.t === 'anchors') out = { ...message, statements: message.statements.map(a => ({ ...a, signer: short(a.signer) ?? a.signer })) }
+    return { message: out, carried: [...carried] }
+  }
+
+  /** The keys a sent message carried whole: the peer holds them from now on. */
+  commit(carried: readonly string[]): void {
+    for (const key of carried) this.#peerHolds.add(key)
+  }
+
+  /** `message` with each id put back as its key; `PEER_FACT_KEY_UNKNOWN` for an id the link never carried. */
+  expand(message: PeerFactMessage): PeerFactMessage {
+    const key = (value: string): string => {
+      if (value.length === KEY_BYTES * 2) { this.#learn(value); return value }
+      if (value.length !== KEY_ID_BYTES * 2) return value
+      const known = this.#byId.get(value)
+      if (known === undefined) fail('PEER_FACT_KEY_UNKNOWN')
+      return known
+    }
+    const bytes = (value: unknown): unknown => {
+      if (!(value instanceof Uint8Array) || (value.length !== KEY_BYTES && value.length !== KEY_ID_BYTES)) return value
+      return hexToBytes(key(bytesToHex(value)))
+    }
+    if (message.t === 'facts') return { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
+    if (message.t === 'envelopes') return { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) as Uint8Array | null })) }
+    if (message.t === 'anchors') return { ...message, statements: message.statements.map(a => ({ ...a, signer: typeof a.signer === 'string' ? key(a.signer) : a.signer })) }
+    return message
+  }
 }
 
 /** Counters of one link's fact traffic. */
@@ -167,11 +338,16 @@ export interface PeerFactStats {
   readonly factsReceived: number
   /** Facts this device sent the peer. */
   readonly factsSent: number
+  /** Anchor statements this device sent the peer. */
+  readonly statementsSent: number
   /** Facts or statements the peer sent that failed validation. */
   readonly rejected: number
   /** Program body bytes this device served the peer, and took from it (checked against their refs). */
   readonly bodyBytesSent: number
   readonly bodyBytesReceived: number
+  /** Checkpoint content bytes this device served the peer, and took from it (each node checked against its hash). */
+  readonly checkpointBytesSent: number
+  readonly checkpointBytesReceived: number
 }
 
 export interface PeerFactLinkOptions {
@@ -184,6 +360,8 @@ export interface PeerFactLinkOptions {
   /** The lower key of the pair starts each reconciliation. */
   readonly initiator: boolean
   readonly signal: AbortSignal
+  /** The linked peer's device key: it holds its own key and this device's from the handshake (`LinkKeyIds`). */
+  readonly peerKey?: string
   /** Signed presence frames the peer sent on open. */
   readonly onPresence?: (frames: readonly Uint8Array[]) => void
   /** A protocol violation or invalid fact: the caller closes the link. */
@@ -192,6 +370,20 @@ export interface PeerFactLinkOptions {
   readonly now?: () => number
   /** Body bytes served per window (default `PEER_BODY_BUDGET_BYTES`). */
   readonly bodyBudgetBytes?: number
+}
+
+/** A checkpoint being received: its claim, the nodes still to come, and who waits for it. */
+interface CheckpointRequest {
+  waiting: ((checkpoint: LogCheckpoint | null) => void) | null
+  checkpoint: LogCheckpoint | null
+  /** Nodes announced, and taken (stored, checked against their hashes). */
+  count: number
+  taken: number
+  bytes: number
+  /** The node being received: its slices in order. */
+  partial: { hash: string; total: number; received: number; chunks: Uint8Array[] } | null
+  /** Restart the idle timer (a message of this checkpoint arrived). */
+  alive: () => void
 }
 
 /** A body being received: its chunks in order, and who waits for it. */
@@ -222,24 +414,74 @@ export class PeerFactLink {
   #receivedMessages = 0
   #factsReceived = 0
   #factsSent = 0
+  #statementsSent = 0
   #rejected = 0
   #closed = false
   readonly #bodies = new Map<string, BodyRequest>()
   #bodyBytesSent = 0
   #bodyBytesReceived = 0
+  #checkpointBytesSent = 0
+  #checkpointBytesReceived = 0
   /** Body bytes served in the current budget window, and when it started. */
   #budgetUsed = 0
   #budgetSince = Number.NEGATIVE_INFINITY
+  readonly #checkpoints = new Map<string, CheckpointRequest>()
+  /** Checkpoint bytes served in the current budget window, and when it started. */
+  #checkpointBudgetUsed = 0
+  #checkpointBudgetSince = Number.NEGATIVE_INFINITY
+
+  readonly #keys: LinkKeyIds
 
   constructor(options: PeerFactLinkOptions) {
     this.#o = options
+    // Both ends know both keys only from a handshake that named the peer: without one, nothing is assumed
+    this.#keys = new LinkKeyIds(options.peerKey === undefined ? [] : [options.session.identity.publicKeyHex, options.peerKey])
     options.signal.addEventListener('abort', () => { this.#closed = true; this.#endBodies(); this.#wakeIdle() }, { once: true })
+  }
+
+  /**
+   * Ask the peer for the checkpoint it offers of `domain`: its claim and bundle location once every
+   * content node the bundle reaches is in this device's CAS (each checked against its hash), or
+   * null at once when the peer offers none, the link closes, one is already being asked for,
+   * `signal` aborts, or the peer stays silent `idleMs` between messages. Never throws. The
+   * checkpoint itself is not checked here: install it with `LogSession.installCheckpoints`.
+   */
+  fetchCheckpoint(domain: string, options: { readonly idleMs?: number; readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): Promise<LogCheckpoint | null> {
+    if (this.#closed || options.signal?.aborted === true || this.#checkpoints.has(domain) || this.#o.session.peerDomain(domain) === undefined) return Promise.resolve(null)
+    return new Promise<LogCheckpoint | null>(resolve => {
+      const idleMs = options.idleMs ?? options.timeoutMs ?? PEER_CHECKPOINT_IDLE_MS
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const giveUp = () => {
+        // The peer may still answer: what it sends then is taken and dropped
+        if (request.waiting === finish) request.waiting = null
+        finish(null)
+      }
+      const alive = () => {
+        if (timer !== null) clearTimeout(timer)
+        timer = setTimeout(giveUp, idleMs)
+        ;(timer as { unref?: () => void }).unref?.()
+      }
+      let done = false
+      const finish = (checkpoint: LogCheckpoint | null) => {
+        if (done) return
+        done = true
+        if (timer !== null) clearTimeout(timer)
+        options.signal?.removeEventListener('abort', giveUp)
+        resolve(checkpoint)
+      }
+      const request: CheckpointRequest = { waiting: finish, checkpoint: null, count: 0, taken: 0, bytes: 0, partial: null, alive }
+      options.signal?.addEventListener('abort', giveUp, { once: true })
+      alive()
+      this.#checkpoints.set(domain, request)
+      this.#send({ v: 2, t: 'ckpt-want', d: domain })
+    })
   }
 
   get stats(): PeerFactStats {
     return {
-      sentMessages: this.#sentMessages, receivedMessages: this.#receivedMessages, factsReceived: this.#factsReceived, factsSent: this.#factsSent,
+      sentMessages: this.#sentMessages, receivedMessages: this.#receivedMessages, factsReceived: this.#factsReceived, factsSent: this.#factsSent, statementsSent: this.#statementsSent,
       rejected: this.#rejected, bodyBytesSent: this.#bodyBytesSent, bodyBytesReceived: this.#bodyBytesReceived,
+      checkpointBytesSent: this.#checkpointBytesSent, checkpointBytesReceived: this.#checkpointBytesReceived,
     }
   }
 
@@ -282,6 +524,9 @@ export class PeerFactLink {
     const requests = [...this.#bodies.values()]
     this.#bodies.clear()
     for (const request of requests) request.waiting?.(null)
+    const checkpoints = [...this.#checkpoints.values()]
+    this.#checkpoints.clear()
+    for (const request of checkpoints) request.waiting?.(null)
   }
 
   /** Domains both sides of the link read. */
@@ -331,6 +576,18 @@ export class PeerFactLink {
     void this.#sendItems(domain, 'a', ids)
   }
 
+  /** Hand the peer group keys sealed to it (the caller picks those whose recipient is the peer). */
+  sendLockboxes(lockboxes: readonly GroupLockbox[]): void {
+    if (this.#closed) return
+    for (const batch of batches(lockboxes)) this.#send({ v: 2, t: 'lockboxes', lockboxes: batch })
+  }
+
+  /** Reconcile every domain both sides read again (this device just gained a group's key). */
+  reconcileShared(): void {
+    if (this.#closed) return
+    for (const domain of this.#shared()) this.reconcile(domain)
+  }
+
   /** Send signed presence frames (on open: the current set). */
   sendPresence(frames: readonly Uint8Array[]): void {
     for (let at = 0; at < frames.length; at += MAX_PRESENCE_FRAMES) this.#send({ v: 2, t: 'presence', frames: frames.slice(at, at + MAX_PRESENCE_FRAMES) })
@@ -361,7 +618,9 @@ export class PeerFactLink {
   #send(message: PeerFactMessage): void {
     if (this.#closed) return
     let bytes: Uint8Array
-    try { bytes = encodePeerFactMessage(message) } catch { return }
+    const { message: wire, carried } = this.#keys.compress(message)
+    try { bytes = encodePeerFactMessage(wire) } catch { return }
+    this.#keys.commit(carried)
     this.#sendTail = this.#track(this.#sendTail.then(async () => {
       if (this.#closed) return
       await this.#o.lane.send(bytes, { signal: this.#o.signal })
@@ -373,8 +632,10 @@ export class PeerFactLink {
     await this.#track((async () => {
       const session = this.#o.session
       if (set === 'a') {
-        const statements = session.peerAnchors(domain, ids)
+        // Not the peer's own statements: it holds them
+        const statements = session.peerAnchors(domain, ids).filter(s => s.signer !== this.#o.peerKey)
         for (const id of ids) this.#peerHas.add(`a:${id}`)
+        this.#statementsSent += statements.length
         for (const batch of batches(statements)) this.#send({ v: 2, t: 'anchors', d: domain, statements: batch })
         return
       }
@@ -390,7 +651,7 @@ export class PeerFactLink {
     try {
       for await (const bytes of this.#o.lane.frames(this.#o.signal)) {
         this.#receivedMessages += 1
-        const message = decodePeerFactMessage(bytes)
+        const message = this.#keys.expand(decodePeerFactMessage(bytes))
         await this.#track(this.#handle(message))
       }
     } catch (error) {
@@ -428,6 +689,32 @@ export class PeerFactLink {
       case 'body':
         this.#receiveBody(message)
         return
+      case 'ckpt-want':
+        await this.#serveCheckpoint(message.d)
+        return
+      case 'ckpt-none': {
+        const request = this.#checkpoints.get(message.d)
+        if (request === undefined || request.checkpoint !== null) fail('PEER_FACT_CHECKPOINT_UNASKED')
+        this.#checkpoints.delete(message.d)
+        request.waiting?.(null)
+        return
+      }
+      case 'ckpt': {
+        const request = this.#checkpoints.get(message.d)
+        if (request === undefined || request.checkpoint !== null) fail('PEER_FACT_CHECKPOINT_UNASKED')
+        if (message.cp.claim.domain !== message.d) {
+          this.#checkpoints.delete(message.d)
+          request.waiting?.(null)
+          fail('PEER_FACT_CHECKPOINT_INVALID')
+        }
+        request.checkpoint = message.cp
+        request.count = message.count
+        request.alive()
+        return
+      }
+      case 'ckpt-nodes':
+        await this.#receiveCheckpointNodes(message)
+        return
       case 'neg': {
         if (!this.#accepts(message.d)) return
         const key = `${message.s}:${message.d}`
@@ -463,14 +750,14 @@ export class PeerFactLink {
         return
       case 'anchors': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerAnchors(message.d, message.statements)
+        const result = await session.ingestPeerAnchors(message.d, message.statements, this)
         for (const id of result.accepted) this.#peerHas.add(`a:${id}`)
         this.#reject(result.rejected)
         return
       }
       case 'facts': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerFacts(message.d, message.facts)
+        const result = await session.ingestPeerFacts(message.d, message.facts, this)
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected)
@@ -478,9 +765,14 @@ export class PeerFactLink {
       }
       case 'envelopes': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerEnvelopes(message.d, message.envelopes)
+        const result = await session.ingestPeerEnvelopes(message.d, message.envelopes, this)
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
+        this.#reject(result.rejected)
+        return
+      }
+      case 'lockboxes': {
+        const result = await session.ingestPeerLockboxes(message.lockboxes)
         this.#reject(result.rejected)
         return
       }
@@ -504,6 +796,80 @@ export class PeerFactLink {
     for (let at = 0; at < bytes.byteLength; at += PEER_BODY_CHUNK_BYTES) {
       this.#send({ v: 2, t: 'body', ref, at, total: bytes.byteLength, bytes: bytes.subarray(at, at + PEER_BODY_CHUNK_BYTES) })
     }
+  }
+
+  /** Serve the checkpoint this device offers of `domain`, to a peer that may read the domain, within the budget. */
+  async #serveCheckpoint(domain: string): Promise<void> {
+    const offered = this.#o.session.peerDomain(domain) !== undefined && this.#o.selfReads(domain) && this.#o.peerMayRead(domain)
+      ? await this.#o.session.peerCheckpoint(domain, PEER_CHECKPOINT_MAX_BYTES)
+      : null
+    const now = (this.#o.now ?? Date.now)()
+    if (now - this.#checkpointBudgetSince >= PEER_BODY_WINDOW_MS) {
+      this.#checkpointBudgetSince = now
+      this.#checkpointBudgetUsed = 0
+    }
+    const bytes = offered?.nodes.reduce((n, node) => n + node.encoded.byteLength, 0) ?? 0
+    if (offered === null || offered.nodes.length === 0 || offered.nodes.length > MAX_CHECKPOINT_NODES || this.#checkpointBudgetUsed + bytes > PEER_CHECKPOINT_BUDGET_BYTES) {
+      this.#send({ v: 2, t: 'ckpt-none', d: domain })
+      return
+    }
+    this.#checkpointBudgetUsed += bytes
+    this.#checkpointBytesSent += bytes
+    this.#send({ v: 2, t: 'ckpt', d: domain, cp: offered.checkpoint, count: offered.nodes.length })
+    let batch: CheckpointNodeSlice[] = []
+    let batchBytes = 0
+    const flush = () => {
+      if (batch.length > 0) this.#send({ v: 2, t: 'ckpt-nodes', d: domain, nodes: batch })
+      batch = []
+      batchBytes = 0
+    }
+    for (const node of offered.nodes) {
+      const total = node.encoded.byteLength
+      for (let at = 0; at < total; at += CHECKPOINT_SLICE_BYTES) {
+        const slice = node.encoded.subarray(at, Math.min(total, at + CHECKPOINT_SLICE_BYTES))
+        if (batch.length >= BATCH_ITEMS || (batch.length > 0 && batchBytes + slice.byteLength > CHECKPOINT_SLICE_BYTES)) flush()
+        batch.push({ hash: node.hash, at, total, bytes: slice })
+        batchBytes += slice.byteLength
+      }
+    }
+    flush()
+  }
+
+  /** Slices of the nodes of a checkpoint this device asked for, in order; each node is stored only if it hashes to its name. */
+  async #receiveCheckpointNodes(message: Extract<PeerFactMessage, { readonly t: 'ckpt-nodes' }>): Promise<void> {
+    const request = this.#checkpoints.get(message.d)
+    if (request === undefined || request.checkpoint === null) fail('PEER_FACT_CHECKPOINT_UNASKED')
+    const refuse = (code: string): never => {
+      this.#checkpoints.delete(message.d)
+      request.waiting?.(null)
+      this.#rejected += 1
+      return fail(code)
+    }
+    request.alive()
+    const complete: TransferredCasNode[] = []
+    for (const slice of message.nodes) {
+      if (request.taken + complete.length >= request.count) refuse('PEER_FACT_CHECKPOINT_INVALID')
+      let partial = request.partial
+      if (partial === null) {
+        if (slice.at !== 0) refuse('PEER_FACT_CHECKPOINT_INVALID')
+        partial = request.partial = { hash: slice.hash, total: slice.total, received: 0, chunks: [] }
+      } else if (partial.hash !== slice.hash || partial.total !== slice.total || partial.received !== slice.at) refuse('PEER_FACT_CHECKPOINT_INVALID')
+      request.bytes += slice.bytes.byteLength
+      if (request.bytes > PEER_CHECKPOINT_MAX_BYTES) refuse('PEER_FACT_CHECKPOINT_TOO_LARGE')
+      partial.chunks.push(slice.bytes)
+      partial.received += slice.bytes.byteLength
+      if (partial.received < partial.total) continue
+      const encoded = partial.chunks.length === 1 ? partial.chunks[0]! : concat(partial.chunks, partial.total)
+      complete.push({ hash: partial.hash, encoded, partition: 'public' })
+      request.partial = null
+    }
+    // Checked against their hashes before anything reads them; a wrong node is a violation
+    try { await this.#o.session.takePeerCheckpointNodes(complete) } catch { refuse('PEER_FACT_CHECKPOINT_MISMATCH') }
+    request.taken += complete.length
+    this.#checkpointBytesReceived += complete.reduce((n, node) => n + node.encoded.byteLength, 0)
+    if (request.taken < request.count) return
+    this.#checkpoints.delete(message.d)
+    request.waiting?.(request.checkpoint)
   }
 
   /** A chunk of a body this device asked for, in order; the whole body must hash to its ref. */
@@ -542,6 +908,16 @@ export class PeerFactLink {
   }
 }
 
+function concat(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
 function batches<T>(items: readonly T[]): T[][] {
   const out: T[][] = []
   let current: T[] = []
@@ -573,8 +949,8 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
     return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
   }
   const aLower = a.identity.publicKeyHex < b.identity.publicKeyHex
-  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: aLower, signal })
-  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !aLower, signal })
+  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: aLower, signal, peerKey: b.identity.publicKeyHex })
+  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !aLower, signal, peerKey: a.identity.publicKeyHex })
   la.start()
   lb.start()
   try {

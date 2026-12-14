@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import type { ForeignImportCut, VerificationPolicy, VerifySetting } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainFoldEngine, FoldInterruption } from '@chronolog/kernel'
 import {
@@ -53,7 +53,7 @@ export interface LogSessionDerivationsAccess {
   readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>
   /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
   readonly abortable: Map<string, AbortSignal>
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
+  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>

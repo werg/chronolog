@@ -90,13 +90,13 @@ function hold(m: Meter, now: () => number, delta: number): void {
   m.maxHeld = Math.max(m.maxHeld, m.held)
 }
 
-type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
 
 /** The service's pushed streams, as a deployed host serves them over sockets. */
 function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
   }
   return watchers
 }
@@ -132,7 +132,7 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
       onSignals(first)
       let cursor = first.cursor
       const w = {
-        logId: request.logId, signerHex: first.signerHex,
+        logId: request.logId, signerId: first.signerId,
         push: (signals: readonly RelayedSignal[]) => {
           m.pushed += 1
           cursor = Math.max(cursor, ...signals.map(x => x.seq))

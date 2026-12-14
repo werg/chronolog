@@ -74,6 +74,7 @@ results for each revision.
 | `key_exposure.pv` | Authenticated exposure-event correspondence | Acceptance implies an issued notice with the same scope/recipient or compromise of that epoch key |
 | `mlkem_secrecy.pv` | Epoch-key secrecy under a pure ideal KEM | The recipient secret remains uncompromised |
 | `group_recipient.pv` | Epoch and message secrecy | Former member knows the old epoch key plus derived recipient secrets for three other contexts. Each changes one of the scope log, group and epoch fields of `deriveEpochRecipientKeyPair`. |
+| `link_key.pv` | Link-data secrecy, offerer-to-answerer agreement on transcript and key, answerer key confirmation | Peer link keys (`log-link.ts`): an ML-KEM-768 exchange inside the ML-DSA-signed offer and answer, the key bound to the log, both device keys, both nonces, both SDPs and the KEM messages; any number of attempts, with the honest peer and with attacker devices, over an attacker-owned relay. Its negative control confirms without opening the first record. Added 2026-12-14; awaits its first native run |
 | `opaque_partition_settlement.pv` | Payload secrecy, exact settlement correspondence and message origin | A blind validator signs a digest of group and ciphertext. Every accepted pair must match a settlement, even before the recipient attempts decryption. The epoch key stays private. |
 
 The four existential decryption witnesses require a trace where the designated

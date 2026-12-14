@@ -53,6 +53,8 @@ import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMat
 import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
 import {
   LOG_CHANGED_SIGNAL,
+  NOTICE_MAX_ENTRIES,
+  NOTICE_TAG_HEX,
   LogSession,
   type FactAttestation,
   familyRootOf,
@@ -80,7 +82,7 @@ import {
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot } from './log-session-types.js'
+import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
 
@@ -589,12 +591,38 @@ export const SIGNAL_STREAM_STABLE_MS = 30_000
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
- * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
- * outside the mesh): otherwise the links carried the change, finality included, and it syncs at
- * most every `CHANGE_SYNC_LINKED_MS`.
+ * long for its links to bring what the notice names (`LogChangeNotice`, by `noticeTag`), then syncs
+ * unless it holds every tag named (`LogSession.holdsTag`; those of a private domain it cannot read
+ * aside): a writer outside the mesh, or a fact no link passed on, is fetched at once. When its links carried the change it syncs at most every
+ * `CHANGE_SYNC_LINKED_MS` (finality comes with the statements its links pass on).
  */
 const CHANGE_LINK_GRACE_MS = 2_000
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
+
+const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
+const NOTICE_TAG = new RegExp(`^[0-9a-f]{${NOTICE_TAG_HEX}}$`, 'u')
+/** Tags the notices of one grace period name at most before the member just syncs. */
+const CHANGE_NAMED_MAX = 4 * NOTICE_MAX_ENTRIES
+
+const noticeTagList = (tags: unknown): tags is string[] => Array.isArray(tags) && tags.length <= NOTICE_MAX_ENTRIES && tags.every(t => typeof t === 'string' && NOTICE_TAG.test(t))
+
+/**
+ * The tags a change notice names (`LogChangeNotice`), each with its domain when the notice gives one
+ * (`sealed`; `null`: a public domain), or `null` when it does not name all it reports.
+ */
+function noticeTags(notice: unknown): [string | null, string][] | null {
+  if (!isRecordLike(notice) || !noticeTagList(notice.entries)) return null
+  const out: [string | null, string][] = notice.entries.map(tag => [null, tag])
+  if (notice.sealed === undefined) return out
+  if (!Array.isArray(notice.sealed)) return null
+  let count = 0
+  for (const part of notice.sealed as unknown[]) {
+    if (!Array.isArray(part) || part.length !== 2 || typeof part[0] !== 'string' || !noticeTagList(part[1])) return null
+    count += part[1].length
+    for (const tag of part[1]) out.push([part[0], tag])
+  }
+  return count > NOTICE_MAX_ENTRIES ? null : out
+}
 
 interface StoredOperation {
   readonly domain: string
@@ -707,7 +735,7 @@ const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
 ])
-const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'minIntervalMs'])
+const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'minIntervalMs', 'serviceWaitMs'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
 ])
@@ -782,9 +810,16 @@ export interface OpenLogApplicationOptions {
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
    * facts settled past the last one (default 256; 0 never). `minIntervalMs` also spaces
-   * publications by elapsed time (default 0); a withdrawal does not wait.
+   * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
+   * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
+   * fold more than that after its last checkpoint, however long the interval. What the interval
+   * held back is published when it ends, with or without another write.
+   * `serviceWaitMs`: how long an empty domain waits for the service's checkpoint (default 10 s).
+   * While the service does not answer (a failed boot, or none within the wait), the device asks its
+   * linked peers for the checkpoints they offer and installs one through the same checks; once the
+   * wait is over and its linked peers were asked, it reads the domain from them whatever they offer.
    */
-  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number }
+  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
   /**
    * Run the peer mesh: link online readers directly (WebRTC) and carry facts and signals over the
    * links (`log-peer-mesh.ts`). `ice` is the page's ICE input (an `RTCConfiguration`, or a function
@@ -844,6 +879,15 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
 
 /** Facts settled past a domain's last checkpoint before an owner or admin device publishes another. */
 export const DEFAULT_CHECKPOINT_EVERY = 256
+/**
+ * A tail of this many times `publishEvery` settled facts is published without waiting for
+ * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
+ */
+export const CHECKPOINT_TAIL_BOUND = 8
+/** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
+export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
+/** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
+const PEER_CHECKPOINT_SETTLE_MS = 5_000
 /** A checkpoint bundle is put as content in parts of at most this size (under the blob limit). */
 const CHECKPOINT_PART_BYTES = 8 * 1024 * 1024
 
@@ -998,11 +1042,22 @@ export class LogApplicationSession {
   readonly #checkpointTrust: 'admins' | 'none'
   readonly #checkpointEvery: number
   readonly #checkpointMinIntervalMs: number
+  readonly #checkpointServiceWaitMs: number
   readonly #checkpointTime = new Map<string, number>()
   /** Each domain's settled entry count at the last checkpoint this device published or started from. */
   readonly #checkpointedAt = new Map<string, number>()
+  /** Each domain's settled entry count in the newest checkpoint this device published or started from (not a failed attempt). */
+  readonly #checkpointCovers = new Map<string, number>()
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
+
+  /**
+   * How many of `domain`'s settled facts the newest checkpoint this device published or started
+   * from covers (0: none), so a caller can tell how far behind the log's final facts it is.
+   */
+  checkpointedCount(domain: string): number {
+    return this.#checkpointCovers.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0
+  }
   readonly #unsubscribe: () => void
   readonly content: LogContent
   readonly #contentStore: ApplicationContent
@@ -1037,7 +1092,7 @@ export class LogApplicationSession {
         // content, a public checkpoint among it); private content still needs the group's key.
         // While starting from checkpoints the authority is not pulled yet: the group key the boot
         // answer's lockbox gave is what opens a private bundle
-        isReader: pk => this.isReader(pk) || this.#readingCheckpoints || options.genesis.domains.some(d => domainLabel(d) === 'public'),
+        isReader: pk => this.isReader(pk) || this.#readingCheckpoints > 0 || options.genesis.domains.some(d => domainLabel(d) === 'public'),
         currentEpoch: group => {
           const g = group ?? defaultGroup()
           return g === undefined ? 0 : (this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? 0)
@@ -1112,6 +1167,7 @@ export class LogApplicationSession {
     this.#checkpointTrust = options.checkpoints?.trust ?? 'admins'
     this.#checkpointEvery = Math.max(0, Math.floor(options.checkpoints?.publishEvery ?? DEFAULT_CHECKPOINT_EVERY))
     this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
+    this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
     this.#store = options.store
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
@@ -1133,6 +1189,26 @@ export class LogApplicationSession {
       for (const w of [...this.#settleWaiters]) w()
       for (const w of [...this.#foldWaiters]) w()
     })
+    // Authority a link brought, and keys a link handed over, take effect here at once: no sync
+    const stopAuthority = session.onPeerFacts(event => {
+      if (event.source === 'peer' && event.domain === AUTHORITY_DOMAIN) this.#authorityFromLink()
+    })
+    const stopKeys = session.onPeerKeys(() => this.#emitStatus())
+    const stopChanges = this.#unsubscribe
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys() }
+  }
+
+  /**
+   * Authority facts a link brought (a member admitted or removed, a role given, a key epoch
+   * started) change what this device may do, whom it links and whom it owes keys, as a sync that
+   * pulled them would: say so (`onStatus`, the signal engine, the mesh) and seal keys to the linked
+   * members they entitle, over their links. No service request: the service is for members no
+   * link reaches, and the next sync stores what is still due there.
+   */
+  #authorityFromLink(): void {
+    if (this.#closed) return
+    this.#emitStatus()
+    void this.#deliverKeysOverLinks().catch(() => {})
   }
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
@@ -1164,6 +1240,9 @@ export class LogApplicationSession {
     const session = await LogSession.open({
       onBindings: () => hints?.bindingsChanged(),
       logId: options.genesis.logId,
+      // Checked against the log id: the authority starts from it before any boot, so a device that
+      // cannot reach the service knows the log's owners and links its readers (`peers`)
+      genesis: options.genesis,
       identity: options.identity,
       host: options.host,
       domains: options.genesis.domains,
@@ -1190,6 +1269,7 @@ export class LogApplicationSession {
     await hints.open()
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
+    app.#watchPeerCheckpoints()
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
@@ -2369,7 +2449,7 @@ export class LogApplicationSession {
     const at = this.session.authority!.latest()
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
-    const started: { group: string; epoch: number; key: Uint8Array; pseudonymSeed?: Uint8Array }[] = []
+    const started: StartingEpochKey[] = []
     for (const group of groups) {
       const g = at.registers.groups.get(group)
       const epoch = g === undefined ? 1 : g.currentEpoch + 1
@@ -2393,8 +2473,10 @@ export class LogApplicationSession {
       }
       started.push({ group, epoch, key, ...(own !== null ? { pseudonymSeed: own.seed } : {}) })
     }
-    await this.#authority(assertions, lockboxes)
-    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
+    // The session holds each key from the fold that shows its epoch (never after: a reader would see
+    // this device's own epoch without its key), and not at all when the fact is refused or another
+    // device's epoch of that number comes first
+    await this.#authority(assertions, lockboxes, started)
     await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
   }
 
@@ -2607,14 +2689,17 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'decline_join', principalHex }])
   }
 
-  async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[]): Promise<void> {
-    const res = await this.session.submitAuthority(assertions, lockboxes !== undefined ? { lockboxes } : undefined)
+  async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[], epochKeys?: readonly StartingEpochKey[]): Promise<void> {
+    const options = { ...(lockboxes !== undefined ? { lockboxes } : {}), ...(epochKeys !== undefined && epochKeys.length > 0 ? { epochKeys } : {}) }
+    const res = await this.session.submitAuthority(assertions, Object.keys(options).length > 0 ? options : undefined)
     if (!res.ok) {
       const err = Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
       // Under a quorum the same change goes on as a proposal (key epochs follow once it applies)
       if (res.code === 'AUTHORITY_QUORUM_REQUIRED') Object.assign(err, { assertions: assertions.filter(isProposable) })
       throw err
     }
+    // Linked members take their keys over the link, after the fact that commits them
+    if (lockboxes !== undefined) this.#mesh?.pushLockboxes(lockboxes)
     this.#emitStatus()
   }
 
@@ -2934,6 +3019,181 @@ export class LogApplicationSession {
     return this.session.bootFromHost(this.#checkpointTrust === 'none'
       ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
       : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+      .then(answer => {
+        // The service answered: its checkpoints were tried, the held domains read on from it
+        this.#serviceAnswered = true
+        if (this.#serviceWaitTimer !== null) { clearTimeout(this.#serviceWaitTimer); this.#serviceWaitTimer = null }
+        return answer
+      }, (error: unknown) => {
+        // The service did not answer: linked peers may offer the checkpoints
+        this.#bootFailed = true
+        this.#startFromPeers()
+        throw error
+      })
+  }
+
+  // ── Checkpoints from peers (docs/FINALITY.md, "Checkpoints from peers") ──
+
+  /** A boot failed since open (the service did not answer it). */
+  #bootFailed = false
+  /** A boot answered since open. */
+  #serviceAnswered = false
+  /** The service did not answer within `checkpoints.serviceWaitMs` of open. */
+  #serviceWaitOver = false
+  #serviceWaitTimer: ReturnType<typeof setTimeout> | null = null
+  #peerRun: Promise<void> | null = null
+  #peerAgain = false
+  /** Checkpoints peers offered, by domain, kept for a retry once the authority reaches their cuts (their nodes are in the CAS). */
+  readonly #peerOffers = new Map<string, BootCheckpoint[]>()
+  /** A peer's checkpoint waits for the authority's final prefix to reach its cut: try again when the authority moves. */
+  #peerWaitsForAuthority = false
+
+  /**
+   * Start each empty domain from a linked peer's checkpoint while the service does not answer, and
+   * release the held domains once the wait for the service is over: called when a link attaches,
+   * when a boot fails, when the wait ends, when a link brings a key, and when the authority moves
+   * under a waiting checkpoint.
+   */
+  #watchPeerCheckpoints(): void {
+    if (this.#checkpointTrust === 'none' || !this.session.peerDomains().some(spec => this.session.heldForCheckpoint(spec.domain))) return
+    const timer = setTimeout(() => {
+      this.#serviceWaitTimer = null
+      if (this.#serviceAnswered) return
+      this.#serviceWaitOver = true
+      this.#startFromPeers()
+    }, this.#checkpointServiceWaitMs)
+    ;(timer as { unref?: () => void }).unref?.()
+    this.#serviceWaitTimer = timer
+    const offs = [
+      this.session.onPeerSource(() => this.#startFromPeers()),
+      // A key a link brought makes a held private domain readable
+      this.session.onPeerKeys(() => this.#startFromPeers()),
+      this.session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && this.#peerWaitsForAuthority) this.#startFromPeers() }),
+      this.session.onAnchors(domains => { if (domains.includes(AUTHORITY_DOMAIN) && this.#peerWaitsForAuthority) this.#startFromPeers() }),
+    ]
+    this.signal.addEventListener('abort', () => {
+      for (const off of offs) off()
+      if (this.#serviceWaitTimer !== null) clearTimeout(this.#serviceWaitTimer)
+    }, { once: true })
+  }
+
+  /** Held domains this device reads now that hold nothing yet. */
+  #heldReadable(): string[] {
+    return this.session.peerDomains().map(spec => spec.domain).filter(d =>
+      this.session.heldForCheckpoint(d) && this.#readable(d) && !this.session.holdsFacts(d) && this.session.checkpointBaseOf(d) === undefined)
+  }
+
+  /** Whether the service is not answering: no host, offline, a failed boot, or no answer within the wait. */
+  #serviceOut(): boolean {
+    return this.session.host === null || !this.session.online || this.#bootFailed || this.#serviceWaitOver
+  }
+
+  #startFromPeers(): void {
+    if (this.#closed || this.#checkpointTrust === 'none' || !this.#serviceOut() || this.#heldReadable().length === 0) return
+    if (this.#peerRun !== null) { this.#peerAgain = true; return }
+    this.#peerRun = this.#startFromPeersNow().catch(() => undefined).finally(() => {
+      this.#peerRun = null
+      if (this.#peerAgain) { this.#peerAgain = false; this.#startFromPeers() }
+    })
+  }
+
+  async #startFromPeersNow(): Promise<void> {
+    const sources = this.session.checkpointPeers()
+    // No link: nothing can arrive, so the domains stay held until a link or the service comes
+    if (sources.length === 0) return
+    // The authority first: a claim is checked against the authority's final prefix at its cut
+    let settleTimer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.all(sources.map(source => source.settled().catch(() => undefined))),
+      new Promise<void>(resolve => { settleTimer = setTimeout(resolve, PEER_CHECKPOINT_SETTLE_MS) }),
+    ])
+    clearTimeout(settleTimer)
+    this.#peerWaitsForAuthority = false
+    const released: string[] = []
+    await Promise.all(this.#heldReadable().map(async domain => {
+      let offers = this.#peerOffers.get(domain)
+      if (offers === undefined) {
+        const answers = await Promise.all(sources.map(source => source.fetchCheckpoint(domain, { signal: this.signal }).catch(() => null)))
+        // Newest first; one checkpoint offered by several peers is tried once
+        const byRoot = new Map<string, BootCheckpoint>()
+        for (const cp of answers) if (cp !== null && !byRoot.has(`${cp.throughMs}:${cp.stateRoot}`)) byRoot.set(`${cp.throughMs}:${cp.stateRoot}`, cp)
+        offers = [...byRoot.values()].sort((a, b) => b.throughMs - a.throughMs)
+        if (offers.length > 0) this.#peerOffers.set(domain, offers)
+      }
+      let installed = false
+      let waits = false
+      for (const checkpoint of offers) {
+        if (this.#closed || this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined) break
+        // The bundle from this device's own store: its nodes came with the offer, checked against their hashes
+        const bundle = await this.#readBundle(checkpoint, true)
+        if (bundle === null) { this.checkpointNotes.set(domain, 'CHECKPOINT_BUNDLE_UNAVAILABLE'); continue }
+        const res = await this.#installCheckpointCandidates([{ checkpoint, bundle }])
+        if (res.installed.includes(domain)) { installed = true; break }
+        if (res.refused.some(r => r.reason === 'CHECKPOINT_AUTHORITY_AHEAD')) waits = true
+      }
+      if (installed) {
+        this.#peerOffers.delete(domain)
+        released.push(domain)
+      } else if (waits) {
+        // The authority has not reached the cut yet: held, tried again as it moves
+        this.#peerWaitsForAuthority = true
+      } else if (this.#serviceWaitOver || this.session.host === null) {
+        // Nothing to start from here, and the service did not answer in time: read the domain from the peers
+        this.#peerOffers.delete(domain)
+        released.push(domain)
+      }
+    }))
+    for (const domain of released) {
+      this.session.holdForCheckpoint(domain, false)
+      this.#mesh?.reconcileDomain(domain)
+    }
+    if (released.length > 0) this.#emitStatus()
+  }
+
+  /**
+   * A checkpoint's bundle: its parts in order, read as content of the log (a private domain's
+   * opened with the group's key). `localOnly`: from this device's store alone (a peer's offer, whose
+   * nodes came with it); else fetched from the service where missing. Null when a part is missing.
+   */
+  async #readBundle(checkpoint: BootCheckpoint, localOnly: boolean): Promise<Uint8Array | null> {
+    if (checkpoint.bundle === undefined) return null
+    const partConcurrency = 6
+    const parts: Uint8Array[] = []
+    const { refs } = checkpoint.bundle
+    this.#readingCheckpoints += 1
+    try {
+      for (let i = 0; i < refs.length; i += partConcurrency) {
+        // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in claim
+        // order so the bundle and the first diagnostic are independent of network timing.
+        const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => localOnly
+          ? this.#contentStore.get(ref as BlobReference, { localOnly: true }).catch(() => null)
+          : this.content.get(ref as BlobReference)))
+        for (const part of wave) {
+          if (part.status === 'rejected') throw part.reason
+          if (part.value === null) return null
+          parts.push(part.value)
+        }
+      }
+    } finally {
+      this.#readingCheckpoints -= 1
+    }
+    return concatParts(parts)
+  }
+
+  /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
+  async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], rebase?: ReadonlySet<string>) {
+    const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)
+    for (const r of res.refused) this.checkpointNotes.set(r.domain, r.reason)
+    for (const d of res.installed) {
+      this.checkpointNotes.delete(d)
+      const base = this.session.checkpointBaseOf(d)
+      if (base !== undefined) {
+        this.#checkpointedAt.set(d, base.entryCount)
+        this.#checkpointCovers.set(d, base.entryCount)
+        this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
+      }
+    }
+    return res
   }
 
   /** Whether this device reads `domain` now: a public domain, or one whose group key it holds. */
@@ -3210,6 +3470,8 @@ export class LogApplicationSession {
   }
 
   readonly #delivered = new Set<string>()
+  /** Lockboxes handed over links only (`#deliverKeysOverLinks`): the next delivery still stores them on the service. */
+  readonly #linkDelivered = new Set<string>()
   /** The delivery in progress: deliveries run one at a time, each after the one before it. */
   #delivering: Promise<void> = Promise.resolve()
 
@@ -3281,10 +3543,58 @@ export class LogApplicationSession {
       )
     } else if (lockboxes.length > 0) {
       await this.session.storeLockboxes(lockboxes)
+      this.#mesh?.pushLockboxes(lockboxes)
     }
     // Keys sealed to a member whose admission is not final yet are followed until it is
     await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) this.#delivered.add(t.id)
+  }
+
+  /**
+   * Seal each group's keys to the linked members the authority entitles and hand them over their
+   * links (`LogPeerMesh.pushLockboxes`), with no service request: a member a link admitted reads at
+   * once. Members no link reaches, and the service's copies, wait for the next delivery
+   * (`#deliverKeysNow`), which asks the service what it holds. A hidden-sender epoch's writer needs a
+   * pseudonym listed on the log, an authority write, so it waits for that delivery too.
+   */
+  #deliverKeysOverLinks(): Promise<void> {
+    const run = this.#delivering.catch(() => {}).then(() => this.#deliverKeysOverLinksNow())
+    this.#delivering = run
+    return run
+  }
+
+  async #deliverKeysOverLinksNow(): Promise<void> {
+    const mesh = this.#mesh
+    const at = this.session.authority?.latest()
+    if (mesh === null || at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    const linked = new Set(mesh.list().map(info => info.peer))
+    if (linked.size === 0) return
+    const lockboxes: GroupLockbox[] = []
+    const sealed: { group: string; epoch: number; recipientHex: string; id: string }[] = []
+    for (const [group, g] of at.registers.groups) {
+      const members = this.#recipients(group).filter(m => linked.has(m.principalHex))
+      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+        const key = this.session.getGroupKey(group, epoch)
+        if (key === null || key.epoch !== epoch) continue
+        const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
+        for (const m of members) {
+          if (hidden && m.capabilities.includes('write')) continue
+          const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
+          if (this.#delivered.has(id) || this.#linkDelivered.has(id)) continue
+          lockboxes.push(await sealGroupLockbox({
+            logId: this.logId, group, epoch, epochKey: key.key,
+            recipientPublicKeyHex: m.principalHex,
+            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
+          }))
+          sealed.push({ group, epoch, recipientHex: m.principalHex, id })
+        }
+      }
+    }
+    const reached = mesh.pushLockboxes(lockboxes)
+    const handed = sealed.filter(t => reached.has(t.recipientHex))
+    // Keys handed to a member whose admission is not final yet are followed until it is
+    await this.#watchProvisional(handed)
+    for (const t of handed) this.#linkDelivered.add(t.id)
   }
 
   // --- sync and status ---
@@ -3492,6 +3802,7 @@ export class LogApplicationSession {
       this.#syncing = null
       if (this.#closed) return
       this.#scheduleAnchorDue()
+      this.#scheduleCheckpointDue()
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
@@ -3554,6 +3865,41 @@ export class LogApplicationSession {
       this.#kick(0)
     }, Math.min(2_147_483_647, delay))
     ;(this.#anchorTimer as { unref?: () => void }).unref?.()
+  }
+
+  #checkpointTimer: ReturnType<typeof setTimeout> | null = null
+  #checkpointTimerAt = Number.POSITIVE_INFINITY
+
+  /**
+   * A checkpoint this owner or admin device owes but `minIntervalMs` held back falls due with time
+   * alone, and a device that syncs on the service's notices hears of no such thing: after a burst
+   * of writes it would publish nothing until the next one, and every new device would fold the
+   * burst. One timer syncs when the interval of the earliest such domain ends.
+   */
+  #scheduleCheckpointDue(): void {
+    let delay = Number.POSITIVE_INFINITY
+    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.#checkpointMinIntervalMs > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
+      const nowMs = (this.#openOptions.now ?? Date.now)()
+      for (const spec of this.session.domains) {
+        const tip = this.session.finality(spec.domain)
+        const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0
+        const lastTime = this.#checkpointTime.get(spec.domain)
+        if (tip.finalThroughMs === null || tip.finalCount - last < this.#checkpointEvery || lastTime === undefined) continue
+        const wait = lastTime + this.#checkpointMinIntervalMs - nowMs
+        if (wait > 0) delay = Math.min(delay, wait + 50)
+      }
+    }
+    if (!Number.isFinite(delay)) return
+    const at = Date.now() + delay
+    if (this.#checkpointTimer !== null && this.#checkpointTimerAt <= at) return
+    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
+    this.#checkpointTimerAt = at
+    this.#checkpointTimer = setTimeout(() => {
+      this.#checkpointTimer = null
+      this.#checkpointTimerAt = Number.POSITIVE_INFINITY
+      this.#kick(0)
+    }, Math.min(2_147_483_647, delay))
+    ;(this.#checkpointTimer as { unref?: () => void }).unref?.()
   }
 
   /** The shortest window of the log's settlement policies (null: nothing here is ever final). */
@@ -3690,37 +4036,24 @@ export class LogApplicationSession {
    * order) and hand it to the session, which checks it against the sequencer's statements and the
    * claimer's role. A refused or missing checkpoint leaves the domain to replay from the genesis.
    */
-  #readingCheckpoints = false
+  #readingCheckpoints = 0
 
   async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
-    this.#readingCheckpoints = true
+    this.#readingCheckpoints += 1
     try {
       await this.#startFromCheckpointsNow(response, rebase)
     } finally {
-      this.#readingCheckpoints = false
+      this.#readingCheckpoints -= 1
       // Tried with the domain readable (installed, refused or none offered): the domain reads on
-      // from here. One this device cannot read yet stays held until its key arrives.
-      for (const spec of this.session.peerDomains()) if (this.#readable(spec.domain)) this.session.holdForCheckpoint(spec.domain, false)
-    }
-  }
-
-  /** A published checkpoint's bundle: its parts, fetched six at a time and joined in claim order. */
-  async #checkpointBundle(bundle: NonNullable<BootCheckpoint['bundle']>): Promise<Uint8Array> {
-    const partConcurrency = 6
-    const parts: Uint8Array[] = []
-    const { refs } = bundle
-    for (let i = 0; i < refs.length; i += partConcurrency) {
-      // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in claim
-      // order so the bundle and the first diagnostic are independent of network timing.
-      const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => this.content.get(ref as BlobReference)))
-      for (const part of wave) {
-        if (part.status === 'rejected') throw part.reason
-        if (part.value === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
-        parts.push(part.value)
+      // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives.
+      for (const spec of this.session.peerDomains()) {
+        if (!this.#readable(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
+        this.session.holdForCheckpoint(spec.domain, false)
+        this.#peerOffers.delete(spec.domain)
+        this.#mesh?.reconcileDomain(spec.domain)
       }
     }
-    return concatParts(parts)
   }
 
   /**
@@ -3736,7 +4069,9 @@ export class LogApplicationSession {
     for (const checkpoint of checkpoints) {
       if (checkpoint.bundle === undefined) { refused.push({ domain: checkpoint.claim.domain, reason: 'CHECKPOINT_BUNDLE_UNAVAILABLE' }); continue }
       try {
-        candidates.push({ checkpoint, bundle: await this.#checkpointBundle(checkpoint.bundle) })
+        const bundle = await this.#readBundle(checkpoint, false)
+        if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+        candidates.push({ checkpoint, bundle })
       } catch (err) {
         refused.push({ domain: checkpoint.claim.domain, reason: err instanceof Error ? err.message : String(err) })
       }
@@ -3750,7 +4085,9 @@ export class LogApplicationSession {
       if (cp === null || cp.bundle === undefined) return
       if (rebase !== undefined ? !rebase.has(domain) : (this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
-        return { checkpoint: cp, bundle: await this.#checkpointBundle(cp.bundle) }
+        const bundle = await this.#readBundle(cp, false)
+        if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+        return { checkpoint: cp, bundle }
       } catch (err) {
         this.#noteRetryAfter(err)
         return { domain, error: err instanceof Error ? err.message : String(err) }
@@ -3763,16 +4100,7 @@ export class LogApplicationSession {
       else candidates.push(result)
     }
     if (candidates.length === 0) return
-    const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)
-    for (const r of res.refused) this.checkpointNotes.set(r.domain, r.reason)
-    for (const d of res.installed) {
-      this.checkpointNotes.delete(d)
-      const base = this.session.checkpointBaseOf(d)
-      if (base !== undefined) {
-        this.#checkpointedAt.set(d, base.entryCount)
-        this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
-      }
-    }
+    await this.#installCheckpointCandidates(candidates, rebase)
   }
 
   /**
@@ -3824,14 +4152,18 @@ export class LogApplicationSession {
         refs.push(ref)
         if (bytes.byteLength === 0) break
       }
-      out.push(await publishCheckpointClaim(host, this.logId, {
+      const published = await publishCheckpointClaim(host, this.logId, {
         domain: d,
         throughMs: bundle.header.throughMs,
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
-      }))
+      })
+      // Offered to linked peers too: a device that cannot reach the service starts from it
+      this.session.notePeerCheckpoint(published)
+      out.push(published)
       this.#checkpointedAt.set(d, bundle.header.entryCount)
+      this.#checkpointCovers.set(d, bundle.header.entryCount)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
     }
     return out
@@ -3851,10 +4183,12 @@ export class LogApplicationSession {
       // After a withdrawal at once: readers that started from a checkpoint wait for one without it
       const withdrawn = this.session.authority?.latest().registers.withdrawn.size ?? 0
       const withdrawnSince = withdrawn > (this.#checkpointedWithdrawn.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.withdrawn ?? 0)
-      if (tip.finalCount - last < this.#checkpointEvery && !withdrawnSince) continue
+      const tail = tip.finalCount - last
+      if (tail < this.#checkpointEvery && !withdrawnSince) continue
       if (withdrawnSince && this.session.checkpointStale(spec.domain)) continue
       const lastTime = this.#checkpointTime.get(spec.domain)
-      if (!withdrawnSince && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
+      const overdue = tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery
+      if (!withdrawnSince && !overdue && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
         (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs) continue
       try {
         await this.publishCheckpoint(spec.domain)
@@ -3892,6 +4226,7 @@ export class LogApplicationSession {
       lifetime: this.signal,
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
+      resolveKey: keyId => app.session.authority?.latest().registers.devices.get(`pid:${keyId}`) ?? null,
       isReader: device => app.isReader(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
@@ -3921,6 +4256,10 @@ export class LogApplicationSession {
    */
   #mayUseSignals(author: string): boolean {
     if (this.isReader(author)) return true
+    // This device before it read the log's authority from anywhere (a cold device the service does
+    // not answer): it cannot know its own admission yet, so it announces itself; every receiver (and
+    // the relay) judges its frames by its own authority, so a link that brings the authority starts
+    if (author === this.publicKeyHex && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true
     if (domainLabel(logSignalDomain(this.genesis)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) return false
@@ -3990,6 +4329,8 @@ export class LogApplicationSession {
 
   /** When the earliest change notice not yet acted on arrived (a member with links), and its check. */
   #changeHeardAt: number | null = null
+  /** What the notices heard since then name (`null`: one could not name them all). */
+  #changeNamed: [string | null, string][] | null = []
   /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
   #changeSyncAt = Date.now()
 
@@ -3997,14 +4338,23 @@ export class LogApplicationSession {
    * The log's change notice: sync, unless links already carried the change (`CHANGE_*`). A signer
    * of the log's anchor statements always syncs: the sync signs and hands in what it owes.
    */
-  #heardChange(): void {
+  #heardChange(notice: unknown): void {
     if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }
+    const named = noticeTags(notice)
+    // Lockboxes are on the service alone: a member that lacks a key fetches them now
+    if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#kick(0); return }
+    if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
+    else this.#changeNamed.push(...named)
     if (this.#changeHeardAt !== null) return
-    const heardAt = this.#changeHeardAt = Date.now()
+    this.#changeHeardAt = Date.now()
     const check = setTimeout(() => {
       this.#changeHeardAt = null
+      const entries = this.#changeNamed
+      this.#changeNamed = []
       if (this.#closed) return
-      if (this.session.linkNewsAt < heardAt - CHANGE_LINK_GRACE_MS) { this.#kick(0); return }
+      // Anything named that no link brought (or a notice that could not say) is fetched now
+      // (a domain this member cannot read is not fetched by a sync either)
+      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }
       const now = Date.now()
       if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
       this.#kick(this.#changeSyncAt - now)
@@ -4054,7 +4404,7 @@ export class LogApplicationSession {
         for (const relayed of signals) {
           // The service's notice that the log settled new facts (no participant can send a `$` topic)
           if (relayed.topic === LOG_CHANGED_SIGNAL) {
-            this.#heardChange()
+            this.#heardChange(relayed.payload)
             continue
           }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)
@@ -4598,6 +4948,7 @@ export class LogApplicationSession {
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
+    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()

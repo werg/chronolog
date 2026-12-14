@@ -226,7 +226,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['ignoring an independent replay request', '/\\ trust = "owners"', '/\\ TRUE', 'ParanoidReplays'],
     ['using present-day authority for a historical claim', '/\\ eligibleAtClaim\n', '/\\ eligibleNow\n', 'ValidBaseOnly'],
     ['discarding a valid checkpoint after authority changes', '/\\ eligibleAtClaim\n', '/\\ eligibleAtClaim /\\ eligibleNow\n', 'PreferValidBase'],
-    ['restarting from genesis over a stored checkpoint', "cursor' = base\n", "cursor' = 0\n", 'TailOnly'],
+    ['restarting from genesis over a stored checkpoint', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == IF kept = "valid" THEN cursor ELSE 0', 'TailOnly'],
+    ['refolding the tail over a valid kept fold', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == base', 'KeptFoldResumes'],
+    ['resuming from a kept fold whose digest does not match', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == IF kept # "none" THEN cursor ELSE base', 'StaleKeptRefolds'],
   ],
   PageLogFold: [
     // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
@@ -389,7 +391,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
-  DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 250_000 },
+  // 76,248 states since a signer's standing became four booleans (holds decide, via sign-in, credential, banned)
+  DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 75_000 },
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },

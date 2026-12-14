@@ -14,13 +14,37 @@ const CHANGELOG = 'changelog'
 const CHANGELOG_META = 'changelog-meta'
 const FLOOR_KEY = 'floor'
 const CURSOR_PREFIX = 'cursor:'
-const VERSION = 4
+// 5: writers take the store's exclusive lock (the read cache's lease); a tab still on 4 is closed
+const VERSION = 5
+const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
+/**
+ * The read cache holds content-addressed bodies only: the content store checks each body against
+ * its hash on read, so the cache spares a transaction, never a check.
+ */
+const CAS_BODY_KEY = /^cas\/(?:pub|priv)\/[0-9a-f]{64}$/u
+
+function readLatestSeq(tx: IDBTransaction): () => number {
+  const floor = tx.objectStore(CHANGELOG_META).get(FLOOR_KEY)
+  const last = tx.objectStore(CHANGELOG).openKeyCursor(null, 'prev')
+  return () => {
+    const key = last.result?.key
+    return Math.max(typeof key === 'number' ? key : 0, floorValue(floor.result))
+  }
+}
+
 const DEFAULT_CHANGELOG_WINDOW = 65_536
 const DEFAULT_CURSOR_TTL_MS = 24 * 60 * 60 * 1000
 
 export interface IndexedDbBytesStoreOpenOptions {
   /** Fail with APPLICATION_DATA_STORAGE_MISSING instead of creating a fresh database. */
   readonly create?: boolean
+  /**
+   * Bytes of content-addressed bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) this handle keeps from its
+   * reads, key overhead included (default 32 MiB); 0 turns the cache off. A cached body is served
+   * while this handle holds the store's shared lock, whose taking reads the store's latest change
+   * seq: any write since (another tab's too: every writer takes the exclusive lock) empties it.
+   */
+  readonly readCacheBytes?: number
   /** Maximum changelog entries retained behind the latest seq, even when a tab has not acknowledged them. */
   readonly changelogWindow?: number
   /** A tab cursor that has not polled `readChangesSince` for this long no longer holds back pruning. */
@@ -46,6 +70,13 @@ export interface IndexedDbChangesResult {
  */
 export class IndexedDbBytesStore implements BytesStore {
   readonly #database: IDBDatabase
+  readonly #locks = globalThis.navigator?.locks
+  readonly #lockName: string
+  readonly #readCacheBytes: number
+  readonly #cache = new Map<string, Uint8Array>()
+  #cacheSize = 0
+  #cacheSeq = -1
+  #releaseLease: (() => void) | undefined
   readonly #cursorKey = CURSOR_PREFIX + crypto.randomUUID()
   readonly #changelogWindow: number
   readonly #cursorTtlMs: number
@@ -55,21 +86,25 @@ export class IndexedDbBytesStore implements BytesStore {
   #closed = false
   #invalid: Error | undefined
 
-  private constructor(database: IDBDatabase, changelogWindow: number, cursorTtlMs: number) {
+  private constructor(database: IDBDatabase, name: string, changelogWindow: number, cursorTtlMs: number, readCacheBytes: number) {
     this.#database = database
+    this.#lockName = 'chronolog-data:' + name
+    this.#readCacheBytes = readCacheBytes
     this.#changelogWindow = changelogWindow
     this.#cursorTtlMs = cursorTtlMs
     database.onversionchange = () => {
       this.#invalid = new Error('INDEXEDDB_STORE_VERSION_CHANGED')
+      this.#releaseLease?.()
+      this.#clearCache()
       database.close()
     }
   }
 
   static open(name: string, {
-    create = true, changelogWindow = DEFAULT_CHANGELOG_WINDOW, cursorTtlMs = DEFAULT_CURSOR_TTL_MS,
+    create = true, readCacheBytes = DEFAULT_READ_CACHE_BYTES, changelogWindow = DEFAULT_CHANGELOG_WINDOW, cursorTtlMs = DEFAULT_CURSOR_TTL_MS,
   }: IndexedDbBytesStoreOpenOptions = {}): Promise<IndexedDbBytesStore> {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('BROWSER_STORAGE_BACKEND_UNSUPPORTED'))
-    if (!Number.isSafeInteger(changelogWindow) || changelogWindow < 1 || !Number.isSafeInteger(cursorTtlMs) || cursorTtlMs < 0)
+    if (!Number.isSafeInteger(readCacheBytes) || readCacheBytes < 0 || !Number.isSafeInteger(changelogWindow) || changelogWindow < 1 || !Number.isSafeInteger(cursorTtlMs) || cursorTtlMs < 0)
       return Promise.reject(new Error('INDEXEDDB_STORE_OPTIONS_INVALID'))
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
@@ -94,21 +129,91 @@ export class IndexedDbBytesStore implements BytesStore {
       request.onblocked = () => { blocked = true; reject(new Error('INDEXEDDB_STORE_BLOCKED')) }
       request.onsuccess = () => {
         if (blocked) request.result.close()
-        else resolve(new IndexedDbBytesStore(request.result, changelogWindow, cursorTtlMs))
+        else resolve(new IndexedDbBytesStore(request.result, name, changelogWindow, cursorTtlMs, readCacheBytes))
       }
     })
   }
 
+  /** Whether a read of `key` may be cached: a content-addressed body, with the cache on. */
+  #cacheable(key: string): boolean {
+    return this.#readCacheBytes > 0 && CAS_BODY_KEY.test(key)
+  }
+
+  #clearCache(): void {
+    this.#cache.clear()
+    this.#cacheSize = 0
+    this.#cacheSeq = -1
+  }
+
+  #cacheValue(key: string, value: Uint8Array): void {
+    const size = value.length + key.length * 2 + 64
+    if (size > this.#readCacheBytes) return
+    while (this.#cacheSize + size > this.#readCacheBytes) {
+      const oldest = this.#cache.keys().next().value!
+      this.#cacheSize -= this.#cache.get(oldest)!.length + oldest.length * 2 + 64
+      this.#cache.delete(oldest)
+    }
+    this.#cache.set(key, value)
+    this.#cacheSize += size
+  }
+
+  async #readValue(key: string, validate: boolean): Promise<Uint8Array | null> {
+    // Outside a lease, notifications alone cannot prove that a different tab hasn't committed.
+    // Read the sequence (including the pruned floor) in the same transaction as a cold miss.
+    if (validate) {
+      const hit = this.#cache.has(key)
+      const { seq, raw } = await this.#readTx(hit ? [CHANGELOG, CHANGELOG_META] : [TABLE, CHANGELOG, CHANGELOG_META], tx => {
+        const latest = readLatestSeq(tx)
+        const request = hit ? undefined : tx.objectStore(TABLE).get(key)
+        return () => ({ seq: latest(), raw: request?.result as unknown })
+      })
+      if (seq !== this.#cacheSeq) this.#clearCache()
+      this.#cacheSeq = seq
+      if (!hit) return this.#decodeRead(key, raw)
+    }
+    const cached = this.#cache.get(key)
+    if (cached !== undefined) {
+      this.#cache.delete(key)
+      this.#cache.set(key, cached)
+      return cached.slice()
+    }
+    const raw = await this.#readTx(TABLE, table => {
+      const request = table.get(key)
+      return () => request.result as unknown
+    })
+    return this.#decodeRead(key, raw)
+  }
+
+  #decodeRead(key: string, raw: unknown): Uint8Array | null {
+    if (raw === undefined) return null
+    if (!(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
+    const value = decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
+    if (this.#releaseLease === undefined || !this.#cacheable(key)) return value
+    this.#cacheValue(key, value)
+    return value.slice()
+  }
+
   async get(key: string): Promise<Uint8Array | null> {
     assertRecordKey(key)
-    return this.#enqueue(async () => {
-      const raw = await this.#readTx(TABLE, table => {
-        const request = table.get(key)
-        return () => request.result as unknown
+    return this.#enqueue(() => {
+      const locks = this.#locks
+      if (!locks || this.#releaseLease !== undefined || !this.#cacheable(key)) return this.#readValue(key, false)
+      // Share a lease across a burst of awaits, not across idle tabs. Writers (including
+      // cache-disabled handles) take the exclusive lock before starting their transaction.
+      return new Promise<Uint8Array | null>((resolve, reject) => {
+        void locks.request(this.#lockName, { mode: 'shared' }, async () => {
+          const held = new Promise<void>(release => {
+            this.#releaseLease = () => { this.#releaseLease = undefined; release() }
+          })
+          try { resolve(await this.#readValue(key, true)) }
+          catch (error) { this.#releaseLease?.(); reject(error); return }
+          const releaseLease = this.#releaseLease
+          if (releaseLease === undefined) return
+          const timer = setTimeout(releaseLease, 0)
+          await held
+          clearTimeout(timer)
+        }).catch(reject)
       })
-      if (raw === undefined) return null
-      if (!(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
-      return decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
     })
   }
 
@@ -358,16 +463,7 @@ export class IndexedDbBytesStore implements BytesStore {
 
   /** Latest assigned change seq; never below the pruned floor, even when the whole changelog was pruned. */
   async latestChangeSeq(): Promise<number> {
-    return this.#enqueue(() => this.#readTx([CHANGELOG, CHANGELOG_META], tx => {
-      let latest = 0
-      const floor = tx.objectStore(CHANGELOG_META).get(FLOOR_KEY)
-      const req = tx.objectStore(CHANGELOG).openKeyCursor(null, 'prev')
-      req.onsuccess = () => {
-        const cursor = req.result
-        if (cursor !== null && typeof cursor.key === 'number') latest = cursor.key
-      }
-      return () => Math.max(latest, floorValue(floor.result))
-    }))
+    return this.#enqueue(() => this.#readTx([CHANGELOG, CHANGELOG_META], readLatestSeq))
   }
 
   /**
@@ -436,6 +532,7 @@ export class IndexedDbBytesStore implements BytesStore {
       }
       return () => {
         if (result === undefined) throw new Error('INDEXEDDB_CHANGELOG_READ_FAILED')
+        if (result.reset || result.latestSeq > this.#cacheSeq) this.#clearCache()
         return result
       }
     }))
@@ -494,6 +591,8 @@ export class IndexedDbBytesStore implements BytesStore {
     if (this.#closing !== undefined) return this.#closing
     this.#closed = true
     this.#closing = this.#pending.then(async () => {
+      this.#releaseLease?.()
+      this.#clearCache()
       // Release this tab's changelog cursor so it no longer holds back pruning.
       if (this.#cursorRegistered && this.#invalid === undefined) {
         try {
@@ -542,6 +641,17 @@ export class IndexedDbBytesStore implements BytesStore {
   }
 
   #writeTx<T>(storeNames: readonly string[], durability: 'strict' | 'relaxed', enqueue: (tx: IDBTransaction) => () => T): Promise<T> {
+    const write = () => this.#commitTx(storeNames, durability, enqueue)
+    const locks = this.#locks
+    if (!locks || !storeNames.includes(TABLE)) return write()
+    // Every writer of values holds the exclusive lock: no tab serves its cache across this commit
+    this.#releaseLease?.()
+    return new Promise<T>((resolve, reject) => {
+      locks.request(this.#lockName, () => write().then(resolve, reject)).catch(reject)
+    })
+  }
+
+  #commitTx<T>(storeNames: readonly string[], durability: 'strict' | 'relaxed', enqueue: (tx: IDBTransaction) => () => T): Promise<T> {
     return new Promise((resolve, reject) => {
       let transaction: IDBTransaction
       try { transaction = this.#database.transaction([...storeNames], 'readwrite', { durability }) }

@@ -4,7 +4,7 @@ import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { decodeCasNode } from '@chronolog/records'
+import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -58,7 +58,13 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
       const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
-      const { nodes, externalPublicRoots } = await contentClosure(session, state, domainLabel(spec) === 'public')
+      const isPublic = domainLabel(spec) === 'public'
+      // A public checkpoint carries its domain's working set too: the modules, imports and
+      // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
+      const workingSet = isPublic
+        ? contentResourceHashes([...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain).flatMap(b => [b.module, b.imports, b.config]))
+        : []
+      const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet)
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
@@ -67,15 +73,22 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   })
 }
 
+/** The bytes of working-set nodes a public checkpoint carries at most (`contentClosure`). */
+const PAYLOAD_BUDGET = 2 * 1024 * 1024
+
 /**
- * The content a checkpoint carries besides its state. A public checkpoint carries none: its state
- * names content by reference (`cas:sha256-…`), and a reader fetches what it reads when it reads it
- * (a fold or a query faults the node in), so a visitor pays for what it looks at and never for a
- * process image, memory page or program it does not touch. Its publisher puts those roots on the
- * log before the checkpoint (`externalPublicRoots`). A private checkpoint carries everything its
+ * The content a checkpoint carries besides its state. A public checkpoint carries none of what its
+ * state references: its state names content by reference (`cas:sha256-…`), and a reader fetches
+ * what it reads when it reads it (a fold or a query faults the node in), so a visitor pays for what
+ * it looks at and never for a process image, memory page or program it does not touch. Its
+ * publisher puts those roots on the log before the checkpoint (`externalPublicRoots`). It carries
+ * its domain's working set instead (`workingSet`: the modules, imports and configuration its
+ * bindings name at the cut, with every node they link, public nodes only, within
+ * `PAYLOAD_BUDGET`): what any reader needs at once to run the domain, listed in the header so the
+ * claimed root covers it, and hash-checked on install. A private checkpoint carries everything its
  * state references, sealed with it: its content is readable only through the bundle.
  */
-async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
+async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[]): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
   if (cas === undefined) return { nodes: [], externalPublicRoots: [] }
   const roots = new Set<string>()
@@ -87,8 +100,21 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
     else if (v !== null && typeof v === 'object') for (const x of Object.values(v as Record<string, unknown>)) scan(x)
   }
   for (const [, , value] of state.topics) scan(value)
-  if (isPublic) return { nodes: [], externalPublicRoots: [...roots].sort() }
   const out: TransferredCasNode[] = []
+  if (isPublic) {
+    let inlineBytes = 0
+    const working = new Set(workingSet)
+    for (const hash of working) {
+      if (inlineBytes >= PAYLOAD_BUDGET) break
+      const encoded = await cas.getRaw(hash, 'public')
+      if (encoded === null || encoded.length > PAYLOAD_BUDGET - inlineBytes) continue
+      out.push({ hash, encoded, partition: 'public' })
+      inlineBytes += encoded.length
+      for (const link of decodeCasNode(encoded).links) working.add(link)
+    }
+    out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
+    return { nodes: out, externalPublicRoots: [...roots].sort() }
+  }
   const seen = new Set<string>()
   const queue = [...roots]
   for (let cursor = 0; cursor < queue.length; cursor++) {

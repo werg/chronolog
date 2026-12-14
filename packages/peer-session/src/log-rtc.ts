@@ -10,6 +10,11 @@
  * or rewrites signals can stop a connection, never splice itself into one. Each side takes a peer
  * only while the log lets it read.
  *
+ * The signed offer carries a fresh ML-KEM-768 encapsulation key and the signed answer the
+ * ciphertext to it: the link key (`log-link.ts`) that every data-channel frame of the connection is
+ * sealed under, post-quantum and independent of DTLS. A peer whose offer or answer lacks its KEM
+ * part is refused: there is no link without the key.
+ *
  * With the `peers` option the session's mesh (`app.peers`) dials links itself; use
  * `app.peers.connect(peer)` there rather than a second `connectLogPeer` to the same peer.
  */
@@ -20,6 +25,9 @@ import type { LogApplicationSession } from './log-application.js'
 import { openWorkerWebRtcConnection, type ApplicationWorkerEndpoint, type WorkerWebRtcConnection } from './worker-transport.js'
 
 import { LOG_RTC_SIGNAL_TOPIC } from './log-signals.js'
+import { LinkError, LinkKemOffer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkKeys, type LinkLaneKeys } from './log-link.js'
+import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES } from '@chronolog/crypto'
+import { PEER_LIVE_MESSAGE_LIMITS } from '@chronolog/records'
 
 export { LOG_RTC_SIGNAL_TOPIC }
 const HELLO_INTERVAL_MS = 1_000
@@ -37,7 +45,7 @@ type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly mes
  * (two ML-DSA keys in hex were most of a rendezvous frame's bytes).
  */
 interface RtcWire {
-  readonly v: 3
+  readonly v: 4
   readonly nonce: string
   /** The nonce of the receiver's attempt this message answers; null in a first hello. */
   readonly peerNonce: string | null
@@ -49,6 +57,11 @@ interface RtcWire {
   readonly peerSession?: string
   readonly seq: number
   readonly body: RtcBody
+  /**
+   * The link KEM (`log-link.ts`): in the offer, the offerer's ML-KEM-768 encapsulation key; in the
+   * answer, the ciphertext to it. Required in both.
+   */
+  readonly kem?: Uint8Array
 }
 
 function randomNonce(): string {
@@ -88,12 +101,14 @@ export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuratio
 /**
  * Signalling between this session and `peer` (its session `peerSession`, or any when null) over the
  * log's signals: a hello exchange fixes both sides' nonces, then WebRTC messages flow, each signed
- * and in order. Exported for tests.
+ * and in order; the offer and the answer carry the link KEM, and `linkKeys()` gives the link's keys
+ * once both went by. Exported for tests (`kem: false` leaves the KEM out, as a downgrading peer would).
  */
-export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal, peerSession: string | null = null): PeerSignaling {
+export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal, peerSession: string | null = null, testing: { readonly kem?: boolean } = {}): LogPeerSignaling {
   if (peer === app.publicKeyHex) throw new Error('LOG_RTC_SELF')
   if (!app.isReader(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
   const nonce = randomNonce()
+  const offerer = offers(app, peer)
   const stop = new AbortController()
   const done = AbortSignal.any([signal, stop.signal, app.signal])
   let peerNonce: string | null = null
@@ -106,9 +121,67 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   const inbox: PeerSignalingMessage[] = []
   let wake: (() => void) | null = null
   const notify = (): void => { const w = wake; wake = null; w?.() }
+  // The link KEM: the offerer's pending half, the answerer's view of the offer, and the result
+  let kemOffer: LinkKemOffer | null = null
+  let offered: { readonly sdp: string; readonly session: string; readonly encapsulationKey: Uint8Array } | null = null
+  let offerSdp: string | null = null
+  let keys: LinkKeys | null = null
+  let linkSession: string | null = null
+  const refuse = (code: string): void => {
+    stop.abort(Object.assign(new LinkError(code), { code }))
+    notify()
+  }
+  const party = (key: string, session: string, partyNonce: string) => ({ key, session, nonce: partyNonce })
   const send = async (body: RtcBody): Promise<void> => {
-    const wire: RtcWire = { v: 3, nonce, peerNonce, ...(peerSession !== null ? { peerSession } : {}), seq: sent++, body }
+    let kem: Uint8Array | undefined
+    if (body.kind === 'rtc' && 'type' in body.message && testing.kem !== false) {
+      if (offerer && body.message.type === 'offer' && kemOffer === null) {
+        kemOffer = new LinkKemOffer()
+        offerSdp = body.message.sdp
+        kem = kemOffer.encapsulationKey
+      } else if (!offerer && body.message.type === 'answer' && keys === null) {
+        if (offered === null || peerNonce === null) throw new LinkError('LINK_KEM_MISSING')
+        const answer = answerLinkKem({
+          logId: app.logId,
+          offerer: party(peer, offered.session, peerNonce),
+          answerer: party(app.publicKeyHex, app.signals.session, nonce),
+          offerSdp: offered.sdp, answerSdp: body.message.sdp, encapsulationKey: offered.encapsulationKey,
+        })
+        keys = answer.keys
+        linkSession = offered.session
+        kem = answer.ciphertext
+      }
+    }
+    const wire: RtcWire = { v: 4, nonce, peerNonce, ...(peerSession !== null ? { peerSession } : {}), seq: sent++, body, ...(kem !== undefined ? { kem } : {}) }
     await app.signals.send(LOG_RTC_SIGNAL_TOPIC, wire, { to: peer, signal: done })
+  }
+  /** The KEM part of a description the peer signed: the offer's key, or the answer's ciphertext. False refuses the attempt. */
+  const takeKem = (w: Partial<RtcWire>, message: PeerSignalingMessage, session: string): boolean => {
+    if (!('type' in message)) return true
+    const kem = w.kem
+    if (!offerer && message.type === 'offer') {
+      if (offered !== null) return true
+      if (!(kem instanceof Uint8Array) || kem.length !== MLKEM_PUBLIC_KEY_BYTES) { refuse('LINK_KEM_MISSING'); return false }
+      offered = { sdp: message.sdp, session, encapsulationKey: kem.slice() }
+      return true
+    }
+    if (offerer && message.type === 'answer') {
+      if (keys !== null) return true
+      if (kemOffer === null || offerSdp === null || peerNonce === null) { refuse('LINK_KEM_MISSING'); return false }
+      if (!(kem instanceof Uint8Array) || kem.length !== MLKEM_ENCAPSULATED_KEY_BYTES) { kemOffer.erase(); refuse('LINK_KEM_MISSING'); return false }
+      try {
+        keys = kemOffer.finish({
+          logId: app.logId,
+          offerer: party(app.publicKeyHex, app.signals.session, nonce),
+          answerer: party(peer, session, peerNonce),
+          offerSdp, answerSdp: message.sdp, ciphertext: kem,
+        })
+        linkSession = session
+      } catch { refuse('LINK_KEM_INVALID'); return false }
+      return true
+    }
+    // A description of the wrong kind for this side's role
+    return true
   }
   /** When the peer signed the latest message this attempt took from it. */
   let lastHeardAt = -Infinity
@@ -116,7 +189,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   // session, `sentAtMs` its signed time
   const accept = (authorId: string, session: string, payload: unknown, sentAtMs: number): void => {
     const w = payload as Partial<RtcWire> | null
-    if (authorId !== peer || (peerSession !== null && session !== peerSession) || w === null || typeof w !== 'object' || w.v !== 3 ||
+    if (authorId !== peer || (peerSession !== null && session !== peerSession) || w === null || typeof w !== 'object' || w.v !== 4 ||
       // Another session of this device is dialed
       (w.peerSession !== undefined && (typeof w.peerSession !== 'string' || !SESSION.test(w.peerSession) || w.peerSession !== app.signals.session)) ||
       typeof w.nonce !== 'string' || !NONCE.test(w.nonce) || !(w.peerNonce === null || (typeof w.peerNonce === 'string' && NONCE.test(w.peerNonce))) ||
@@ -143,6 +216,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
     // (an attempt fixed on the peer sends no hellos of its own; see below)
     if (w.body.kind === 'hello' && fixed && !heardBack) replyHello()
     if (w.body.kind === 'rtc' && fixed) {
+      if (w.body.message === null || typeof w.body.message !== 'object' || !takeKem(w, w.body.message, session)) return
       heardBack = true
       inbox.push(w.body.message)
       notify()
@@ -198,10 +272,37 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
       await send({ kind: 'rtc', message: JSON.parse(JSON.stringify(message)) as PeerSignalingMessage })
     },
     close() {
-      stop.abort(new Error('LOG_RTC_SIGNALING_CLOSED'))
+      if (!stop.signal.aborted) stop.abort(new Error('LOG_RTC_SIGNALING_CLOSED'))
+      kemOffer?.erase()
       notify()
     },
+    refusal() {
+      const reason = stop.signal.reason as { code?: unknown } | undefined
+      return reason instanceof LinkError ? reason : null
+    },
+    linkKeys() {
+      if (keys === null || linkSession === null) {
+        const reason = stop.signal.reason as { code?: unknown } | undefined
+        throw new LinkError(typeof reason?.code === 'string' && reason.code.startsWith('LINK_') ? reason.code : 'LINK_KEM_MISSING')
+      }
+      return { keys, peerSession: linkSession }
+    },
   }
+}
+
+/** The rendezvous' signalling, and the link keys it established. */
+export interface LogPeerSignaling extends PeerSignaling {
+  /** The link's keys and the peer's authenticated session; throws `LinkError` when the KEM did not complete. */
+  linkKeys(): { readonly keys: LinkKeys; readonly peerSession: string }
+  /** Why the rendezvous refused the peer (`LINK_KEM_MISSING`, `LINK_KEM_INVALID`), or null. */
+  refusal(): LinkError | null
+}
+
+/** The keys of every lane of a link, exported once and the link secret erased. */
+function linkLanes(keys: LinkKeys): { readonly facts: LinkLaneKeys; readonly live: LinkLaneKeys; readonly reliable: LinkLaneKeys; readonly app: LinkLaneKeys } {
+  try {
+    return { facts: keys.lane('facts'), live: keys.lane('live'), reliable: keys.lane('reliable'), app: keys.lane('app') }
+  } finally { keys.erase() }
 }
 
 /** The lower key offers; the answerer is the polite side of later in-band negotiations. */
@@ -210,8 +311,8 @@ function offers(app: LogApplicationSession, peer: string): boolean {
 }
 
 /**
- * Later negotiations (tracks, ICE restarts) go over the connection itself, authenticated by DTLS:
- * its reliable lane carries nothing else.
+ * Later negotiations (tracks, ICE restarts) go over the connection itself, sealed under the link
+ * key: its reliable lane carries nothing else.
  */
 function serveInBand(connection: { frames(): AsyncIterable<Uint8Array> }, inBand: InBandSignalingHandle): void {
   void (async () => {
@@ -225,8 +326,8 @@ function serveInBand(connection: { frames(): AsyncIterable<Uint8Array> }, inBand
 }
 
 /**
- * Each rendezvous message is a signed frame through the relay (about 5 KB of key and signature
- * before its body): an offer and an answer carry their candidates, gathered for up to
+ * Each rendezvous message is a signed frame through the relay (a signature of 3.3 KB before its
+ * body; the offer and the answer also carry the link KEM): an offer and an answer carry their candidates, gathered for up to
  * `LOG_RTC_GATHERING_MS`, rather than one frame per trickled candidate.
  */
 export const LOG_RTC_GATHERING_MS = 2_000
@@ -265,19 +366,27 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
       ...negotiation(options),
       ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}),
     })
+  } catch (error) {
+    throw signaling.refusal() ?? error
   } finally {
     void signaling.close()
   }
-  serveInBand(connection, connection.session.attachInBandSignaling({
+  let lanes: ReturnType<typeof linkLanes>
+  try { lanes = linkLanes(signaling.linkKeys().keys) } catch (error) {
+    await connection.close().catch(() => undefined)
+    throw error
+  }
+  const inBand = sealFrameLane({ send: (bytes, o) => connection.send(bytes, o), frames: s => connection.frames(s), close: () => connection.close() }, lanes.reliable)
+  serveInBand(inBand, connection.session.attachInBandSignaling({
     polite: !offerer,
-    send: async message => { await connection.send(utf8(JSON.stringify(message))) },
+    send: async message => { await inBand.send(utf8(JSON.stringify(message))) },
   }))
   return {
     peer: options.peer,
     peerSession: options.peerSession ?? null,
-    session: connection.session,
-    facts: connection.data,
-    live: connection.live,
+    session: { ...connection.session, streams: sealStreams(connection.session.streams, lanes.app) },
+    facts: sealFrameLane(connection.data, lanes.facts),
+    live: sealLiveLane(connection.live, lanes.live, { maxFrameBytes: PEER_LIVE_MESSAGE_LIMITS.frameBytes }),
     signal: connection.signal,
     close: () => connection.close(),
   }
@@ -319,21 +428,31 @@ export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint:
   let connection: WorkerWebRtcConnection
   try {
     connection = await openWorkerWebRtcConnection(endpoint, { role: offerer ? 'offerer' : 'answerer', signaling, signal, ...negotiation(options) })
+  } catch (error) {
+    throw signaling.refusal() ?? error
   } finally {
     void signaling.close()
   }
-  // Names the peer (and its session) to the page, which lists the connection from here on
-  serveInBand(connection, connection.attachInBandSignaling({
+  let lanes: ReturnType<typeof linkLanes>
+  try { lanes = linkLanes(signaling.linkKeys().keys) } catch (error) {
+    await connection.close().catch(() => undefined)
+    throw error
+  }
+  const inBand = sealFrameLane({ send: (bytes, o) => connection.send(bytes, o), frames: s => connection.frames(s), close: () => connection.close() }, lanes.reliable)
+  // Names the peer (and its session) to the page, which lists the connection from here on with its
+  // `app:*` streams sealed under the keys handed over (the link secret stays in the Worker)
+  serveInBand(inBand, connection.attachInBandSignaling({
     peerId: options.peer,
     ...(options.peerSession !== undefined ? { peerSession: options.peerSession } : {}),
     polite: !offerer,
-    send: async message => { await connection.send(utf8(JSON.stringify(message))) },
+    streamKeys: lanes.app,
+    send: async message => { await inBand.send(utf8(JSON.stringify(message))) },
   }))
   return {
     peer: options.peer,
     peerSession: options.peerSession ?? null,
-    facts: connection.data,
-    live: connection.live,
+    facts: sealFrameLane(connection.data, lanes.facts),
+    live: sealLiveLane(connection.live, lanes.live, { maxFrameBytes: PEER_LIVE_MESSAGE_LIMITS.frameBytes }),
     signal: connection.signal,
     getRoute: () => connection.getRoute(),
     close: () => connection.close(),

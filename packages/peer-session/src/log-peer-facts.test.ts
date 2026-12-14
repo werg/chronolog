@@ -81,6 +81,32 @@ describe('the fact protocol on a link', () => {
     void b
     void theirs
   }, 120_000)
+  it('sends a peer no anchor statement it signed itself', async () => {
+    const page = await meshPage(2, { mesh: false })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    await a.write('feed', 'add', 'anchored')
+    await a.sync()
+    await b.sync()
+    // The owner signs the domain's statements; the other member took them from the service
+    const signed = a.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex)
+    expect(signed.length).toBeGreaterThan(0)
+    expect(b.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex).length).toBe(signed.length)
+    const sentTo = async (peerKey: string) => {
+      const [mine] = memoryFrameLanePair()
+      const stop = new AbortController()
+      const sent: string[] = []
+      const tap = { send: (frame: Uint8Array) => { sent.push(new TextDecoder().decode(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
+      const link = new PeerFactLink({ session: b.session, lane: tap, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey })
+      link.start()
+      link.pushAnchors('feed')
+      await link.settled()
+      stop.abort()
+      return sent.filter(f => f.includes('"t":"anchors"')).length
+    }
+    expect(await sentTo(a.publicKeyHex)).toBe(0)
+    // Another peer gets them
+    expect(await sentTo(createLogIdentity().publicKeyHex)).toBeGreaterThan(0)
+  }, 120_000)
 })
 
 describe('program bodies on a link', () => {

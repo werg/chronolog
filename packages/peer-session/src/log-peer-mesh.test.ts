@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
+import { admitAs, deviceSubjectOf } from './datalog-authority.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
 
 /** The peer mesh of a page log (`peers` option) over an in-memory WebRTC network. */
@@ -76,6 +77,41 @@ describe('the peer mesh of a page log', () => {
     expect(page.apps[1]!.peers.list().map(p => p.peer).sort()).toEqual([page.identities[0]!.publicKeyHex, page.identities[2]!.publicKeyHex].sort())
   }, 120_000)
 
+  it('a member sends no fact back over the link it came by', async () => {
+    const page = await meshPage(2)
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
+    const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
+    // Only the link brings the reader these facts: each is new to it when the link's frame arrives
+    page.gates[1]!.paused = true
+    const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.factsSent
+    const before = { writer: sent(writer), reader: sent(reader) }
+    for (const text of ['one', 'two', 'three']) await writer.write('feed', 'add', text)
+    await expect.poll(() => query(reader, 'feed'), { timeout: 10_000 }).toEqual(['one', 'two', 'three'])
+    await Promise.all([writer.peers.settled(), reader.peers.settled()])
+    expect(sent(writer) - before.writer).toBe(3)
+    expect(sent(reader) - before.reader).toBe(0)
+  }, 120_000)
+
+  it('a member sends no anchor statement back over the link it came by', async () => {
+    // The service signs the statements: neither member is their signer
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
+    const [owner, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
+    // Only the link brings the reader statements
+    page.gates[1]!.paused = true
+    const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.statementsSent
+    const before = { owner: sent(owner), reader: sent(reader) }
+    const statements = (app: LogApplicationSession) => app.session.anchorStatements('feed').length
+    const held = statements(owner)
+    await owner.write('feed', 'add', 'anchored')
+    await owner.sync()
+    await expect.poll(async () => { await owner.sync(); return statements(owner) }, { timeout: 10_000 }).toBeGreaterThan(held)
+    await expect.poll(() => statements(reader), { timeout: 10_000 }).toBe(statements(owner))
+    await Promise.all([owner.peers.settled(), reader.peers.settled()])
+    expect(sent(owner) - before.owner).toBeGreaterThan(0)
+    expect(sent(reader) - before.reader).toBe(0)
+  }, 120_000)
+
   it('a member no peer can reach still gets every fact from the service', async () => {
     const page = await meshPage(3)
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
@@ -121,6 +157,59 @@ describe('the peer mesh of a page log', () => {
     expect(touched.length).toBeGreaterThan(0)
     expect(touched.every(d => d === 'feed')).toBe(true)
     expect(held(reader, 'secret').size).toBe(0)
+  }, 120_000)
+
+  it('a member a link makes a writer hears it at once and takes its key group\'s key over the link, with no service request on any side', async () => {
+    // 0 owner (holds the secret group), 1 reader, 2 an admin the owner admits: the three link
+    // The service anchors the log, so no member owes it a sync for its statements
+    const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    expect(page.apps.some(app => app.session.signsAnchors)).toBe(false)
+    const [owner, member, admin] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    await owner.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
+    // The admin admits to the secret group too (its keys are granted, not inherited)
+    expect(await owner.session.submitAuthority([{ relation: 'grant', subject: deviceSubjectOf(admin.publicKeyHex), role: 'admin', target: `keys:${SECRET}` }])).toMatchObject({ ok: true })
+    await owner.sync()
+    await admin.sync()
+    await member.sync()
+    await owner.write('notes', 'add', 'for writers')
+    await owner.sync()
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
+    for (const app of page.apps) await expect.poll(() => app.peers.list().length, { timeout: 10_000 }).toBe(2)
+    expect(member.status.canAuthor).toBe(false)
+    expect(member.session.getGroupKey(SECRET, 1)).toBeNull()
+    const heard: boolean[] = []
+    member.onStatus(status => heard.push(status.canAuthor))
+    page.gates[0]!.paused = true
+    page.gates[1]!.paused = true
+    const before = page.gates.map(gate => gate.requests.length)
+
+    // The admin's device makes the member a writer of the page, and delivers nothing itself (a bare
+    // authority write). The fact reaches the member over a link: its page hears it may write now
+    const [writer, keys] = admitAs(member.publicKeyHex, 'writer', undefined, [{ role: 'reader', target: `keys:${SECRET}` }]).filter(a => a.relation === 'grant')
+    expect(await admin.session.submitAuthority([writer!])).toMatchObject({ ok: true })
+    let submitted = page.gates[2]!.requests.length
+    await expect.poll(() => heard.includes(true), { timeout: 15_000 }).toBe(true)
+    expect(member.session.getGroupKey(SECRET, 1)).toBeNull()
+    expect(page.gates[2]!.requests.slice(submitted)).toEqual([])
+
+    // Then a reader of the secret group's keys: the owner learns it over its link, seals the member
+    // the group's key and hands it over their link
+    expect(await admin.session.submitAuthority([keys!])).toMatchObject({ ok: true })
+    submitted = page.gates[2]!.requests.length
+    await expect.poll(() => member.session.getGroupKey(SECRET, 1)?.epoch, { timeout: 15_000 }).toBe(1)
+    // None of it took a request to the service
+    expect(page.gates[0]!.requests.slice(before[0])).toEqual([])
+    expect(page.gates[1]!.requests.slice(before[1])).toEqual([])
+    expect(page.gates[2]!.requests.slice(submitted)).toEqual([])
+
+    // The key is the group's: the member's note under it reaches the owner. (The owner's earlier
+    // note comes with the domain's checkpoint, which an empty domain starts from: the service's)
+    page.gates[0]!.paused = false
+    page.gates[1]!.paused = false
+    await member.write('notes', 'add', 'from the member')
+    await member.sync()
+    await owner.sync()
+    expect(await query(owner, 'notes')).toEqual(['for writers', 'from the member'])
   }, 120_000)
 
   it('redials a dropped link and the retried write (same operation id) arrives once', async () => {

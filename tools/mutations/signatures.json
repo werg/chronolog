@@ -13,7 +13,7 @@
     "find": "return m.exports.verify_mu() === 1",
     "replace": "return m.exports.verify_mu() !== 2",
     "suite": "packages/protocol/src/mldsa65-noble.test.ts",
-    "test": "verifies an external \u00b5 as noble does"
+    "test": "verifies an external µ as noble does"
   },
   {
     "id": "signatures-wasm-sign-context-dropped",
@@ -94,5 +94,61 @@
     "replace": "  receipts?.push(key)\n  verifyMemo.set(key, ok)",
     "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
     "test": "gives the same receipts in process, on one worker and on two, none for a forgery, without loading QuickJS or SQLite"
+  },
+  {
+    "id": "signatures-batch-count-unsigned",
+    "source": "packages/kernel/src/fact-batch.ts",
+    "find": "  new DataView(out.buffer).setUint32(FACT_BATCH_DOMAIN.length, count)\n",
+    "replace": "",
+    "suite": "packages/kernel/src/fact-batch.test.ts",
+    "test": "a changed payload, path, index, count or signature, another author or another batch, is refused"
+  },
+  {
+    "id": "signatures-batch-path-unbounded",
+    "source": "packages/kernel/src/fact-batch.ts",
+    "find": "const MAX_PATH = 10\n",
+    "replace": "const MAX_PATH = 64\n",
+    "suite": "packages/kernel/src/fact-batch.test.ts",
+    "test": "only a canonical proof of a batch of 2 to 1024 is a signature field"
+  },
+  {
+    "id": "signatures-batch-mixed-authors",
+    "source": "packages/kernel/src/codec.ts",
+    "find": "  if (facts.some(f => !bytesEqual(f.author, author))) throw new KernelCodecError('CODEC_BATCH_AUTHOR', 'a batch is one author\\'s')\n",
+    "replace": "",
+    "suite": "packages/kernel/src/fact-batch.test.ts",
+    "test": "only a canonical proof of a batch of 2 to 1024 is a signature field"
+  },
+  {
+    "id": "signatures-batch-lone-fact-batched",
+    "source": "packages/kernel/src/codec.ts",
+    "find": "  if (facts.length === 1) return [signFact(facts[0]!, signingSeed)]\n",
+    "replace": "",
+    "suite": "packages/kernel/src/fact-batch.test.ts",
+    "test": "one signature covers the batch: each fact verifies and is re-shared alone, the root is verified once"
+  },
+  {
+    "id": "signatures-batch-leaf-unbound",
+    "source": "packages/kernel/src/codec.ts",
+    "find": "  const root = factBatchRootFromPath(factBatchLeaf(payload), proof.index, proof.count, proof.path)",
+    "replace": "  const root = factBatchRootFromPath(proof.path[0] ?? factBatchLeaf(payload), proof.index, proof.count, proof.path.slice(1))",
+    "suite": "packages/kernel/src/fact-batch.test.ts",
+    "test": "a changed payload, path, index, count or signature, another author or another batch, is refused"
+  },
+  {
+    "id": "signatures-batch-writes-signed-alone",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "            try { signed = signFactBatch(part.map(p => p.fact), session.identity.signingSeed) }",
+    "replace": "            try { signed = part.map(p => signFact(p.fact, session.identity.signingSeed)) }",
+    "suite": "packages/peer-session/src/log-batching.test.ts",
+    "test": "the writes of one turn share one signature; each fact verifies alone; a lone write, or one after an await, is signed plainly"
+  },
+  {
+    "id": "signatures-batch-waits-a-tick",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "      queueMicrotask(() => {",
+    "replace": "      setTimeout(() => {",
+    "suite": "packages/peer-session/src/log-batching.test.ts",
+    "test": "the writes of one turn share one signature; each fact verifies alone; a lone write, or one after an await, is signed plainly"
   }
 ]

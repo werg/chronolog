@@ -6,22 +6,63 @@
  * makes no request and verifies nothing). Lower a budget when an improvement lands.
  */
 export const BUDGET = {
-  /** Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried. */
+  /**
+   * Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried.
+   * `noticeTags` (2026-12-14, exact): change-notice tags (`noticeTag`, one SHA-256 block each), one
+   * by the service per entry it stores and one by each device per entry it first takes, never one
+   * per notice heard.
+   */
   opCosts: {
-    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0 },
-    uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0 },
-    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0 },
-    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0 },
-    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0 },
-    receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0 },
-    presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 2700, wireSent: 8900, wireReceived: 100, linkBytes: 0 },
-    signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 2600, wireSent: 8800, wireReceived: 100, linkBytes: 0 },
+    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
+    uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0, noticeTags: 1 },
+    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0, noticeTags: 1 },
+    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
+    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 2 },
+    receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0, noticeTags: 2 },
+    // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
+    presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
+    signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 220, wireSent: 8800, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
+    // A signal frame addressed to one member (2026-12-14): the recipient goes up the signal stream as
+    // its key id. 8,704 bytes up per frame with the whole key, 4,864 after
+    signalFrameAddressed: { signs: 1.25, verifiesDeployed: 2.5, relayedBytes: 5_000, pushedBytes: 5_200, noticeTags: 0 },
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
-    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
-    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 23000 },
-    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, linkBytes: 17800 },
+    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
+    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
+    // A burst of N writes in one turn, uploaded and received by a reader (2026-12-14, batch-signed
+    // facts): one root signature and one verification for the burst, besides the requests' two.
+    // Signed one by one, N = 8 took 10 signs and 18 verifications; N = 64 took 66 and 130. A
+    // fact's proof adds 30 to 210 bytes on the wire.
+    writeBurst1: { signs: 3, verifiesDeployed: 4, wireSent: 31_500, wireReceived: 23_500 },
+    writeBurst8: { signs: 3, verifiesDeployed: 4, wireSent: 66_500, wireReceived: 131_500 },
+    writeBurst64: { signs: 3, verifiesDeployed: 4, wireSent: 354_000, wireReceived: 1_020_000 },
+    // An unchanged presence refresh through the relay, three members refreshing (2026-12-14, hash
+    // chains): unsigned ticks, 0 signs and 0 verifications measured; the slack allows one re-anchor.
+    // Before, each refresh was a signed frame: 2.5 signs, 608 signed bytes, 4.75 verifications.
+    presenceRefresh: { signs: 0.5, verifiesDeployed: 1, verifyRequests: 1.5, requests: 0, serviceStoreReads: 0, signedBytes: 160, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
+    // A key the link carried goes as its id after (2026-12-14): 22,879 and 12,987 link bytes before.
+    // Exact (2026-12-14): each write is measured settled (no frame left to send on either end when
+    // it starts or ends), a member sends no fact or statement back over the link it came by and a
+    // signer none of its own statements, and the gate is the fact lane's bytes (`dataLaneBytes`;
+    // presence and signals go on the live lane, reported in `linkLanes`): one fact frame and one
+    // small frame, 4,856 and 4,861 bytes in every run. Before, `linkBytes` of an unsettled window
+    // measured 9.7k to 25k (echoed facts and statements, the last window's statements, presence),
+    // gated at 16,500 and 11,700.
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
+    // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
+    // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
+    presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
+    signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135, noticeTags: 0 },
+    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, dataLaneBytes: 4861, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
+  /**
+   * A device the service does not answer joining from a linked peer's checkpoint
+   * (`cold-join.check.ts`): per tail fact, and the claims checked. Set 2026-12-14 from the design
+   * (a tail fact folds provisionally, then final: 2; checked once: 1) with the usual headroom;
+   * replaying the genesis instead is ~FACTS / TAIL times these.
+   */
+  coldJoin: {
+    peersOnly: { reducesPerTailFact: 2.5, factVerifiesPerTailFact: 1.25, claimVerifies: 1 } as Record<string, number>,
+  },
   /** Per page size: per member-minute ceilings, idle and active (`server-load.check.ts`, mesh on). */
   serverLoad: {
     '2': {
@@ -38,4 +79,17 @@ export const BUDGET = {
       active: { requestsPerMemberMinute: 5, storeReadsPerMemberMinute: 3.5, wireBytesPerMemberMinute: 35_000, linkFramesPerMemberMinute: 340 },
     },
   } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
+  /**
+   * A reader's device opening a page (`page-log.check.ts`, default sizes: 24 and 48 facts before the
+   * checkpoint, 6 after). Set on 2026-12-14 from the measured values (cold join: 6 reducer calls, 10
+   * fact and 19 signature verifications, 6 requests, the same at both sizes; warm open: none of
+   * them) at 1.25x + 1. Each tail fact is folded exactly once, and a warm open of an unchanged log
+   * folds and verifies nothing and asks the service nothing. The two wall times are coarse ceilings
+   * (measured 70-80 ms cold, 15 ms warm), against order-of-magnitude regressions only.
+   */
+  pageLog: {
+    coldJoin: { reducesPerTailFact: 1, factVerifies: 13.5, verifies: 24.75, requests: 8.5 },
+    coldRead: { readMs: 3_000, requests: 8.5 },
+    warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
+  } as Record<string, Record<string, number>>,
 } as const

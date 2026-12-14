@@ -136,6 +136,30 @@
     "test": "folds an offline author's writes in the order written, on the author and a cold reader, though the clock does not move (chronolog-os chaos seed 7)"
   },
   {
+    "id": "operations-own-epoch-key-after-fold",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      added = view.ingest(authorityFacts)\n      // In the same step: this device's own new epoch is never seen without its key\n      this.#settleStartedKeys()\n",
+    "replace": "      added = view.ingest(authorityFacts)\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "an observer subscribed during a rotation this device starts never sees it wait for the new key, and a reopen holds it"
+  },
+  {
+    "id": "operations-own-epoch-key-kept-when-refused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (held !== undefined && this.#commitmentOf(held) === s.commitment) this.#dropGroupKey(s.group, s.epoch)",
+    "replace": "if (held === undefined) this.#dropGroupKey(s.group, s.epoch)",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a rotation the log refuses leaves no key for its epoch: refused by the service, or refused in the fold after it"
+  },
+  {
+    "id": "operations-stale-group-key-kept",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (named === undefined || named === this.#commitmentOf(key)) continue\n",
+    "replace": "        if (named !== null) continue\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a key this device started for an epoch another device took first is gone after a reopen, and the winner's key replaces it"
+  },
+  {
     "id": "operations-branch-batch-not-abortable",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "    if (signal !== undefined) session.abortable.set(factId, signal)\n",

@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
-import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { signHostRequest } from './datalog-authority.js'
 import { verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
 
@@ -277,6 +279,116 @@ describe('signals on the mesh and the relay', () => {
     expect(syncs).toHaveBeenCalled()
   }, 120_000)
 
+  it('a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry', async () => {
+    const page = await meshPage(3)
+    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(3)
+    const reader = page.apps[2]!
+    expect(reader.session.signsAnchors).toBe(false)
+    // The reader cannot pull: each sync it tries is counted as refused
+    page.gates[2]!.paused = true
+    // The writer's upload is slow: its links carry the write meanwhile, wrapped while the upload is
+    const submit = page.service.submitEntries.bind(page.service)
+    vi.spyOn(page.service, 'submitEntries').mockImplementation(async (...args) => {
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+      return submit(...args)
+    })
+    await page.apps[1]!.write('notes', 'add', { text: 'over the links' })
+    await expect.poll(async () => (await reader.query<unknown[]>('notes', null)).length, { timeout: 10_000 }).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 4_000))
+    expect(page.gates[2]!.refused).toBe(0)
+  }, 120_000)
+
+  it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
+    // The service anchors the log, so no member owes it a sync for its statements
+    const page = await meshPage(3, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    await page.apps[2]!.close()
+    // A writer outside the mesh (the agentic case: a member no link of the reader reaches)
+    const outside = await page.open(2, false)
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
+    const [reader, linked] = page.apps as [LogApplicationSession, LogApplicationSession]
+    await expect.poll(() => reader.peers.list().length, { timeout: 10_000 }).toBe(1)
+    const feed = async () => reader.query<string[]>('feed', null)
+    // Its link brings a fact, and the notice of the outside write comes with the notice of that one
+    await linked.write('feed', 'add', 'over the link')
+    await outside.write('feed', 'add', 'only on the service')
+    // The link carried the first; the second is named by the notice and held by no link: fetched
+    // now, not at a sync ten minutes on
+    await expect.poll(feed, { timeout: 8_000 }).toEqual(expect.arrayContaining(['over the link', 'only on the service']))
+  }, 120_000)
+
+  it('a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took', async () => {
+    const page = await meshPage(2, { mesh: false })
+    const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const logId = owner.session.logId
+    const guest = createLogIdentity()
+    // The notices as the service reports them to its host, as the host pushes them to the guest
+    // (`signalFor`), and as an in-process stream hears them, the guest's and a member's
+    const reported: RelayedSignal[] = []
+    const prior = page.service.signalListener
+    page.service.signalListener = (id, signal) => { prior?.(id, signal); if (signal.topic === LOG_CHANGED_SIGNAL) reported.push(signal) }
+    const heard = { guest: [] as LogChangeNotice[], member: [] as LogChangeNotice[] }
+    const stop = new AbortController()
+    for (const [who, identity] of [['guest', guest], ['member', page.identities[1]!]] as const) {
+      const poll = signHostRequest({ action: 'signal_poll', logId, signer: identity, issuedAtMs: Date.now(), body: {} })
+      void page.service.watchSignals(poll, batch => { for (const s of batch.signals) if (s.topic === LOG_CHANGED_SIGNAL && s.payload !== null) heard[who].push(s.payload as LogChangeNotice) }, stop.signal)
+    }
+    await new Promise(resolve => setTimeout(resolve, 100))
+    reported.length = 0
+    const published = await writer.write('feed', 'add', 'public')
+    await writer.write('notes', 'add', { text: 'private 1' })
+    await writer.write('notes', 'add', { text: 'private 2' })
+    await writer.sync()
+    await expect.poll(() => heard.member.flatMap(n => n.sealed ?? []).flatMap(([, tags]) => tags).length, { timeout: 10_000 }).toBe(2)
+    stop.abort()
+    const pushed = await Promise.all(reported.map(s => page.service.signalFor(logId, guest.publicKeyHex, s)))
+    const guestViews = [...heard.guest, ...pushed.map(s => s!.payload as LogChangeNotice)]
+    expect(guestViews.length).toBeGreaterThan(1)
+    for (const notice of guestViews) {
+      // A mark and public tags only: no private part, no lockbox news
+      expect(Object.keys(notice).sort()).toEqual(['entries', 'mark'])
+      for (const tag of notice.entries ?? []) expect(tag).toMatch(/^[0-9a-f]{32}$/u)
+      const text = JSON.stringify(notice)
+      expect(text).not.toMatch(/[0-9a-f]{64}/u)
+      expect(text).not.toContain('secret')
+    }
+    // Two private writes and one public: the guest hears of the public one alone
+    const guestTags = heard.guest.flatMap(n => n.entries ?? [])
+    expect(guestTags).toEqual([noticeTag(logId, 'feed', published.id)])
+    expect(pushed.flatMap(s => (s!.payload as LogChangeNotice).entries ?? [])).toEqual(guestTags)
+    // A member hears the private ones as tags of their domain, and the writer holds every tag
+    const sealed = heard.member.flatMap(n => n.sealed ?? [])
+    expect(sealed.map(([domain]) => domain)).toEqual(['secret'])
+    const memberTags = [...heard.member.flatMap(n => n.entries ?? []), ...sealed.flatMap(([, tags]) => tags)]
+    expect(JSON.stringify(heard.member)).not.toMatch(/[0-9a-f]{64}/u)
+    expect(memberTags).toHaveLength(3)
+    expect(memberTags.every(tag => writer.session.holdsTag(tag))).toBe(true)
+    // The owner takes them from the service, and then holds them too
+    await owner.sync()
+    expect(memberTags.every(tag => owner.session.holdsTag(tag))).toBe(true)
+    // Reopened with the service refusing its pulls, it holds them again from its own store
+    const held = owner.session.heldTagCount
+    await owner.close()
+    page.gates[0]!.paused = true
+    const reopened = await page.open(0, false)
+    expect(memberTags.every(tag => reopened.session.holdsTag(tag))).toBe(true)
+    expect(reopened.session.heldTagCount).toBe(held)
+  }, 60_000)
+
+  it('a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time', async () => {
+    // News a link brings around a notice (another member's write, anchor statements) never stands
+    // in for what the notice names. Tendriller's commons E2E (CI run 49380445482): the owner,
+    // linked to a guest, heard the guest's write and pulled nothing for a minute.
+    const page = await meshPage(4)
+    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(6)
+    const reader = page.apps[2]!
+    const feed = async () => (await reader.query<string[]>('feed', null)).length
+    await page.apps[3]!.close()
+    const outside = await page.open(3, false)
+    await Promise.all([page.apps[1]!.write('feed', 'add', 'over the links'), outside.write('feed', 'add', 'from outside the mesh')])
+    await outside.sync()
+    await expect.poll(feed, { timeout: 10_000 }).toBe(2)
+  }, 120_000)
+
   it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     let relayed = 0
@@ -338,7 +450,8 @@ describe('signals on the mesh and the relay', () => {
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
-        const author = verifyLogSignalFrame(frame, logId).author
+        const devices = (await service.authorityRegisters(logId)).devices
+        const author = verifyLogSignalFrame(frame, logId, keyId => devices.get(`pid:${keyId}`) ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
         try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
       },
@@ -421,19 +534,31 @@ describe('signals on the mesh and the relay', () => {
     const members = [...Array(10).keys()]
     const page = await meshPage(10, { presenceTtlMs: 60_000 })
     const keys = page.identities.map(id => id.publicKeyHex)
+    // The neighbour ring, and the group rings of the topics members join as their presence shows
+    // them (more links, which may link one member to all): wait until the links stop changing
     const want = expectedLinks(page, members)
-    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 60_000)
-    expect(page.network.links()).toEqual(want)
-    await new Promise(resolve => setTimeout(resolve, 3_000))
+    let seen = '', since = Date.now()
+    await until(() => {
+      const now = JSON.stringify(page.network.links())
+      if (now !== seen) { seen = now; since = Date.now() }
+      return want.every(l => page.network.links().includes(l)) && Date.now() - since >= 3_000
+    }, 60_000)
+    expect(page.network.links()).toEqual(expect.arrayContaining(want))
     // Links only from now on
     for (const gate of page.gates) gate.muted = true
+    // An author some member has no link to: that member can hear it only from a forwarder
+    const links = new Set(page.network.links())
+    const linked = (i: number, j: number) => links.has([String(i), String(j)].sort().join('|'))
+    const author = members.find(i => members.some(j => j !== i && !linked(i, j)))!
+    const others = members.filter(i => i !== author)
+    expect(others.filter(j => !linked(author, j)).length).toBeGreaterThan(0)
     const forwarded = () => page.apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
     const before = forwarded()
-    await page.apps[0]!.presence.set({ status: 'away' })
-    const away = (i: number) => (page.apps[i]!.presence.get(keys[0]!)?.state as { status?: string } | null)?.status === 'away'
-    await until(() => members.slice(1).every(away), 15_000)
-    expect(members.slice(1).filter(i => !away(i))).toEqual([])
-    // Not every member is the author's neighbour: some heard it forwarded
+    await page.apps[author]!.presence.set({ status: 'away' })
+    const away = (i: number) => (page.apps[i]!.presence.get(keys[author]!)?.state as { status?: string } | null)?.status === 'away'
+    await until(() => others.every(away), 15_000)
+    expect(others.filter(i => !away(i))).toEqual([])
+    // Some heard it forwarded
     expect(forwarded() - before).toBeGreaterThan(0)
   }, 120_000)
 

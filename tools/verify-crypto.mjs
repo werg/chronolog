@@ -24,6 +24,7 @@ const obligations = {
   'mlkem_secrecy.pv': 1,
   'group_recipient.pv': 2,
   'opaque_partition_settlement.pv': 3,
+  'link_key.pv': 3,
 }
 const models = readdirSync(cryptoDir, { recursive: true }).filter(name => /\.(pv|spthy)$/u.test(name)).sort()
 for (const name of models) {
@@ -49,6 +50,12 @@ const controls = {
     replace: 'if digest(groupId, ct) = d then',
     with: '',
     refuted: 'event(DigestAccepted(groupId, ct)) ==> event(Settled(groupId, ct))',
+  },
+  // An answerer that takes the link as confirmed without opening the offerer's first record
+  'link_key.pv': {
+    replace: '  let m = open(record, lane(k, toAnswerer)) in\n',
+    with: '',
+    refuted: 'event(AnswererConfirms(a, b, t, k)) ==> event(OffererAccepts(a, b, t, k))',
   },
 }
 

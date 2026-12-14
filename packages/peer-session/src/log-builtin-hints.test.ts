@@ -28,9 +28,10 @@ function fakeSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: (
 
 /**
  * What the hints read of a session: its bindings, topic states, and content fetches. With `remote`,
- * a fetch copies the named nodes (alone, or with what they link) from it into `local`.
+ * a fetch copies the named nodes (alone, or with what they link) from it into `local`. `awaiting`:
+ * the domains whose bindings wait for the checkpoint being installed.
  */
-function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}, remote?: { from: ContentAddressedStore; into: ContentAddressedStore }) {
+function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}, remote?: { from: ContentAddressedStore; into: ContentAddressedStore }, awaiting: ReadonlySet<string> = new Set()) {
   const fetched: { hashes: readonly string[]; links: boolean }[] = []
   const acting = new Set<string>()
   const code: { hash: string; links: boolean }[] = []
@@ -42,6 +43,7 @@ function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<
   }
   const session = {
     bindings: () => bindings,
+    bindingsAwaitCheckpoint: (domain: string) => awaiting.has(domain),
     demand: { actsOn: (_domain: string, topics: readonly string[]) => topics.some(t => acting.has(t)) },
     getEngine: () => ({ getTopicState: (topic: string) => states[topic] ?? null }),
     fetchContent: async (hashes: readonly string[], _limits?: unknown, progress?: { onBytes?: (n: number) => void; links?: false }) => {
@@ -72,11 +74,13 @@ async function hintsFor(options: {
   prefetch?: readonly string[] | false
   clock?: () => number
   remote?: ContentAddressedStore
+  /** Domains whose bindings wait for the checkpoint being installed. */
+  awaiting?: ReadonlySet<string>
 }) {
   const sqlite = fakeSqlite()
   const builtins = new BuiltinRuntime({ providers: [sqlite.provider, machineProvider()], schedule: now, saveData: options.saveData ?? false })
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const { session, fetched, code, acting } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas })
+  const { session, fetched, code, acting } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas }, options.awaiting)
   cas.putSync(MACHINE_DESCRIPTOR, [], 'public')
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
@@ -114,6 +118,23 @@ describe('page-log builtin hints', () => {
     // A binding that names its builtins and leaves SQLite out declares none
     const denied = await hintsFor({ bindings: [binding({ ...sql, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
     expect(denied.sqliteLoads()).toBe(0)
+  })
+
+  it('a binding whose domain waits for its checkpoint is read once it binds, from the bundle, not fetched before', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const imports = await seedStandardModules(cas)
+    const sql = binding({ topic: 'db', domain: 'app', module: imports['chronolog/sql']!, imports })
+    const awaiting = new Set(['app'])
+    const waiting = await hintsFor({ bindings: [sql], cas, awaiting })
+    expect(waiting.sqliteLoads()).toBe(0)
+    expect(waiting.code).toEqual([])
+    // The checkpoint is installed and the domain binds: the session calls onBindings again
+    awaiting.clear()
+    waiting.hints.bindingsChanged()
+    await settle()
+    // Read from the store the bundle filled: nothing fetched, before or after
+    expect(waiting.sqliteLoads()).toBe(1)
+    expect(waiting.code).toEqual([])
   })
 
   it('declared: the scan fetches only the modules the program imports, each alone, never the rest of its import map', async () => {

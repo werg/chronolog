@@ -1,10 +1,13 @@
 /**
  * Live signals and presence of a page log on the peer fabric.
  *
- * Every signal is one signed frame (`log-signal-frame.ts`). A frame goes over the `live` lanes of
- * linked members first; members a sender cannot reach over links get it from the log service's
- * relay, which carries the same signed frame and is trusted with nothing (a receiver verifies the
- * frame whatever path it came by, and ignores who relayed it).
+ * A signal is one frame (`log-signal-frame.ts`). A frame goes over the `live` lanes of linked
+ * members first; members a sender cannot reach over links get it from the log service's relay,
+ * which carries the frame signed and is trusted with nothing (a receiver verifies the frame whatever
+ * path it came by, and ignores who relayed it). A frame every recipient of which the sender links
+ * directly is not signed at all: it goes as a link frame, which each link's post-quantum key
+ * authenticates (`log-link.ts`). A frame that must be forwarded or relayed is signed once, and a
+ * link frame is never forwarded or re-shared.
  *
  * Topics are groups: a member joins a topic (`join`, or by subscribing to it; subscribing to every
  * topic joins `*`) and its presence says so. A frame of a topic goes only to the members that
@@ -33,11 +36,13 @@
  * A paused session (`setPaused`, `app.network.pause()`) sends nothing to links or the relay: its
  * frames reach its sibling sessions alone. Resuming announces its presence again.
  */
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
-  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalFrameError, checkLogSignalFrame, decodeLogSignalFrame, signLogSignalFrame, signalRecipientDigest,
-  type DecodedLogSignalFrame, type LogSignalBody, type LogSignalFrame,
+  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
+  isLinkSignalFrame, signLogSignalFrame, signalKeyId, signalRecipientDigest,
+  MAX_PRESENCE_CHAIN_STEPS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
+  type DecodedLogSignalFrame, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
 
 /** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
@@ -91,6 +96,15 @@ export interface LogSignalSendOptions {
 
 export interface LogSignalDiagnostics {
   readonly sent: number
+  /**
+   * Of `sent`, frames signed (forwarded or relayed beyond the sender's links, or for this device's
+   * sibling sessions, which hold no link to it)...
+   */
+  readonly signed: number
+  /** ...and frames sent only as link frames, unsigned. */
+  readonly linkOnly: number
+  /** Presence refreshes sent as hash-chain ticks, unsigned (`LogPresence`). */
+  readonly ticks: number
   /** Application signals delivered to this session's subscribers (`viaPeer` + `viaRelay` + `viaTab`). */
   readonly delivered: number
   /** WebRTC rendezvous messages received (`rtc`). */
@@ -107,6 +121,10 @@ export interface LogSignalDiagnostics {
     readonly duplicate: number
     readonly expired: number
     readonly unauthorized: number
+    /** Frames naming their author by a key id the authority does not list (held until it changes). */
+    readonly unknownAuthor: number
+    /** Presence ticks of a chain this device holds no anchor for. */
+    readonly unknownChain: number
     readonly undecryptable: number
     readonly notJoined: number
     readonly notForMe: number
@@ -141,11 +159,13 @@ export interface LogSignalsHost {
   now(): number
   /** Whether `author` may send signals on this log (a reader, or a guest where guests write). */
   mayUseSignals(author: string): boolean
+  /** The device key the log's authority lists under a key id (`signalKeyId`), or null. */
+  resolveKey(keyId: string): string | null
   /** Whether `device` reads the log (the mesh links readers). */
   isReader(device: string): boolean
   seal(topic: string, text: string): Promise<LogSignalBody>
   open(topic: string, body: LogSignalBody): Promise<string | null>
-  /** Hand a frame to the service relay (`to`: one recipient's key, or null for every reader). */
+  /** Hand a frame to the service relay (`to`: one recipient's key id when the authority lists it, else its key; null for every reader). */
   relay(topic: string, frame: Uint8Array, to: string | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
@@ -220,6 +240,7 @@ export class LogSignals {
   readonly #host: LogSignalsHost
   readonly #session = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
   readonly #selfDigest: string
+  readonly #selfKeyId: string
   #seq = 0
   readonly #seen = new Map<string, number>()
   readonly #subscribers = new Set<Subscriber>()
@@ -232,17 +253,24 @@ export class LogSignals {
    */
   readonly #heldBack = new Map<string, { readonly bytes: Uint8Array; readonly claimed: readonly string[]; readonly untilMs: number }[]>()
   readonly #diag: Mutable<LogSignalDiagnostics> = {
-    sent: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, viaTab: 0, forwarded: 0, relayed: 0,
-    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
+    sent: 0, signed: 0, linkOnly: 0, ticks: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, viaTab: 0, forwarded: 0, relayed: 0,
+    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, unknownAuthor: 0, unknownChain: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
   }
   readonly presence: LogPresence
   readonly #siblings: LogSignalSiblings | null
+  /**
+   * Whether a sibling session was heard on the channel. Only then does a frame that went to links
+   * alone, unsigned, get signed for the siblings too: a link frame authenticates nothing on the
+   * channel, and a device with one tab signs nothing for it.
+   */
+  #siblingsHeard = false
   #paused = false
 
   /** `siblings`: the channel to this device's other sessions on this machine (default `broadcastSiblings`; null: none). */
   constructor(host: LogSignalsHost, options: { readonly presenceTtlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null } = {}) {
     this.#host = host
     this.#selfDigest = signalRecipientDigest(host.publicKeyHex)
+    this.#selfKeyId = signalKeyId(host.publicKeyHex)
     this.presence = new LogPresence(this, host, options.presenceTtlMs ?? DEFAULT_PRESENCE_TTL_MS)
     const siblings = options.siblings === undefined ? broadcastSiblings : options.siblings
     this.#siblings = host.lifetime.aborted || siblings === null ? null : siblings(siblingChannelName(host.logId, host.publicKeyHex))
@@ -276,19 +304,34 @@ export class LogSignals {
     const message = data as { v?: unknown; f?: unknown; hello?: unknown } | null
     if (message === null || typeof message !== 'object' || message.v !== 1) { this.#diag.dropped.invalid += 1; return }
     if (typeof message.hello === 'string') {
-      const frame = this.presence.lastFrame()
-      if (frame !== null) this.#siblings?.postMessage({ v: 1, f: frame.bytes })
+      this.#siblingsHeard = true
+      // Frames a sibling can check: the chain's anchor and newest tick, or the last signed frame.
+      // Presence that went to links alone, unsigned, is published again, signed for the siblings
+      const frames = this.presence.siblingFrames()
+      if (frames === null) this.presence.changed()
+      else for (const bytes of frames) this.#postSiblings(bytes)
       return
     }
     if (!(message.f instanceof Uint8Array)) { this.#diag.dropped.invalid += 1; return }
+    this.#siblingsHeard = true
     void this.#receive(message.f, 'tab').catch(() => undefined)
   }
 
-  /** This session's own frame to its siblings: broadcast and presence frames, and frames addressed to this device. */
-  #toSiblings(frame: LogSignalFrame): void {
-    if (this.#siblings === null || frame.topic === LOG_RTC_SIGNAL_TOPIC) return
-    if (frame.to !== null && frame.to !== this.#selfDigest) return
-    try { this.#siblings.postMessage({ v: 1, f: frame.bytes }) } catch { /* A closed channel: the session is closing */ }
+  /**
+   * This session's own frame to its siblings: broadcast and presence frames, and frames addressed to
+   * this device. `sent` is the frame as the network got it (null while paused): its bytes when a
+   * sibling can check them (signed, or a tick of a signed anchor), else `fields` signed for them.
+   */
+  #toSiblings(fields: LogSignalFrameFields, sent: LogSignalFrame | null): void {
+    if (this.#siblings === null || fields.topic === LOG_RTC_SIGNAL_TOPIC) return
+    if (fields.to !== null && fields.to !== this.#selfDigest) return
+    if (sent !== null && sent.signed) { this.#postSiblings(sent.bytes); return }
+    if (!this.#siblingsHeard) return
+    this.#postSiblings(this.#sign(fields).bytes)
+  }
+
+  #postSiblings(bytes: Uint8Array): void {
+    try { this.#siblings?.postMessage({ v: 1, f: bytes }) } catch { /* A closed channel: the session is closing */ }
   }
 
   /**
@@ -368,50 +411,125 @@ export class LogSignals {
     if (topic !== LOG_RTC_SIGNAL_TOPIC) assertAppTopic(topic)
     if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
     const to = options.to ?? options.stream?.target ?? null
-    const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)
-    this.#toSiblings(frame)
-    if (!this.#paused) await this.#route(frame, null, to)
-    return { seq: frame.seq }
+    const draft = await this.#compose(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)
+    // A paused session's frame reaches its sibling sessions alone
+    const frame = this.#paused ? null : await this.#send(draft, to)
+    this.#toSiblings(draft, frame)
+    return { seq: draft.seq }
   }
 
   /**
-   * Sign and route a frame on a reserved topic (presence). `announce`: the relay carries it to every
-   * reader even if no member is known online (this device's first presence in the session).
+   * Refresh this device's presence by revealing step `step` of the chain `anchor` committed to:
+   * unsigned, on the same routes a signed presence frame takes (its links, forwarders, the relay
+   * while some member is out of the links' reach).
    */
-  async sendReserved(topic: string, payload: unknown, ttlMs: number, options: { readonly announce?: boolean } = {}): Promise<LogSignalFrame> {
-    // A visitor's presence would only be refused: it publishes none (the refresh tries again once it may)
-    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
-    const frame = await this.#sign(topic, payload, null, ttlMs)
-    // Remembered as seen: an echo from a neighbour is a duplicate
+  async sendTick(anchor: LogSignalFrame, step: number, value: Uint8Array): Promise<LogSignalFrame> {
+    const bytes = encodePresenceTick(this.#host.logId, this.#host.publicKeyHex, this.#session, step, value)
+    const frame: LogSignalFrame = { ...anchor, bytes, id: `${anchor.id}#${step}`, tick: step, signed: true }
+    this.#diag.ticks += 1
     this.#remember(frame)
-    this.#toSiblings(frame)
-    if (!this.#paused) await this.#route(frame, null, null, options.announce === true)
+    this.#toSiblings(frame, frame)
+    if (!this.#paused) await this.#route(frame, null, null, false)
     return frame
   }
 
-  async #sign(topic: string, payload: unknown, to: string | null, ttlMs: number): Promise<LogSignalFrame> {
+  /**
+   * Send a frame on a reserved topic (presence), signed or as link frames (`#send`). `announce`:
+   * the relay carries it to every reader even if no member is known online (this device's first
+   * presence in the session). While paused, it goes to the sibling sessions alone, and the frame
+   * returned is the link frame nobody was sent (it anchors no chain).
+   */
+  async sendReserved(topic: string, payload: unknown, ttlMs: number, options: { readonly announce?: boolean; readonly chain?: PresenceChain } = {}): Promise<LogSignalFrame> {
+    // A visitor's presence would only be refused: it publishes none (the refresh tries again once it may)
+    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
+    const chain = options.chain
+    // A frame that anchors a chain lives on for its steps; its presence alone lasts `ttlMs`
+    const draft = await this.#compose(topic, payload, null, chain === undefined ? ttlMs : ttlMs + chain.steps * chain.stepMs)
+    const fields = chain === undefined ? draft : { ...draft, chain }
+    // Paused: nothing goes out; the frame kept is the link frame, which anchors no chain
+    const frame = this.#paused ? encodeLinkSignalFrame(chain === undefined ? draft : { ...draft, expiresAtMs: draft.expiresAtMs - chain.steps * chain.stepMs }) : await this.#send(fields, null, options.announce === true)
+    this.#toSiblings(fields, this.#paused ? null : frame)
+    // Remembered as seen: an echo from a neighbour is a duplicate
+    this.#remember(frame)
+    return frame
+  }
+
+  async #compose(topic: string, payload: unknown, to: string | null, ttlMs: number): Promise<LogSignalFrameFields> {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_TTL_INVALID')
     if (to !== null && !/^[0-9a-f]{64,4000}$/u.test(to)) throw new LogSignalFrameError('SIGNAL_RECIPIENT_INVALID')
     const body = await this.#host.seal(topic, encodeLogWire(payload ?? null))
     const issuedAtMs = this.#host.now()
-    const frame = signLogSignalFrame(this.#host.signingSeed, {
+    this.#diag.sent += 1
+    return {
       logId: this.#host.logId, author: this.#host.publicKeyHex, session: this.#session, seq: ++this.#seq,
       issuedAtMs, expiresAtMs: issuedAtMs + ttlMs, topic, to: to === null ? null : signalRecipientDigest(to), body,
-    })
-    this.#diag.sent += 1
-    return frame
+    }
+  }
+
+  #sign(fields: LogSignalFrameFields): LogSignalFrame {
+    this.#diag.signed += 1
+    // A device the authority lists names itself by key id: receivers resolve it there
+    return signLogSignalFrame(this.#host.signingSeed, fields, { byKeyId: this.#host.resolveKey(this.#selfKeyId) === this.#host.publicKeyHex })
   }
 
   /**
-   * Route a frame: this device's own (`from` null) or one a link gave it (`from`: that link's
-   * member). `toKey` is the recipient's full key when this device sends an addressed frame.
+   * Send this device's own frame. Every recipient linked directly (each online session of an
+   * addressed device; each online group member, or for presence each online member): a link frame
+   * on each of those links, unsigned. Otherwise the frame is signed once and routed as a forwarded
+   * frame is, the relay included. Returns the frame as sent (signed when any copy was).
+   */
+  async #send(fields: LogSignalFrameFields, toKey: string | null, announce = false): Promise<LogSignalFrame> {
+    // The rendezvous bootstraps links: always the relay, always addressed, always signed
+    if (fields.topic === LOG_RTC_SIGNAL_TOPIC) {
+      const frame = this.#sign(fields)
+      await this.#relay(frame, toKey)
+      return frame
+    }
+    const links = this.#directLinks(fields, toKey, announce)
+    if (links !== null) {
+      // A link frame anchors no chain: it lives as long as the presence it carries
+      const { chain, ...plain } = fields
+      const frame = encodeLinkSignalFrame(chain === undefined ? plain : { ...plain, expiresAtMs: plain.expiresAtMs - chain.steps * chain.stepMs })
+      const sent = await Promise.all(links.map(route => route.trySend(frame.bytes).catch(() => false)))
+      // A link that refused the frame (closing, congested) leaves its member to the signed route
+      if (sent.every(Boolean)) {
+        this.#diag.linkOnly += 1
+        return frame
+      }
+    }
+    const frame = this.#sign(fields)
+    await this.#route(frame, null, toKey, announce)
+    return frame
+  }
+
+  /** The links that reach every recipient of this device's frame directly, or null when some recipient needs a forwarder or the relay. */
+  #directLinks(fields: LogSignalFrameFields, toKey: string | null, announce: boolean): LogSignalRoute[] | null {
+    if (announce) return null
+    if (fields.to !== null) {
+      if (toKey === null) return null
+      const routes = [...this.#routes].filter(([, route]) => route.peer === toKey)
+      if (routes.length === 0) return null
+      const linked = new Set(routes.map(([member]) => member))
+      if (!this.presence.members().every(e => e.device !== toKey || !e.online || linked.has(signalMember(e.device, e.session)))) return null
+      return routes.map(([, route]) => route)
+    }
+    const presence = fields.topic === LOG_PRESENCE_TOPIC
+    // Without presence this device knows no group: the relay carries the frame to every reader
+    if (!presence && (this.#routes.size === 0 || !this.presence.active)) return null
+    const recipients = this.#recipients(fields.topic)
+    for (const member of recipients) if (!this.#routes.has(member)) return null
+    // Presence goes to every link (a neighbour learns of this device before it shows in presence)
+    return [...this.#routes].filter(([member]) => presence || recipients.has(member)).map(([, route]) => route)
+  }
+
+  /**
+   * Route a signed frame: this device's own (`from` null) or one a link gave it (`from`: that
+   * link's member). `toKey` is the recipient's full key when this device sends an addressed frame.
    */
   async #route(frame: LogSignalFrame, from: string | null, toKey: string | null, announce = false): Promise<void> {
-    // The rendezvous bootstraps links: always the relay, always addressed
-    if (frame.topic === LOG_RTC_SIGNAL_TOPIC) {
-      if (from === null) await this.#relay(frame, toKey)
-      return
-    }
+    // A link frame reached its recipient: nobody else may take it on the link's word
+    if (!frame.signed) return
+    if (frame.topic === LOG_RTC_SIGNAL_TOPIC) return
     if (frame.to !== null) {
       // Addressed frames are not forwarded: over the links to the recipient's sessions, else the
       // relay, which hands it to every session of the device (each drops a second copy)
@@ -437,14 +555,18 @@ export class LogSignals {
     // the neighbour's presence no longer declares it (`presenceUpdated`).
     // Never to the author's own device: its sessions do not take each other's frames
     const covered = from === null ? null : new Set([memberDigest(frame.author, frame.session), ...memberDigests(from)])
+    const linkSends: Promise<boolean>[] = []
     for (const [member, route] of this.#routes) {
       if (member === from || route.peer === frame.author || (!presence && !recipients.has(member))) continue
       const claimed = covered === null ? [] : (this.presence.member(route.peer, route.session)?.links ?? []).filter(d => covered.has(d))
       if (claimed.length > 0) { this.#holdBack(member, frame, claimed); continue }
       if (from !== null) this.#diag.forwarded += 1
-      void route.trySend(frame.bytes).catch(() => false)
+      linkSends.push(route.trySend(frame.bytes).catch(() => false))
     }
     if (from !== null) return
+    // This device's own frame is on its links (sealed and handed to them) before the relay copy
+    // goes, so a linked session hears it over its link first
+    await Promise.all(linkSends)
     // This device's own presence: the relay carries it when it announces this session, and while
     // an online member is out of the links' reach (a newcomer hears the others answer its
     // announcement; a member alone sends nothing between)
@@ -498,7 +620,9 @@ export class LogSignals {
 
   async #relay(frame: LogSignalFrame, to: string | null): Promise<void> {
     this.#diag.relayed += 1
-    await this.#host.relay(frame.topic, frame.bytes, to)
+    // A recipient the log's authority lists goes by key id (the relay resolves it): 64 hex, not 3,904
+    const id = to === null ? null : signalKeyId(to)
+    await this.#host.relay(frame.topic, frame.bytes, id !== null && this.#host.resolveKey(id) === to ? id : to)
   }
 
   /** Online sessions (per presence) in a topic's group, other than this device's (`signalMember`s). */
@@ -545,9 +669,28 @@ export class LogSignals {
 
   // ── receiving ──
 
-  /** A frame from a link's live lane (or a presence snapshot): the link goes to `peer`'s `session`. */
+  /**
+   * A frame from a link's live lane (or a presence snapshot): the link goes to `peer`'s `session`.
+   * The bytes are what the link's sealed lane opened: a signed frame, or a link frame of `peer`.
+   */
   receiveFromLink(bytes: Uint8Array, peer: string, session: string): Promise<boolean> {
+    if (isLinkSignalFrame(bytes)) return this.#receiveLinkFrame(bytes, peer, session)
     return this.#receive(bytes, { link: signalMember(peer, session) })
+  }
+
+  /** A link frame: its author and session are the link's, which authenticated it. */
+  async #receiveLinkFrame(bytes: Uint8Array, peer: string, session: string): Promise<boolean> {
+    let frame: LogSignalFrame
+    try {
+      frame = decodeLinkSignalFrame(bytes, this.#host.logId, peer, session)
+    } catch {
+      this.#diag.dropped.invalid += 1
+      return false
+    }
+    const now = this.#host.now()
+    if (frame.expiresAtMs <= now || frame.issuedAtMs > now + LOG_SIGNAL_MAX_SKEW_MS) { this.#diag.dropped.expired += 1; return false }
+    if (frame.to !== null && frame.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
+    return this.#admit(frame, { link: signalMember(peer, session) })
   }
 
   /** A signal the service relayed: its payload must carry a frame; who relayed it is ignored. */
@@ -578,11 +721,17 @@ export class LogSignals {
    * genuine frame.
    */
   async #receive(bytes: Uint8Array, source: FrameSource): Promise<boolean> {
+    if (isPresenceTick(bytes)) return this.#receiveTick(bytes, source)
     let decoded: DecodedLogSignalFrame
     try {
-      decoded = decodeLogSignalFrame(bytes, this.#host.logId)
-    } catch {
-      this.#diag.dropped.invalid += 1
+      decoded = decodeLogSignalFrame(bytes, this.#host.logId, this.#resolve)
+    } catch (error) {
+      if (error instanceof LogSignalAuthorUnknownError && error.expiresAtMs > this.#host.now()) {
+        // An author this device's authority does not list yet: held until it changes, never trusted
+        this.#diag.dropped.unknownAuthor += 1
+        if (this.#unresolved.length >= MAX_PARKED_FRAMES) this.#unresolved.shift()
+        this.#unresolved.push({ bytes, source, expiresAtMs: error.expiresAtMs })
+      } else this.#diag.dropped.invalid += 1
       return false
     }
     const unchecked = decoded.frame
@@ -598,6 +747,34 @@ export class LogSignals {
       this.#diag.dropped.forged += 1
       return false
     }
+    return this.#admit(frame, source)
+  }
+
+  /**
+   * A presence tick: checked against the chain of the presence frame this device holds for its
+   * session (none held: dropped, the next anchor or the peer's answer brings one), then forwarded
+   * as that frame would be.
+   */
+  #receiveTick(bytes: Uint8Array, source: FrameSource): boolean {
+    let tick: PresenceTick
+    try { tick = decodePresenceTick(bytes, this.#host.logId) } catch { this.#diag.dropped.invalid += 1; return false }
+    if (tick.authorKeyId === this.#selfKeyId && tick.session === this.#session) { this.#diag.dropped.duplicate += 1; return false }
+    const result = this.presence.tick(tick)
+    if (typeof result === 'string') {
+      if (result === 'unknown') this.#diag.dropped.unknownChain += 1
+      else if (result === 'stale') this.#diag.dropped.duplicate += 1
+      else if (result === 'expired') this.#diag.dropped.expired += 1
+      else this.#diag.dropped.forged += 1
+      return false
+    }
+    if (!this.#host.mayUseSignals(result.author)) { this.#diag.dropped.unauthorized += 1; return false }
+    // As a frame: on from a link to the other links, never on from the relay or a sibling session
+    if (typeof source === 'object' && !this.#paused) void this.#route(result, source.link, null).catch(() => undefined)
+    return true
+  }
+
+  /** A frame whose author is established (its signature, or its link): remembered, then taken if its author may signal. */
+  #admit(frame: LogSignalFrame, source: FrameSource): Promise<boolean> | boolean {
     if (!this.#remember(frame)) { this.#diag.dropped.duplicate += 1; return false }
     if (!this.#host.mayUseSignals(frame.author)) {
       // The authority this device folded may lag the sender's admission (or not be pulled yet):
@@ -612,11 +789,19 @@ export class LogSignals {
 
   /** Frames from senders this device did not yet know as allowed, waiting for an authority change. */
   readonly #parked: { readonly frame: LogSignalFrame; readonly source: FrameSource }[] = []
+  /** Frames whose author key id the authority did not list, as they came (their signature unchecked). */
+  readonly #unresolved: { readonly bytes: Uint8Array; readonly source: FrameSource; readonly expiresAtMs: number }[] = []
+  readonly #resolve = (keyId: string): string | null => this.#host.resolveKey(keyId)
 
   /** The log's authority changed: frames held for an unknown sender are looked at again. */
   authorityChanged(): void {
-    if (this.#parked.length === 0) return
     const now = this.#host.now()
+    for (const { bytes, source, expiresAtMs } of this.#unresolved.splice(0)) {
+      if (expiresAtMs <= now) continue
+      this.#diag.dropped.unknownAuthor -= 1
+      void this.#receive(bytes, source).catch(() => undefined)
+    }
+    if (this.#parked.length === 0) return
     const parked = this.#parked.splice(0)
     for (const { frame, source } of parked) {
       if (frame.expiresAtMs <= now) continue
@@ -732,6 +917,26 @@ interface HeldPresence {
   readonly frame: LogSignalFrame
 }
 
+/** A chain another session's signed presence anchored, and the newest step it revealed. */
+interface HeldChain {
+  readonly member: string
+  readonly anchor: LogSignalFrame & { readonly chain: PresenceChain }
+  /** How long presence lasts after a step's time. */
+  readonly liveMs: number
+  step: number
+  value: Uint8Array
+  tick: LogSignalFrame | null
+}
+
+/** This session's own chain: its values, the frame that anchored it and what it said. */
+interface OwnChain {
+  readonly values: readonly Uint8Array[]
+  readonly anchor: LogSignalFrame
+  readonly content: string
+  revealed: number
+  tick: LogSignalFrame | null
+}
+
 /** Sessions of one device whose presence is held at once (the oldest gives way). */
 const MAX_PRESENCE_SESSIONS = 16
 
@@ -745,6 +950,9 @@ export class LogPresence {
   readonly #host: LogSignalsHost
   readonly #ttlMs: number
   readonly #held = new Map<string, HeldPresence>()
+  /** Chains of other sessions, by `keyId:session`. */
+  readonly #chains = new Map<string, HeldChain>()
+  #own: OwnChain | null = null
   readonly #listeners = new Set<(entries: readonly LogPresenceEntry[]) => void>()
   #state: unknown = null
   #active = false
@@ -826,8 +1034,32 @@ export class LogPresence {
         if (this.#host.lifetime.aborted) return
         // This frame carries the links as they are now
         if (this.#linksTimer !== null) { clearTimeout(this.#linksTimer); this.#linksTimer = null }
+        const payload = this.#payload(true)
+        const content = encodeLogWire(payload)
+        const own = this.#own
+        // Nothing changed since the chain's frame: reveal its next step instead of signing
+        if (this.#announced && own !== null && own.content === content && own.anchor.chain !== undefined) {
+          const step = Math.min(own.anchor.chain.steps, Math.floor((this.#host.now() - own.anchor.issuedAtMs) / own.anchor.chain.stepMs))
+          if (step > own.revealed) {
+            try {
+              own.tick = await this.#signals.sendTick(own.anchor, step, own.values[step]!)
+              own.revealed = step
+            } catch {
+              // The relay lost the chain (or is down): the next publication anchors a new one
+              this.#own = null
+            }
+            continue
+          }
+          if (step < own.anchor.chain.steps) continue
+        }
         try {
-          this.#last = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(true), this.#ttlMs, { announce: !this.#announced })
+          const steps = this.#chainSteps()
+          const values = steps > 0 ? createPresenceChain(steps) : null
+          const chain = values === null ? undefined : { head: bytesToHex(values[0]!), steps, stepMs: this.#stepMs() }
+          const frame = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, payload, this.#ttlMs, { announce: !this.#announced, ...(chain !== undefined ? { chain } : {}) })
+          this.#last = frame
+          // A link frame anchors nothing: a chain anchored before stays while it says the same
+          if (frame.signed) this.#own = values !== null && frame.chain !== undefined ? { values, anchor: frame, content, revealed: 0, tick: null } : null
           this.#announced = true
         } catch { /* Offline or no key yet: the refresh tries again */ }
       } while (this.#again)
@@ -838,6 +1070,16 @@ export class LogPresence {
     return this.#publishing
   }
 
+  /** The refresh interval, and a chain's step. */
+  #stepMs(): number {
+    return Math.max(500, Math.floor(this.#ttlMs / 3))
+  }
+
+  /** Steps a chain gets: as many refreshes as fit in a frame's longest life after its presence's. */
+  #chainSteps(): number {
+    return Math.max(0, Math.min(MAX_PRESENCE_CHAIN_STEPS, Math.floor((LOG_SIGNAL_MAX_TTL_MS - this.#ttlMs) / this.#stepMs())))
+  }
+
   #payload(online: boolean): unknown {
     return { v: 1, online, state: this.#state, topics: this.#signals.joined(), links: this.#signals.linkDigests() }
   }
@@ -845,7 +1087,7 @@ export class LogPresence {
   #schedule(): void {
     if (this.#refresh !== null) clearTimeout(this.#refresh)
     if (!this.#active || this.#host.lifetime.aborted) return
-    this.#refresh = setTimeout(() => { this.#refresh = null; this.changed() }, Math.max(500, Math.floor(this.#ttlMs / 3)))
+    this.#refresh = setTimeout(() => { this.#refresh = null; this.changed() }, this.#stepMs())
     ;(this.#refresh as { unref?: () => void }).unref?.()
   }
 
@@ -873,12 +1115,58 @@ export class LogPresence {
     if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq))) return false
     const fresh = held === undefined || (!held.entry.online && entry.online) || held.entry.expiresAtMs <= this.#host.now()
     this.#held.set(member, { entry, frame })
+    // A newer signed frame replaces the session's chain (with its own, or none); a link frame
+    // leaves it, since the sender may still refresh other members through it. A sibling session of
+    // this device (`via: 'tab'`) refreshes its presence by chain too
+    if (frame.signed && (frame.author !== this.#host.publicKeyHex || frame.session !== this.#signals.session)) {
+      const key = `${signalKeyId(frame.author)}:${frame.session}`
+      if (frame.chain === undefined) this.#chains.delete(key)
+      else {
+        this.#chains.set(key, {
+          member, anchor: frame as LogSignalFrame & { readonly chain: PresenceChain }, liveMs: entry.expiresAtMs - frame.issuedAtMs,
+          step: 0, value: hexToBytes(frame.chain.head), tick: null,
+        })
+      }
+    }
     this.#signals.presenceUpdated(member)
     if (held === undefined) this.#bound(frame.author)
     this.#scheduleExpiry()
     this.#emit()
-    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) this.changed()
+    // The answer must carry a frame the newcomer can check: a new anchor, not a tick of one it lacks
+    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) { this.#own = null; this.changed() }
     return true
+  }
+
+  /**
+   * A tick of a chain this device holds: the frame to forward (the anchor's fields, the tick's
+   * bytes) once it hashes back to the newest step held, or why not. A lost tick costs nothing
+   * (the next hashes further back); an older or repeated one is stale.
+   */
+  tick(tick: PresenceTick): LogSignalFrame | 'unknown' | 'stale' | 'expired' | 'forged' {
+    const chain = this.#chains.get(`${tick.authorKeyId}:${tick.session}`)
+    if (chain === undefined) return 'unknown'
+    const now = this.#host.now()
+    const { anchor } = chain
+    if (anchor.expiresAtMs <= now) { this.#chains.delete(`${tick.authorKeyId}:${tick.session}`); return 'expired' }
+    if (tick.step <= chain.step) return 'stale'
+    const at = anchor.issuedAtMs + tick.step * anchor.chain.stepMs
+    // A step revealed before its time would claim presence the device has not shown yet
+    if (tick.step > anchor.chain.steps || at > now + LOG_SIGNAL_MAX_SKEW_MS) return 'forged'
+    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) return 'forged'
+    chain.step = tick.step
+    chain.value = tick.value
+    const frame: LogSignalFrame = { ...anchor, bytes: tick.bytes, id: `${anchor.id}#${tick.step}`, tick: tick.step, signed: true }
+    chain.tick = frame
+    const held = this.#held.get(chain.member)
+    if (held !== undefined) {
+      const expiresAtMs = Math.max(held.entry.expiresAtMs, Math.min(at + chain.liveMs, anchor.expiresAtMs))
+      if (expiresAtMs !== held.entry.expiresAtMs) {
+        this.#held.set(chain.member, { entry: { ...held.entry, expiresAtMs }, frame: held.frame })
+        this.#scheduleExpiry()
+        this.#emit()
+      }
+    }
+    return frame
   }
 
   /** At most `MAX_PRESENCE_SESSIONS` held for one device: the least recently published go. */
@@ -900,6 +1188,7 @@ export class LogPresence {
       const now = this.#host.now()
       let removed = false
       for (const [member, { entry }] of this.#held) if (entry.expiresAtMs <= now) { this.#held.delete(member); removed = true }
+      for (const [key, chain] of this.#chains) if (chain.anchor.expiresAtMs <= now || !this.#held.has(chain.member)) this.#chains.delete(key)
       this.#scheduleExpiry()
       if (removed) this.#emit()
     }, Math.max(0, next - this.#host.now()) + 1)
@@ -943,9 +1232,19 @@ export class LogPresence {
     return this.entries().filter(e => e.online)
   }
 
-  /** This session's last presence frame while it is unexpired (a newly opened sibling session asks for it). */
-  lastFrame(): LogSignalFrame | null {
-    return this.#last !== null && this.#last.expiresAtMs > this.#host.now() ? this.#last : null
+  /**
+   * This session's presence as a newly opened sibling session can check it: the chain's anchor and
+   * newest tick, or the last frame when it is signed. Empty when there is none unexpired; null when
+   * the last frame went to links alone, unsigned (`LogSignals` publishes again, signed for them).
+   */
+  siblingFrames(): Uint8Array[] | null {
+    const now = this.#host.now()
+    const own = this.#own
+    if (own !== null && own.anchor.expiresAtMs > now && this.#last !== null && (this.#last === own.anchor || !this.#last.signed)) {
+      return own.tick === null ? [own.anchor.bytes] : [own.anchor.bytes, own.tick.bytes]
+    }
+    if (this.#last === null || this.#last.expiresAtMs <= now) return []
+    return this.#last.signed ? [this.#last.bytes] : null
   }
 
   /** A device's presence, its sessions merged; none for a device that may not use signals now (a ban). */
@@ -962,12 +1261,30 @@ export class LogPresence {
     return held !== undefined && held.entry.expiresAtMs > this.#host.now() && this.#host.mayUseSignals(device) ? held.entry : undefined
   }
 
-  /** Signed frames of the current set (this device's own included), for a neighbour whose link just opened. */
+  /**
+   * Frames of the current set for a neighbour whose link just opened: this device's own (a link
+   * frame is this device's own on any of its links) and the others' signed ones (a link frame
+   * another device sent this one authenticates nothing to a third).
+   */
   frames(): Uint8Array[] {
     const now = this.#host.now()
     const out: Uint8Array[] = []
-    if (this.#last !== null && this.#last.expiresAtMs > now) out.push(this.#last.bytes)
-    for (const { entry, frame } of this.#held.values()) if (entry.expiresAtMs > now && this.#host.mayUseSignals(entry.device)) out.push(frame.bytes)
+    // A chain goes as its anchor and newest tick, which a receiver checks against it
+    const own = this.#own
+    if (own !== null && own.anchor.expiresAtMs > now && this.#last !== null && (this.#last === own.anchor || !this.#last.signed)) {
+      out.push(own.anchor.bytes)
+      if (own.tick !== null) out.push(own.tick.bytes)
+    } else if (this.#last !== null && this.#last.expiresAtMs > now) out.push(this.#last.bytes)
+    const chains = new Map([...this.#chains.values()].map(c => [c.member, c]))
+    for (const [member, { entry, frame }] of this.#held) {
+      // A banned device's presence goes to nobody
+      if (entry.expiresAtMs <= now || !this.#host.mayUseSignals(entry.device)) continue
+      const chain = chains.get(member)
+      if (chain !== undefined && chain.anchor.expiresAtMs > now) {
+        out.push(chain.anchor.bytes)
+        if (chain.tick !== null) out.push(chain.tick.bytes)
+      } else if (frame.signed) out.push(frame.bytes)
+    }
     return out
   }
 
@@ -1002,6 +1319,8 @@ function presenceEntry(frame: LogSignalFrame, value: unknown): LogPresenceMember
   if (new TextEncoder().encode(encodeLogWire(v.state ?? null)).byteLength > MAX_PRESENCE_STATE_BYTES) return null
   return {
     device: frame.author, session: frame.session, online: v.online, state: v.state ?? null, topics: v.topics as string[], links: v.links as string[],
-    issuedAtMs: frame.issuedAtMs, expiresAtMs: frame.expiresAtMs,
+    issuedAtMs: frame.issuedAtMs,
+    // A chain's anchor lives on for its ticks; its presence alone lasts its time to live
+    expiresAtMs: frame.chain === undefined ? frame.expiresAtMs : frame.expiresAtMs - frame.chain.steps * frame.chain.stepMs,
   }
 }

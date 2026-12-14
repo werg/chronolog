@@ -1,5 +1,5 @@
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
-import type { ForeignImportCut } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
@@ -14,6 +14,14 @@ import { programRef } from './program-bodies.js'
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
 interface BodyPeer {
   fetchBody(ref: string, options?: { readonly signal?: AbortSignal }): Promise<Uint8Array | null>
+  /**
+   * Ask the peer for the checkpoint it offers of `domain` (`LogSession.peerCheckpoint`): its claim
+   * and bundle location, with the bundle's content nodes already taken into this device's CAS
+   * (checked against their hashes), or null. Nothing in it is trusted: `installCheckpoints` checks it.
+   */
+  fetchCheckpoint?(domain: string, options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LogCheckpoint | null>
+  /** Resolves once the link has nothing being reconciled or sent (the authority it carries is in). */
+  settled?(): Promise<void>
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
@@ -48,6 +56,14 @@ const FACT_BASIS_ORDER = ['overturned', 'pending', 'claimed', 'proven', 'verifie
 
 /** The step bases a kept fold may name. */
 const STEP_BASES: ReadonlySet<string> = new Set(['executed', 'claimed', 'proven', 'verified', 'overturned', 'pending'])
+
+/** An answer a kept fold's step used (`KeptFactSteps`). */
+interface KeptOutput { readonly drvHash: string; readonly basis: DerivationStep['basis']; readonly readsRoot: string; readonly outputRoot: string }
+
+/** How a kept step's answer is known: run here (also once a contradicted claim was run), from a claim, or from a proof. */
+function keptAnswerBasis(basis: DerivationStep['basis']): DerivationAnswer['basis'] {
+  return basis === 'executed' || basis === 'overturned' ? 'executed' : basis === 'proven' ? 'proven' : 'claimed'
+}
 
 /** How what one fact folded to was obtained (`LogSession.factAttestation`). */
 export interface FactAttestation {
@@ -146,6 +162,7 @@ import type {
   TransferredCasNode,
   RelayedSignal,
   AuthorityFactResult,
+  StartingEpochKey,
   RebindTopicResult,
   BindTopicResult,
   LogSessionSnapshot,
@@ -183,6 +200,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
+  noticeTag,
 } from './log-session-wire-limits.js'
 import { type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, encodeCheckpointHeader, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -190,6 +208,10 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 
 /** The live fold keeps a copy of its engine every this many facts, and the last LIVE_KEPT_COPIES copies. */
 const LIVE_KEEP_EVERY = 64
+/** Read-ahead on a content fault of a public fold: requests per fold, nodes per request, nodes per fault. */
+const READ_AHEAD_WINDOWS = 16
+const READ_AHEAD_REQUEST_NODES = 24
+const READ_AHEAD_NODES = 64
 const LIVE_KEPT_COPIES = 8
 /** Reads of the past keep their own copies (every LIVE_KEEP_EVERY facts), the last this many per domain. */
 const PAST_KEPT_COPIES = 16
@@ -239,6 +261,7 @@ export {
   type LogServiceInfo,
   type OpenLogParams,
   type AuthorityFactResult,
+  type StartingEpochKey,
   type RebindTopicResult,
   type BindTopicResult,
   type LogSessionSnapshot,
@@ -328,6 +351,11 @@ export {
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   LOG_CHANGED_SIGNAL,
+  NOTICE_MAX_ENTRIES,
+  NOTICE_TAG_HEX,
+  noticeTag,
+  noticeForGuest,
+  type LogChangeNotice,
 } from './log-session-wire-limits.js'
 export {
   LOG_CHECKPOINT_FORMAT,
@@ -415,6 +443,22 @@ function assertLogSessionOptions(options: LogSessionOptions): void {
 
 /** Whether two JSON values are the same (canonical CBOR; absent reads as `null`), as the authority compares initial states. */
 const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
+/** Lockboxes from links kept while their epoch is not on this device's authority yet. */
+const MAX_HELD_PEER_LOCKBOXES = 256
+
+/** A public domain's facts by id, which notes each new id (`LogSession.#holdTag`) as it is first set. */
+class TaggedFacts extends Map<string, SignedFact> {
+  readonly #onNew: (id: string) => void
+  constructor(onNew: (id: string) => void) {
+    super()
+    this.#onNew = onNew
+  }
+
+  override set(id: string, fact: SignedFact): this {
+    if (!super.has(id)) this.#onNew(id)
+    return super.set(id, fact)
+  }
+}
 
 export class LogSession {
   readonly logId: string
@@ -787,6 +831,25 @@ export class LogSession {
         for (const c of a.claimers) claimers.add(c)
       }
     }
+    // The steps of facts a fold kept from before a reopen (not folded here since): each derivation once
+    const counted = new Set<string>()
+    for (const [factId, steps] of this.#keptSteps) {
+      if (this.#foldedHere.has(factId)) continue
+      const domain = this.#domainOfFact(factId)
+      if (domain === undefined || (target.domain !== undefined && domain !== target.domain)) continue
+      if (target.topic !== undefined && !(this.#knownFacts.get(domain)?.get(factId)?.parts ?? []).some(p => 'topic' in p && p.topic === target.topic)) continue
+      for (const step of steps) {
+        if (counted.has(step.drvHash)) continue
+        counted.add(step.drvHash)
+        if (step.basis === 'executed') executed += 1
+        else if (step.basis === 'claimed') claimed += 1
+        else if (step.basis === 'proven') proven += 1
+        else if (step.basis === 'verified') verified += 1
+        else if (step.basis === 'overturned') overturned += 1
+        else pending += 1
+        for (const c of step.claimers) claimers.add(c)
+      }
+    }
     return { executed, claimed, proven, verified, overturned, pending, claimers: [...claimers].sort() }
   }
 
@@ -823,6 +886,8 @@ export class LogSession {
   readonly #foldedHere = new Set<string>()
   /** Steps of facts kept folded from before a reopen (`LogFoldSnapshot.steps`), until folded again. */
   readonly #keptSteps = new Map<string, readonly DerivationStep[]>()
+  /** The answers those steps used (`readsRoot`, `outputRoot`), until the fact is folded again. */
+  readonly #keptOutputs = new Map<string, readonly KeptOutput[]>()
 
   /** The steps of `items` as a fold snapshot keeps them. */
   #keepSteps(items: readonly FoldItem[]): KeptFactSteps {
@@ -834,7 +899,21 @@ export class LogSession {
       const a = this.#foldedHere.has(id) ? this.factAttestation(id) : null
       const steps = a !== null ? a.steps : this.#keptSteps.get(id)
       if (steps === undefined || steps.length === 0) continue
-      facts[id] = steps.map(s => ({ drvHash: s.drvHash, basis: s.basis, claimers: s.claimers.map(at), ...(s.proofRef === undefined ? {} : { proofRef: s.proofRef }) }))
+      // The answer each step used, so a warm reopen holds it without folding again
+      const answers = new Map<string, { readonly readsRoot: string; readonly outputRoot: string }>()
+      if (a !== null) {
+        for (const execKey of this.#factSteps.get(id)?.keys() ?? []) {
+          const answer = this.#derivationAnswers.get(execKey)
+          if (answer !== undefined) answers.set(answer.keys.drvHash, answer)
+        }
+      } else for (const o of this.#keptOutputs.get(id) ?? []) answers.set(o.drvHash, o)
+      facts[id] = steps.map(s => {
+        const answer = answers.get(s.drvHash)
+        return {
+          drvHash: s.drvHash, basis: s.basis, claimers: s.claimers.map(at), ...(s.proofRef === undefined ? {} : { proofRef: s.proofRef }),
+          ...(answer === undefined ? {} : { readsRoot: answer.readsRoot, outputRoot: answer.outputRoot }),
+        }
+      })
     }
     return { claimers, facts }
   }
@@ -846,13 +925,17 @@ export class LogSession {
     for (const [id, steps] of Object.entries(kept.facts ?? {}) as [string, unknown][]) {
       if (!Array.isArray(steps)) continue
       const out: DerivationStep[] = []
+      const outputs: KeptOutput[] = []
       for (const raw of steps as unknown[]) {
-        const s = raw as { readonly drvHash?: unknown; readonly basis?: unknown; readonly claimers?: unknown; readonly proofRef?: unknown } | null
+        const s = raw as { readonly drvHash?: unknown; readonly basis?: unknown; readonly claimers?: unknown; readonly proofRef?: unknown; readonly readsRoot?: unknown; readonly outputRoot?: unknown } | null
         if (s === null || typeof s !== 'object' || typeof s.drvHash !== 'string' || typeof s.basis !== 'string' || !STEP_BASES.has(s.basis)) continue
         out.push({ drvHash: s.drvHash, basis: s.basis as DerivationStep['basis'], claimers: Array.isArray(s.claimers) ? (s.claimers as unknown[]).flatMap(claimer) : [],
           ...(typeof s.proofRef === 'string' ? { proofRef: s.proofRef } : {}) })
+        if (typeof s.readsRoot === 'string' && typeof s.outputRoot === 'string') outputs.push({ drvHash: s.drvHash, basis: s.basis as DerivationStep['basis'], readsRoot: s.readsRoot, outputRoot: s.outputRoot })
       }
       this.#keptSteps.set(id, out)
+      if (outputs.length > 0) this.#keptOutputs.set(id, outputs)
+      else this.#keptOutputs.delete(id)
     }
   }
 
@@ -973,8 +1056,17 @@ export class LogSession {
 
   /** The derivation answers this replica holds, by derivation: the output it uses and how it knows it. */
   derivationOutputs(): readonly { readonly drvHash: string; readonly outputRoot: string; readonly readsRoot: string; readonly basis: DerivationAnswer['basis'] }[] {
-    return [...this.#derivationAnswers.values()]
-      .map(a => ({ drvHash: a.keys.drvHash, outputRoot: a.outputRoot, readsRoot: a.readsRoot, basis: a.basis }))
+    const out = new Map<string, { readonly drvHash: string; readonly outputRoot: string; readonly readsRoot: string; readonly basis: DerivationAnswer['basis'] }>()
+    for (const a of this.#derivationAnswers.values()) out.set(`${a.keys.drvHash}:${a.readsRoot}`, { drvHash: a.keys.drvHash, outputRoot: a.outputRoot, readsRoot: a.readsRoot, basis: a.basis })
+    // A fold kept from before a reopen holds the answers it used without folding again
+    for (const [factId, kept] of this.#keptOutputs) {
+      if (this.#foldedHere.has(factId)) continue
+      for (const o of kept) {
+        const key = `${o.drvHash}:${o.readsRoot}`
+        if (!out.has(key)) out.set(key, { drvHash: o.drvHash, outputRoot: o.outputRoot, readsRoot: o.readsRoot, basis: keptAnswerBasis(o.basis) })
+      }
+    }
+    return [...out.values()]
       .sort((a, b) => a.drvHash < b.drvHash ? -1 : a.drvHash > b.drvHash ? 1 : a.readsRoot < b.readsRoot ? -1 : a.readsRoot > b.readsRoot ? 1 : 0)
   }
 
@@ -1147,7 +1239,8 @@ export class LogSession {
         engine.registerProgram(prog)
       }
       this.#engines.set(spec.domain, engine)
-      this.#knownFacts.set(spec.domain, new Map())
+      // A public fact's id is the one the service keeps; a private fact's envelope id is noted apart
+      this.#knownFacts.set(spec.domain, domainLabel(spec) === 'public' ? new TaggedFacts(id => this.#holdTag(spec.domain, id)) : new Map<string, SignedFact>())
       this.#settledHistory.set(spec.domain, [])
       this.#settledFactIds.set(spec.domain, new Set())
     }
@@ -1622,7 +1715,7 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      this.#authorityView = new LogAuthorityView(genesis)
+      this.#authorityView = new LogAuthorityView(genesis, id => this.#holdTag(AUTHORITY_DOMAIN, id))
       // Folds made without the log's authority are redone under it
       this.#settledEngines.clear()
       this.#liveFolds.clear()
@@ -1674,11 +1767,23 @@ export class LogSession {
     return this.#checkpointStale.has(domain)
   }
 
+  /** Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): `#applyNewBindings` skips them. */
+  readonly #bindingsAfterCheckpoint = new Set<string>()
+
+  /**
+   * Whether `domain`'s bindings wait for the checkpoint this boot is installing, whose bundle
+   * carries their programs: fetch nothing of them meanwhile (`onBindings` runs again once they bind).
+   */
+  bindingsAwaitCheckpoint(domain: string): boolean {
+    return this.#bindingsAfterCheckpoint.has(domain)
+  }
+
   /** Bind topics the authority bound since: their programs and initial states are readable at once. */
   async #applyNewBindings(): Promise<void> {
     if (this.#authorityView === null || this.#modulePrograms === null) return
     const changed: string[] = []
     for (const [domain, engine] of this.#engines) {
+      if (this.#bindingsAfterCheckpoint.has(domain)) continue
       const before = new Map([...engine.topics].map(t => [t, engine.getBinding(t)]))
       await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
       if ([...engine.topics].some(t => engine.getBinding(t) !== before.get(t))) changed.push(domain)
@@ -1822,7 +1927,15 @@ export class LogSession {
     },
   ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
     for (const c of candidates) this.#costs.add('checkpointBytes', c.bundle.byteLength)
-    return this.#whileOpen(() => installCheckpoints(this.#checkpointsAccess, candidates, options))
+    return this.#whileOpen(async () => {
+      const result = await installCheckpoints(this.#checkpointsAccess, candidates, options)
+      // What this device starts from, it offers its peers (they check it as it did)
+      for (const domain of result.installed) {
+        const installed = candidates.find(c => c.checkpoint.claim.domain === domain && c.checkpoint.stateRoot === this.#checkpointBases.get(domain)?.stateRoot)
+        if (installed !== undefined) this.notePeerCheckpoint(installed.checkpoint)
+      }
+      return result
+    })
   }
 
   /**
@@ -2539,29 +2652,120 @@ export class LogSession {
     return this.#whileOpen(() => restoreHost(this.#recoveryAccess))
   }
 
-  /** Settle authority assertions signed by this session's identity, then fold them in. */
+  /**
+   * Settle authority assertions signed by this session's identity, then fold them in. `epochKeys`
+   * are the keys of the epochs its `group_epoch` assertions start: each is held from the fold that
+   * first shows its epoch under its commitment (no reader sees this device's own epoch without its
+   * key), never when the fact is refused or another device's epoch of that number comes first, and
+   * dropped again if the fold later puts another device's epoch there.
+   */
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: {
     readonly lockboxes?: readonly GroupLockbox[]
     /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
     readonly authorTimeMs?: number
+    readonly epochKeys?: readonly StartingEpochKey[]
   }): Promise<AuthorityFactResult> {
     this.#assertOpen()
     if (options?.authorTimeMs !== undefined) this.#assertAfterGenesis(options.authorTimeMs)
+    const starting = (options?.epochKeys ?? []).map(k => {
+      const commitment = epochKeyCommitment(k.key)
+      if (!assertions.some(a => a.relation === 'group_epoch' && a.group === k.group && a.epoch === k.epoch && a.keyCommitment === commitment)) {
+        throw new Error(`SESSION_EPOCH_KEY_UNASSERTED:${k.group}@${k.epoch}`)
+      }
+      return { commitment, start: { group: k.group, epoch: k.epoch, key: Uint8Array.from(k.key), ...(k.pseudonymSeed !== undefined ? { pseudonymSeed: Uint8Array.from(k.pseudonymSeed) } : {}) } }
+    })
     const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    if (!this.host && options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
+    // Waiting from before the fact can fold. A submission that fails part way keeps them: only this
+    // fact names these commitments, so a later pull that brings it in installs them
+    for (const s of starting) this.#startingKeys.set(s.commitment, s.start)
+    let res: AuthorityFactResult
     if (!this.host) {
-      if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
-      return this.#authorAuthorityLocally(fact)
+      res = await this.#authorAuthorityLocally(fact)
+    } else {
+      // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
+      const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
+      res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
+      if (res.ok) {
+        for (const chunk of rest) await this.#storeLockboxChunk(chunk)
+        await this.#pullAuthority()
+      }
     }
-    // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
-    const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
-    const res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
-    if (res.ok) {
-      for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-      await this.#pullAuthority()
-    }
+    // A refused fact starts nothing: its keys are no epoch's
+    if (!res.ok) for (const s of starting) this.#startingKeys.delete(s.commitment)
     return res
   }
 
+  /** Keys of epochs this device is starting (`submitAuthority`'s `epochKeys`) not folded yet, by key commitment. */
+  readonly #startingKeys = new Map<string, StartingEpochKey>()
+  /** Epochs this device started and holds the key of, by `group@epoch`, with that key's commitment. */
+  readonly #startedKeys = new Map<string, { readonly group: string; readonly epoch: number; readonly commitment: string }>()
+
+  /**
+   * Hold the key of each epoch this device is starting that the authority now shows under the key's
+   * commitment, and forget one whose epoch shows another key. Then check every held key against the
+   * commitment the fold names for its epoch (`#dropStaleGroupKeys`), and drop the key of an epoch this
+   * device started that left the fold (its fact refused after this device folded it). Runs in the
+   * same synchronous step as each change of the authority's fold (on open too: a restore folds the
+   * stored authority after loading the stored keys), so no reader ever sees this device's own epoch
+   * without its key, or a key the log does not name.
+   */
+  #settleStartedKeys(): void {
+    const groups = this.#authorityView?.latest().registers.groups
+    if (groups === undefined) return
+    for (const [commitment, s] of this.#startingKeys) {
+      const onLog = groups.get(s.group)?.commitments.get(s.epoch)
+      if (onLog === undefined) continue
+      this.#startingKeys.delete(commitment)
+      if (onLog !== commitment) continue
+      this.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
+      this.#startedKeys.set(`${s.group}@${s.epoch}`, { group: s.group, epoch: s.epoch, commitment })
+    }
+    for (const [id, s] of this.#startedKeys) {
+      const named = groups.get(s.group)?.commitments.get(s.epoch)
+      if (named === s.commitment) continue
+      this.#startedKeys.delete(id)
+      // Another device's epoch of that number: the check below drops the key, as any stale key
+      if (named !== undefined) continue
+      // The epoch left the fold: no commitment names this key any more
+      const held = this.#groupKeys.get(s.group)?.get(s.epoch)
+      if (held !== undefined && this.#commitmentOf(held) === s.commitment) this.#dropGroupKey(s.group, s.epoch)
+    }
+    this.#dropStaleGroupKeys(groups)
+  }
+
+  /**
+   * Delete every held key whose epoch the fold names another commitment for: a key of an epoch
+   * another device's rotation took first (this device's own, kept across a reopen, included), or
+   * any other stale key. The device then waits for the right one (`awaitingKeys`), as for any key
+   * it lacks. A key of an epoch the fold does not name yet is kept.
+   */
+  #dropStaleGroupKeys(groups: ReadonlyMap<string, { readonly commitments: ReadonlyMap<number, string> }>): void {
+    for (const [group, byEpoch] of this.#groupKeys) {
+      const commitments = groups.get(group)?.commitments
+      if (commitments === undefined) continue
+      for (const [epoch, key] of [...byEpoch]) {
+        const named = commitments.get(epoch)
+        if (named === undefined || named === this.#commitmentOf(key)) continue
+        this.#dropGroupKey(group, epoch)
+      }
+    }
+  }
+
+  /** Each held key's commitment, computed once per key. */
+  readonly #keyCommitments = new WeakMap<Uint8Array, string>()
+
+  #commitmentOf(key: Uint8Array): string {
+    let c = this.#keyCommitments.get(key)
+    if (c === undefined) this.#keyCommitments.set(key, (c = epochKeyCommitment(key)))
+    return c
+  }
+
+  #dropGroupKey(group: string, epoch: number): void {
+    this.#groupKeys.get(group)?.delete(epoch)
+    this.#pseudonymSeeds.delete(`${group}@${epoch}`)
+    this.#store?.deleteGroupKey(group, epoch)
+  }
 
   /**
    * With no service: check an authority fact against this device's authority at its author time,
@@ -2695,9 +2899,8 @@ export class LogSession {
   // Read only a window around the fault. The enclosing tree can span a
   // whole filesystem. Its cached bytes and unrelated branches do not count
   // towards the window or make a small scan fall back to serial faults.
-  #readAheadWindow(engine: DomainFoldEngine, missing: string): string[] {
-    const cas = this.#modulePrograms?.options.cas
-    if (!cas || engine.label !== 'public') return []
+  #readAheadWindow(engine: DomainFoldEngine, cas: ContentAddressedStore, missing: string, limit: number): string[] {
+    if (engine.label !== 'public') return []
     const queue = new Set<string>()
     const add = (hash: string) => { if (queue.size < 4096) queue.add(hash) }
     for (const hash of contentResourceHashes([...engine.topicStates().values()])) add(hash)
@@ -2707,7 +2910,7 @@ export class LogSession {
       const start = node.links.indexOf(missing)
       if (start >= 0) {
         const batch = [missing]
-        for (let i = 1; i < node.links.length && batch.length < 24; i++) {
+        for (let i = 1; i < node.links.length && batch.length < limit; i++) {
           const child = node.links[(start + i) % node.links.length]!
           if (!cas.getSyncView(child, 'public')) batch.push(child)
         }
@@ -2725,11 +2928,16 @@ export class LogSession {
    * when the content cannot be fetched: a hash in `tried` (already fetched for in this pass) is not
    * asked for again.
    */
-  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult> {
+  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), scratch?: FoldScratch): Promise<ApplyBatchResult> {
     this.#costs.add('foldedFacts', params.facts.length)
-    if (engine.label === 'public') this.#idleRecent(params.facts)
-    const fetch = fetchMissing ?? ((hashes: readonly string[]) => this.fetchContent(hashes))
-    let windows = fetchMissing === undefined && engine.label === 'public' ? 16 : 0
+    if (engine.label === 'public' && scratch === undefined) this.#idleRecent(params.facts)
+    // A scratchpad reads its parent's content, but every fill (read-ahead included) goes into its
+    // own disposable overlay; closing it cancels the requests still out.
+    const cas = scratch?.cas ?? this.#modulePrograms?.options.cas
+    const fetch = (hashes: readonly string[]) => scratch
+      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal })
+      : this.fetchContent(hashes)
+    let windows = engine.label === 'public' ? READ_AHEAD_WINDOWS : 0
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0
     let fuel = params.statementFuelUsed ?? 0
@@ -2746,7 +2954,8 @@ export class LogSession {
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
         // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
         // bytes allow, bounded and checked node by node, instead of one restart per node.
-        const trees = fresh.length > 0 && fetchMissing === undefined ? err.trees.filter(h => !tried.has(h)) : []
+        // (A scratchpad's fold fetches node by node into its overlay, as it did before.)
+        const trees = fresh.length > 0 && scratch === undefined ? err.trees.filter(h => !tried.has(h)) : []
         if (trees.length > 0) {
           for (const h of trees) tried.add(h)
           const cas = this.#modulePrograms?.options.cas
@@ -2764,16 +2973,31 @@ export class LogSession {
         }
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
-          if (windows > 0 && fresh.length === 1) {
-            windows--
-            const batch = this.#readAheadWindow(engine, fresh[0]!)
-            const cas = this.#modulePrograms?.options.cas
+          scratch?.signal.throwIfAborted()
+          if (cas && windows > 0 && fresh.length === 1) {
+            // The siblings after the missing node, up to READ_AHEAD_NODES, asked for in parallel
+            // requests of READ_AHEAD_REQUEST_NODES each. Each request is charged to the fold's
+            // window budget, whether it succeeds or not.
+            const batch = this.#readAheadWindow(engine, cas, fresh[0]!, Math.min(READ_AHEAD_NODES, windows * READ_AHEAD_REQUEST_NODES))
+            windows -= Math.max(1, Math.ceil(batch.length / READ_AHEAD_REQUEST_NODES))
             const host = this.host
-            if (batch.length > 1 && cas && host) {
-              const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
-              const loaded = await fetchBoundedContent(cas, batch, limits,
-                hashes => this.#getContentOnce(hashes), 'nodes').then(() => true, () => false)
-              if (loaded) continue
+            if (batch.length > 1 && host) {
+              // A full request of 64 KiB leaves with their headers; links past the batch are not followed
+              const limits = { maxRoots: READ_AHEAD_REQUEST_NODES, maxNodes: READ_AHEAD_REQUEST_NODES, maxEdges: 2048, maxBytes: READ_AHEAD_REQUEST_NODES * (65_536 + 128) }
+              const loads: Promise<unknown>[] = []
+              for (let offset = 0; offset < batch.length; offset += READ_AHEAD_REQUEST_NODES) {
+                // Each node arrives hash-checked (`fetchBoundedContent` puts verified bytes only), and
+                // a node another read already asks for shares that request (`#getContentOnce`)
+                loads.push(fetchBoundedContent(cas, batch.slice(offset, offset + READ_AHEAD_REQUEST_NODES), limits, async hashes => {
+                  scratch?.signal.throwIfAborted()
+                  const answer = await this.#getContentOnce(hashes)
+                  scratch?.signal.throwIfAborted()
+                  return answer
+                }, 'nodes'))
+              }
+              const results = await Promise.allSettled(loads)
+              scratch?.signal.throwIfAborted()
+              if (results.every(r => r.status === 'fulfilled')) continue
               windows = 0 // Never let an unavailable neighbour block a required read.
             }
           }
@@ -3262,7 +3486,7 @@ export class LogSession {
         const host = this.host
         if (hash === null || tried.has(hash) || cas === undefined || host === null || tried.size >= 4096) throw err
         tried.add(hash)
-        const batch = this.#readAheadWindow(engine, hash)
+        const batch = this.#readAheadWindow(engine, cas, hash, READ_AHEAD_REQUEST_NODES)
         if (batch.length > 1) {
           const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
           const loaded = await fetchBoundedContent(cas, batch, limits,
@@ -3337,8 +3561,19 @@ export class LogSession {
     epoch: number,
     epochKey: Uint8Array,
   ): Promise<EncryptedFactEnvelope> {
-    return wrapFactForEpoch(this.#authoringAccess, item, group, epoch, epochKey)
+    // One envelope per write and epoch, for its upload and for its links alike (even while both
+    // wrap it at once): the service then stores the entry by the id the linked members hold it by
+    // (`holdsTag`), and a change notice of it asks none of them to sync
+    const kept = this.#wrapped.get(item)
+    if (kept !== undefined && kept.group === group && kept.epoch === epoch) return kept.envelope
+    const envelope = wrapFactForEpoch(this.#authoringAccess, item, group, epoch, epochKey)
+    this.#wrapped.set(item, { group, epoch, envelope })
+    envelope.catch(() => { if (this.#wrapped.get(item)?.envelope === envelope) this.#wrapped.delete(item) })
+    return envelope
   }
+
+  /** Per outbox item, the envelope it was last wrapped in (`#wrapFactForEpoch`). */
+  readonly #wrapped = new WeakMap<PendingOutboxItem, { readonly group: string; readonly epoch: number; readonly envelope: Promise<EncryptedFactEnvelope> }>()
 
   #pseudonymFor(group: string, epoch: number): Uint8Array {
     const seed = this.#pseudonymSeeds.get(`${group}@${epoch}`)
@@ -3453,10 +3688,76 @@ export class LogSession {
   /** Peer links that serve program bodies (`log-peer-facts.ts`). */
   readonly #bodyPeers = new Set<BodyPeer>()
 
-  /** A peer link that can serve program bodies; the returned function detaches it. */
+  readonly #peerSourceListeners = new Set<() => void>()
+
+  /** A peer link that can serve program bodies (and checkpoints); the returned function detaches it. */
   attachBodyPeer(peer: BodyPeer): () => void {
     this.#bodyPeers.add(peer)
+    for (const l of [...this.#peerSourceListeners]) {
+      try { l() } catch { /* A listener's failure is its own */ }
+    }
     return () => { this.#bodyPeers.delete(peer) }
+  }
+
+  /** Linked peers that can be asked for checkpoints (`BodyPeer.fetchCheckpoint`). */
+  checkpointPeers(): readonly Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>>[] {
+    return [...this.#bodyPeers].filter((p): p is BodyPeer & Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>> => p.fetchCheckpoint !== undefined && p.settled !== undefined)
+  }
+
+  /** Called each time a peer link attaches as a source; returns the unsubscribe. */
+  onPeerSource(listener: () => void): () => void {
+    this.#peerSourceListeners.add(listener)
+    return () => { this.#peerSourceListeners.delete(listener) }
+  }
+
+  /**
+   * The checkpoint this device offers linked peers of each domain: the newest one it installed
+   * (`installCheckpoints`, from the service or a peer) or published (`notePeerCheckpoint`). Only its
+   * claim and the bundle's location are kept; the bundle's content is this device's CAS.
+   */
+  readonly #peerCheckpoints = new Map<string, LogCheckpoint>()
+
+  /** Offer `checkpoint` to peers if it is newer than the one offered for its domain (and names its bundle). */
+  notePeerCheckpoint(checkpoint: LogCheckpoint): void {
+    const domain = checkpoint.claim.domain
+    if (!this.#domainSpecs.has(domain) || checkpoint.bundle === undefined) return
+    const held = this.#peerCheckpoints.get(domain)
+    if (held !== undefined && held.throughMs >= checkpoint.throughMs) return
+    this.#peerCheckpoints.set(domain, checkpoint)
+    this.#store?.putPeerCheckpoint(domain, checkpoint)
+  }
+
+  /**
+   * The checkpoint of `domain` for a peer that asked: its claim, and every CAS node the bundle's
+   * parts reach (as stored: ciphertext of a private domain's bundle), or null when this device
+   * offers none or no longer holds all of its content, or it is larger than `maxBytes`. The peer
+   * checks everything (`installCheckpoints`); the link sends it only to a peer that may read the
+   * domain.
+   */
+  async peerCheckpoint(domain: string, maxBytes: number): Promise<{ readonly checkpoint: LogCheckpoint; readonly nodes: readonly TransferredCasNode[] } | null> {
+    this.#assertOpen()
+    const checkpoint = this.#peerCheckpoints.get(domain)
+    const cas = this.#modulePrograms?.options.cas
+    if (checkpoint?.bundle === undefined || checkpoint.bundle.roots.length === 0 || cas === undefined) return null
+    const nodes: TransferredCasNode[] = []
+    let bytes = 0
+    for (const hash of await cas.reachableExcept(checkpoint.bundle.roots, new Set())) {
+      // A node this device no longer holds (the walk names it but cannot read it): no bundle here
+      const got = await cas.getTransferBody(hash, 'none')
+      if (got === null) return null
+      bytes += got.body.byteLength
+      if (bytes > maxBytes) return null
+      nodes.push({ hash, encoded: got.body, partition: 'public' })
+    }
+    return { checkpoint, nodes }
+  }
+
+  /** Content nodes of a checkpoint bundle a peer sent: each is stored only if it hashes to its name. */
+  async takePeerCheckpointNodes(nodes: readonly TransferredCasNode[]): Promise<void> {
+    this.#assertOpen()
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined || nodes.length === 0) return
+    await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
   }
 
   /** This device's copy of a program body: inline in its registry entry, or in its own CAS (never fetched). */
@@ -3657,6 +3958,8 @@ export class LogSession {
       // Their hooks compile here, asynchronously, not in the fold
       await prepareAuthorityHooks({ facts: authorityFacts })
       added = view.ingest(authorityFacts)
+      // In the same step: this device's own new epoch is never seen without its key
+      this.#settleStartedKeys()
       for (const f of authorityFacts) ingested.push(computeFactId(f))
       // A fact sorting inside what the settled folds used: they are folded again
       if (added > 0 && (finalThrough === null || oldest <= finalThrough)) this.#settledEngines.clear()
@@ -3822,7 +4125,33 @@ export class LogSession {
     if (ids === undefined) this.#entryIds.set(domain, ids = new Map<string, Set<string>>())
     let set = ids.get(innerId)
     if (set === undefined) ids.set(innerId, set = new Set())
+    if (!set.has(entryId)) this.#holdTag(domain, entryId)
     set.add(entryId)
+  }
+
+  /**
+   * The `noticeTag` of every entry this device took, by the id the service keeps it as: a public
+   * fact's or authority fact's id (`TaggedFacts`, `LogAuthorityView`), a private fact's envelope id
+   * (`#noteEntryId`). One hash and one insert when an entry is first held; a reopened device builds
+   * it again as it takes its stored entries. Never shrinks: a tag once held stays held.
+   */
+  readonly #heldTags = new Set<string>()
+
+  #holdTag(domain: string, entryId: string): void {
+    this.#heldTags.add(noticeTag(this.logId, domain, entryId))
+  }
+
+  /**
+   * Whether this device took the entry a change notice names by `tag` (`noticeTag`). A member with
+   * links that holds every tag a notice names need not sync for it: its links carried them.
+   */
+  holdsTag(tag: string): boolean {
+    return this.#heldTags.has(tag)
+  }
+
+  /** How many tags `holdsTag` knows. */
+  get heldTagCount(): number {
+    return this.#heldTags.size
   }
 
   /** Every id a held fact is known by: its own and its envelopes'. */
@@ -4274,6 +4603,8 @@ export class LogSession {
       this.#settledEngines.clear()
       this.#liveFolds.clear()
     }
+    // Once, after the last round: a trial round's exclusions are not the fold
+    this.#settleStartedKeys()
     // Only the fixpoint's cut counts towards the ratchet
     const result = this.#ratchet(AUTHORITY_DOMAIN, this.#verifiers.commit(AUTHORITY_DOMAIN, facts))
     this.#decisions.set(AUTHORITY_DOMAIN, result)
@@ -4352,7 +4683,7 @@ export class LogSession {
    * Take a peer's statements for `domain`: `accepted` are the hashes now held, `rejected` counts
    * malformed and forged ones. A copy of a statement held is not checked again (`AnchorBook.add`).
    */
-  async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[]): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
+  async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[], from?: object): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
     this.#assertOpen()
     const accepted: string[] = []
     let rejected = 0
@@ -4367,7 +4698,7 @@ export class LogSession {
       // A statement not taken for its signature (the check just made is remembered) is the peer's forgery
       if ((result === 'invalid' || result === 'future') && !verifyAnchorStatement(s)) rejected++
       else accepted.push(anchorStatementHash(s))
-    })
+    }, from)
     await this.#refold(changed)
     if (changed.size > 0) this.#linkNewsAt = Date.now()
     return { accepted, rejected }
@@ -4377,7 +4708,7 @@ export class LogSession {
    * Take statements into their books (no fold); returns the domains that took any.
    * `signatureChecked`: they come from this device's own store, which holds only statements it verified.
    */
-  #takeAnchors(statements: readonly AnchorStatement[], signatureChecked = false, report?: (s: AnchorStatement, result: AnchorAddResult | 'future') => void): Set<string> {
+  #takeAnchors(statements: readonly AnchorStatement[], signatureChecked = false, report?: (s: AnchorStatement, result: AnchorAddResult | 'future') => void, from?: object): Set<string> {
     const changed = new Set<string>()
     for (const s of statements) {
       if (s === null || typeof s !== 'object' || s.logId !== this.logId || this.#specOf(s.domain) === undefined) continue
@@ -4390,7 +4721,7 @@ export class LogSession {
         this.#store?.putAnchor(s)
       } else if (result === 'waiting') this.#store?.putAnchor(s)
     }
-    if (changed.size > 0) this.#emitAnchors([...changed])
+    if (changed.size > 0) this.#emitAnchors([...changed], from)
     return changed
   }
 
@@ -4423,18 +4754,21 @@ export class LogSession {
     for (const d of domains) if (this.#domainSpecs.has(d)) await this.#rebuildDomainEngine(d)
   }
 
-  readonly #anchorListeners = new Set<(domains: readonly string[]) => void>()
+  readonly #anchorListeners = new Set<(domains: readonly string[], from?: object) => void>()
 
-  /** Call `listener` when this device takes or signs anchor statements (the peer fabric passes them on). */
-  onAnchors(listener: (domains: readonly string[]) => void): () => void {
+  /**
+   * Call `listener` when this device takes or signs anchor statements (the peer fabric passes them
+   * on), with the link they came by when a link brought them (`ingestPeerAnchors`).
+   */
+  onAnchors(listener: (domains: readonly string[], from?: object) => void): () => void {
     this.#assertOpen()
     this.#anchorListeners.add(listener)
     return () => this.#anchorListeners.delete(listener)
   }
 
-  #emitAnchors(domains: readonly string[]): void {
+  #emitAnchors(domains: readonly string[], from?: object): void {
     for (const l of this.#anchorListeners) {
-      try { l(domains) } catch { /* A listener's failure is its own */ }
+      try { l(domains, from) } catch { /* A listener's failure is its own */ }
     }
   }
 
@@ -4817,6 +5151,7 @@ export class LogSession {
       // What this fold of the fact uses replaces what an earlier fold of it used (a read of the past leaves it)
       this.#factSteps.delete(r.id)
       this.#keptSteps.delete(r.id)
+      this.#keptOutputs.delete(r.id)
       this.#foldedHere.add(r.id)
     }
     await this.#syncBindings(engine, domain, at, programs)
@@ -5348,6 +5683,74 @@ export class LogSession {
 
   #linkNewsAt = -Infinity
 
+  /** Lockboxes a link brought for epochs this device's authority does not commit yet, by `group@epoch`. */
+  readonly #heldPeerLockboxes = new Map<string, GroupLockbox>()
+  readonly #peerKeyListeners = new Set<(keys: readonly { readonly group: string; readonly epoch: number }[]) => void>()
+
+  /** Call `listener` when this device opens group keys a linked member sealed to it (`ingestPeerLockboxes`). */
+  onPeerKeys(listener: (keys: readonly { readonly group: string; readonly epoch: number }[]) => void): () => void {
+    this.#peerKeyListeners.add(listener)
+    return () => this.#peerKeyListeners.delete(listener)
+  }
+
+  /**
+   * Take lockboxes a linked member sealed to this device (the fact lane's `lockboxes`): each opens
+   * with this device's keys and must hold the key the log commits for its epoch, as one fetched
+   * from the service must (`#openLockbox`). No service request: a member who may key a group hands
+   * the key over the link, and the service keeps its copy only for members it reaches offline.
+   * `rejected` counts lockboxes for another recipient and keys the log does not commit (a forgery);
+   * one this device cannot open (sealed to a wrap key it no longer uses) is noted in
+   * `lockboxFailures`, and one for an epoch not on its authority yet waits for that fact.
+   */
+  async ingestPeerLockboxes(lockboxes: readonly GroupLockbox[]): Promise<{ readonly opened: number; readonly rejected: number }> {
+    let rejected = 0
+    const opened: { group: string; epoch: number }[] = []
+    for (const lb of lockboxes) {
+      if (lb.recipientHex !== this.identity.publicKeyHex || typeof lb.group !== 'string' || !Number.isSafeInteger(lb.epoch) || lb.epoch < 1) { rejected += 1; continue }
+      const result = await this.#openPeerLockbox(lb)
+      if (result === 'opened') opened.push({ group: lb.group, epoch: lb.epoch })
+      else if (result === 'forged') rejected += 1
+    }
+    this.#emitPeerKeys(opened)
+    return { opened: opened.length, rejected }
+  }
+
+  async #openPeerLockbox(lb: GroupLockbox): Promise<'opened' | 'held' | 'waiting' | 'unopened' | 'forged'> {
+    if (this.getGroupKey(lb.group, lb.epoch)?.epoch === lb.epoch) return 'held'
+    if (this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) !== true) {
+      // Bounded: one per group epoch, and only while the log has not committed it
+      if (this.#heldPeerLockboxes.size < MAX_HELD_PEER_LOCKBOXES) this.#heldPeerLockboxes.set(`${lb.group}@${lb.epoch}`, lb)
+      return 'waiting'
+    }
+    try {
+      await this.#openLockbox(lb, lb.group, lb.epoch)
+      return 'opened'
+    } catch (err) {
+      // It opened, but to a key (or pseudonym) the log does not commit: whoever sealed it forged it
+      if (/^GROUP_(?:KEY|PSEUDONYM)_NOT_ON_LOG:/u.test(errorMessage(err))) return 'forged'
+      this.#lockboxFailures.set(`${lb.group}@${lb.epoch}`, errorMessage(err))
+      return 'unopened'
+    }
+  }
+
+  async #openHeldPeerLockboxes(): Promise<void> {
+    if (this.#heldPeerLockboxes.size === 0) return
+    const opened: { group: string; epoch: number }[] = []
+    for (const [id, lb] of [...this.#heldPeerLockboxes]) {
+      if (this.#authorityView?.latest().registers.groups.get(lb.group)?.commitments.has(lb.epoch) !== true) continue
+      this.#heldPeerLockboxes.delete(id)
+      if (await this.#openPeerLockbox(lb) === 'opened') opened.push({ group: lb.group, epoch: lb.epoch })
+    }
+    this.#emitPeerKeys(opened)
+  }
+
+  #emitPeerKeys(keys: readonly { readonly group: string; readonly epoch: number }[]): void {
+    if (keys.length === 0) return
+    for (const l of this.#peerKeyListeners) {
+      try { l(keys) } catch { /* A listener's failure is its own */ }
+    }
+  }
+
   /** When this device last wrote a fact or took new facts or anchor statements from a link (`Date.now()`). */
   get linkNewsAt(): number { return this.#linkNewsAt }
 
@@ -5454,9 +5857,10 @@ export class LogSession {
    * valid signature and target this log under the domain's label. They fold provisionally until
    * the domain's signers decide them. A fact this device already holds (its id hashes the fact with
    * its signature) is accepted as held without checking its signature again; several neighbours
-   * pass on each new fact.
+   * pass on each new fact. `from` names the link they came by (`PeerFactEvent.from`): the facts
+   * are not sent back over it.
    */
-  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
+  async ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object): Promise<PeerIngestResult> {
     this.#assertOpen()
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
@@ -5510,10 +5914,12 @@ export class LogSession {
       // Their signatures were checked above
       await this.#ingestEntriesNow(domain, entries, [], true)
       await this.#refold([AUTHORITY_DOMAIN])
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
+      // A lockbox a link brought before the epoch it keys was on this device's authority
+      await this.#openHeldPeerLockboxes()
     } else if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
     }
     return { accepted, added, rejected }
   }
@@ -5523,8 +5929,9 @@ export class LogSession {
    * envelope of an epoch this device holds no key for is skipped), and the inner fact must carry
    * its author's signature and target this log under the domain's label. An envelope whose outer
    * header names a fact this device holds, with an envelope for it, is accepted as held unopened.
+   * `from` as for `ingestPeerFacts`.
    */
-  async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[]): Promise<PeerIngestResult> {
+  async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[], from?: object): Promise<PeerIngestResult> {
     this.#assertOpen()
     const spec = this.peerDomain(domain)
     const known = this.#knownFacts.get(domain)
@@ -5572,11 +5979,14 @@ export class LogSession {
       known.set(id, fact)
       this.#ingestClaims(fact, fact.authorTime ?? 0)
       this.#store?.putFact(domain, id, fact)
+      // Kept as received, as from the service: the domain's statements name envelopes, so a reopen
+      // matches them to this fact again (and the device passes the envelope on)
+      this.#store?.putReceived({ domain, label: env.label, factId: entryFactId({ encryptedEnvelope: env })!, authorTime: env.authorTime ?? 0, encryptedEnvelope: env })
       added.push(id)
     }
     if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
     }
     return { accepted, added, rejected }
   }
@@ -5888,6 +6298,8 @@ export class LogSession {
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
       pullAuthority: (...args) => this.#pullAuthority(...args),
+      bindingsAfterCheckpoint: this.#bindingsAfterCheckpoint,
+      applyNewBindings: async () => { this.#onBindings?.(); await this.#applyNewBindings() },
     }
   }
 
@@ -6088,6 +6500,7 @@ export class LogSession {
     const session = this
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
+      peerCheckpoints: this.#peerCheckpoints,
       foldSnapshots: this.#foldSnapshots,
       ownBuilds: this.#ownBuilds,
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),

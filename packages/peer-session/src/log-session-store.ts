@@ -1,6 +1,6 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
-import type { StoredLogEntry } from './log-session-types.js'
+import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
 import type { SignedFact } from '@chronolog/kernel'
@@ -48,6 +48,11 @@ export interface LoadedSessionState {
   readonly anchors: readonly AnchorStatement[]
   /** `null`: a stored base whose header no longer hashes to its root, or of another record format. */
   readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase | null>
+  /**
+   * The checkpoint this device offers linked peers, by domain (`LogSession.peerCheckpoint`): its
+   * claim and where its bundle is. Not trusted on reading back: a peer it is sent to checks it.
+   */
+  readonly peerCheckpoints: ReadonlyMap<string, LogCheckpoint>
   /** Published checkpoints kept as starting points for reads of the past (unreadable ones as null). */
   readonly pastCheckpoints: readonly { readonly domain: string; readonly throughMs: number; readonly base: LogCheckpointBase | null }[]
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
@@ -165,6 +170,9 @@ export class LogSessionStore {
   putPastCheckpoint(domain: string, throughMs: number, record: CheckpointBaseRecord): void { this.#put(`pc/${seg(domain)}/${throughMs}`, record) }
   dropPastCheckpoint(domain: string, throughMs: number): void { this.#del(`pc/${seg(domain)}/${throughMs}`) }
 
+  /** The checkpoint this device offers peers for `domain`, replacing the one before. */
+  putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`po/${seg(domain)}`, checkpoint) }
+
   /** This device's own fold of a domain, replacing the one before. */
   putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
   dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
@@ -210,6 +218,10 @@ export class LogSessionStore {
     this.#put(`k/${seg(group)}/${pad(epoch)}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
   }
 
+  deleteGroupKey(group: string, epoch: number): void {
+    this.#del(`k/${seg(group)}/${pad(epoch)}`)
+  }
+
   /** A build this device made (`buildKey` to the stored program). */
   putBuild(key: string, programRef: string): void {
     this.#put(`b/${key}`, programRef)
@@ -225,6 +237,7 @@ export class LogSessionStore {
     const checkpointBases = new Map<string, LogCheckpointBase | null>()
     const pastCheckpoints: { domain: string; throughMs: number; base: LogCheckpointBase | null }[] = []
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
+    const peerCheckpoints = new Map<string, LogCheckpoint>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
@@ -239,6 +252,7 @@ export class LogSessionStore {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
+        case 'po': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
@@ -271,7 +285,7 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, anchors, checkpointBases, pastCheckpoints, foldSnapshots, serviceCursors,
+      received, anchors, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,

@@ -1,5 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises'
-import { decodeKernelCbor, encodeKernelCbor, encodeUnsignedFactPayload, signFact, type FactTarget, type SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, encodeUnsignedFactPayload, importedFactOf, signFact, signFactBatch, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
 import { base64ToBytes, bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import fc from 'fast-check'
@@ -81,7 +81,8 @@ interface Action {
   imported: boolean; importer: number; away: boolean; again: boolean
 }
 type Fault = 'none' | 'signature' | 'source' | 'family' | 'label' | 'duplicate' | 'inner' | 'own' | 'target' | 'early' | 'home'
-interface Case { actions: Action[]; program: number; fault: Fault; page: Page; genesis: boolean }
+/** `batched`: each author's own commands (`own`), or the commands imported (`inner`), signed as one batch (`signFactBatch`). */
+interface Case { actions: Action[]; program: number; fault: Fault; page: Page; genesis: boolean; batched?: 'own' | 'inner' | undefined }
 const IMPORT_FAULTS: readonly Fault[] = ['inner', 'own', 'target', 'early']
 
 function commandOf(a: Action): { kind: 'command'; topic: string; command: string; input: unknown } {
@@ -121,12 +122,11 @@ function build(c: Case): SignedFact[] {
           : a.away ? { kind: 'family', rootLogId: ROOT, logId: SIBLING }
             : c.page === 'root' ? homeTarget('copy') : { kind: 'family', rootLogId: ROOT }
       // Written after the import's own time, so its place there decides the order
-      let inner = a.again && previous !== null ? previous : familyCommand(a, target, fault === 'early' ? 0 : a.time + 2)
+      const inner = a.again && previous !== null ? previous : familyCommand(a, target, fault === 'early' ? 0 : a.time + 2)
       previous = inner
-      if (fault === 'inner') inner = corrupt(inner)
       const fact = sign({ v: 1, author: keys[a.importer]!, authorTime: a.time, target: { kind: 'log', logId: source }, label: 'public',
         nonce: new Uint8Array(16).fill(i % 256), parts: [{ kind: 'import', fact: inner }] }, a.importer)
-      return fault === 'signature' ? corrupt(fact) : fact
+      return fact
     }
     if (a.again && previous !== null) return previous
     const target: FactTarget = fault === 'source' ? { kind: 'log', logId: OTHER } : fault === 'family' ? { kind: 'family', rootLogId: OTHER }
@@ -136,10 +136,50 @@ function build(c: Case): SignedFact[] {
       ...(a.handle > 0 ? { commandId: `h-${a.handle}` } : {}), nonce: new Uint8Array(16).fill(i % 256), parts: [commandOf(a)] }, a.author)
     // A family command written here: a later import of it is one of this log's own commands
     if (target.kind === 'family' && fault === 'none') previous = fact
-    return fault === 'signature' ? corrupt(fact) : fact
+    return fact
   })
+  if (c.batched !== undefined) batch(facts, c.batched)
+  const last = facts.at(-1)
+  const inner = last === undefined ? null : importedFactOf(last)
+  if (c.fault === 'inner' && inner !== null) {
+    const { signature: _, ...outer } = last!
+    facts[facts.length - 1] = sign({ ...outer, parts: [{ kind: 'import', fact: corrupt(inner) }] }, keys.findIndex(k => bytesToHex(k) === bytesToHex(outer.author)))
+  }
+  if (c.fault === 'signature' && facts.length > 0) facts[facts.length - 1] = corrupt(facts[facts.length - 1]!)
   if (c.fault === 'duplicate' && facts.length > 0) facts.push(facts[0]!)
   return facts
+}
+
+/** Re-sign each author's own commands, or the imported commands, as one batch per author (in place). */
+const batches = new Map<string, SignedFact[]>()
+function batch(facts: SignedFact[], which: 'own' | 'inner'): void {
+  const unsigned = ({ signature: _, ...f }: SignedFact) => f
+  const groups = new Map<number, Map<string, SignedFact>>()
+  for (const f of facts) {
+    const inner = importedFactOf(f)
+    const target = which === 'own' ? (inner === null ? f : null) : inner
+    if (target === null) continue
+    const by = keys.findIndex(k => bytesToHex(k) === bytesToHex(target.author))
+    const group = groups.get(by) ?? new Map<string, SignedFact>()
+    groups.set(by, group.set(bytesToHex(encodeUnsignedFactPayload(target)), target))
+  }
+  const resigned = new Map<string, SignedFact>()
+  for (const [by, group] of groups) {
+    // Signed once, as `sign` signs a payload once: a case builds the same facts each time
+    const key = [...group.keys()].join()
+    let batch = batches.get(key)
+    if (batch === undefined) batches.set(key, batch = signFactBatch([...group.values()].map(unsigned), seeds[by]!))
+    ;[...group.keys()].forEach((payload, i) => resigned.set(payload, batch[i]!))
+  }
+  const of = (f: SignedFact) => resigned.get(bytesToHex(encodeUnsignedFactPayload(f)))
+  facts.forEach((f, i) => {
+    const inner = importedFactOf(f)
+    if (which === 'own' && inner === null) facts[i] = of(f) ?? f
+    else if (which === 'inner' && inner !== null) {
+      const importer = keys.findIndex(k => bytesToHex(k) === bytesToHex(f.author))
+      facts[i] = sign({ ...unsigned(f), parts: [{ kind: 'import', fact: of(inner)! }] }, importer)
+    }
+  })
 }
 
 type Statement = { refused: string } | { coverage: string[]; output: RefValue }
@@ -222,6 +262,12 @@ const IMPORT_CASES: readonly { readonly name: string; readonly c: Case; readonly
   // A command this log holds as itself, then a hand-signed import of it: its own command, never applied again
   { name: 'held as itself, then imported', c: at([vote({ key: 'own', family: true }), vote({ time: 2, imported: true, importer: 1, again: true })], 4), refused: 'import_own' },
   { name: 'held as itself, then imported, copy', c: at([vote({ key: 'own', family: true }), vote({ time: 2, imported: true, importer: 1, again: true })], 4, { page: 'copy' }), refused: 'import_own' },
+  // Batch-signed facts (one signature over a Merkle root of an author's facts): each verifies alone
+  { name: 'batch-signed', c: at([vote({ key: 'yes' }), vote({ key: 'no', time: 2 }), vote({ key: 'yes', time: 3, handle: 1 }), vote({ author: 1, key: 'no', time: 4 })], 4, { batched: 'own' }), output: { yes: 2, no: 2 } },
+  { name: 'batch-signed, family commands', c: at([vote({ key: 'own', family: true }), vote({ key: 'own', time: 2, family: true })], 4, { page: 'copy', batched: 'own' }), output: { own: 2 } },
+  { name: 'batch-signed, imported', c: at([vote({ author: 1, key: 'no', time: 2, imported: true }), vote({ author: 1, key: 'yes', time: 3, imported: true, importer: 2 })], 4, { batched: 'inner' }), output: { yes: 1, no: 1 } },
+  { name: 'batch-signed, a path changed', c: at([vote({ key: 'yes' }), vote({ key: 'no', time: 2 })], 4, { batched: 'own', fault: 'signature' }), refused: 'invalid_signature' },
+  { name: 'batch-signed, an imported path changed', c: at([vote({ author: 1, key: 'no', time: 2, imported: true }), vote({ author: 1, key: 'yes', time: 3, imported: true })], 4, { batched: 'inner', fault: 'inner' }), refused: 'invalid_signature' },
 ]
 const VECTORS = new URL('../../../proofs/sequence/page/core/tests/fixtures/page-imports.json', import.meta.url)
 
@@ -251,6 +297,7 @@ describe('page core against the independent reference', () => {
       fault: fc.constantFrom<Fault>('none', 'none', 'none', 'none', 'none', 'none', 'signature', 'source', 'family', 'label', 'duplicate', 'inner', 'own', 'target', 'early', 'home'),
       page: fc.constantFrom<Page>('root', 'root', 'copy'),
       genesis: fc.constantFrom(true, true, true, true, true, false),
+      batched: fc.constantFrom(undefined, undefined, 'own' as const, 'inner' as const),
       // A command taken as itself after its import is refused (family_not_home), as the fixed cases show
     }).map(c => ({ ...c, actions: c.actions.map(a => a.imported ? a : { ...a, again: false }) })), check), { numRuns: 96, seed: SEED, endOnFailure: true })
     expect(cases).toBeGreaterThanOrEqual(80)

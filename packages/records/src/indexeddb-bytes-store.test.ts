@@ -185,6 +185,127 @@ describe('IndexedDbBytesStore', () => {
     return { resolve, promise }
   }
 
+  // Web Locks as browsers grant them: shared holders together, an exclusive holder alone, in request order
+  const fakeLocks = () => {
+    const held = new Map<string, { mode: 'shared' | 'exclusive'; count: number }>()
+    const waiting: { name: string; mode: 'shared' | 'exclusive'; grant: () => void }[] = []
+    const pump = () => {
+      for (let i = 0; i < waiting.length; i++) {
+        const w = waiting[i]!
+        if (waiting.slice(0, i).some(x => x.name === w.name)) continue
+        const h = held.get(w.name)
+        if (h !== undefined && (h.mode === 'exclusive' || w.mode === 'exclusive')) continue
+        waiting.splice(i--, 1)
+        held.set(w.name, { mode: w.mode, count: (h?.count ?? 0) + 1 })
+        w.grant()
+      }
+    }
+    const requests = { shared: 0, exclusive: 0 }
+    return {
+      requests,
+      request<T>(name: string, ...args: [(() => Promise<T>)] | [{ mode?: 'shared' | 'exclusive' }, () => Promise<T>]): Promise<T> {
+        const [options, callback] = args.length === 1 ? [{}, args[0]] : args
+        const mode = options.mode ?? 'exclusive'
+        requests[mode]++
+        return new Promise<void>(grant => { waiting.push({ name, mode, grant }); pump() }).then(async () => {
+          try { return await callback() } finally {
+            const h = held.get(name)!
+            if (--h.count === 0) held.delete(name)
+            pump()
+          }
+        })
+      },
+    }
+  }
+  const casKey = (c: string, partition = 'pub') => `cas/${partition}/` + c.repeat(64)
+
+  it('serves cached content bodies without a transaction and empties the cache on any write, from any handle, or an abort', async () => {
+    const locks = fakeLocks()
+    vi.stubGlobal('navigator', { locks })
+    const a = await IndexedDbBytesStore.open('hot'), b = await IndexedDbBytesStore.open('hot')
+    const key = casKey('a')
+    const transactions = vi.spyOn(FakeDatabase.prototype, 'transaction')
+    try {
+      await a.put(key, bytes(1))
+      const first = await a.get(key)
+      // A caller's copy: changing it changes nothing cached
+      first!.fill(9)
+      transactions.mockClear()
+      expect(await a.get(key)).toEqual(bytes(1))
+      expect(transactions).not.toHaveBeenCalled()
+      // Another handle (another tab) writes: the next lease sees the new change seq
+      await b.putMany([{ key, value: bytes(2) }, { key: 'head', value: bytes(3) }])
+      expect(await a.get(key)).toEqual(bytes(2))
+      const append = vi.spyOn(FakeObjectStore.prototype, 'add').mockImplementation(function (this: FakeObjectStore) {
+        return this.tx.request(() => { throw new Error('forced-abort') })
+      })
+      await expect(b.put(key, bytes(4))).rejects.toThrow('forced-abort')
+      append.mockRestore()
+      expect(await a.get(key)).toEqual(bytes(2))
+      await b.conditionalBatch({ key: 'head', expected: bytes(3) }, [{ key, value: bytes(5) }], { durability: 'strict' })
+      expect(await a.get(key)).toEqual(bytes(5))
+      await b.deleteMany([key])
+      expect(await a.get(key)).toBeNull()
+      await a.put(key, bytes(6))
+      expect(await a.get(key)).toEqual(bytes(6))
+      await a.delete(key)
+      expect(await a.get(key)).toBeNull()
+      // Every write took the exclusive lock (the reader's lease excludes it)
+      expect(locks.requests.exclusive).toBeGreaterThanOrEqual(7)
+    } finally { await a.close(); await b.close() }
+  })
+
+  it('caches content-addressed bodies only: any other key is read from the database every time', async () => {
+    vi.stubGlobal('navigator', { locks: fakeLocks() })
+    const store = await IndexedDbBytesStore.open('meta')
+    try {
+      await store.putMany([{ key: 'head', value: bytes(1) }, { key: casKey('b', 'priv'), value: bytes(2) }])
+      const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
+      for (let i = 0; i < 3; i++) {
+        expect(await store.get('head')).toEqual(bytes(1))
+        expect(await store.get(casKey('b', 'priv'))).toEqual(bytes(2))
+      }
+      const keys = reads.mock.calls.map(([key]) => key).filter(key => key !== 'floor')
+      expect(keys.filter(key => key === 'head')).toHaveLength(3)
+      expect(keys.filter(key => key === casKey('b', 'priv'))).toHaveLength(1)
+    } finally { await store.close() }
+  })
+
+  it('a content store over the cache still checks every body against its hash', async () => {
+    vi.stubGlobal('navigator', { locks: fakeLocks() })
+    const store = await IndexedDbBytesStore.open('checked')
+    try {
+      const hash = await new ContentAddressedStore({ store }).put(new TextEncoder().encode('checked body'), [], 'public')
+      const other = await new ContentAddressedStore({ store }).put(new TextEncoder().encode('another body'), [], 'public')
+      const reader = () => new ContentAddressedStore({ store }).get(hash, 'public')
+      expect(new TextDecoder().decode((await reader())!.bytes)).toBe('checked body')
+      expect(new TextDecoder().decode((await reader())!.bytes)).toBe('checked body')
+      // Another body under this hash's key: the cache is emptied by the write, and the content store refuses it
+      await store.put(`${PUBLIC_CAS_STORE_PREFIX}${hash}`, (await store.get(`${PUBLIC_CAS_STORE_PREFIX}${other}`))!)
+      await expect(reader()).rejects.toThrow(/CAS_CORRUPT/u)
+    } finally { await store.close() }
+  })
+
+  it('evicts the least recently read body and fences a cache-disabled writer after changelog pruning', async () => {
+    vi.stubGlobal('navigator', { locks: fakeLocks() })
+    // Room for two bodies of one byte under a 72-character key (1 + 144 + 64 bytes each), not three
+    const reader = await IndexedDbBytesStore.open('eviction', { readCacheBytes: 2 * 209 })
+    const writer = await IndexedDbBytesStore.open('eviction', { readCacheBytes: 0 })
+    const [a, b, c] = ['a', 'b', 'c'].map(x => casKey(x)) as [string, string, string]
+    try {
+      await writer.putMany([a, b, c].map(key => ({ key, value: bytes(1) })))
+      const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
+      for (const key of [a, b, a, c, a, b]) expect(await reader.get(key)).toEqual(bytes(1))
+      expect(reads.mock.calls.filter(([key]) => key !== 'floor')).toEqual([[a], [b], [c], [b]])
+      await writer.put(a, bytes(2))
+      await writer.readChangesSince(4)
+      expect(changelogRows('eviction')).toBe(0)
+      expect(await reader.get(a)).toEqual(bytes(2))
+      expect((await reader.readChangesSince(0)).reset).toBe(true)
+      expect(await reader.get(a)).toEqual(bytes(2))
+    } finally { await reader.close(); await writer.close() }
+  })
+
   it('initializes an empty store from just one of two concurrent restore streams', async () => {
     const a = await IndexedDbBytesStore.open('restore'), b = await IndexedDbBytesStore.open('restore')
     const stagedA = gate(), finishA = gate()

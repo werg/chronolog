@@ -1,5 +1,6 @@
 export * from './cbor-helper.js'
 export * from './codec.js'
+export { MAX_FACT_BATCH, decodeFactBatchProof, type FactBatchProof } from './fact-batch.js'
 export * from './contracts.js'
 export * from './fuel.js'
 export * from './negentropy.js'

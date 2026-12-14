@@ -15,6 +15,9 @@
     "./protocol-artifacts": "./src/protocol-artifacts.generated.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./pinned-wasm": "./src/pinned-wasm.ts",
+    "./page-sequence-proof": "./src/page-sequence-proof.ts",
+    "./fuel": "./src/fuel.ts",
+    "./sqlite-driver": "./src/sqlite-driver.ts",
     "./engine.wasm": "./wasm/engine.wasm",
     "./reducer-env": "./reducer-env.d.ts"
   },

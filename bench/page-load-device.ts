@@ -46,8 +46,11 @@ const page = deserialize(readFileSync(pagePath)) as {
 // Every request to the service: count, bytes, and the time at least one was outstanding
 const intervals: [number, number][] = []
 let calls = 0, up = 0, down = 0
+const byMethod: Record<string, number> = {}
 const meteredFetch = async (input: string, init: RequestInit): Promise<Response> => {
   calls++
+  const method = new URL(input).pathname.split('/').pop() ?? ''
+  byMethod[method] = (byMethod[method] ?? 0) + 1
   const body = init.body
   up += typeof body === 'string' ? body.length : body instanceof Uint8Array ? body.byteLength : 0
   const start = performance.now()
@@ -125,7 +128,7 @@ await reducerHost?.close()
 const mem = process.memoryUsage()
 console.log('RESULT ' + JSON.stringify({
   phase, trust: TRUST, ok: done(), seen, expected: page.expected, openedMs: Math.round(openedMs), readyMs: Math.round(readyMs), syncs,
-  network: { calls, upBytes: up, downBytes: down, outstandingMs: Math.round(union(intervals)), requestMsSum: Math.round(intervals.reduce((s, [a, b]) => s + b - a, 0)) },
+  network: { calls, byMethod, upBytes: up, downBytes: down, outstandingMs: Math.round(union(intervals)), requestMsSum: Math.round(intervals.reduce((s, [a, b]) => s + b - a, 0)) },
   checkpointBases: bases, notAccepted, pool, counters, rssMB: Math.round(mem.rss / 2 ** 20), heapMB: Math.round(mem.heapUsed / 2 ** 20),
 }))
 process.exit(0)

@@ -71,11 +71,16 @@ describe('portable Worker RTC endpoint', () => {
     const opened = await openWorkerWebRtcConnection(pair.worker, { role: 'offerer', signaling: signaling() })
     cleanup.push(() => opened.close())
     const peerId = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES)
+    const streamKeys = { send: new Uint8Array(32).fill(1), receive: new Uint8Array(32).fill(2) }
     for (const bad of ['ab'.repeat(32), peerId.slice(2), peerId + '00', peerId.toUpperCase(), 'zz' + peerId.slice(2)]) {
-      expect(() => opened.attachInBandSignaling({ peerId: bad, polite: true, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
+      expect(() => opened.attachInBandSignaling({ peerId: bad, polite: true, streamKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
+    }
+    // No page lists a peer without the link's stream keys (its `app:*` streams would go unsealed)
+    for (const keys of [undefined, { send: new Uint8Array(16), receive: new Uint8Array(32) }, { send: new Uint8Array(32) }]) {
+      expect(() => opened.attachInBandSignaling({ peerId, polite: true, streamKeys: keys as typeof streamKeys, send: async () => {} })).toThrow('APPLICATION_WORKER_MESSAGE_INVALID')
     }
     expect(page.peers()).toEqual([])
-    opened.attachInBandSignaling({ peerId, polite: true, send: async () => {} })
+    opened.attachInBandSignaling({ peerId, polite: true, streamKeys, send: async () => {} })
     await vi.waitFor(() => expect(page.getPeer(peerId)?.peerId).toBe(peerId))
     expect(page.peers()).toHaveLength(1)
     expect(attach).toHaveBeenCalledOnce()

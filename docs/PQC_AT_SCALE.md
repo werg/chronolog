@@ -202,9 +202,9 @@ The 30-member census reproduced what looked like track R's failure: 44 of the 10
 
 ## Implementation status
 
-Phase 2 implemented items 1 and 2 on `pqc-scale`. Items 3–6 change the security model (link frames
-stop being transferable, facts gain batch signatures) and wait for the owner's decision; they are
-designed below and ready to start, nothing of them is implemented.
+Phase 2 implemented items 1 and 2 on `pqc-scale`. The owner approved items 3–6 on 2026-12-14
+(link keys and MACs, key ids, presence hash chains, batch-signed facts). Items 3, 5 (key ids), 4's
+presence hash chain and 6 are implemented below.
 
 ### Item 1: one wasm ML-DSA-65 implementation (done)
 
@@ -263,6 +263,180 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   on Chronolog main 33017f98 with track R's mutations, peers 28/28, finality 11/11 and signatures
   5/5 killed.
 
+### Item 3: link keys (done)
+
+- `log-link.ts`: an ML-KEM-768 exchange inside the signed offer (encapsulation key) and answer
+  (ciphertext) gives a link secret bound to a transcript of the log, both device keys, both signal
+  sessions, both attempt nonces, both SDPs and the KEM messages. Per-direction, per-lane AES-256-GCM
+  records (fact lane, live lane, in-band renegotiation lane, each `app:*` stream with its own
+  instance key) with epoch and sequence numbers: exactly the next record on ordered lanes, a
+  1,024-record window on the live lane and unordered streams, rekeying (`HKDF(key, 'rekey')`, the
+  old key erased) after 2²⁴ records or 16 GiB. In a Worker the page receives only the `app` stream
+  keys. No fallback: a rendezvous without its KEM part is refused (`LINK_KEM_MISSING`).
+- Signals and presence a device sends to members it links directly are **link frames**
+  (`[2, 'chronolog/log-signal-link/v1', session, seq, …]`, no author key, no signature): the link
+  authenticates them, they are never forwarded or re-shared, and a frame some recipient needs
+  through a forwarder or the relay is signed once as before. Facts and anchor statements keep their
+  signatures. The relay path is unchanged (signed); the service relay is not authorized per
+  connection, since anything relayed keeps a signature.
+- `bench/checks/op-costs.check.ts`, two linked members (before → after): a presence update over the
+  link 1 sign + 1 verification, 5,502 link bytes → 0 + 0, 200 bytes; a signal frame 1 + 1, 5,411
+  bytes → 0 + 0, 109 bytes (new budgets `presenceUpdateViaLink`, `signalFrameViaLink`). The
+  rendezvous frames still go through the relay signed: 8 per link, 5,629 → 6,012 bytes on average
+  (the KEM adds 3 KB per link, one keygen + one decapsulation on the offerer, one encapsulation on
+  the answerer). The relay-path `presenceUpdate` and `signalFrame` stay at 1 sign and ~2.1 KB
+  signed; item 5's key ids lower them.
+- Tests: `log-link.test.ts` (tamper, replay, reorder, another link's key, another lane's key,
+  spliced transcripts, downgrade by offerer and by answerer, rekey on both lane kinds, link frames
+  never relayed, forwarded or re-shared, unsigned when every recipient is linked and signed once
+  otherwise); `log-rtc.test.ts` (native WebRTC, direct and Worker, streams sealed).
+  Mutations: 9 in `tools/mutations/peers.json` (`peers-link-*`).
+
+### Item 5: key ids (done for signal frames and the fact lane)
+
+- **Signal frames.** A signed frame's author field is the key's 32-byte id (its principal id,
+  `signalKeyId`, the subject the authority lists the device under) when the sender's own authority
+  lists it, else the whole key (a guest of an open log). The signature covers the frame as sent,
+  id included. A receiver resolves the id in the authority it folded (`devices`, `pid:<id>`) and
+  checks that the key it found hashes to the id, so a resolver is a lookup, never trusted to hash.
+  An id it cannot resolve is held unverified (bounded, like an unauthorized frame) until the
+  authority changes, and dropped at its expiry. The service relay resolves against the log's
+  authority and refuses an id it does not list (`SIGNAL_AUTHOR_UNKNOWN`).
+- **Fact lane.** Per link and direction (`LinkKeyIds`), a fact's or envelope's author and a
+  statement's signer go whole the first time the link carries them and as the 32-byte id after.
+  Both ends start with the two linked devices' keys (the rendezvous authenticated them). The lane
+  is reliable and ordered, so both ends agree on what was carried. A message that fails to encode
+  carries nothing, and both ends stop at 1,024 keys, after which keys go whole. The receiver puts
+  each key back before anything reads the message, so what is checked, stored and re-shared is the
+  fact as signed. An id the link never carried is a violation and closes the link.
+- **Not changed.** Facts as stored and as the service carries them keep the whole key: the fact id
+  and its signature cover it. The service wire already sends a repeated key once per message
+  (`$B`/`$r`). A fact format that names its author by id comes with item 6's fact v2.
+- `bench/checks/op-costs.check.ts`, before → after:
+  - Relayed `presenceUpdate`: 2,172 → 251 signed bytes.
+  - Relayed `signalFrame`: 2,099 → 178 signed bytes.
+  - Pushed bytes per relayed frame: 22,756 → 17,636 and 22,536 → 17,416.
+  - Rendezvous frames: 6,012 → 4,091 bytes on average, now gated at 4,900.
+  - `receivePublicViaPeer`: 22,879 → 12,376 link bytes.
+  - `receivePublicViaPeerOnly`: 12,987 → 9,737 link bytes.
+
+  Budgets were lowered to match.
+- Tests: `log-key-ids.test.ts` covers:
+  - the sender's choice between id and key;
+  - resolution;
+  - held-then-taken and expired-while-held frames;
+  - a resolver returning another key;
+  - another key signing under a listed id;
+  - the relay's refusal;
+  - the fact lane's whole-once-then-id rule, an uncarried id, and an unsent message.
+
+  `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
+- Mutations: 8 in `tools/mutations/peers.json` (`peers-keyid-*`).
+
+### Item 4: presence hash chains (done; MAC vectors not needed)
+
+- A signed presence frame anchors a hash chain: `[head, steps, stepMs]` before its signature,
+  `head = H^steps(seed)`, `H(x) = SHA-256('chronolog/presence-chain/v1' ‖ x)`. The step is the
+  refresh interval (a third of the TTL). The chain has as many steps as fit between the TTL and a
+  frame's 120 s limit, at most 64: 9 at the default 30 s. The frame lives for its steps, and its
+  presence alone lasts the TTL.
+- A refresh that changes nothing reveals the next step as an unsigned tick (about 180 bytes) on the
+  routes a signed presence frame takes. A receiver hashes it back to the newest step it holds: a lost
+  tick costs nothing, an older one is stale. It then extends the session's presence to a TTL after
+  the step's time. A tick is forged when it is due more than the 30 s clock skew ahead, lies past
+  the chain, or does not hash back. A tick of an unknown chain is dropped.
+- A tick proves liveness only. A change (state, topics, links) is signed and starts a new chain. So
+  is the answer to a newcomer, who needs an anchor it can check. A link's snapshot carries each
+  chain's anchor with its newest tick.
+- The service relay keeps the chains whose anchors it relayed, in memory like its ring. It takes a
+  tick only at a later step, due within the freshness window, that hashes back. A relay that lost
+  the chain answers `SIGNAL_CHAIN_UNKNOWN`, and the sender anchors anew.
+- Threat model: a tick's value is unpredictable before its owner reveals it (SHA-256 preimage
+  resistance, post-quantum at 128 bits). A relay or neighbour can delay, drop or replay one, but
+  cannot extend presence past what its owner revealed, plus the skew. Anyone who saw the tick can
+  replay it, as with any signed frame.
+- MAC vectors for group frames on relay paths were not built. Links already carry signals unsigned
+  (item 3), and the remaining relayed signals are one signature per frame, not per receiver.
+- `op-costs` `presenceRefresh` (three members, TTL 1.5 s, per refresh): 2.5 signs, 608 signed
+  bytes, 4.75 verifications and 44,030 pushed bytes before, against 0, 0, 0 and 23,727 after.
+  Most of those 23,727 bytes were the relay's `from` and `to` fields, which held whole keys. Pushed
+  signals now name both by key id (`RelayedSignal`), which brings the refresh to 2,607 pushed
+  bytes. The same change takes `presenceUpdate` from 17,636 to 10,057 and `signalFrame` from
+  17,416 to 9,736. An addressed frame names a listed recipient by key id on its way up as well
+  (`relaySignalFrame`'s `to`, resolved by the relay against the authority; an unlisted recipient
+  still goes by its key). `signalFrameAddressed` sends 4,864 bytes up the signal stream instead of
+  8,704.
+- Tests: `log-presence-chain.test.ts` covers:
+  - chain checks;
+  - ticks keeping presence for four TTLs on one signature;
+  - loss and reorder;
+  - made-up and early steps;
+  - the newcomer's anchor;
+  - the snapshot;
+  - the relay's checks.
+
+  Mutations: 8 in `tools/mutations/peers.json` (`peers-chain-*`).
+
+### Item 6: batch-signed facts (done, a simpler form than designed)
+
+- The design below gives a batch its own header, a v2 fact id and a header fetch. What shipped
+  keeps the fact format and the fact id. A fact's `signature` field holds either a plain ML-DSA-65
+  signature or a batch proof (`kernel/src/fact-batch.ts`), canonical kernel CBOR:
+  `[1, count, index, path, rootSignature]`.
+  - Leaves: `H(0x00 ‖ 'chronolog/fact/v1' ‖ payload)`. Nodes: `H(0x01 ‖ l ‖ r)`, RFC 6962 tree
+    hashing.
+  - The root signature covers `'chronolog/fact-batch/v1' ‖ u32be(count) ‖ root`.
+  - A batch holds 2 to 1,024 facts of one author.
+  - The id is still `SHA-256(payload ‖ signature field)`. Every fact travels, verifies, imports and
+    is re-shared alone, with no header to fetch, so no peer, service or storage format changes.
+- `verifySignedFact` rebuilds the root from the path and checks the root signature. Every fact of a
+  batch carries the same root signature, so the process-wide verification memo answers all but the
+  first fact: the memo keys on (author, root message, signature). Checkpoints and warm restores
+  skip verified facts as before.
+- **When an author batches.** `log-session-authoring.ts` (`signAuthored`) signs the writes already
+  queued when the current microtasks have run: one batch per session and label. There are no
+  timers and no waiting for more writes, and a lone write gets a plain signature. Writes that
+  `await` one another are signed one by one. Offline queues and envelopes were not batched.
+- **Proof core.** `proofs/sequence/page/core` accepts batch proofs (`fact_signature`) and states
+  each distinct signature check once, so a batch's facts are one ML-DSA statement entry, under the
+  domain `chronolog/fact-batch/v1`. `page-signature-rows.ts` discloses one row per root, and a
+  statement may hold fewer checks than facts. The TS reference uses `verifySignedFact`. Five new
+  differential vectors (`page-imports.json`) cover:
+  - own batches;
+  - family batches;
+  - imported batches;
+  - a changed path;
+  - a changed imported path.
+- Threat model:
+  - ML-DSA-65 over the root, SHA-256 for the tree, both post-quantum.
+  - The count is signed, and with the index fixes the path's shape, so a fact cannot move within
+    a batch or into another one.
+  - Leaves and nodes are domain-separated.
+  - Proof bytes are canonical, so one fact has one id.
+  - A batch reveals its size and its siblings' leaf hashes to a fact's readers. That is why it
+    never mixes labels: each payload's random nonce keeps those hashes from being guessed.
+- `op-costs` `writeBurst{1,8,64}`: N writes in one turn, uploaded, and received by a reader. A burst
+  costs 2 request signatures besides its facts.
+
+  | N | signs before → after | verifications before → after | wire sent + received before → after |
+  |---|---|---|---|
+  | 1 | 3 → 3 | 4 → 4 | 53,658 → 53,658 B |
+  | 8 | 10 → 3 | 18 → 4 | 189,150 → 193,886 B (+2.5 %) |
+  | 64 | 66 → 3 | 130 → 4 | 1,273,558 → 1,346,902 B (+5.8 %) |
+
+  A proof costs about 30 bytes plus 34 per tree level, on each fact's way up and down. The bytes
+  the design hoped to save came from key ids in facts and a shared header. Neither was taken: the
+  owner asked for signatures, and a header would change every fact store.
+- Tests:
+  - `fact-batch.test.ts`: RFC 6962 paths; one sign and one verification for 8 facts, each alone;
+    every changed field refused; the canonical shape.
+  - `log-batching.test.ts`: one turn's writes share a signature; lone and awaited writes are plain;
+    a cold reader and a reopened store fold alike.
+  - The page core's `a_signed_batch_is_one_signature_check_and_each_fact_holds_alone`.
+- Mutations: 7 `signatures-batch-*` cases in `tools/mutations/signatures.json`. Two in the page
+  core were checked by hand, since the mutation runner's cargo cases cover `protocols/` only: the
+  check dedup removed, and a short path taken.
+
 ### Census after items 1 and 2
 
 Track R's head 1bcd451a (presence floods less), with the census fixed as above; process-wide
@@ -299,7 +473,8 @@ reduce), and target 4's "a reopen verifies nothing it stored" holds.
 
 Nothing here is started. What phase 2 settled for them:
 
-- **Item 3 (link session keys).** The session hello is one more `signMLDSA65Sync` call; ML-KEM
+- **Item 3 (link session keys).** Done (above), with the KEM in each link's own offer and answer
+  rather than a per-session hello. Originally: the session hello is one more `signMLDSA65Sync` call; ML-KEM
   stays on noble (≈ 1.5–2 ms per operation) unless the wasm module gains ML-KEM from the same
   RustCrypto family, which would make the four KEM operations per link ≈ 0.5 ms. Code paths:
   `log-rtc.ts`, `log-signal-frame.ts` (a MAC'd frame variant beside `decodeLogSignalFrame`),

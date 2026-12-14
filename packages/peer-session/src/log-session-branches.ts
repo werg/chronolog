@@ -1,5 +1,5 @@
 import { domainLabel, domainOptionsOf } from './domain-records.js'
-import type { ForeignImportCut, ForkBase } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
 import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
@@ -76,7 +76,7 @@ export interface LogSessionBranchesAccess {
   /** Writes this device prepares that an abort may stop, by fact id. */
   readonly abortable: Map<string, AbortSignal>
   suppressPendingAttestations: number
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
+  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
   ensureDerivations(): Promise<void>
@@ -336,7 +336,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         authority,
         statementTimeMs: nowMs,
         isSettled: false,
-      }, undefined, scratchpad ? fetchScratch : undefined)
+      }, undefined, scratchPrograms !== null ? { cas: scratchPrograms.options.cas, signal: abort.signal } : undefined)
       // An abort while it folded rejects it: the caller keeps nothing of the fold.
       signal?.throwIfAborted()
       return { factId, outcomes }

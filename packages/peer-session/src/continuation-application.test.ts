@@ -95,7 +95,9 @@ describe('a signed reducer command with a locally installed continuation adapter
       expect(await cold.query('counter', null)).toEqual(second)
       expect(coldRunner.mock.calls.map(call => call[2])).toEqual([e.request.inputs, next.inputs])
       // A checkpoint replaces the domain history, never local execution consent.
-      // Rebuild exactly the missing step from the accepted seed on boot and reopen.
+      // Rebuild exactly the missing step from the accepted seed on boot. A warm reopen keeps the
+      // device's own fold of those steps (db769e26: every domain that folded a fact is kept), so
+      // it runs none again.
       const identity = createLogIdentity(), store = new MemoryBytesStore()
       for (const reopen of [false, true]) {
         const resume = vi.fn(e.runner)
@@ -108,7 +110,7 @@ describe('a signed reducer command with a locally installed continuation adapter
           expect(resumed.session.checkpointBaseOf('public')?.throughMs).toBe(checkpoint!.throughMs)
           expect([...resumed.session.interruptedFolds]).toEqual([])
           expect(await resumed.query('counter', null)).toEqual(second)
-          expect(resume.mock.calls.map(call => call[2])).toEqual([e.request.inputs, next.inputs])
+          expect(resume.mock.calls.map(call => call[2])).toEqual(reopen ? [] : [e.request.inputs, next.inputs])
         } finally { await resumed.close() }
       }
       expect(execute.mock.calls[0]![0]).toBe(trusting.cas)

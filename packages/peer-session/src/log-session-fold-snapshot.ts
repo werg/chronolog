@@ -15,8 +15,12 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  */
 export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v1'
 
-/** Below this many folded facts a domain is folded again on reopen rather than kept. */
-export const FOLD_SNAPSHOT_MIN_FACTS = 32
+/**
+ * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a
+ * warm reopen of an unchanged page runs no reducer, however short its history (a threshold of 32
+ * once left every small page refolding on each reload).
+ */
+export const FOLD_SNAPSHOT_MIN_FACTS = 1
 
 /** One engine's fold: the state after `count` facts, and the outcomes of those facts. */
 export interface FoldSnapshotPart {
@@ -47,7 +51,11 @@ export interface LogFoldSnapshot {
 /** Per-fact derivation steps kept with a fold (claimer keys listed once). */
 export interface KeptFactSteps {
   readonly claimers: readonly string[]
-  readonly facts: Readonly<Record<string, readonly { readonly drvHash: string; readonly basis: string; readonly claimers: readonly number[]; readonly proofRef?: string }[]>>
+  /**
+   * Each step's answer as the fold used it (`readsRoot`, `outputRoot`): what a warm reopen holds
+   * without folding again (`LogSession.derivationOutputs`, `attestation`).
+   */
+  readonly facts: Readonly<Record<string, readonly { readonly drvHash: string; readonly basis: string; readonly claimers: readonly number[]; readonly proofRef?: string; readonly readsRoot?: string; readonly outputRoot?: string }[]>>
 }
 
 /** What the fold of a list of facts depends on besides the facts: the authority up to the last one. */

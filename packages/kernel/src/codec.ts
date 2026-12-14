@@ -7,6 +7,7 @@ import {
 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
+import { MAX_FACT_BATCH, decodeFactBatchProof, encodeFactBatchProof, factBatchLeaf, factBatchMessage, factBatchPath, factBatchRoot, factBatchRootFromPath } from './fact-batch.js'
 
 export const MLDSA65_PUBLIC_KEY_BYTES = 1952
 export const MLDSA65_SIGNATURE_BYTES = 3309
@@ -276,6 +277,12 @@ function assertSignature(sig: Uint8Array, field: string): void {
   }
 }
 
+/** A fact's `signature` field: a FIPS 204 ML-DSA-65 signature, or a batch proof (`fact-batch.ts`). */
+function assertFactSignature(sig: Uint8Array, field: string): void {
+  if (sig instanceof Uint8Array && sig.length !== MLDSA65_SIGNATURE_BYTES && decodeFactBatchProof(sig) !== null) return
+  assertSignature(sig, field)
+}
+
 /** Validate fact invariants, including §3.2's strict rule that authority assertions must be `log`-targeted. */
 export function validateUnsignedFact(fact: UnsignedFact): void {
   if (fact.v !== 1) throw new KernelCodecError('CODEC_INVALID_VERSION', `Expected fact v1, got ${String(fact.v)}`)
@@ -362,7 +369,7 @@ function validateImportPart(outer: UnsignedFact, inner: unknown): void {
   if (inner === null || typeof inner !== 'object') throw invalid('an import carries a signed fact')
   const fact = inner as SignedFact
   validateUnsignedFact(fact)
-  assertSignature(fact.signature, 'import.fact.signature')
+  assertFactSignature(fact.signature, 'import.fact.signature')
   if (fact.outerNoticeHeader !== undefined) throw invalid('an imported fact carries no notice header')
   if (fact.target.kind !== 'family' || fact.label !== 'public') throw invalid('only public family facts are imported')
   if (fact.parts.some(part => part.kind !== 'command')) throw invalid('only command facts are imported')
@@ -444,6 +451,47 @@ export function signFact(fact: UnsignedFact, signingSeed: Uint8Array): SignedFac
   return { ...fact, signature: sig }
 }
 
+/**
+ * Sign facts of one author with one ML-DSA-65 signature over the Merkle root of their payloads
+ * (`fact-batch.ts`): each fact gets its own batch proof and verifies, and is shared, alone. One fact
+ * is signed as `signFact` signs it. At most `MAX_FACT_BATCH` facts.
+ */
+export function signFactBatch(facts: readonly UnsignedFact[], signingSeed: Uint8Array): SignedFact[] {
+  if (facts.length === 0) return []
+  if (facts.length === 1) return [signFact(facts[0]!, signingSeed)]
+  if (facts.length > MAX_FACT_BATCH) throw new KernelCodecError('CODEC_BATCH_TOO_LARGE', `a batch holds at most ${MAX_FACT_BATCH} facts`)
+  const author = facts[0]!.author
+  if (facts.some(f => !bytesEqual(f.author, author))) throw new KernelCodecError('CODEC_BATCH_AUTHOR', 'a batch is one author\'s')
+  const leaves = facts.map(f => factBatchLeaf(encodeUnsignedFactPayload(f)))
+  const root = factBatchRoot(leaves)
+  const signature = signMLDSA65Sync(signingSeed, factBatchMessage(facts.length, root))
+  return facts.map((f, index) => ({ ...f, signature: encodeFactBatchProof({ count: facts.length, index, path: factBatchPath(leaves, index), signature }) }))
+}
+
+/**
+ * The ML-DSA-65 check a fact's `signature` field stands for: a plain signature over the payload, or
+ * a batch proof's root signature over the root its path takes the payload's leaf to. Null when the
+ * field is neither, or its path fits no batch. The root's signature is the same in every fact of a
+ * batch, so the verification memo (`verifyMLDSA65Sync`) checks it once and answers the batch's
+ * other facts from memory.
+ */
+export function factSignatureCheck(fact: SignedFact): { readonly message: Uint8Array; readonly signature: Uint8Array } | null {
+  return signatureCheckOf(encodeUnsignedFactPayload(fact), fact.signature)
+}
+
+function signatureCheckOf(payload: Uint8Array, signature: Uint8Array): { readonly message: Uint8Array; readonly signature: Uint8Array } | null {
+  if (signature.length === MLDSA65_SIGNATURE_BYTES) return { message: concatBytes(FACT_SIGN_DOMAIN, payload), signature }
+  const proof = decodeFactBatchProof(signature)
+  if (proof === null) return null
+  const root = factBatchRootFromPath(factBatchLeaf(payload), proof.index, proof.count, proof.path)
+  return root === null ? null : { message: factBatchMessage(proof.count, root), signature: proof.signature }
+}
+
+function verifyFactSignature(author: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean {
+  const check = signatureCheckOf(payload, signature)
+  return check !== null && verifyMLDSA65Sync(author, check.message, check.signature)
+}
+
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
@@ -455,11 +503,9 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 export function verifySignedFact(fact: SignedFact): boolean {
   try {
     validateUnsignedFact(fact)
-    assertSignature(fact.signature, 'signature')
+    assertFactSignature(fact.signature, 'signature')
     const bodyBytes = encodeUnsignedFactPayload(fact)
-    if (!verifyMLDSA65Sync(fact.author, concatBytes(FACT_SIGN_DOMAIN, bodyBytes), fact.signature)) {
-      return false
-    }
+    if (!verifyFactSignature(fact.author, bodyBytes, fact.signature)) return false
     // An import vouches for no one: the imported fact holds by its own author's signature
     const imported = importedFactOf(fact)
     if (imported !== null && !verifySignedFact(imported)) return false
@@ -477,7 +523,7 @@ export function verifySignedFact(fact: SignedFact): boolean {
 
 export function encodeSignedFact(fact: SignedFact): Uint8Array {
   validateUnsignedFact(fact)
-  assertSignature(fact.signature, 'signature')
+  assertFactSignature(fact.signature, 'signature')
   const record: Record<string, unknown> = {
     v: fact.v,
     author: fact.author,
@@ -505,7 +551,7 @@ export function decodeSignedFact(bytes: Uint8Array): SignedFact {
   const raw = decodeKernelCbor(bytes) as Record<string, unknown>
   const fact = raw as unknown as SignedFact
   validateUnsignedFact(fact)
-  assertSignature(fact.signature, 'signature')
+  assertFactSignature(fact.signature, 'signature')
   return fact
 }
 

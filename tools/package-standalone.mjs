@@ -177,10 +177,6 @@ export const STANDALONE_SPECS = {
       index: 'packages/sqlite-cas/src/index.ts',
     },
     portableEntries: ['index'],
-    // Its fuel meter comes from the materializer, whose stoppable-build compiler loads binaryen on demand.
-    dynamicExternals: ['binaryen'],
-    allowedTypeImports: ['quickjs-emscripten-core'],
-    dependencies: { binaryen: '123.0.0' },
     assets: [
       { src: 'packages/sqlite-cas/wasm/sqlite-cas.wasm', dest: 'wasm/sqlite-cas.wasm' },
       { src: 'packages/sqlite-cas/wasm/manifest.json', dest: 'wasm/manifest.json' },
@@ -202,9 +198,13 @@ export const STANDALONE_SPECS = {
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
+        import { readFile } from 'node:fs/promises'
         import { createSqliteCasDriver } from 'chronolog-db'
         const driver = await createSqliteCasDriver()
         assert.ok(driver.builtinId.startsWith('sqlite-cas@'))
+        // Fuel from the materializer's fuel subpath alone: no sandbox, compiler or standard programs
+        const source = await readFile(new URL(import.meta.resolve('chronolog-db')), 'utf8')
+        for (const heavy of ['QuickJsSandbox', 'loadWasmContinuationCompiler', 'STANDARD_MODULE_SOURCES']) assert.ok(!source.includes(heavy), heavy)
       `)
     },
   },
@@ -212,7 +212,7 @@ export const STANDALONE_SPECS = {
   materializer: {
     name: '@chronolog/materializer',
     slug: 'chronolog-materializer',
-    description: 'Chronolog TopicKernel, QuickJS-NG and pure-WASM deterministic sandboxes, standard reducer modules, and verifiable derivations',
+    description: 'Chronolog QuickJS-NG and pure-WASM deterministic sandboxes, standard reducer modules, and verifiable derivations',
     repositoryDirectory: 'packages/materializer',
     workspacePackageJson: 'packages/materializer/package.json',
     readmePath: 'packages/materializer/README.md',
@@ -224,8 +224,10 @@ export const STANDALONE_SPECS = {
       'protocol-engine': 'packages/materializer/src/protocol-engine.ts',
       'protocol-wasi': 'packages/materializer/src/protocol-wasi.ts',
       'protocol-artifacts': 'packages/materializer/src/protocol-artifacts.generated.ts',
+      fuel: 'packages/materializer/src/fuel.ts',
+      'sqlite-driver': 'packages/materializer/src/sqlite-driver.ts',
     },
-    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts'],
+    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts', 'fuel', 'sqlite-driver'],
     externals: ['quickjs-emscripten-core', '@jitl/quickjs-ng-wasmfile-release-sync'],
     // The stoppable-build compiler loads binaryen when a run first compiles; nothing else reaches it.
     dynamicExternals: ['binaryen'],
@@ -258,7 +260,12 @@ export const STANDALONE_SPECS = {
         import { typedReducer } from '@chronolog/materializer/reducer-types'
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
         import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
+        import { FuelExhaustedError, FuelMeter, HOST_BYTES_PER_FUEL } from '@chronolog/materializer/fuel'
         assert.equal(typeof QuickJsSandbox, 'function')
+        const meter = new FuelMeter(2)
+        meter.charge(2)
+        assert.throws(() => meter.charge(1), FuelExhaustedError)
+        assert.equal(HOST_BYTES_PER_FUEL, 32 * 1024)
         // The compiler's binaryen is a dependency loaded only here, on first use.
         await loadWasmContinuationCompiler()
         assert.ok(Object.keys(STANDARD_MODULE_SOURCES).includes('chronolog/reducer'))

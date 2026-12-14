@@ -79,8 +79,12 @@ export class LogAuthorityView {
   /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
   readonly programs = new ProgramBodies()
 
-  constructor(genesis: DomainLogGenesis) {
+  readonly #onFact: ((id: string) => void) | undefined
+
+  /** `onFact` hears the id of each fact as it is first taken. */
+  constructor(genesis: DomainLogGenesis, onFact?: (id: string) => void) {
     this.#genesis = genesis
+    this.#onFact = onFact
     this.#initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
   }
   get size(): number { return this.#facts.size }
@@ -98,6 +102,7 @@ export class LogAuthorityView {
       const id = computeFactId(fact)
       if (this.#facts.has(id)) continue
       this.#facts.set(id, fact)
+      this.#onFact?.(id)
       this.#keepInlineBodies(fact)
       fresh.push({ fact, id, t: fact.authorTime ?? 0 })
     }

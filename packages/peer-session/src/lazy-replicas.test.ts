@@ -222,7 +222,11 @@ describe('lazy against eager replicas', () => {
     const reopened = await open(TRUST)(store)
     context.onTestFinished(() => reopened.close())
     expect(await reopened.query('process', null)).toEqual([1, 2])
-    expect(reopened.attestation()).toMatchObject({ claimed: 1, executed: 1 })
+    // The true claim taken (or, from the fold it kept, checked), the false one run here (or kept as
+    // overturned): a warm reopen keeps the fold and its badges, a refold takes the claims again
+    const badges = reopened.attestation()
+    expect(badges.claimed + badges.verified).toBe(1)
+    expect(badges.executed + badges.overturned).toBe(1)
     // A replica with another store still takes the claim until it verifies
     const fresh = await open(TRUST)(new MemoryBytesStore())
     context.onTestFinished(() => fresh.close())

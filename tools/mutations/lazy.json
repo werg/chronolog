@@ -504,6 +504,14 @@
     "test": "compiles the residency check only when asked: a new transform version, with a separate program identity"
   },
   {
+    "id": "lazy-kept-fold-outputs-dropped",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (outputs.length > 0) this.#keptOutputs.set(id, outputs)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
+  },
+  {
     "id": "lazy-executing-replica-descriptor-alone",
     "source": "packages/materializer/src/derivation-table.ts",
     "find": "      if (node === null && this.#options.policy.mode !== 'execute' && this.#options.fetchClaimNodes !== undefined) {",

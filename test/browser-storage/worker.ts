@@ -182,7 +182,7 @@ async function idbConformance(name: string): Promise<void> {
 
   // Corrupt envelope detection
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('chronolog-data:' + name, 4)
+    const request = indexedDB.open('chronolog-data:' + name, 5)
     request.onsuccess = () => { resolve(request.result) }
     request.onerror = () => { reject(request.error) }
   })

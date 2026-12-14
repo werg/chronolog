@@ -166,5 +166,21 @@
     "replace": "(await this.#get<number>(LogStoreKeys.seq)) ?? 0",
     "suite": "packages/peer-session/src/log-service-legacy-positions.test.ts",
     "test": "refuses a store whose entries were numbered per domain, writing nothing and losing no entry"
+  },
+  {
+    "id": "recovery-read-cache-stale-seq",
+    "source": "packages/records/src/indexeddb-bytes-store.ts",
+    "find": "      if (seq !== this.#cacheSeq) this.#clearCache()",
+    "replace": "      if (seq < 0) this.#clearCache()",
+    "suite": "packages/records/src/indexeddb-bytes-store.test.ts",
+    "test": "serves cached content bodies without a transaction and empties the cache on any write, from any handle, or an abort"
+  },
+  {
+    "id": "recovery-read-cache-any-key",
+    "source": "packages/records/src/indexeddb-bytes-store.ts",
+    "find": "    return this.#readCacheBytes > 0 && CAS_BODY_KEY.test(key)",
+    "replace": "    return this.#readCacheBytes > 0",
+    "suite": "packages/records/src/indexeddb-bytes-store.test.ts",
+    "test": "caches content-addressed bodies only: any other key is read from the database every time"
   }
 ]

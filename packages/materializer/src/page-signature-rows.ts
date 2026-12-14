@@ -9,14 +9,14 @@
  */
 import { bytesToHex, concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyBinding, mldsa65Representative, shake256x64, verifyMLDSA65Representative } from '@chronolog/crypto'
-import { encodeUnsignedFactPayload, type SignedFact } from '@chronolog/kernel'
+import { factSignatureCheck, type SignedFact } from '@chronolog/kernel'
 import type { PageSequenceAuthentication } from './page-sequence-proof.js'
 import type { FuelMeter } from './wasm-sandbox.js'
 
 export interface PageSignatureRow {
   /** The author's ML-DSA-65 key, 1952 bytes hex. */
   readonly publicKey: string
-  /** The message representative µ over `chronolog/fact/v1 ‖ payload` (64 bytes hex). */
+  /** The message representative µ over `chronolog/fact/v1 ‖ payload`, or a batch root's message (64 bytes hex). */
   readonly mu: string
   /** The signature, 3309 bytes hex. */
   readonly signature: string
@@ -64,7 +64,6 @@ export function chunkPlan(trs: readonly Uint8Array[], caps: { readonly singleKey
 }
 
 const BATCH_DOMAIN = utf8('chronolog/mldsa65-batch/v1')
-const FACT_DOMAIN = utf8('chronolog/fact/v1')
 const compare = (a: Uint8Array, b: Uint8Array): number => {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i]! - b[i]!
   return 0
@@ -83,13 +82,19 @@ export function pageSignatureStatement(rows: readonly PageSignatureRow[], caps: 
   return { caps, count: rows.length, chunks: plan.map(c => ({ len: c.len, singleKey: c.singleKey })), digests }
 }
 
-/** The rows a discloser publishes for these facts (any order: the statement sorts). */
+/**
+ * The rows a discloser publishes for these facts (any order: the statement sorts). Facts of one
+ * signed batch share their root's row, as the batch states their check once.
+ */
 export function pageSignatureRows(facts: readonly SignedFact[]): PageSignatureRow[] {
-  return facts.map(f => ({
-    publicKey: bytesToHex(f.author),
-    mu: bytesToHex(mldsa65Representative(f.author, concatBytes(FACT_DOMAIN, encodeUnsignedFactPayload(f)))),
-    signature: bytesToHex(f.signature),
-  }))
+  const rows = new Map<string, PageSignatureRow>()
+  for (const f of facts) {
+    const check = factSignatureCheck(f)
+    if (check === null) throw new Error('PAGE_SIGNATURE_INVALID')
+    const row = { publicKey: bytesToHex(f.author), mu: bytesToHex(mldsa65Representative(f.author, check.message)), signature: bytesToHex(check.signature) }
+    rows.set(`${row.mu}${row.signature}`, row)
+  }
+  return [...rows.values()]
 }
 
 const hex = (value: unknown, bytes: number): value is string => typeof value === 'string' && value.length === 2 * bytes && /^[0-9a-f]*$/u.test(value)

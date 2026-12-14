@@ -8,7 +8,7 @@
  *    process, the verifications a deployment does (one per actor and signature) and same-actor
  *    repeats, by call site (`sig-trace.ts`),
  *  - service requests and their HTTP-wire bytes, pushed-stream batches, link frames and bytes,
- *  - device and service store writes (bytes) and reads, SHA-256 bytes, QuickJS calls.
+ *  - device and service store writes (bytes) and reads, SHA-256 bytes, change-notice tags, QuickJS calls.
  * Operations: author a public / private fact (local), its upload (`sync`), its receipt by another
  * member through the service, a presence update, a signal frame, an admission; with the peer mesh,
  * the receipt of a fact over a link while the receiver cannot pull from the service.
@@ -28,6 +28,8 @@ import { SigTrace, siteTable, type SigSummary } from './sig-trace.js'
 import { BUDGET } from './budgets.js'
 
 const REPS = Number(process.env.BENCH_OP_REPS ?? 4)
+/** The data channel of a link's fact lane (`linkLanes`). */
+const DATA_LANE = 'chronolog.data'
 const SECRET = 'c3'.repeat(32)
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 const trace = new SigTrace()
@@ -37,21 +39,29 @@ interface Costs {
   readonly sig: SigSummary
   readonly requests: number
   readonly wireSent: number
+  /** Bytes up the signal stream: relayed frames with their recipients. */
+  readonly relayedBytes: number
   readonly wireReceived: number
   readonly pushedBytes: number
   readonly linkFrames: number
   readonly linkBytes: number
+  /** Link bytes by data channel (lane): `linkBytes` split. */
+  readonly linkLanes: Record<string, number>
+  /** Link bytes on the fact lane (`chronolog.data`) alone: facts, statements, reconciliation; presence and signals go on `chronolog.live`. */
+  readonly dataLaneBytes: number
   readonly deviceStoreWriteBytes: number
   readonly deviceStoreWrites: number
   readonly serviceStoreWriteBytes: number
   readonly serviceStoreReads: number
   readonly shaBytes: number
+  /** Change-notice tags computed (`noticeTag`): one SHA-256 block each, by the service and by each device as it takes an entry. */
+  readonly noticeTags: number
   readonly vmCalls: number
   readonly ms: number
   readonly byMethod: Record<string, number>
 }
 
-async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
+async function makePage(n: number, options: { readonly mesh?: boolean; readonly presenceTtlMs?: number } = {}) {
   const serviceStore = new CountingBytesStore()
   const service = new LogService({ identity: createLogIdentity(), store: serviceStore })
   const identities = Array.from({ length: n }, () => createLogIdentity())
@@ -89,6 +99,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
   for (let i = 0; i < n; i++) {
     const app = await LogApplicationSession.open({
       genesis, identity: identities[i]!, host: meteredHost(service, watchers, meters[i]!, { gate: gates[i]! }), store: stores[i]!, syncIntervalMs: 0,
+      ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
       ...(options.mesh === true ? { peers: { createPeerConnection: rtc.network.createPeerConnection(String(i)), ice: { iceServers: [{ urls: 'stun:stun.example.test' }] }, retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: 500, timeoutMs: 30_000 } } : {}),
     })
     if (i <= 1) app.session.setGroupKey(SECRET, 1, secretKey)
@@ -120,11 +131,11 @@ async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
     })
     return {
       sig: scale(sig),
-      requests: per(t.requests), wireSent: per(t.sentBytes), wireReceived: per(t.receivedBytes), pushedBytes: per(t.pushedBytes),
-      linkFrames: per(rtc.links.frames), linkBytes: per(rtc.links.bytes),
+      requests: per(t.requests), wireSent: per(t.sentBytes), relayedBytes: per(t.relayedBytes), wireReceived: per(t.receivedBytes), pushedBytes: per(t.pushedBytes),
+      linkFrames: per(rtc.links.frames), linkBytes: per(rtc.links.bytes), linkLanes: Object.fromEntries([...rtc.links.byLabel].map(([k, v]) => [k, per(v.bytes)])), dataLaneBytes: per(rtc.links.byLabel.get(DATA_LANE)?.bytes ?? 0),
       deviceStoreWrites: per(stores.reduce((n, s) => n + s.writes, 0)), deviceStoreWriteBytes: per(stores.reduce((n, s) => n + s.writeBytes, 0)),
       serviceStoreWriteBytes: per(serviceStore.writeBytes), serviceStoreReads: per(serviceStore.reads),
-      shaBytes: per(d('sha256Sync.bytes')), vmCalls: per(vmCalls), ms: Math.round(ms / reps),
+      shaBytes: per(d('sha256Sync.bytes')), noticeTags: per(d('noticeTag')), vmCalls: per(vmCalls), ms: Math.round(ms / reps),
       byMethod: Object.fromEntries(Object.entries(t.byMethod).map(([k, v]) => [k, per(v)])),
     }
   }
@@ -197,6 +208,12 @@ describe('signatures and bytes per page-log operation', () => {
         await writer.signals.send('feed', { r })
         await waitFor(() => got[0]! >= target && got[1]! >= target)
       }))
+      // The same, addressed to one member
+      record('signalFrameAddressed', await page.measure(REPS, async r => {
+        const target = REPS + r + 1
+        await writer.signals.send('feed', { r }, { to: owner.publicKeyHex })
+        await waitFor(() => got[0]! >= target)
+      }))
       stop.abort()
 
       // Admission of a new reader (the owner's authority fact; lockboxes go out once final)
@@ -209,33 +226,121 @@ describe('signatures and bytes per page-log operation', () => {
       record('admitMemberAt50', await page.measure(REPS, async () => {
         await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
       }))
-      for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'admitMember']) gate(name)
+      for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'signalFrameAddressed', 'admitMember']) gate(name)
     } finally {
       await page.close()
     }
   })
 
-  it('peer path: a fact received over a link while the receiver cannot pull', async () => {
+  it('write bursts: N writes in one turn, uploaded and received, under one batch signature', async () => {
+    const page = await makePage(3)
+    const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    try {
+      await owner.write('feed', 'add', 'warm')
+      for (const app of page.apps) await app.sync()
+      for (const n of [1, 8, 64]) {
+        // The whole burst: written in one turn, uploaded, received by a reader
+        record(`writeBurst${n}`, await page.measure(1, async () => {
+          await Promise.all(Array.from({ length: n }, (_, i) => writer.write('feed', 'add', `burst ${n}.${i}`)))
+          await writer.sync()
+          await reader.sync()
+        }))
+        gate(`writeBurst${n}`)
+      }
+      expect((await reader.query<unknown[]>('feed', null)).length).toBe(1 + 1 + 8 + 64)
+    } finally {
+      await page.close()
+    }
+  })
+
+  it('presence refreshes through the relay: hash-chain ticks, not signatures', async () => {
+    // A short time to live so refreshes come every 500 ms; nothing changes between them
+    const page = await makePage(3, { presenceTtlMs: 1_500 })
+    const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    try {
+      for (const app of page.apps) app.presence.start()
+      await waitFor(() => [owner, reader].every(app => app.presence.get(writer.publicKeyHex)?.online === true) && writer.presence.online().length === 2)
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+      // Per refresh of the writer's (the others refresh alongside: three members' worth per operation)
+      record('presenceRefresh', await page.measure(REPS, async () => {
+        const ticks = writer.signals.diagnostics().ticks + writer.signals.diagnostics().signed
+        await waitFor(() => writer.signals.diagnostics().ticks + writer.signals.diagnostics().signed > ticks, 5_000)
+      }))
+      expect([owner, reader].every(app => app.presence.get(writer.publicKeyHex)?.online === true)).toBe(true)
+      gate('presenceRefresh')
+    } finally {
+      await page.close()
+    }
+  })
+
+  it('peer path: a fact received over a link while the receiver cannot pull; presence and a signal over the link', async () => {
+    const rtc0 = perfCounters()
     const page = await makePage(2, { mesh: true })
     const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     try {
       await waitFor(() => page.rtc.network.links().length === 1 && owner.peers.list().length === 1 && writer.peers.list().length === 1, 30_000)
+      // The rendezvous that formed the link: signed frames through the relay (hellos, the offer and the answer)
+      const rtc1 = perfCounters()
+      const rtcFrames = (rtc1['signal.sign:rtc'] ?? 0) - (rtc0['signal.sign:rtc'] ?? 0)
+      const rtcBytes = (rtc1['signal.bytes:rtc'] ?? 0) - (rtc0['signal.bytes:rtc'] ?? 0)
+      console.log(`RTC_RENDEZVOUS ${JSON.stringify({ frames: rtcFrames, bytes: rtcBytes, bytesPerFrame: Math.round(rtcBytes / Math.max(1, rtcFrames)), kem: { keygen: (rtc1['link.kem.keygen'] ?? 0) - (rtc0['link.kem.keygen'] ?? 0), encapsulate: (rtc1['link.kem.encapsulate'] ?? 0) - (rtc0['link.kem.encapsulate'] ?? 0) } })}`)
+      // Each signed rendezvous frame names its listed author by key id and carries the link KEM:
+      // 4,091 bytes (6,012 with the whole key; 5,629 before the KEM)
+      expect(rtcFrames).toBeGreaterThan(0)
+      expect(rtcBytes / rtcFrames).toBeLessThanOrEqual(4_900)
+      // Each exchange is measured settled, so a window holds what its write caused and nothing of
+      // the one before: neither end has a frame left to send when a write is measured, nor when it
+      // is done. The owner signs anchor statements at most every `intervalMs` (a minute): the warm
+      // write's statement has reached the writer before the first window, and the next is due long
+      // after the last
+      const settledLinks = async () => { await Promise.all([owner.peers.settled(), writer.peers.settled()]) }
+      const statements = () => owner.session.peerAnchorItems('feed').map(i => i.id).join()
+      const before = statements()
       await writer.write('feed', 'add', 'warm')
       await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
+      await waitFor(() => statements() !== before && writer.session.peerAnchorItems('feed').map(i => i.id).join() === statements(), 20_000)
+      await settledLinks()
+      const signed = statements()
       // As deployed: the link carries the fact and the service's change notice still reaches the owner
       record('receivePublicViaPeer', await page.measure(REPS, async r => {
         await writer.write('feed', 'add', `peer ${r}`)
         await waitFor(() => owner.session.peerItems('feed').length === 2 + r, 20_000)
+        await settledLinks()
       }))
       // The owner reads only what the link carries: its pulls are refused meanwhile
       page.gates[0]!.paused = true
       record('receivePublicViaPeerOnly', await page.measure(REPS, async r => {
         await writer.write('feed', 'add', `peer only ${r}`)
         await waitFor(() => owner.session.peerItems('feed').length === 2 + REPS + r, 20_000)
+        await settledLinks()
       }))
+      // No statement was signed meanwhile: the windows held facts and their reconciliation alone
+      expect(statements()).toBe(signed)
       page.gates[0]!.paused = false
+
+      // Presence over the link: each member links the other directly, so no frame needs a forwarder or the relay
+      for (const app of page.apps) app.presence.start()
+      await waitFor(() => owner.presence.get(writer.publicKeyHex)?.online === true && writer.presence.get(owner.publicKeyHex)?.online === true, 20_000)
+      await new Promise(resolve => setTimeout(resolve, 2_500))
+      const cursor = () => (owner.presence.get(writer.publicKeyHex)?.state as { cursor?: number } | null)?.cursor
+      record('presenceUpdateViaLink', await page.measure(REPS, async r => {
+        await writer.presence.set({ cursor: r })
+        await waitFor(() => cursor() === r)
+      }))
+      // A signal frame to a topic the other member joined
+      let got = 0
+      const stop = new AbortController()
+      void (async () => { for await (const _ of owner.signals.subscribe({ topics: ['feed'], signal: stop.signal })) got += 1 })()
+      await waitFor(() => writer.presence.get(owner.publicKeyHex)?.topics.includes('feed') === true, 20_000)
+      record('signalFrameViaLink', await page.measure(REPS, async r => {
+        await writer.signals.send('feed', { r })
+        await waitFor(() => got >= r + 1)
+      }))
+      stop.abort()
       gate('receivePublicViaPeer')
       gate('receivePublicViaPeerOnly')
+      gate('presenceUpdateViaLink')
+      gate('signalFrameViaLink')
     } finally {
       await page.close()
     }
@@ -261,9 +366,9 @@ function perFact(c: Costs, n: number): Costs {
       sites: s.sites.map(r => ({ ...r, calls: per(r.calls), full: per(r.full), memo: per(r.memo), redundant: per(r.redundant), bytes: per(r.bytes) })),
     },
     byMethod: Object.fromEntries(Object.entries(c.byMethod).map(([k, v]) => [k, per(v)])),
-    requests: per(c.requests), wireSent: per(c.wireSent), wireReceived: per(c.wireReceived), pushedBytes: per(c.pushedBytes),
-    linkFrames: per(c.linkFrames), linkBytes: per(c.linkBytes), deviceStoreWrites: per(c.deviceStoreWrites), deviceStoreWriteBytes: per(c.deviceStoreWriteBytes),
-    serviceStoreWriteBytes: per(c.serviceStoreWriteBytes), serviceStoreReads: per(c.serviceStoreReads), shaBytes: per(c.shaBytes), vmCalls: per(c.vmCalls), ms: Math.round(c.ms / n),
+    requests: per(c.requests), wireSent: per(c.wireSent), relayedBytes: per(c.relayedBytes), wireReceived: per(c.wireReceived), pushedBytes: per(c.pushedBytes),
+    linkFrames: per(c.linkFrames), linkBytes: per(c.linkBytes), linkLanes: Object.fromEntries(Object.entries(c.linkLanes).map(([k, v]) => [k, per(v)])), dataLaneBytes: per(c.dataLaneBytes), deviceStoreWrites: per(c.deviceStoreWrites), deviceStoreWriteBytes: per(c.deviceStoreWriteBytes),
+    serviceStoreWriteBytes: per(c.serviceStoreWriteBytes), serviceStoreReads: per(c.serviceStoreReads), shaBytes: per(c.shaBytes), noticeTags: per(c.noticeTags), vmCalls: per(c.vmCalls), ms: Math.round(c.ms / n),
   }
 }
 

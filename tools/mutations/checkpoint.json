@@ -54,5 +54,29 @@
     "replace": "      void id\n",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
+  },
+  {
+    "id": "checkpoint-working-set-left-out",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "const workingSet = isPublic",
+    "replace": "const workingSet = !isPublic",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "carries the working set (module, imports, config) in a public checkpoint: a reader binds from the checked bundle, and a corrupt node means replay"
+  },
+  {
+    "id": "checkpoint-bindings-fetched-before-install",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.#bindingsAfterCheckpoint.has(domain)) continue",
+    "replace": "      if (this.#bindingsAfterCheckpoint.has(domain) && false) continue",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "carries the working set (module, imports, config) in a public checkpoint: a reader binds from the checked bundle, and a corrupt node means replay"
+  },
+  {
+    "id": "checkpoint-scratch-read-ahead-into-parent",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const cas = scratch?.cas ?? this.#modulePrograms?.options.cas",
+    "replace": "const cas = this.#modulePrograms?.options.cas",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "reads a cold index ahead in parallel requests, into a scratchpad's own overlay, and retries only the required node on failed read-ahead"
   }
 ]

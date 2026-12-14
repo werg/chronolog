@@ -62,6 +62,29 @@ jobs:
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
       - run: pnpm test:protocols
 
+  # Performance budgets (`pnpm bench:check`, bench/checks/budgets.ts) in a job of their own: a
+  # failure in another job's step never skips them
+  bench-check:
+    name: Performance budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # `pnpm bench:check` in two steps, so a failure of the first still runs the second
+      - name: Algorithmic counters (tools/check-bench-regression.ts)
+        run: pnpm exec tsx tools/check-bench-regression.ts
+      - name: Page-log budgets (bench/checks)
+        if: ${{ !cancelled() }}
+        run: pnpm exec vitest run --config vitest.bench.config.ts
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -77,7 +100,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:commit
       - run: pnpm docs:check
-      - run: pnpm bench:check
       # fast-js runs the same suite with its real deadlines and fails on any unhandled error.
       # This pass measures coverage only: instrumentation slows CPU-bound suites several-fold,
       # and a synchronous stretch over vitest's fixed 60 s worker RPC timeout surfaces as an

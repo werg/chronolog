@@ -7,6 +7,7 @@ import type { AnchorStatement } from './log-anchors.js'
 import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
+import { domainLabel } from './domain-records.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
@@ -41,6 +42,14 @@ export interface LogSessionAuthorityAccess {
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
   pullAuthority(): Promise<number>
+  /**
+   * Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): an authority pull
+   * binds no topic of theirs, so their programs are not fetched before the bundle that carries them
+   * is checked and installed.
+   */
+  readonly bindingsAfterCheckpoint: Set<string>
+  /** Bind every topic the authority bound that an engine does not run yet (`onBindings` first). */
+  applyNewBindings(): Promise<void>
 }
 
 export async function pullAuthorityNow(session: LogSessionAuthorityAccess): Promise<number> {
@@ -143,12 +152,32 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     // Statements first (no fold yet): the entries below are decided against them
     for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
     await repairServiceAnchors(session, response)
-    await session.pullAuthority()
+    // An empty public domain offered a checkpoint gets its programs from the bundle (its working
+    // set): bind it once the checkpoint is checked and installed, not from the service before. A
+    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
+    const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
+      ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => cp?.bundle !== undefined &&
+        domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
+      : []
+    for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
+    try {
+      await session.pullAuthority()
+    } catch (err) {
+      for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
+      throw err
+    }
     let unwrappedLockboxCount = 0
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
-    await options?.beforeCatchUp?.(response)
+    try {
+      await options?.beforeCatchUp?.(response)
+    } finally {
+      if (deferred.length > 0) {
+        for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
+        await session.applyNewBindings()
+      }
+    }
     await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(async domain => {
       const cursor = response.cursors?.[domain]
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only

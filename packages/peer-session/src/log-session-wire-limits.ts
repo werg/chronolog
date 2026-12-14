@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DelegationGrant, DelegationViewChanges } from './datalog-authority.js'
 import { encodeLogWire } from './log-wire.js'
 import type { GroupLockbox } from './log-session-identity.js'
@@ -95,3 +95,68 @@ export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewC
 /** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
 export const LOG_CHANGED_SIGNAL = '$log'
+/** Entries one change notice names at most, per part; past this a part names none (`null`) and listeners sync. */
+export const NOTICE_MAX_ENTRIES = 32
+
+/** Hex digits of a notice tag (`noticeTag`): 16 bytes. */
+export const NOTICE_TAG_HEX = 32
+
+/**
+ * How a change notice names an entry the service stored: SHA-256(k ‖ id)'s first 16 bytes, in hex,
+ * where k is the first 16 bytes of SHA-256("chronolog/notice-tag/v1|" logId "|" domain) and id the
+ * 32 bytes of the entry's id, the one the service stores and serves (a public fact's id, a private
+ * fact's envelope id). One SHA-256 block an entry (k is kept per domain). A device computes it once,
+ * as it takes the entry; a listener that does not hold the entry learns neither its domain nor its id.
+ */
+export function noticeTag(logId: string, domain: string, entryId: string): string {
+  perfCount('noticeTag')
+  let byDomain = TAG_BLOCKS.get(logId)
+  if (byDomain === undefined) {
+    if (TAG_BLOCKS.size >= TAG_BLOCK_LOGS) TAG_BLOCKS.clear()
+    TAG_BLOCKS.set(logId, byDomain = new Map<string, Uint8Array>())
+  }
+  let block = byDomain.get(domain)
+  if (block === undefined) {
+    block = new Uint8Array(TAG_KEY_BYTES + 32)
+    block.set(sha256Sync(utf8(`chronolog/notice-tag/v1|${logId}|${domain}`)).subarray(0, TAG_KEY_BYTES))
+    byDomain.set(domain, block)
+  }
+  let id: Uint8Array | null = null
+  try { id = entryId.length === 64 ? hexToBytes(entryId) : null } catch { /* not hex */ }
+  // Ids are 32-byte hashes; anything else is hashed whole, apart
+  if (id === null) return bytesToHex(sha256Sync(utf8(`chronolog/notice-tag/v1/text|${logId}|${domain}|${entryId}`)).subarray(0, NOTICE_TAG_HEX / 2))
+  block.set(id, TAG_KEY_BYTES)
+  return bytesToHex(sha256Sync(block).subarray(0, NOTICE_TAG_HEX / 2))
+}
+
+const TAG_KEY_BYTES = 16
+/** Per log and domain, a block that holds its key k (`noticeTag`), its id bytes filled in per entry. */
+const TAG_BLOCKS = new Map<string, Map<string, Uint8Array>>()
+/** Logs whose blocks are kept (a service may host many): past this they are made again. */
+const TAG_BLOCK_LOGS = 1024
+
+/**
+ * The payload of a change notice (`LOG_CHANGED_SIGNAL`): a fresh `mark` (a public pull names it, so
+ * a cache in front of the service answers with a page made after the notice), and what the service
+ * stored since its last notice, each entry by its `noticeTag`:
+ *  - `entries`: the tags of entries in public domains (and authority facts); `null` past
+ *    `NOTICE_MAX_ENTRIES` or after a restore;
+ *  - `sealed`: for readers of the log only, the tags of entries in other domains, by domain; absent
+ *    when there are none, `null` past `NOTICE_MAX_ENTRIES` or after a restore;
+ *  - `lockboxes`: for readers only, when it stored key lockboxes.
+ * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
+ * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
+ * nor how many entries they took. A member with links that holds every tag need not sync: its
+ * links carried them.
+ */
+export interface LogChangeNotice {
+  readonly mark: string
+  readonly entries: readonly string[] | null
+  readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
+  readonly lockboxes?: true
+}
+
+/** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`. */
+export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
+  return { mark: notice.mark, entries: notice.entries }
+}

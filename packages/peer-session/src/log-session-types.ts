@@ -201,6 +201,8 @@ export interface PeerFactEvent {
   readonly factIds: readonly string[]
   /** `author`: this device's new writes; `service`: pulled or acknowledged; `peer`: from a link; `store`: reopened. */
   readonly source: 'author' | 'service' | 'peer' | 'store'
+  /** For `peer`: the link they came by, when the caller named one; the fabric does not send them back over it. */
+  readonly from?: object
 }
 
 /** What a session took of a peer's facts: inner ids it holds now (`accepted`), those new to it (`added`), and those it refused as invalid. */
@@ -346,6 +348,15 @@ export interface RestorePage {
 }
 
 /** A CAS node in transit between services. */
+/**
+ * A scratchpad's content for a fold: what the fold fetches (read-ahead included) goes into this
+ * overlay, never into the session's store, and stops once `signal` aborts.
+ */
+export interface FoldScratch {
+  readonly cas: ContentAddressedStore
+  readonly signal: AbortSignal
+}
+
 export interface TransferredCasNode {
   readonly hash: string
   readonly encoded: Uint8Array
@@ -367,8 +378,12 @@ export interface PendingEntry {
 /** A relayed signal as a reader receives it. */
 export interface RelayedSignal {
   readonly seq: number
-  /** The sender's device key (hex): the signer of its send request. */
+  /**
+   * The sender's key id (`signalKeyId`, 64 hex: its principal id), as the relay read it from the
+   * frame; or the service's own, for its notices. Receivers verify the frame, never this field.
+   */
   readonly from: string
+  /** The recipient's key id, or null for every reader. */
   readonly to: string | null
   readonly topic: string
   readonly payload: unknown
@@ -393,6 +408,14 @@ export interface OpenLogParams {
   readonly lockboxes?: readonly GroupLockbox[]
   /** Roots a fork keeps so they outlive its parent log (at most `MAX_FORK_RETAINED_ROOTS`). */
   readonly retain?: readonly string[]
+}
+
+/** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
+export interface StartingEpochKey {
+  readonly group: string
+  readonly epoch: number
+  readonly key: Uint8Array
+  readonly pseudonymSeed?: Uint8Array
 }
 
 export type AuthorityFactResult =

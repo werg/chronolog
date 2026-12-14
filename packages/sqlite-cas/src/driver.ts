@@ -1,6 +1,8 @@
 import { compileWasm, instantiateWasm } from '@chronolog/canonical'
 import createSqliteCasWasm from '../wasm/sqlite-cas.mjs'
-import { FuelExhaustedError, HOST_BYTES_PER_FUEL, type FuelMeter } from '@chronolog/materializer'
+// The narrow subpaths, not the package index: the driver needs the fuel meter and the driver
+// contract, never the sandbox, compiler or standard programs the index loads
+import { FuelExhaustedError, HOST_BYTES_PER_FUEL, type FuelMeter } from '@chronolog/materializer/fuel'
 import type {
   SqliteBuiltinDriver,
   SqliteDbHandle,
@@ -9,7 +11,7 @@ import type {
   SqliteExecResult,
   SqliteIntrospectionHooks,
   SqliteQueryResult,
-} from '@chronolog/materializer'
+} from '@chronolog/materializer/sqlite-driver'
 
 export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63'
 import type { JsonValue } from '@chronolog/protocol'
