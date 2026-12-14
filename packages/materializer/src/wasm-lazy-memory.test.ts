@@ -1,0 +1,250 @@
+import binaryen from 'binaryen'
+import { describe, expect, it } from 'vitest'
+import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import {
+  runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
+  type LazyContinuationMemory, type WasmContinuationProgram,
+} from './wasm-continuation-prototype.js'
+
+/** A store that remembers which keys a reader loaded from it, and can lose some. */
+class CountingStore extends MemoryBytesStore {
+  readonly loaded = new Set<string>()
+  readonly lost = new Set<string>()
+  override async get(key: string): Promise<Uint8Array | null> {
+    this.loaded.add(key)
+    return this.lost.has(key.slice(key.lastIndexOf('/') + 1)) ? null : super.get(key)
+  }
+}
+
+const PAGE = 4096
+const at = (page: number, offset = 0) => page * PAGE + offset
+/** 8 MiB of memory (2,048 pages of 4 KiB), of which a resumed quantum touches a dozen. */
+const IMAGE_PAGES = 2048
+
+/**
+ * Three phases, each ended by waiting for input. The first writes its own address into the first
+ * word of every page and "ok\n" into page 600. The second reads pages it never touched since the
+ * resume (5, 77), copies (300 to 400) and fills (500) with bulk operations, stores to a page before
+ * loading from it (800), lets the host read stdin into the middle of a page (700) and grows memory.
+ * The third checks all of it from the next checkpoint and lets the host write page 600 to stdout.
+ * Any wrong word traps.
+ */
+const WAT = `(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+  (memory (export "memory") ${IMAGE_PAGES / 16} ${IMAGE_PAGES / 8})
+  (func $eq (param $a i32) (param $b i32) (if (i32.ne (local.get $a) (local.get $b)) (then (unreachable))))
+  (func $pause (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0))))))
+  (func (export "_start") (local $p i32)
+    (local.set $p (i32.const ${PAGE}))
+    (loop $fill
+      (i32.store (local.get $p) (local.get $p))
+      (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
+      (br_if $fill (i32.lt_u (local.get $p) (i32.const ${at(IMAGE_PAGES)}))))
+    (i32.store8 (i32.const ${at(600, 16)}) (i32.const 111))
+    (i32.store8 (i32.const ${at(600, 17)}) (i32.const 107))
+    (i32.store8 (i32.const ${at(600, 18)}) (i32.const 10))
+    (call $pause)
+    (call $eq (i32.load (i32.const ${at(5)})) (i32.const ${at(5)}))
+    (call $eq (i32.load (i32.const ${at(77)})) (i32.const ${at(77)}))
+    (memory.copy (i32.const ${at(400, 8)}) (i32.const ${at(300)}) (i32.const 4))
+    (memory.fill (i32.const ${at(500, 8)}) (i32.const 127) (i32.const 4))
+    (i32.store (i32.const ${at(800, 4)}) (i32.const 4660))
+    (call $eq (i32.load (i32.const ${at(800)})) (i32.const ${at(800)}))
+    (call $eq (i32.load (i32.const ${at(800, 4)})) (i32.const 4660))
+    (i32.store (i32.const 32) (i32.const ${at(700, 100)})) (i32.store (i32.const 36) (i32.const 2))
+    (call $eq (call $read (i32.const 0) (i32.const 32) (i32.const 1) (i32.const 40)) (i32.const 0))
+    (call $eq (i32.load (i32.const 40)) (i32.const 2))
+    (call $eq (i32.load (i32.const ${at(700)})) (i32.const ${at(700)}))
+    (call $eq (i32.load8_u (i32.const ${at(700, 100)})) (i32.const 120))
+    (call $eq (memory.grow (i32.const 1)) (i32.const ${IMAGE_PAGES / 16}))
+    (i32.store (i32.const ${at(IMAGE_PAGES, 4)}) (i32.const 99))
+    (call $eq (i32.load (i32.const ${at(IMAGE_PAGES, 4)})) (i32.const 99))
+    (call $pause)
+    (call $eq (i32.load (i32.const ${at(400, 8)})) (i32.const ${at(300)}))
+    (call $eq (i32.load (i32.const ${at(500, 8)})) (i32.const 2139062143))
+    (call $eq (i32.load (i32.const ${at(500)})) (i32.const ${at(500)}))
+    (call $eq (i32.load (i32.const ${at(800, 4)})) (i32.const 4660))
+    (call $eq (i32.load8_u (i32.const ${at(700, 101)})) (i32.const 121))
+    (call $eq (i32.load (i32.const ${at(IMAGE_PAGES, 4)})) (i32.const 99))
+    (i32.store (i32.const 0) (i32.const ${at(600, 16)})) (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`
+
+function wasm(text: string): Uint8Array {
+  const module = binaryen.parseText(text)
+  module.setFeatures(binaryen.Features.All)
+  const bytes = module.emitBinary()
+  module.dispose()
+  return bytes
+}
+
+const MAX_MEMORY = at(IMAGE_PAGES * 2)
+
+async function setup(polls: 'fuel' | 'io', residency = true) {
+  const store = new CountingStore()
+  const cas = new ContentAddressedStore({ store })
+  const compiled = await compileWasmContinuation(wasm(WAT), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls, residency })
+  const program = await putWasmContinuationProgram(cas, compiled, 'public')
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000 }
+  const run = async (on: ContentAddressedStore, quantum: Record<string, unknown>, memory?: 'lazy' | 'eager') => {
+    const res = await executeWasiProcV3({
+      cas: on, descriptor, partition: 'public', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, ...quantum } },
+      ...(memory !== undefined ? { memory } : {}),
+    })
+    return { output: res.output as Record<string, JsonValue>, workingSet: res.workingSet }
+  }
+  const first = (await run(cas, {})).output
+  expect(first).toMatchObject({ status: 'suspended' })
+  return { store, cas, compiled, run, checkpoint: first.checkpointRoot as string }
+}
+
+/** Phases two and three from the first checkpoint, on one store; and the keys each loaded from it. */
+async function resume(s: Awaited<ReturnType<typeof setup>>, on: ContentAddressedStore, memory?: 'lazy' | 'eager') {
+  s.store.loaded.clear()
+  const second = await s.run(on, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, memory)
+  const loaded = s.store.loaded.size
+  const third = second.output.status === 'suspended'
+    ? await s.run(on, { checkpointRoot: second.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, memory)
+    : null
+  return { second, third, loaded }
+}
+
+describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
+  it('compiles the residency check only when asked: a new transform version, with a separate program identity', async () => {
+    const source = wasm(WAT)
+    const plain = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY })
+    const resident = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, residency: true })
+    expect(plain.format).toBe(WASM_CONTINUATION_TRANSFORM)
+    expect(resident.format).toBe(WASM_CONTINUATION_RESIDENT_TRANSFORM)
+    expect(resident.moduleHash).not.toBe(plain.moduleHash)
+    expect(resident.sourceHash).toBe(plain.sourceHash)
+    // Rebuilding gives the same program: the check is part of a deterministic transform
+    expect((await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, residency: true })).moduleHash).toBe(resident.moduleHash)
+    const imports = WebAssembly.Module.imports(new WebAssembly.Module(resident.bytes as Uint8Array<ArrayBuffer>))
+    expect(imports).toContainEqual({ module: 'chronolog_continuation', name: 'miss', kind: 'function' })
+    expect(WebAssembly.Module.imports(new WebAssembly.Module(plain.bytes as Uint8Array<ArrayBuffer>)).some(i => i.name === 'miss')).toBe(false)
+  })
+
+  for (const polls of ['fuel', 'io'] as const) {
+    it(`a cold lazy resume (polls: ${polls}) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one`, async () => {
+      const s = await setup(polls)
+      const warm = await resume(s, s.cas)
+      const eager = await resume(s, new ContentAddressedStore({ store: s.store }), 'eager')
+      const lazy = await resume(s, new ContentAddressedStore({ store: s.store }))
+      expect(warm.second.output).toMatchObject({ status: 'suspended' })
+      expect(warm.third?.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+      // State, outputs, fuel and charges: identical however the memory arrived
+      for (const other of [eager, lazy]) {
+        expect(other.second.output).toEqual(warm.second.output)
+        expect(other.third?.output).toEqual(warm.third?.output)
+      }
+      // The eager resume read the whole image; the lazy one about one tenth of it
+      expect(eager.loaded).toBeGreaterThan(IMAGE_PAGES)
+      expect(lazy.loaded).toBeLessThan(IMAGE_PAGES / 8)
+    })
+  }
+
+  it('records the pages a quantum filled or wrote as advice outside its output', async () => {
+    const s = await setup('fuel')
+    const lazy = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })
+    const set = lazy.workingSet!
+    expect(set.from).toBe((await checkpointMemoryRoot(s.cas, s.checkpoint)).slice('cas:sha256-'.length))
+    expect(set.to).toEqual([(lazy.output.memoryRoot as string).slice('cas:sha256-'.length)])
+    expect(set.pages).toEqual(expect.arrayContaining([0, 5, 77, 300, 400, 500, 700, 800, IMAGE_PAGES]))
+    expect(set.pages).not.toContain(1000)
+    expect(JSON.stringify(lazy.output)).not.toContain('"pages"')
+    // A program built without the check records none
+    const plain = await setup('fuel', false)
+    expect((await plain.run(plain.cas, { checkpointRoot: plain.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })).workingSet).toBeUndefined()
+  })
+
+  it('a page no device can supply stops the step as a missing node, never as an outcome', async () => {
+    const s = await setup('fuel')
+    // A cold store that lost page 77's leaf
+    const missing = await pageLeaf(s.cas, await checkpointMemoryRoot(s.cas, s.checkpoint), 77)
+    s.store.lost.add(missing)
+    const failed = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })
+      .then(res => ({ output: res.output }), (error: unknown) => ({ error: error as Error }))
+    expect('error' in failed && failed.error.message).toBe(`MISSING_DEPENDENCY:cas/${missing}`)
+  })
+
+  it('a miss under polls: fuel stops and goes on in the same instance: no quantum boundary, no fuel, no checkpoint', async () => {
+    // Writes the first word of 32 pages, burns fuel (the first quantum stops there), then sums the words
+    const program = await compileWasmContinuation(wasm(`(module (memory (export "memory") 2 2)
+      (func (export "run") (result i32) (local $p i32) (local $s i32) (local $i i32)
+        (loop $w (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 1)))
+          (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
+          (br_if $w (i32.lt_u (local.get $p) (i32.const 131072))))
+        (local.set $i (i32.const 2000))
+        (loop $b (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $b (local.get $i)))
+        (local.set $p (i32.const 0))
+        (loop $r (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+          (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
+          (br_if $r (i32.lt_u (local.get $p) (i32.const 131072))))
+        (local.get $s)))`), { maxMemoryBytes: 131072, residency: true })
+    const options = { entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 1_000_000, quantumFuel: 2000 }
+    const first = await runWasmContinuationQuantum(program, options)
+    if (first.status !== 'suspended') throw new Error('expected a checkpoint')
+    const eager = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000 }, first.checkpoint)
+    expect(eager).toMatchObject({ status: 'returned', value: Array.from({ length: 32 }, (_, i) => i * PAGE + 1).reduce((a, b) => a + b) })
+    // The same checkpoint without its memory, and an image this device holds none of until it fetches
+    const row = assertCanonicalCbor(first.checkpoint, { ...DEFAULT_DECODE_LIMITS, maxBytes: 1 << 20, maxBlobBytes: 1 << 20 }) as CborValue[]
+    const bare = encodeCanonicalCbor([...row.slice(0, 9), new Uint8Array(0), ...row.slice(10)])
+    const held = new Set<number>()
+    const fetched: number[][] = []
+    const lazyMemory: LazyContinuationMemory = {
+      byteLength: first.memory.byteLength,
+      read: (index, out) => {
+        if (!held.has(index)) return false
+        out.set(first.memory.subarray(index * PAGE, (index + 1) * PAGE))
+        return true
+      },
+      fetch: async pages => { fetched.push([...pages]); for (const page of pages) held.add(page) },
+    }
+    const lazy = await runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory }, bare)
+    // One instance ran it to its end: same value, fuel and memory
+    expect(lazy).toMatchObject({ status: 'returned', value: (eager as { value: unknown }).value })
+    expect(lazy.fuelUsed).toBe(eager.fuelUsed)
+    expect(lazy.quantumFuelUsed).toBe(eager.quantumFuelUsed)
+    expect(lazy.cumulativeFuelUsed).toBe(eager.cumulativeFuelUsed)
+    expect(lazy.globals).toEqual(eager.globals)
+    expect(lazy.memory).toEqual(eager.memory)
+    expect(lazy.absent).toEqual(new Uint8Array(32))
+    // Two stops, each fetching one 64 KiB block of pages
+    expect(fetched).toEqual([Array.from({ length: 16 }, (_, i) => i), Array.from({ length: 16 }, (_, i) => 16 + i)])
+    // A device that cannot fetch them ends the attempt (the caller fetches and runs it again), never an outcome
+    const none: LazyContinuationMemory = { ...lazyMemory, read: () => false, fetch: async () => {} }
+    await expect(runWasmContinuationQuantum(program, { ...options, quantumFuel: 1_000_000, lazyMemory: none }, bare))
+      .rejects.toBeInstanceOf(WasmContinuationPagesMissingError)
+  })
+
+  it('refuses lazy memory for a program built without the check, and for a run with no checkpoint', async () => {
+    const plain = await compileWasmContinuation(wasm('(module (memory 1 1) (func (export "run") (loop $l (br $l))))'), { maxMemoryBytes: 65536 })
+    const lazyMemory = { byteLength: 65536, read: () => true, fetch: async () => {} }
+    const options = { entry: 'run', fuelPolicy: 'lifetime' as const, maxFuel: 1000, quantumFuel: 100, lazyMemory }
+    await expect(runWasmContinuationQuantum(plain, options, new Uint8Array(0))).rejects.toThrow('WASM_CONTINUATION_LAZY_MEMORY_UNSUPPORTED')
+    const resident: WasmContinuationProgram = await compileWasmContinuation(wasm('(module (memory 1 1) (func (export "run") (loop $l (br $l))))'), { maxMemoryBytes: 65536, residency: true })
+    await expect(runWasmContinuationQuantum(resident, options)).rejects.toThrow('WASM_CONTINUATION_LAZY_MEMORY_UNSUPPORTED')
+  })
+})
+
+async function checkpointMemoryRoot(cas: ContentAddressedStore, checkpointRoot: string): Promise<string> {
+  const node = await cas.get(checkpointRoot.slice('cas:sha256-'.length), 'public')
+  return (JSON.parse(new TextDecoder().decode(node!.bytes)) as { memoryRoot: string }).memoryRoot
+}
+
+/** The leaf hash of 4 KiB page `page` of the page file `rootRef` (depth two: 2,048 pages). */
+async function pageLeaf(cas: ContentAddressedStore, rootRef: string, page: number): Promise<string> {
+  const manifest = JSON.parse(new TextDecoder().decode((await cas.get(rootRef.slice('cas:sha256-'.length), 'public'))!.bytes)) as { treeRoot: string; depth: number }
+  expect(manifest.depth).toBe(2)
+  const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  const slot = async (hash: string, index: number) => hex((await cas.get(hash, 'public'))!.bytes.subarray(index * 32, index * 32 + 32))
+  return slot(await slot(manifest.treeRoot, Math.floor(page / 64)), page % 64)
+}

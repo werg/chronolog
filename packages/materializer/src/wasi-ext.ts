@@ -149,6 +149,8 @@ export interface ExtTerminal {
 
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
+  /** A view of the same memory for words (by default one over `memory().buffer`). */
+  readonly dataView?: () => DataView
   readonly charge: (bytes?: number) => void
   /** Run `path`: a package's command (`packageCommand`) or the program file at that absolute path. */
   readonly spawn: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => { exitCode: number } | number
@@ -239,7 +241,7 @@ export class WasiExt<F extends FileDescription> {
   private valid(ptr: number, length: number): boolean {
     return length >= 0 && (ptr >>> 0) + length <= this.host.memory().length
   }
-  private view(): DataView { return new DataView(this.host.memory().buffer) }
+  private view(): DataView { return this.host.dataView?.() ?? new DataView(this.host.memory().buffer) }
   private put(ptr: number, n: number): void { this.view().setUint32(ptr >>> 0, n, true) }
   private text(ptr: number, len: number): string | undefined {
     const span = this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)

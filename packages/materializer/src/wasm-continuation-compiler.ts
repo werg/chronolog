@@ -10,7 +10,8 @@ import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } fr
 import { DYNAMIC_LINK_FUNCTIONS, isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import {
   WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, WASM_CONTINUATION_MEMORY,
-  WASM_CONTINUATION_PREFIX, WASM_CONTINUATION_STACK, WASM_CONTINUATION_TRANSFORM,
+  WASM_CONTINUATION_MISS_NAME, WASM_CONTINUATION_PREFIX, WASM_CONTINUATION_RESIDENT, WASM_CONTINUATION_RESIDENT_BYTES,
+  WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_STACK, WASM_CONTINUATION_TRANSFORM,
   type ContinuationEntry, type ContinuationGlobal, type ContinuationNumericType, type ContinuationProfile, type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
 
@@ -43,6 +44,13 @@ export interface WasmContinuationCompileOptions {
    * whole module. `none`: no cleanup; a large program's frames can then exceed an engine's stack.
    */
   readonly optimize?: 'auto' | ContinuationProfile['optimize']
+  /**
+   * Check that a page is resident before every load, store and bulk memory operation
+   * (`WASM_CONTINUATION_RESIDENT_TRANSFORM`, docs/LAZY_MEMORY.md, B), so a resume can fill memory
+   * as the program touches it instead of loading the whole image first. Off by default: the check
+   * costs run time and code size, and a program built with it is a different program.
+   */
+  readonly residency?: boolean
 }
 
 const PAGE = 65_536
@@ -50,6 +58,90 @@ const DEFAULT_STACK_BYTES = 4 * PAGE
 const reject = (feature: string): never => { throw new Error(`WASM_CONTINUATION_UNSUPPORTED:${feature}`) }
 const hash = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
 const POLL = `${WASM_CONTINUATION_PREFIX}poll`
+const MISS = `${WASM_CONTINUATION_PREFIX}miss`
+const RESIDENT_RANGE = `${WASM_CONTINUATION_PREFIX}resident_range`
+/** The residency map's internal name in a side module, which imports it. */
+const SIDE_RESIDENT = `${WASM_CONTINUATION_PREFIX}resident`
+const RESIDENT_SHIFT = 12
+
+function leb(bytes: Uint8Array, at: number): [number, number] {
+  let value = 0, shift = 0, byte: number
+  do {
+    if (at >= bytes.length || shift > 28) reject('residency_binary')
+    byte = bytes[at++]!
+    value |= (byte & 0x7f) << shift
+    shift += 7
+  } while (byte & 0x80)
+  return [value >>> 0, at]
+}
+function encodeLeb(value: number): number[] {
+  const out: number[] = []
+  do {
+    let byte = value & 0x7f
+    value >>>= 7
+    if (value !== 0) byte |= 0x80
+    out.push(byte)
+  } while (value !== 0)
+  return out
+}
+
+/**
+ * A main module with its residency map appended to its memories (Binaryen's API can only replace
+ * them). A module without memory first gets the one it would get anyway: one page, up to the limit.
+ * Returns the bytes and the map's index, which is also its name once Binaryen reads them.
+ */
+function withResidentMemory(bytes: Uint8Array, maxPages: number): { readonly bytes: Uint8Array; readonly index: number } {
+  const mapPages = encodeLeb(WASM_CONTINUATION_RESIDENT_BYTES / PAGE)
+  const map = [0x01, ...mapPages, ...mapPages]
+  const parts: Uint8Array[] = [bytes.subarray(0, 8)]
+  let index = -1
+  const section = (entries: number, body: readonly number[]): Uint8Array => {
+    const content = [...encodeLeb(entries), ...body]
+    return Uint8Array.from([5, ...encodeLeb(content.length), ...content])
+  }
+  for (let at = 8; at < bytes.length;) {
+    const id = bytes[at]!
+    const [size, start] = leb(bytes, at + 1)
+    const end = start + size
+    if (end > bytes.length) reject('residency_binary')
+    if (id === 2) {
+      // Defined memories are named by their own count, so the map's name is only known if the
+      // program's memory is its own.
+      let [count, p] = leb(bytes, start)
+      const skipName = (): void => { const [n, q] = leb(bytes, p); p = q + n }
+      const limits = (): void => { const flags = bytes[p++]!; p = leb(bytes, p)[1]; if (flags & 1) p = leb(bytes, p)[1] }
+      while (count-- > 0) {
+        skipName(); skipName()
+        const kind = bytes[p++]
+        if (kind === 0) p = leb(bytes, p)[1]
+        else if (kind === 1) { p++; limits() } else if (kind === 3) p += 2
+        else if (kind === 4) { p++; p = leb(bytes, p)[1] } else reject('residency_memory_import')
+      }
+    }
+    // Memories follow types, imports, functions and tables; anything else comes after them.
+    if (index < 0 && id !== 0 && id !== 1 && id !== 2 && id !== 3 && id !== 4) {
+      if (id === 5) {
+        const [count, body] = leb(bytes, start)
+        index = count
+        parts.push(section(count + 1, [...bytes.subarray(body, end), ...map]))
+        at = end
+        continue
+      }
+      index = 1
+      parts.push(section(2, [0x01, ...encodeLeb(1), ...encodeLeb(maxPages), ...map]))
+    }
+    parts.push(bytes.subarray(at, end))
+    at = end
+  }
+  if (index < 0) {
+    index = 1
+    parts.push(section(2, [0x01, ...encodeLeb(1), ...encodeLeb(maxPages), ...map]))
+  }
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0))
+  let at = 0
+  for (const part of parts) { out.set(part, at); at += part.length }
+  return { bytes: out, index }
+}
 
 /** Imports where a program may wait for input, and when such a call would block. */
 const WAIT_IMPORTS: ReadonlyMap<string, 'eagain' | 'zero' | 'always'> = new Map([
@@ -112,7 +204,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
   const binaryen = loaded
   if (binaryen === undefined) throw new Error('WASM_CONTINUATION_COMPILER_NOT_LOADED')
   const raw = new Uint8Array(source)
-  const { maxMemoryBytes, stackMemoryBytes = DEFAULT_STACK_BYTES, maxCounterBytes = 32, allowWasi = false, polls = 'fuel' } = options
+  const { maxMemoryBytes, stackMemoryBytes = DEFAULT_STACK_BYTES, maxCounterBytes = 32, allowWasi = false, polls = 'fuel', residency = false } = options
   const optimize = options.optimize === undefined || options.optimize === 'auto' ? 'fast' : options.optimize
   if (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < PAGE || maxMemoryBytes % PAGE !== 0 ||
       !Number.isSafeInteger(stackMemoryBytes) || stackMemoryBytes < PAGE || stackMemoryBytes % PAGE !== 0 ||
@@ -122,6 +214,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
   }
   if (polls !== 'fuel' && polls !== 'io') throw new Error('WASM_CONTINUATION_POLLS_INVALID')
   if (optimize !== 'fast' && optimize !== 'size' && optimize !== 'none') throw new Error('WASM_CONTINUATION_OPTIMIZE_INVALID')
+  if (typeof residency !== 'boolean') throw new Error('WASM_CONTINUATION_RESIDENCY_INVALID')
   const profile: ContinuationProfile = { compiler: WASM_CONTINUATION_COMPILER, polls, optimize }
 
   const numeric = (type: binaryen.Type): ContinuationNumericType => {
@@ -149,7 +242,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
     ...(side ? { linking: 'side' as const } : dynamic ? { linking: 'main' as const } : {}),
   })
-  const module = binaryen.readBinary(instrumented.bytes)
+  // The residency map is a memory of the main's own, after its memory; a side module imports it.
+  const mapped = residency && !side ? withResidentMemory(instrumented.bytes, maxMemoryBytes / PAGE) : null
+  const module = binaryen.readBinary(mapped?.bytes ?? instrumented.bytes)
   const settings = {
     optimize: binaryen.getOptimizeLevel(), shrink: binaryen.getShrinkLevel(), debug: binaryen.getDebugInfo(),
     fastMath: binaryen.getFastMath(), lowMemoryUnused: binaryen.getLowMemoryUnused(), zeroFilledMemory: binaryen.getZeroFilledMemory(),
@@ -163,6 +258,18 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     // or optimization settings must not change the prepared program's identity.
     pin(0)
     module.setFeatures(binaryen.Features.All)
+    let resident: string | null = null
+    if (mapped !== null) {
+      // Binaryen names a module's memories by index when it has no names
+      resident = String(mapped.index)
+      const guest = module.hasMemory() ? module.getMemoryInfo('0') : null
+      const map = module.getMemoryInfo(resident)
+      if (guest === null || (guest.module !== '' && guest.module !== null) || mapped.index !== 1 ||
+          map.initial !== WASM_CONTINUATION_RESIDENT_BYTES / PAGE || (map.module !== '' && map.module !== null)) reject('residency_memory')
+    } else if (residency) {
+      resident = SIDE_RESIDENT
+      module.addMemoryImport(resident, 'env', WASM_CONTINUATION_RESIDENT)
+    }
     let raise: string | null = null
     if (polls === 'io' && !side && module.getExport(WASM_CONTINUATION_SIGNAL_EXPORT) !== 0) {
       const exported = binaryen.getExportInfo(module.getExport(WASM_CONTINUATION_SIGNAL_EXPORT))
@@ -229,12 +336,114 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     module.addFunctionImport(POLL, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, binaryen.none, binaryen.none)
     const poll = (): binaryen.ExpressionRef => module.call(POLL, [], binaryen.none)
 
+    /**
+     * The residency check (docs/LAZY_MEMORY.md, B). Each load and store looks up the map byte of
+     * the first and last page it touches; a set byte calls `miss(first, last)`, which returns once
+     * the pages are resident. A bulk operation checks every page of its ranges first. The checks
+     * are added after metering, so they charge no fuel: a program runs and is charged the same
+     * whichever pages it found resident.
+     *
+     * The operands are evaluated into locals first, in their order, so every call an operand makes
+     * (a poll that ends the quantum, say) comes before the check: a resumed quantum never continues
+     * past a check made in the instance before. A load's pointer has one local per function (nothing
+     * runs between its check and the load); a store's or bulk operation's operands, which can hold
+     * further stores, one per nesting depth.
+     */
+    let residentScope: { readonly fn: binaryen.FunctionRef; readonly locals: Map<string, number> } | null = null
+    let residentDepth = 0
+    const residentLocal = (key: string, type: binaryen.Type): number => {
+      const scope = residentScope!
+      let index = scope.locals.get(key)
+      if (index === undefined) scope.locals.set(key, index = api('FunctionAddVar', scope.fn, type))
+      return index
+    }
+    const residentCheck = (address: number, offset: number, bytes: number): binaryen.ExpressionRef => {
+      const page = (extra: number): binaryen.ExpressionRef => module.i32.shr_u(
+        module.i32.add(module.local.get(address, binaryen.i32), module.i32.const((offset + extra) | 0)), module.i32.const(RESIDENT_SHIFT))
+      const flag = (extra: number): binaryen.ExpressionRef => module.i32.load8_u(0, 1, page(extra), resident!)
+      return module.if(bytes > 1 ? module.i32.or(flag(0), flag(bytes - 1)) : flag(0),
+        module.call(MISS, [page(0), page(bytes - 1)], binaryen.none))
+    }
+    const residentRange = (start: number, size: number): binaryen.ExpressionRef =>
+      module.call(RESIDENT_RANGE, [module.local.get(start, binaryen.i32), module.local.get(size, binaryen.i32)], binaryen.none)
+    const reachable = (...values: binaryen.ExpressionRef[]): boolean => values.every(v => binaryen.getExpressionType(v) !== binaryen.unreachable)
+    /** The expression `instrument` returns for a memory access (its operands already instrumented). */
+    const residentAccess = (expression: binaryen.ExpressionRef, info: binaryen.ExpressionInfo): binaryen.ExpressionRef => {
+      if (resident === null) return expression
+      const depth = residentDepth
+      switch (info.id) {
+        case binaryen.LoadId: {
+          const load = info as binaryen.LoadInfo
+          if (!reachable(load.ptr)) return expression
+          const address = residentLocal('load', binaryen.i32)
+          api('LoadSetPtr', expression, module.local.get(address, binaryen.i32))
+          return module.block(null, [module.local.set(address, load.ptr), residentCheck(address, load.offset >>> 0, load.bytes), expression], info.type)
+        }
+        case binaryen.StoreId: {
+          const store = info as binaryen.StoreInfo
+          if (!reachable(store.ptr, store.value)) return expression
+          const type = binaryen.getExpressionType(store.value)
+          const address = residentLocal(`${depth}:address`, binaryen.i32), value = residentLocal(`${depth}:${type}`, type)
+          api('StoreSetPtr', expression, module.local.get(address, binaryen.i32))
+          api('StoreSetValue', expression, module.local.get(value, type))
+          return module.block(null, [module.local.set(address, store.ptr), module.local.set(value, store.value),
+            residentCheck(address, store.offset >>> 0, store.bytes), expression], binaryen.none)
+        }
+        case binaryen.MemoryCopyId: {
+          const copy = info as binaryen.MemoryCopyInfo
+          if (!reachable(copy.dest, copy.source, copy.size)) return expression
+          const [dest, source, size] = ['dest', 'source', 'size'].map(role => residentLocal(`${depth}:${role}`, binaryen.i32)) as [number, number, number]
+          api('MemoryCopySetDest', expression, module.local.get(dest, binaryen.i32))
+          api('MemoryCopySetSource', expression, module.local.get(source, binaryen.i32))
+          api('MemoryCopySetSize', expression, module.local.get(size, binaryen.i32))
+          return module.block(null, [module.local.set(dest, copy.dest), module.local.set(source, copy.source), module.local.set(size, copy.size),
+            residentRange(dest, size), residentRange(source, size), expression], binaryen.none)
+        }
+        case binaryen.MemoryFillId: {
+          const fill = info as binaryen.MemoryFillInfo
+          if (!reachable(fill.dest, fill.value, fill.size)) return expression
+          const [dest, value, size] = ['dest', 'source', 'size'].map(role => residentLocal(`${depth}:${role}`, binaryen.i32)) as [number, number, number]
+          api('MemoryFillSetDest', expression, module.local.get(dest, binaryen.i32))
+          api('MemoryFillSetValue', expression, module.local.get(value, binaryen.i32))
+          api('MemoryFillSetSize', expression, module.local.get(size, binaryen.i32))
+          return module.block(null, [module.local.set(dest, fill.dest), module.local.set(value, fill.value), module.local.set(size, fill.size),
+            residentRange(dest, size), expression], binaryen.none)
+        }
+        default: return expression
+      }
+    }
+    if (resident !== null) {
+      module.addFunctionImport(MISS, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_MISS_NAME,
+        binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.none)
+      // resident_range(start, size): every page of [start, start + size) resident. A range past the
+      // address space checks up to its end; the operation traps there anyway.
+      const [start, size, end, at, last] = [0, 1, 2, 3, 4]
+      const i32 = (index: number): binaryen.ExpressionRef => module.local.get(index, binaryen.i32)
+      const top = WASM_CONTINUATION_RESIDENT_BYTES - 1
+      module.addFunction(RESIDENT_RANGE, binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.none,
+        [binaryen.i64, binaryen.i32, binaryen.i32], module.block(null, [
+          module.if(module.i32.eqz(i32(size)), module.return()),
+          module.local.set(end, module.i64.add(module.i64.extend_u(i32(start)), module.i64.extend_u(i32(size)))),
+          module.local.set(last, module.i32.wrap(module.i64.shr_u(module.i64.sub(module.local.get(end, binaryen.i64), module.i64.const(1, 0)), module.i64.const(RESIDENT_SHIFT, 0)))),
+          module.if(module.i32.gt_u(i32(last), module.i32.const(top)), module.local.set(last, module.i32.const(top))),
+          module.local.set(at, module.i32.shr_u(i32(start), module.i32.const(RESIDENT_SHIFT))),
+          module.loop('scan', module.block(null, [
+            module.if(module.i32.load8_u(0, 1, i32(at), resident), module.block(null, [
+              module.call(MISS, [module.i32.shr_u(i32(start), module.i32.const(RESIDENT_SHIFT)), i32(last)], binaryen.none),
+              module.return(),
+            ])),
+            module.local.set(at, module.i32.add(i32(at), module.i32.const(1))),
+            module.br('scan', module.i32.le_u(i32(at), i32(last))),
+          ])),
+        ]))
+    }
+
     // Under `polls: 'io'`, each waiting import is called through a wrapper that stops only when
     // the call would block, and then calls it again.
     const waits = new Map<string, string>()
+    let signals: string | null = null
     if (polls === 'io') {
       const infos = functions.map(fn => binaryen.getFunctionInfo(fn))
-      let signals: string | null = null
       if (raise !== null && !infos.some(f => f.module === WASI_EXT_IMPORT_MODULE && f.base === 'sig_next')) {
         // Take each queued signal (through 4 bytes at address 0, restored before the handler
         // runs) and raise it. Returns whether one was taken.
@@ -355,10 +564,15 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
           }
           child('GlobalSetSetValue', global.value); break
         }
-        case binaryen.LoadId: child('LoadSetPtr', (info as binaryen.LoadInfo).ptr); break
+        case binaryen.LoadId:
+          child('LoadSetPtr', (info as binaryen.LoadInfo).ptr)
+          return residentAccess(expression, binaryen.getExpressionInfo(expression))
         case binaryen.StoreId: {
           const store = info as binaryen.StoreInfo
-          child('StoreSetPtr', store.ptr); child('StoreSetValue', store.value); break
+          residentDepth++
+          child('StoreSetPtr', store.ptr); child('StoreSetValue', store.value)
+          residentDepth--
+          return residentAccess(expression, binaryen.getExpressionInfo(expression))
         }
         case binaryen.UnaryId: child('UnarySetValue', (info as binaryen.UnaryInfo).value); break
         case binaryen.BinaryId: {
@@ -376,12 +590,18 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         case binaryen.MemoryCopyId: {
           debit.bulk = true
           const copy = info as binaryen.MemoryCopyInfo
-          child('MemoryCopySetDest', copy.dest); child('MemoryCopySetSource', copy.source); child('MemoryCopySetSize', copy.size); break
+          residentDepth++
+          child('MemoryCopySetDest', copy.dest); child('MemoryCopySetSource', copy.source); child('MemoryCopySetSize', copy.size)
+          residentDepth--
+          return residentAccess(expression, binaryen.getExpressionInfo(expression))
         }
         case binaryen.MemoryFillId: {
           debit.bulk = true
           const fill = info as binaryen.MemoryFillInfo
-          child('MemoryFillSetDest', fill.dest); child('MemoryFillSetValue', fill.value); child('MemoryFillSetSize', fill.size); break
+          residentDepth++
+          child('MemoryFillSetDest', fill.dest); child('MemoryFillSetValue', fill.value); child('MemoryFillSetSize', fill.size)
+          residentDepth--
+          return residentAccess(expression, binaryen.getExpressionInfo(expression))
         }
         case binaryen.TupleMakeId: children('TupleMakeSetOperandAt', (info as binaryen.TupleMakeInfo).operands); break
         case binaryen.TupleExtractId: child('TupleExtractSetTuple', (info as binaryen.TupleExtract).tuple); break
@@ -394,17 +614,24 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       }
       return expression
     }
-    for (const fn of functions) {
+    // Under `polls: 'io'`, the signal helper reads and restores the word at address 0: it is checked too.
+    const bodies = [...functions, ...(resident !== null && signals !== null ? [module.getFunction(signals)] : [])]
+    for (const fn of bodies) {
       const info = binaryen.getFunctionInfo(fn)
       if (imported(info) || info.body === 0) continue
+      residentScope = { fn, locals: new Map() }
       api('FunctionSetBody', fn, instrument(info.body))
     }
+    residentScope = null
     if (polls === 'fuel' && debit.checks === 0 && functions.length > 0) throw new Error('WASM_CONTINUATION_NO_CHECKPOINT_SITES')
     const saved = PASS_KEYS.map(key => [key, binaryen.getPassArgument(key)] as const)
     try {
       for (const key of PASS_KEYS) binaryen.setPassArgument(key, null)
       // A side module's calls into the other modules may stop, like its polls.
-      binaryen.setPassArgument('asyncify-imports', `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_IMPORT_NAME}${side ? ',env.*' : ''}`)
+      // Under `polls: 'fuel'` a residency miss stops like a poll (and the host goes on in the same
+      // instance); under `polls: 'io'` it ends the attempt, so Asyncify instruments no more functions.
+      const stops = [WASM_CONTINUATION_IMPORT_NAME, ...(resident !== null && polls === 'fuel' ? [WASM_CONTINUATION_MISS_NAME] : [])]
+      binaryen.setPassArgument('asyncify-imports', `${stops.map(name => `${WASM_CONTINUATION_IMPORT_MODULE}.${name}`).join(',')}${side ? ',env.*' : ''}`)
       binaryen.setPassArgument('asyncify-in-secondary-memory', '1')
       binaryen.setPassArgument('asyncify-secondary-memory-size', String(stackMemoryBytes / PAGE))
       if (side) binaryen.setPassArgument('asyncify-relocatable', '1')
@@ -434,6 +661,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       module.addMemoryImport('asyncify_memory', 'env', WASM_CONTINUATION_STACK)
     } else {
       module.addMemoryExport('asyncify_memory', WASM_CONTINUATION_STACK)
+      if (resident !== null) module.addMemoryExport(resident, WASM_CONTINUATION_RESIDENT)
       // The state a side module's Asyncify code imports.
       if (dynamic) for (const name of ['__asyncify_state', '__asyncify_data']) module.addGlobalExport(name, name)
     }
@@ -463,7 +691,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     const bytes = new Uint8Array(module.emitBinary())
     if (!WebAssembly.validate(bytes)) throw new Error('WASM_CONTINUATION_ENGINE_FEATURES')
     return {
-      format: WASM_CONTINUATION_TRANSFORM, sourceHash: hash(raw), moduleHash: hash(bytes), bytes,
+      format: resident !== null ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, sourceHash: hash(raw), moduleHash: hash(bytes), bytes,
       maxMemoryBytes, stackMemoryBytes, globals, entries, maxStaticFuelDebit: debit.max,
       maxFuelDebit: Math.max(debit.max, debit.bulk ? 67_108_863 : 0), maxCounterBytes, profile,
     }
@@ -484,5 +712,6 @@ export function compileWasmContinuationSide(main: WasmContinuationProgram, bytes
   return compileWasmContinuationSync(bytes, {
     side: true, maxMemoryBytes: main.maxMemoryBytes, stackMemoryBytes: main.stackMemoryBytes,
     maxCounterBytes: main.maxCounterBytes, polls: main.profile.polls, optimize: main.profile.optimize,
+    residency: main.format === WASM_CONTINUATION_RESIDENT_TRANSFORM,
   })
 }

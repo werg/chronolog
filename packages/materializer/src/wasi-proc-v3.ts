@@ -27,7 +27,7 @@ import {
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, packageCommand, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
-import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
+import { executeWasiProcV3Quantum, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
@@ -900,6 +900,13 @@ export interface ExecuteWasiProcV3Options {
    * beginning with it loaded, so the result is the one a run with it loaded up front gives.
    */
   readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
+  /**
+   * How a quantum of a resident program resumes from its checkpoint's memory (`lazy`, the default,
+   * or `eager`): the host's choice, with the same outputs, reads and fuel (docs/LAZY_MEMORY.md).
+   */
+  readonly memory?: 'lazy' | 'eager'
+  /** Fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
+  readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
 }
 
 // Geometric growth avoids recopying the full prefix on each successive write(2).
@@ -1830,7 +1837,12 @@ function runSingleWasmInstance(
   return { exitCode, stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES }
 }
 
-export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> {
+export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{
+  readonly output: JsonValue
+  readonly reads: WasiProcV3Reads
+  /** For a quantum of a resident program: the memory pages it touched (advice, never in the output). */
+  readonly workingSet?: QuantumWorkingSet
+}> {
   const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
   const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
   // Quantum output can depend on whether a drive is mounted even without a committed lookup.
@@ -1883,6 +1895,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       ...(queryTopic !== undefined ? { queryTopic } : {}),
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
+      ...(options.memory !== undefined ? { memory: options.memory } : {}),
+      ...(options.fetchNodes !== undefined ? { fetchNodes: options.fetchNodes } : {}),
       partition,
     })
     if (drvHash !== undefined && qRes.reads.pure) storePureWasiProcV3Memo(drvHash, qRes)
