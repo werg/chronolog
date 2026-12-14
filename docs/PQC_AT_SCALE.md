@@ -202,9 +202,9 @@ The 30-member census reproduced what looked like track R's failure: 44 of the 10
 
 ## Implementation status
 
-Phase 2 implemented items 1 and 2 on `pqc-scale`. Items 3–6 change the security model (link frames
-stop being transferable, facts gain batch signatures) and wait for the owner's decision; they are
-designed below and ready to start, nothing of them is implemented.
+Phase 2 implemented items 1 and 2 on `pqc-scale`. The owner approved items 3–6 on 2026-12-14
+(link keys and MACs, key ids, presence hash chains, batch-signed facts); item 3 is implemented
+below, and the rest follow it in that order.
 
 ### Item 1: one wasm ML-DSA-65 implementation (done)
 
@@ -263,6 +263,35 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   on Chronolog main 33017f98 with track R's mutations, peers 28/28, finality 11/11 and signatures
   5/5 killed.
 
+### Item 3: link keys (done)
+
+- `log-link.ts`: an ML-KEM-768 exchange inside the signed offer (encapsulation key) and answer
+  (ciphertext) gives a link secret bound to a transcript of the log, both device keys, both signal
+  sessions, both attempt nonces, both SDPs and the KEM messages. Per-direction, per-lane AES-256-GCM
+  records (fact lane, live lane, in-band renegotiation lane, each `app:*` stream with its own
+  instance key) with epoch and sequence numbers: exactly the next record on ordered lanes, a
+  1,024-record window on the live lane and unordered streams, rekeying (`HKDF(key, 'rekey')`, the
+  old key erased) after 2²⁴ records or 16 GiB. In a Worker the page receives only the `app` stream
+  keys. No fallback: a rendezvous without its KEM part is refused (`LINK_KEM_MISSING`).
+- Signals and presence a device sends to members it links directly are **link frames**
+  (`[2, 'chronolog/log-signal-link/v1', session, seq, …]`, no author key, no signature): the link
+  authenticates them, they are never forwarded or re-shared, and a frame some recipient needs
+  through a forwarder or the relay is signed once as before. Facts and anchor statements keep their
+  signatures. The relay path is unchanged (signed); the service relay is not authorized per
+  connection, since anything relayed keeps a signature.
+- `bench/checks/op-costs.check.ts`, two linked members (before → after): a presence update over the
+  link 1 sign + 1 verification, 5,502 link bytes → 0 + 0, 200 bytes; a signal frame 1 + 1, 5,411
+  bytes → 0 + 0, 109 bytes (new budgets `presenceUpdateViaLink`, `signalFrameViaLink`). The
+  rendezvous frames still go through the relay signed: 8 per link, 5,629 → 6,012 bytes on average
+  (the KEM adds 3 KB per link, one keygen + one decapsulation on the offerer, one encapsulation on
+  the answerer). The relay-path `presenceUpdate` and `signalFrame` stay at 1 sign and ~2.1 KB
+  signed; item 5's key ids lower them.
+- Tests: `log-link.test.ts` (tamper, replay, reorder, another link's key, another lane's key,
+  spliced transcripts, downgrade by offerer and by answerer, rekey on both lane kinds, link frames
+  never relayed, forwarded or re-shared, unsigned when every recipient is linked and signed once
+  otherwise); `log-rtc.test.ts` (native WebRTC, direct and Worker, streams sealed).
+  Mutations: 9 in `tools/mutations/peers.json` (`peers-link-*`).
+
 ### Census after items 1 and 2
 
 Track R's head 1bcd451a (presence floods less), with the census fixed as above; process-wide
@@ -299,7 +328,8 @@ reduce), and target 4's "a reopen verifies nothing it stored" holds.
 
 Nothing here is started. What phase 2 settled for them:
 
-- **Item 3 (link session keys).** The session hello is one more `signMLDSA65Sync` call; ML-KEM
+- **Item 3 (link session keys).** Done (above), with the KEM in each link's own offer and answer
+  rather than a per-session hello. Originally: the session hello is one more `signMLDSA65Sync` call; ML-KEM
   stays on noble (≈ 1.5–2 ms per operation) unless the wasm module gains ML-KEM from the same
   RustCrypto family, which would make the four KEM operations per link ≈ 0.5 ms. Code paths:
   `log-rtc.ts`, `log-signal-frame.ts` (a MAC'd frame variant beside `decodeLogSignalFrame`),

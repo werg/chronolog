@@ -66,3 +66,25 @@ export async function mlkemOpenBase(
 ): Promise<Uint8Array> {
   return hpkeOpenBase(recipientSecretKey, mlkemPublicKeyFromSeed(recipientSecretKey), encapsulatedKey, ciphertext, info, aad)
 }
+
+/**
+ * FIPS 203 ML-KEM-768 encapsulation to a 1184-byte public key: the 1088-byte ciphertext and the
+ * 32-byte shared secret (the caller erases it after deriving its keys).
+ */
+export function mlkemEncapsulate(publicKey: Uint8Array): { readonly ciphertext: Uint8Array; readonly sharedSecret: Uint8Array } {
+  protocolInvariant(publicKey instanceof Uint8Array && publicKey.length === MLKEM_PUBLIC_KEY_BYTES, 'INVALID_KEY', 'ML-KEM-768 public key must be 1184 bytes')
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey)
+  return { ciphertext: Uint8Array.from(cipherText), sharedSecret: Uint8Array.from(sharedSecret) }
+}
+
+/** FIPS 203 ML-KEM-768 decapsulation with the 64-byte seed `generateMlKemKeyPair` keeps. */
+export function mlkemDecapsulate(secretKey: Uint8Array, ciphertext: Uint8Array): Uint8Array {
+  protocolInvariant(secretKey.length === MLKEM_SEED_BYTES, 'INVALID_KEY', 'ML-KEM-768 seed must be 64 bytes')
+  protocolInvariant(ciphertext instanceof Uint8Array && ciphertext.length === MLKEM_ENCAPSULATED_KEY_BYTES, 'INVALID_KEY', 'ML-KEM-768 ciphertext must be 1088 bytes')
+  const owned = secretKey.slice()
+  let pair: ReturnType<typeof ml_kem768.keygen> | undefined
+  try {
+    pair = ml_kem768.keygen(owned)
+    return Uint8Array.from(ml_kem768.decapsulate(ciphertext, pair.secretKey))
+  } finally { pair?.secretKey.fill(0); owned.fill(0) }
+}

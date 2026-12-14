@@ -215,11 +215,17 @@ describe('signatures and bytes per page-log operation', () => {
     }
   })
 
-  it('peer path: a fact received over a link while the receiver cannot pull', async () => {
+  it('peer path: a fact received over a link while the receiver cannot pull; presence and a signal over the link', async () => {
+    const rtc0 = perfCounters()
     const page = await makePage(2, { mesh: true })
     const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     try {
       await waitFor(() => page.rtc.network.links().length === 1 && owner.peers.list().length === 1 && writer.peers.list().length === 1, 30_000)
+      // The rendezvous that formed the link: signed frames through the relay (hellos, the offer and the answer)
+      const rtc1 = perfCounters()
+      const rtcFrames = (rtc1['signal.sign:rtc'] ?? 0) - (rtc0['signal.sign:rtc'] ?? 0)
+      const rtcBytes = (rtc1['signal.bytes:rtc'] ?? 0) - (rtc0['signal.bytes:rtc'] ?? 0)
+      console.log(`RTC_RENDEZVOUS ${JSON.stringify({ frames: rtcFrames, bytes: rtcBytes, bytesPerFrame: Math.round(rtcBytes / Math.max(1, rtcFrames)), kem: { keygen: (rtc1['link.kem.keygen'] ?? 0) - (rtc0['link.kem.keygen'] ?? 0), encapsulate: (rtc1['link.kem.encapsulate'] ?? 0) - (rtc0['link.kem.encapsulate'] ?? 0) } })}`)
       await writer.write('feed', 'add', 'warm')
       await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
       // As deployed: the link carries the fact and the service's change notice still reaches the owner
@@ -234,8 +240,30 @@ describe('signatures and bytes per page-log operation', () => {
         await waitFor(() => owner.session.peerItems('feed').length === 2 + REPS + r, 20_000)
       }))
       page.gates[0]!.paused = false
+
+      // Presence over the link: each member links the other directly, so no frame needs a forwarder or the relay
+      for (const app of page.apps) app.presence.start()
+      await waitFor(() => owner.presence.get(writer.publicKeyHex)?.online === true && writer.presence.get(owner.publicKeyHex)?.online === true, 20_000)
+      await new Promise(resolve => setTimeout(resolve, 2_500))
+      const cursor = () => (owner.presence.get(writer.publicKeyHex)?.state as { cursor?: number } | null)?.cursor
+      record('presenceUpdateViaLink', await page.measure(REPS, async r => {
+        await writer.presence.set({ cursor: r })
+        await waitFor(() => cursor() === r)
+      }))
+      // A signal frame to a topic the other member joined
+      let got = 0
+      const stop = new AbortController()
+      void (async () => { for await (const _ of owner.signals.subscribe({ topics: ['feed'], signal: stop.signal })) got += 1 })()
+      await waitFor(() => writer.presence.get(owner.publicKeyHex)?.topics.includes('feed') === true, 20_000)
+      record('signalFrameViaLink', await page.measure(REPS, async r => {
+        await writer.signals.send('feed', { r })
+        await waitFor(() => got >= r + 1)
+      }))
+      stop.abort()
       gate('receivePublicViaPeer')
       gate('receivePublicViaPeerOnly')
+      gate('presenceUpdateViaLink')
+      gate('signalFrameViaLink')
     } finally {
       await page.close()
     }

@@ -17,6 +17,11 @@ const proofs = {
     'event(DigestAccepted(groupId[],ct_2)) ==> event(Settled(groupId[],ct_2))',
     'event(SettledOpened(groupId[],m_1)) ==> event(Authored(groupId[],m_1))',
   ],
+  'link_key.pv': [
+    'not attacker(linkData[])',
+    'event(OffererAccepts(a_1,b_1,t_1,k_1)) ==> event(AnswererAccepts(a_1,b_1,t_1,k_1))',
+    'event(AnswererConfirms(a_1,b_1,t_1,k_1)) ==> event(OffererAccepts(a_1,b_1,t_1,k_1))',
+  ],
 }
 
 function run(mode: string) {
@@ -48,7 +53,7 @@ if (path.endsWith('.spthy')) {
     queries[1] = queries[1].replace('ct_2', 'ct_3');
   }
   for (const query of queries) {
-    const failed = mode === 'false-query' || (control && query.includes('DigestAccepted'));
+    const failed = mode === 'false-query' || (control && (query.includes('DigestAccepted') || query.startsWith('event(AnswererConfirms')));
     console.log('RESULT ' + query + ' is ' + (mode === 'unknown' ? 'unknown' : failed ? 'false' : 'true') + '.');
   }
 }
@@ -65,7 +70,7 @@ if (mode === 'exit-error') process.exit(1);
 it.skipIf(process.platform === 'win32')('requires every native verdict and every negative control', () => {
   const success = run('true')
   expect(success.status, success.stdout + success.stderr).toBe(0)
-  expect(success.stdout).toContain('COMPLETE: 9 proof files verified; 0 skipped; 0 failed.')
+  expect(success.stdout).toContain('COMPLETE: 10 proof files verified; 0 skipped; 0 failed.')
 })
 
 it.skipIf(process.platform === 'win32').each(Object.entries({
@@ -113,7 +118,7 @@ it('requires native tools by default and labels an explicitly partial run incomp
       env: { ...process.env, PATH: '' }, encoding: 'utf8',
     })
     expect(result.status).toBe(flags.includes('--allow-missing-tools') ? 0 : 1)
-    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 9 skipped')
+    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 10 skipped')
     expect(result.stdout).not.toContain('[verify:crypto] COMPLETE:')
   }
 })

@@ -1,0 +1,106 @@
+(* Page-log link keys (packages/peer-session/src/log-link.ts, chronolog/link/v1).
+   The offerer's ML-DSA-65-signed offer carries a fresh ML-KEM-768 encapsulation key; the
+   answerer's signed answer carries the ciphertext to it. Both derive the link key from the shared
+   secret and the transcript (log, both device keys, both attempt nonces, both SDPs, the KEM
+   messages), and seal every link record under a per-direction key exported from it.
+   Ideal signatures, an ideal KEM and an ideal AEAD; no classical component. The attacker owns the
+   network (the relay included) and any number of devices of its own; the honest offerer and
+   answerer run any number of attempts, with honest peers and with the attacker's devices.
+   Proves:
+     1) Secrecy of what the honest pair sends over their link.
+     2) An offerer that accepts a link with the honest answerer agrees with it on the transcript
+        and the key.
+     3) An answerer that opens the offerer's first record (key confirmation) agrees with an
+        offerer that accepted the same transcript and key.
+   A negative control lets the answerer confirm without opening the record; it must refute 3. *)
+
+free net : channel.
+
+type skey.
+type pkey.
+type kemsk.
+type kempk.
+type key.
+
+fun pk(skey) : pkey.
+fun sign(bitstring, skey) : bitstring.
+reduc forall x : bitstring, sk : skey; checksign(sign(x, sk), pk(sk)) = x.
+
+fun kpk(kemsk) : kempk.
+fun encap(kempk, key) : bitstring.
+reduc forall dk : kemsk, s : key; decap(encap(kpk(dk), s), dk) = s.
+
+fun kdf(key, bitstring) : key.
+fun lane(key, bitstring) : key.
+fun seal(bitstring, key) : bitstring.
+reduc forall m : bitstring, k : key; open(seal(m, k), k) = m.
+
+const offerTag : bitstring.
+const answerTag : bitstring.
+const toAnswerer : bitstring.
+const toOfferer : bitstring.
+free logId : bitstring.
+free linkData : bitstring [private].
+
+event OffererAccepts(pkey, pkey, bitstring, key).
+event AnswererAccepts(pkey, pkey, bitstring, key).
+event AnswererConfirms(pkey, pkey, bitstring, key).
+
+query attacker(linkData).
+query a : pkey, b : pkey, t : bitstring, k : key;
+  event(OffererAccepts(a, b, t, k)) ==> event(AnswererAccepts(a, b, t, k)).
+query a : pkey, b : pkey, t : bitstring, k : key;
+  event(AnswererConfirms(a, b, t, k)) ==> event(OffererAccepts(a, b, t, k)).
+
+(* skO: the offerer's signing key; pkH: the honest answerer's key *)
+let Offerer(skO : skey, pkH : pkey) =
+  let pkO = pk(skO) in
+  (* The peer to dial and its hello nonce: chosen by the network *)
+  in(net, (pkP : pkey, nP : bitstring));
+  new nO : bitstring;
+  new sdpO : bitstring;
+  new dk : kemsk;
+  let ek = kpk(dk) in
+  let offer = (offerTag, logId, pkO, pkP, nO, nP, sdpO, ek) in
+  out(net, (offer, sign(offer, skO)));
+  in(net, (answer : bitstring, sigP : bitstring));
+  if checksign(sigP, pkP) = answer then
+  let (=answerTag, =logId, =pkP, =pkO, =nP, =nO, sdpP : bitstring, ct : bitstring) = answer in
+  let s = decap(ct, dk) in
+  let t = (logId, pkO, pkP, nO, nP, sdpO, sdpP, ek, ct) in
+  let k = kdf(s, t) in
+  if pkP = pkH then (
+    event OffererAccepts(pkO, pkP, t, k);
+    out(net, seal(linkData, lane(k, toAnswerer)))
+  ) else
+    out(net, seal(nO, lane(k, toAnswerer))).
+
+(* skR: the answerer's signing key; pkH: the honest offerer's key *)
+let Answerer(skR : skey, pkH : pkey) =
+  let pkR = pk(skR) in
+  new nR : bitstring;
+  out(net, nR);
+  in(net, (offer : bitstring, sigP : bitstring));
+  let (=offerTag, =logId, pkP : pkey, =pkR, nP : bitstring, =nR, sdpP : bitstring, ek : kempk) = offer in
+  if checksign(sigP, pkP) = offer then
+  new sdpR : bitstring;
+  new s : key;
+  let ct = encap(ek, s) in
+  let answer = (answerTag, logId, pkR, pkP, nR, nP, sdpR, ct) in
+  let t = (logId, pkP, pkR, nP, nR, sdpP, sdpR, ek, ct) in
+  let k = kdf(s, t) in
+  event AnswererAccepts(pkP, pkR, t, k);
+  out(net, (answer, sign(answer, skR)));
+  in(net, record : bitstring);
+  let m = open(record, lane(k, toAnswerer)) in
+  if pkP = pkH then (
+    event AnswererConfirms(pkP, pkR, t, k);
+    out(net, seal(linkData, lane(k, toOfferer)))
+  ).
+
+process
+  new skA : skey;
+  new skB : skey;
+  out(net, pk(skA));
+  out(net, pk(skB));
+  ( !Offerer(skA, pk(skB)) | !Answerer(skB, pk(skA)) )

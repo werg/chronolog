@@ -630,5 +630,85 @@
     "replace": "if (entries === null) { this.#kick(0); return }",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds"
+  },
+  {
+    "id": "peers-link-live-forgery-delivered",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "          try { plaintext = await opener.open(record) } catch { plaintext = null }\n          if (plaintext !== null) yield plaintext",
+    "replace": "          try { plaintext = await opener.open(record) } catch { plaintext = record }\n          if (plaintext !== null) yield plaintext",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "the live lane: drops forged and replayed records, takes reordered ones inside the window and none behind it"
+  },
+  {
+    "id": "peers-link-replay-accepted",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "    if (this.#order === 'strict') return seq === state.top + 1",
+    "replace": "    if (this.#order === 'strict') return seq > 0",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "the fact lane: records flow in order; a tampered record, a replay or another link's record closes the lane"
+  },
+  {
+    "id": "peers-link-transcript-unbound-session",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "  const party = (p: LinkParty) => [sha256Sync(hexToBytes(p.key)), hexToBytes(p.session), hexToBytes(p.nonce)]",
+    "replace": "  const party = (p: LinkParty) => [sha256Sync(hexToBytes(p.key)), hexToBytes(p.nonce)]",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "binds both parties, both sessions, both SDPs and the log: a spliced transcript yields keys that open nothing"
+  },
+  {
+    "id": "peers-link-rekey-skipped",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "    if (this.#seq >= this.#records || this.#bytes + plaintext.byteLength > this.#maxBytes) this.#rekey()",
+    "replace": "    if (this.#bytes + plaintext.byteLength > this.#maxBytes) this.#rekey()",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "rekeys after its bound: both ends move to the next key, and a record of an erased key is refused"
+  },
+  {
+    "id": "peers-link-frame-forwarded",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    // A link frame reached its recipient: nobody else may take it on the link's word\n    if (!frame.signed) return",
+    "replace": "    // A link frame reached its recipient: nobody else may take it on the link's word\n    if (frame.signed === null) return",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
+  },
+  {
+    "id": "peers-link-frame-session-unchecked",
+    "source": "packages/peer-session/src/log-signal-frame.ts",
+    "find": "  if (sessionHex !== session) throw new LogSignalFrameError('SIGNAL_FRAME_SESSION')",
+    "replace": "  if (sessionHex === null) throw new LogSignalFrameError('SIGNAL_FRAME_SESSION')",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
+  },
+  {
+    "id": "peers-link-frame-reshared",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (entry.expiresAtMs > now && frame.signed) out.push(frame.bytes)",
+    "replace": "if (entry.expiresAtMs > now) out.push(frame.bytes)",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "a link frame names its link's session and is never taken from the relay, forwarded or re-shared"
+  },
+  {
+    "id": "peers-link-signs-direct-frames",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "  #directLinks(fields: LogSignalFrameFields, toKey: string | null, announce: boolean): LogSignalRoute[] | null {\n    if (announce) return null",
+    "replace": "  #directLinks(fields: LogSignalFrameFields, toKey: string | null, announce: boolean): LogSignalRoute[] | null {\n    if (announce || fields !== null) return null",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "signals and presence to linked members go unsigned under the link key; a frame some member needs forwarded is signed once"
+  },
+  {
+    "id": "peers-link-direct-when-forwarding-needed",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    for (const member of recipients) if (!this.#routes.has(member)) return null",
+    "replace": "    for (const member of recipients) if (this.#routes.size === 0 && !this.#routes.has(member)) return null",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "signals and presence to linked members go unsigned under the link key; a frame some member needs forwarded is signed once"
+  },
+  {
+    "id": "peers-link-inline-open-unauthenticated",
+    "source": "packages/peer-session/src/log-link.ts",
+    "find": "        ? aes256GcmOpenSync(state.raw, iv, aad, sealed)",
+    "replace": "        ? sealed.subarray(0, sealed.length - 16)",
+    "suite": "packages/peer-session/src/log-link.test.ts",
+    "test": "rekeys after its bound: both ends move to the next key, and a record of an erased key is refused"
   }
 ]

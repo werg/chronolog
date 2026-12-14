@@ -7,6 +7,7 @@ import {
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import { awaitOwnedTask } from './lifetime.js'
+import { sealStreams, type LinkLaneKeys } from './log-link.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
 
 const PROTOCOL = 'chronolog/peer-session/rtc-endpoint/v1'
@@ -27,7 +28,11 @@ export interface WorkerWebRtcConnection extends FramedPeerConnection {
   /** The connection's reliable application lane (`chronolog.data`), relayed from the page. */
   readonly data: PeerFrameLane
   getRoute(): Promise<WebRtcRoute>
-  attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string; readonly peerSession?: string }): InBandSignalingHandle
+  /**
+   * Names the authenticated peer to the page and hands it the link's `app:*` stream keys: the page
+   * seals the streams it holds under them (`log-link.ts`); the link secret stays in the Worker.
+   */
+  attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string; readonly peerSession?: string; readonly streamKeys: LinkLaneKeys }): InBandSignalingHandle
 }
 /**
  * A connection the page holds, listed once the Worker authenticated its peer: the device key and
@@ -167,7 +172,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
         }
         if (input.action === 'sent' && sendRequested && !sendAcknowledged) { sendAcknowledged = true; sent.resolve(); return }
         if (input.action === 'signaling-closed' && closeRequested && !closeAcknowledged) { closeAcknowledged = true; signalingClosed.resolve(); return }
-        if (input.action === 'authenticated' && rtc !== undefined && inBand === undefined && validPeerId(input.peerId) && validPeerSession(input.peerSession) && typeof input.polite === 'boolean') {
+        if (input.action === 'authenticated' && rtc !== undefined && inBand === undefined && validPeerId(input.peerId) && validPeerSession(input.peerSession) && typeof input.polite === 'boolean' && validStreamKeys(input.streamKeys)) {
           const peerId = input.peerId
           const peerSession = input.peerSession ?? null
           inBand = rtc.session.attachInBandSignaling({
@@ -183,7 +188,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
             connectionId: id,
             transportKind: 'direct' as const,
             media: rtc.session.media,
-            streams: rtc.session.streams,
+            streams: sealStreams(rtc.session.streams, input.streamKeys),
             signal: lifetime.signal,
           })
           authenticatedPeers.set(peerKey(peerId, peerSession), peerHandle)
@@ -418,9 +423,9 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
       },
       attachInBandSignaling(binding) {
         if (lifetime.signal.aborted) throw new Error('APPLICATION_RTC_CLOSED')
-        if (!validPeerId(binding.peerId) || !validPeerSession(binding.peerSession)) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
+        if (!validPeerId(binding.peerId) || !validPeerSession(binding.peerSession) || !validStreamKeys(binding.streamKeys)) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
         inBandSend = binding.send
-        post({ action: 'authenticated', peerId: binding.peerId, ...(binding.peerSession !== undefined ? { peerSession: binding.peerSession } : {}), polite: binding.polite })
+        post({ action: 'authenticated', peerId: binding.peerId, ...(binding.peerSession !== undefined ? { peerSession: binding.peerSession } : {}), polite: binding.polite, streamKeys: { send: binding.streamKeys.send, receive: binding.streamKeys.receive } })
         return {
           async receive(rtcMessage) {
             if (lifetime.signal.aborted) return
@@ -444,6 +449,11 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
   finally { void Promise.resolve().then(() => remoteMessages?.return?.()).catch(() => undefined) }
 }
 
+/** A link's `app:*` stream keys: no page lists a connection without them. */
+function validStreamKeys(value: unknown): value is LinkLaneKeys {
+  const keys = message(value)
+  return keys !== null && keys.send instanceof Uint8Array && keys.send.length === 32 && keys.receive instanceof Uint8Array && keys.receive.length === 32
+}
 function validTimeout(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 120_000
 }

@@ -12,11 +12,19 @@
  * with `body` = [0, text] (clear, `encodeLogWire` of the payload) or
  * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). The signature
  * covers every field before it.
+ *
+ * A device sending straight to a linked member (no forwarder, no relay on the way) sends a *link
+ * frame* instead: the same fields without the log, the author and the signature,
+ *   [2, 'chronolog/log-signal-link/v1', session, seq, issuedAtMs, expiresAtMs, topic, to, body]
+ * inside the link's sealed live lane (`log-link.ts`). The link's key authenticates it: its author
+ * is the linked device, its session must be the linked session, and the link transcript binds the
+ * log. A link frame is not transferable: a receiver never forwards or re-shares one.
  */
 import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
+export const LOG_LINK_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal-link/v1'
 /** Largest frame (the service relay takes 64 KiB of payload per signal). */
 export const LOG_SIGNAL_MAX_FRAME_BYTES = 60 * 1024
 /** Longest a frame may live. */
@@ -43,11 +51,16 @@ export interface LogSignalFrame {
   /** SHA-256 (hex) of the one recipient's key, or null for the topic's group. */
   readonly to: string | null
   readonly body: LogSignalBody
-  /** The frame as signed and sent; forwarded unchanged. */
+  /** The frame as signed and sent (forwarded unchanged), or as sent over one link. */
   readonly bytes: Uint8Array
   /** `author-digest:session:seq`, the replay key. */
   readonly id: string
+  /** Signed by its author (transferable); false for a link frame, which only its link authenticates. */
+  readonly signed: boolean
 }
+
+/** A frame's fields before it is signed or sent over a link. */
+export type LogSignalFrameFields = Omit<LogSignalFrame, 'bytes' | 'id' | 'signed'>
 
 export class LogSignalFrameError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'LogSignalFrameError' }
@@ -62,13 +75,17 @@ function bodyCbor(body: LogSignalBody): CborValue {
   return body.kind === 'clear' ? [0n, body.text] : [1n, body.group, BigInt(body.epoch), body.nonce, body.ciphertext]
 }
 
-/** Sign a frame with the device's ML-DSA-65 seed. */
-export function signLogSignalFrame(signingSeed: Uint8Array, fields: Omit<LogSignalFrame, 'bytes' | 'id'>): LogSignalFrame {
+function assertFields(fields: LogSignalFrameFields): void {
   if (!TOPIC.test(fields.topic)) throw new LogSignalFrameError('SIGNAL_TOPIC_INVALID')
   if (!Number.isSafeInteger(fields.seq) || fields.seq < 0 || !Number.isSafeInteger(fields.issuedAtMs) || fields.issuedAtMs < 0 ||
     !Number.isSafeInteger(fields.expiresAtMs) || fields.expiresAtMs <= fields.issuedAtMs || fields.expiresAtMs - fields.issuedAtMs > LOG_SIGNAL_MAX_TTL_MS) {
     throw new LogSignalFrameError('SIGNAL_FRAME_FIELDS_INVALID')
   }
+}
+
+/** Sign a frame with the device's ML-DSA-65 seed. */
+export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields): LogSignalFrame {
+  assertFields(fields)
   const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, hexToBytes(fields.author), hexToBytes(fields.session), BigInt(fields.seq),
     BigInt(fields.issuedAtMs), BigInt(fields.expiresAtMs), fields.topic, fields.to === null ? null : hexToBytes(fields.to), bodyCbor(fields.body)]
   const signature = signMLDSA65Sync(signingSeed, encodeCanonicalCbor(unsigned))
@@ -76,7 +93,18 @@ export function signLogSignalFrame(signingSeed: Uint8Array, fields: Omit<LogSign
   if (bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_TOO_LARGE')
   perfCount(`signal.sign:${fields.topic}`)
   perfCount(`signal.bytes:${fields.topic}`, bytes.byteLength)
-  return { ...fields, bytes, id: frameId(fields.author, fields.session, fields.seq) }
+  return { ...fields, bytes, id: frameId(fields.author, fields.session, fields.seq), signed: true }
+}
+
+/** A frame for one link (unsigned: the link's key authenticates it). */
+export function encodeLinkSignalFrame(fields: LogSignalFrameFields): LogSignalFrame {
+  assertFields(fields)
+  const bytes = encodeCanonicalCbor([2n, LOG_LINK_SIGNAL_FRAME_DOMAIN, hexToBytes(fields.session), BigInt(fields.seq), BigInt(fields.issuedAtMs), BigInt(fields.expiresAtMs),
+    fields.topic, fields.to === null ? null : hexToBytes(fields.to), bodyCbor(fields.body)])
+  if (bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_TOO_LARGE')
+  perfCount(`signal.link:${fields.topic}`)
+  perfCount(`signal.linkBytes:${fields.topic}`, bytes.byteLength)
+  return { ...fields, bytes, id: frameId(fields.author, fields.session, fields.seq), signed: false }
 }
 
 function frameId(author: string, session: string, seq: number): string {
@@ -116,21 +144,56 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string): DecodedL
   const author = f[3], session = f[4], to = f[9], body = f[10], signature = f[11]
   if (!(author instanceof Uint8Array) || author.length !== MLDSA65_PUBLIC_KEY_BYTES || !(session instanceof Uint8Array) || session.length !== 16 ||
     typeof f[8] !== 'string' || !TOPIC.test(f[8]) || !(to === null || (to instanceof Uint8Array && to.length === 32)) ||
-    !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES || !Array.isArray(body)) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+    !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const seq = safe(f[5]), issuedAtMs = safe(f[6]), expiresAtMs = safe(f[7])
   if (expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
-  const b = body as readonly CborValue[]
-  let decoded: LogSignalBody
-  if (b.length === 2 && b[0] === 0n && typeof b[1] === 'string') decoded = { kind: 'clear', text: b[1] }
-  else if (b.length === 5 && b[0] === 1n && typeof b[1] === 'string' && b[1].length > 0 && b[1].length <= GROUP_MAX && b[3] instanceof Uint8Array && b[4] instanceof Uint8Array) {
-    decoded = { kind: 'sealed', group: b[1], epoch: safe(b[2]), nonce: b[3], ciphertext: b[4] }
-  } else throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const decoded = decodeBody(body)
   const authorHex = bytesToHex(author), sessionHex = bytesToHex(session)
   const frame: LogSignalFrame = {
     logId, author: authorHex, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
-    body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq),
+    body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq), signed: true,
   }
   return { frame, signed: encodeCanonicalCbor(f.slice(0, 11)), signature, authorKey: author }
+}
+
+function decodeBody(body: CborValue | undefined): LogSignalBody {
+  if (!Array.isArray(body)) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const b = body as readonly CborValue[]
+  if (b.length === 2 && b[0] === 0n && typeof b[1] === 'string') return { kind: 'clear', text: b[1] }
+  if (b.length === 5 && b[0] === 1n && typeof b[1] === 'string' && b[1].length > 0 && b[1].length <= GROUP_MAX && b[3] instanceof Uint8Array && b[4] instanceof Uint8Array) {
+    return { kind: 'sealed', group: b[1], epoch: safe(b[2]), nonce: b[3], ciphertext: b[4] }
+  }
+  throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+}
+
+/** Whether `bytes` is a link frame (`encodeLinkSignalFrame`) rather than a signed one: its first array item is 2. */
+export function isLinkSignalFrame(bytes: Uint8Array): boolean {
+  return bytes instanceof Uint8Array && bytes.length > 2 && bytes[0] === 0x89 && bytes[1] === 0x02
+}
+
+/**
+ * Decode a link frame that came over the link to `author`'s `session` (the link authenticated the
+ * bytes): its session must be that link's. Throws `LogSignalFrameError` for a malformed frame or
+ * one naming another session.
+ */
+export function decodeLinkSignalFrame(bytes: Uint8Array, logId: string, author: string, session: string): LogSignalFrame {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  let value: CborValue
+  try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }
+  if (!Array.isArray(value) || value.length !== 9) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const f = value as readonly CborValue[]
+  if (f[0] !== 2n || f[1] !== LOG_LINK_SIGNAL_FRAME_DOMAIN) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const frameSession = f[2], to = f[7]
+  if (!(frameSession instanceof Uint8Array) || frameSession.length !== 16 || typeof f[6] !== 'string' || !TOPIC.test(f[6]) ||
+    !(to === null || (to instanceof Uint8Array && to.length === 32))) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  const sessionHex = bytesToHex(frameSession)
+  if (sessionHex !== session) throw new LogSignalFrameError('SIGNAL_FRAME_SESSION')
+  const seq = safe(f[3]), issuedAtMs = safe(f[4]), expiresAtMs = safe(f[5])
+  if (expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  return {
+    logId, author, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[6], to: to === null ? null : bytesToHex(to),
+    body: decodeBody(f[8]), bytes: bytes.slice(), id: frameId(author, sessionHex, seq), signed: false,
+  }
 }
 
 /** Check a decoded frame's signature: the frame, or `LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')`. */

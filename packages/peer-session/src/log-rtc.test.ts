@@ -49,7 +49,7 @@ describe('direct WebRTC between page-log members', () => {
 
     // A rendezvous message in a frame addressed to nobody in particular is ignored: the rendezvous still completes
     const dropped = b.signals.diagnostics().dropped.invalid
-    await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 3, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' } })
+    await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 4, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' } })
 
     const [left, right] = await onLoopback(() => Promise.all([
       connectLogPeer(a, { peer: writer.publicKeyHex, createPeerConnection: loopback }),
