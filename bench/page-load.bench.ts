@@ -37,6 +37,8 @@ const FACTS = Number(arg('facts') ?? 2400)
 const GAP = Number(arg('gap') ?? 300)
 const DELAY_MS = Number(arg('delay-ms') ?? 0)
 const JSON_PATH = arg('json')
+// Longer than any wait the service's ingress windows impose on a member's writes: none is refused as late
+const SLACK_MS = Number(arg('slack-ms') ?? 20_000)
 const PROFILE = arg('profile')
 const TSX = join(process.cwd(), 'node_modules/.bin/tsx')
 const log = (...xs: unknown[]) => console.error(`[${new Date().toISOString().slice(11, 19)}]`, ...xs)
@@ -87,7 +89,7 @@ async function main() {
     const member = writers[2]!
     const genesis = await createLog(wire(), {
       creator: owner,
-      settlement: notaryPolicy(host.anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      settlement: notaryPolicy(host.anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [
         { domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] },
         { domain: 'chat', label: 'public', isDefaultDomain: false, topics: ['chat'] },
@@ -142,7 +144,7 @@ async function main() {
       for (const a of writersOf) await a.sync()
     }
     const settle = async () => {
-      await new Promise(r => setTimeout(r, 1_200))
+      await new Promise(r => setTimeout(r, SLACK_MS + 500))
       await control('anchor')
       for (const a of apps) await a.sync()
       await ownerApp.publishCheckpoint()
@@ -154,10 +156,16 @@ async function main() {
     await settle()
     if (Object.keys(rejected).length > 0) log('rejected writes', JSON.stringify(rejected))
     log(`seeded in ${Date.now() - t0} ms; final: ${['notes', 'chat', 'team'].map(d => `${d} ${ownerApp.session.unfinalFacts(d)} unfinal`).join(', ')}`)
-    const expected = () => ({ notes: counts.notes, chat: counts.chat, team: counts.team })
+    // What the page holds, final: the owner's fold after settling (a write refused as late is not in it)
+    const expected = async () => {
+      const notes = await ownerApp.query<{ rows: { n: number }[] }>('notes', { query: 'sql', arguments: { sql: 'SELECT count(*) AS n FROM notes', format: 'objects' } })
+      const view = { notes: Number(notes.rows[0]!.n), chat: (await ownerApp.query<{ n: number }>('chat', null)).n, team: (await ownerApp.query<{ n: number }>('team', null)).n }
+      if (view.notes !== counts.notes || view.chat !== counts.chat || view.team !== counts.team) log(`refused as late: the page holds ${JSON.stringify(view)} of ${JSON.stringify(counts)} written`)
+      return view
+    }
     const pagePath = join(dir, 'page.bin')
-    const writePage = () => writeFileSync(pagePath, serialize({ base: host.base, genesis, identity: member, expected: expected() }))
-    writePage()
+    const writePage = async () => writeFileSync(pagePath, serialize({ base: host.base, genesis, identity: member, expected: await expected() }))
+    await writePage()
 
     const results: Record<string, unknown>[] = []
     const run = async (phase: string, store: string, trust: 'admins' | 'none') => {
@@ -174,11 +182,11 @@ async function main() {
     log(`gap: ${GAP} writes by the other members`)
     await seed(GAP, FACTS, apps.slice(0, 3))
     await settle()
-    writePage()
+    await writePage()
     await run('catchup', 'a.sqlite', 'admins')
     await run('warm', 'a.sqlite', 'admins')
+    const report = { at: new Date().toISOString(), node: process.version, facts: FACTS, gap: GAP, delayMs: DELAY_MS, slackMs: SLACK_MS, written: counts, held: await expected(), results }
     for (const a of apps) await a.close()
-    const report = { at: new Date().toISOString(), node: process.version, facts: FACTS, gap: GAP, delayMs: DELAY_MS, counts: expected(), results }
     if (JSON_PATH) writeFileSync(JSON_PATH, JSON.stringify(report, null, 2))
     console.log(JSON.stringify(results.map(r => ({ phase: r['phase'], trust: r['trust'], readyMs: r['readyMs'], ok: r['ok'] }))))
   } finally {
