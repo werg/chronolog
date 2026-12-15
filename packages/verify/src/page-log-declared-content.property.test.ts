@@ -56,7 +56,7 @@ describe('page-log content reads: declared, held before settlement, never waited
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => app.close())
-      await app.sync()
+      await app.caughtUp()
       return app
     }
     const warm = await open()

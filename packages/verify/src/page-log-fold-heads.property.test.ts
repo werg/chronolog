@@ -212,10 +212,10 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           await run(tail)
 
           const fromCheckpoint = await open(createLogIdentity())
-          await fromCheckpoint.sync()
+          await fromCheckpoint.caughtUp()
           expect(fromCheckpoint.session.checkpointBaseOf('app')).toBeDefined()
           const replayed = await open(createLogIdentity(), { trust: 'none' })
-          await replayed.sync()
+          await replayed.caughtUp()
           expect(replayed.session.checkpointBaseOf('app')).toBeUndefined()
           const engines = [devices[0]!, fromCheckpoint, replayed].map(r => r.session.getEngine('app'))
           for (const e of engines.slice(1)) {

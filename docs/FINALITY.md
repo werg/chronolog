@@ -509,6 +509,14 @@ from peers and pulls nothing from the service until a boot tried the checkpoint 
 readable. A member whose key arrives after its first sync boots again once it holds the key. A
 link offering a device the history behind the checkpoint it started from is not opened or kept.
 
+No sync waits for that read. The bundle is read and installed in the background while the domain
+stays held, and the sync resolves once the authority and the domains the device holds are current,
+so a new device can write at once. The install accepts a held domain that holds facts dated after
+the checkpoint's cut (what the device wrote meanwhile) and folds them on the base; a fact at or
+before the cut refuses it. The boot answer's delta past the checkpoint, and the pull after it,
+follow the install (`LogSession.catchUpFromBoot`). `LogApplicationSession.caughtUp` waits for all
+of it.
+
 #### Statements from a checkpoint
 
 A device that starts a domain from a checkpoint reads the anchor statements after it, not every

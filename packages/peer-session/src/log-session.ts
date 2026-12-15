@@ -3373,15 +3373,33 @@ export class LogSession {
     /**
      * Runs once the boot answer is in and lockboxes are open, before the authority is pulled: the
      * place to start empty domains from the answer's checkpoints (`installCheckpoints`), so
-     * neither the authority nor the domains are replayed from the genesis.
+     * neither the authority nor the domains are replayed from the genesis. It may go on installing
+     * them after it returns (`installing`): see `catchUpFromBoot`.
      */
-    readonly beforeCatchUp?: (response: BootResponse) => Promise<void>
+    readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
   }): Promise<{
     readonly response: BootResponse
     readonly principalProofVerified: boolean
     readonly unwrappedLockboxCount: number
   }> {
     return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options))
+  }
+
+  /**
+   * Take what boot answer `response` carried for `domain` once the domain's checkpoint is in place,
+   * for a domain held for its checkpoint during that boot (which skipped it, its `beforeCatchUp`
+   * still `installing`): the domain's bindings, the entries past the checkpoint the answer offered
+   * (only from that checkpoint's installed state, as at boot), then the pull from where they end.
+   */
+  catchUpFromBoot(response: BootResponse, domain: string): Promise<void> {
+    return this.#whileOpen(async () => {
+      if (this.#heldForCheckpoint.has(domain) || !this.#domainSpecs.has(domain)) return
+      // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
+      if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
+      const cursor = response.cursors?.[domain]
+      if (cursor !== undefined && !this.#serviceCursors.has(domain)) await this.#takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, response.bestCheckpoints[domain] ?? null)
+      await this.#pullDomain(domain)
+    })
   }
 
   /**

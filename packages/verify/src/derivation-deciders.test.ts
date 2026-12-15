@@ -119,7 +119,7 @@ async function openClaimsReader(
   })
   context.onTestFinished(() => reader.close())
   await reader.session.fetchContent([fixture.descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
-  await reader.sync()
+  await reader.caughtUp()
   return reader
 }
 
@@ -334,11 +334,11 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const other = createLogIdentity()
     const otherAtt = host.issueJoinAttestation(genesis.logId, { deviceHex: other.publicKeyHex, accountId: 'acct:other', issuedAtMs: Date.now() })
     const otherSource = { author: other.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:other', otherAtt)] }
-    await coldFromCheckpoint.sync()
+    await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(true)
     expect(decides(coldFromCheckpoint, other.publicKeyHex, { fact: otherSource, timeMs: otherAtt.issuedAtMs })).toBe(false)
     await app.ban(accountBanSubject('acct:ci-bot'))
-    await coldFromCheckpoint.sync()
+    await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(false)
 
     // Switch to public free-for-all demo mode (anyone writes and decides on the page): an anonymous
@@ -364,7 +364,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')
 
-    await coldFromCheckpoint.sync()
+    await coldFromCheckpoint.caughtUp()
     expect(coldFromCheckpoint.session.interruptedFolds.size).toBe(0)
     expect(await coldFromCheckpoint.query('process', null)).toEqual({ count: 2, text: 'echo\0public-demo' })
     expect(await coldFromCheckpoint.cas.get(fixture.programHash, 'public')).toBeNull()

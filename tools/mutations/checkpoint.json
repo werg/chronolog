@@ -86,5 +86,29 @@
     "replace": "      for (const link of decodeCasNode(encoded).links) working.add(link)",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "preserves who decides across checkpoints and cold reopen, for a signed-in account granted decide and a public demo"
+  },
+  {
+    "id": "checkpoint-first-sync-awaits-install",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "return this.#startFromBootCheckpoints(response) } })",
+    "replace": "return this.#startFromCheckpoints(response) } })",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a new device's first sync does not wait for the checkpoint: it writes while the bundle is still read, and its data still comes from the checkpoint"
+  },
+  {
+    "id": "checkpoint-install-refuses-later-own-writes",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "[...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)",
+    "replace": "session.knownFacts.get(domain)?.size",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a new device's first sync does not wait for the checkpoint: it writes while the bundle is still read, and its data still comes from the checkpoint"
+  },
+  {
+    "id": "checkpoint-due-while-reading",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (this.#checkpointRun !== null) return false\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a new device's first sync does not wait for the checkpoint: it writes while the bundle is still read, and its data still comes from the checkpoint"
   }
 ]

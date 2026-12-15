@@ -226,7 +226,11 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // A base from before `settled` is replaced only by one that names them
           const stale = session.staleCheckpointBase(domain)
           if (!(session.prunedBehind.has(domain) || (stale && header.settled !== undefined)) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
-        } else if (session.checkpointBases.has(domain) || session.knownFacts.get(domain)?.size) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
+        } else if (session.checkpointBases.has(domain) || [...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
+          // A fact past the cut folds on the base as one pulled after it would (a device writes
+          // while it reads the checkpoint); one at or before it is history the base would hide
+          throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
+        }
         await takeContent(session, header, nodes)
         const base = { ...header, stateRoot: claim.stateRoot }
         if (rebase.has(domain)) {

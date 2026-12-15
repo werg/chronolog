@@ -258,7 +258,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     await owned.sync()
     expect([...owned.checkpointNotes]).toEqual([])
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    await reader.sync()
+    await reader.caughtUp()
     expect(reader.session.checkpointBaseOf('app')?.withdrawn).toBe(1)
     expect(reader.session.checkpointStale('app')).toBe(false)
     expect((await book(reader)).n).toBe(0)
@@ -652,7 +652,7 @@ describe('guest limits in the fold', () => {
     expect((await setup.bindTopic({ domain: 'app', topic: 'book', module, initialState: [] })).ok).toBe(true)
     const open = async (identity = createLogIdentity(), accountId?: string) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
-      await app.sync()
+      await app.caughtUp()
       if (accountId !== undefined) app.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identity.publicKeyHex, accountId, issuedAtMs: clock.t }) })
       return app
     }
@@ -1124,7 +1124,7 @@ describe('guest limits in the fold', () => {
       const disk = new MemoryBytesStore()
       const openReader = async (store: MemoryBytesStore) => {
         const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, now, syncIntervalMs: 0 })
-        await app.sync()
+        await app.caughtUp()
         return app
       }
       const reader = await openReader(disk)

@@ -60,7 +60,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     const open = async (who: typeof owner, store = new MemoryBytesStore(), trust: 'admins' | 'none' = 'admins') => {
       const app = await LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { trust, publishEvery: 0 } })
       apps.push(app)
-      await app.sync()
+      await app.caughtUp()
       return app
     }
     try {

@@ -547,7 +547,7 @@ describe('following a parent after the copy has written', () => {
     const open = async (genesis: DomainLogGenesis, identity: LogPrincipalIdentity, options: { readonly store?: MemoryBytesStore; readonly trust?: 'none' } = {}) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0, now, writeTarget: 'family',
         ...(options.trust !== undefined ? { checkpoints: { trust: options.trust } } : {}) })
-      await app.sync()
+      await app.caughtUp()
       return app
     }
     const bind = async (app: LogApplicationSession) => {

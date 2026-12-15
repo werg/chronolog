@@ -248,7 +248,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     // A reader adopts the owner's checkpoint and holds none of the facts before its cut
     const reader = await open(createLogIdentity())
     const readerTrace = new DstCluster(2).createTrace('SnapshotTrust/reader', await project(reader, false))
-    await reader.sync()
+    await reader.caughtUp()
     const adopted = await project(reader, false)
     readerTrace.record('AdoptCheckpoint', { sealer: 's1' }, adopted)
     expect(adopted).toMatchObject({ adoptedKind: 'checkpoint', adoptedSealer: 's1', factsHeld: false })
@@ -261,11 +261,11 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(lyingRef as { hash: string }).hash], refs: [lyingRef] } })
     const victim = await open(createLogIdentity())
     const victimTrace = new DstCluster(3).createTrace('SnapshotTrust/victim', await project(victim, false))
-    await victim.sync()
+    await victim.caughtUp()
     const after = await project(victim, false)
     expect(victim.session.checkpointBaseOf('app')).toBeUndefined()
     expect(after).toMatchObject({ adoptedKind: 'replayed', factsHeld: true, rejectedMem: { $tlaSet: [['s1', 1]] } })
-    // One sync refuses the claim, takes the facts and folds them: recorded in the order the spec names
+    // Catching up refuses the claim, takes the facts and folds them: recorded in the order the spec names
     victimTrace.record('RefuseCheckpoint', { sealer: 's1' }, { ...base, rejectedMem: after.rejectedMem! })
     victimTrace.record('DeliverFacts', {}, { ...base, rejectedMem: after.rejectedMem!, factsHeld: true })
     victimTrace.record('Recompute', {}, after)

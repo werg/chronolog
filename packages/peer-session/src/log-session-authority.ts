@@ -116,9 +116,12 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   /**
    * Runs once the boot answer is in and lockboxes are open, before the authority is pulled: the
    * place to start empty domains from the answer's checkpoints (`installCheckpoints`), so
-   * neither the authority nor the domains are replayed from the genesis.
+   * neither the authority nor the domains are replayed from the genesis. It may go on installing
+   * them after it returns (`installing`, which settles once it is done): the domains whose programs
+   * the checkpoint carries then stay unbound until it settles, or until `LogSession.catchUpFromBoot`
+   * takes the domain.
    */
-  readonly beforeCatchUp?: (response: BootResponse) => Promise<void>
+  readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
 }): Promise<{
   readonly response: BootResponse
   readonly principalProofVerified: boolean
@@ -176,13 +179,20 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
+    let installing: Promise<void> | undefined
     try {
-      await options?.beforeCatchUp?.(response)
+      installing = (await options?.beforeCatchUp?.(response))?.installing
     } finally {
-      if (deferred.length > 0) {
+      if (deferred.length > 0 && installing === undefined) {
         for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
         await session.applyNewBindings()
       }
+    }
+    // Still installing: what it leaves unbound (a refused or failed checkpoint) binds once it ends
+    if (deferred.length > 0 && installing !== undefined) {
+      void installing.catch(() => undefined).then(async () => {
+        if (deferred.filter(domain => session.bindingsAfterCheckpoint.delete(domain)).length > 0) await session.applyNewBindings()
+      }).catch(() => undefined)
     }
     await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(async domain => {
       const cursor = response.cursors?.[domain]

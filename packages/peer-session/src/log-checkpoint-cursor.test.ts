@@ -137,7 +137,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
       const t0 = performance.now()
       const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0, now,
         ...(options.trust !== undefined ? { checkpoints: { trust: options.trust } } : {}) })
-      await reader.sync()
+      await reader.caughtUp()
       const n = (await reader.query<{ n: number }>('counter', null)).n
       return { reader, n, ms: performance.now() - t0, reduces: reduces(), verifies: verifies() }
     }
@@ -174,7 +174,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(damaged.session.checkpointBaseOf('app')).toBeUndefined()
     await damaged.session.flush()
     expect((await store.keys('ls/')).filter(k => /\/(cb|sc)\/app$/u.test(k))).toEqual([])
-    await damaged.sync()
+    await damaged.caughtUp()
     expect((await damaged.query<{ n: number }>('counter', null)).n).toBe(130)
     expect(damaged.session.getEngine('app').computeStateRoot()).toBe(expected)
     for (const s of [damaged, app]) await s.close()
@@ -191,7 +191,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const { pool, sent } = recordingPool()
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now,
       sandbox: new QuickJsSandbox(), reducerHost: pool as unknown as ReducerHost })
-    await reader.sync()
+    await reader.caughtUp()
     const floor = reader.session.checkpointBaseOf('app')?.throughMs
     expect(reader.session.checkpointBaseOf('app')?.entryCount).toBe(40)
     expect(floor).toBeDefined()
@@ -235,8 +235,8 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const reader = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now,
       sandbox: new QuickJsSandbox(), reducerHost: pool as unknown as ReducerHost })
     reader.session.setGroupKey(groupId, 1, key)
-    await reader.sync()
-    await reader.sync()
+    await reader.caughtUp()
+    await reader.caughtUp()
     expect(reader.session.checkpointBaseOf('app')?.entryCount).toBe(40)
     const floor = reader.session.checkpointBaseOf('app')!.throughMs
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
@@ -272,11 +272,11 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     // Two tabs of one profile; the second trusts no claims and has not read the domain yet
     const replaying = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
     const installing = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now })
-    await installing.sync()
+    await installing.caughtUp()
     expect(installing.session.checkpointBaseOf('app')).toBeDefined()
     await installing.session.flush()
     await replaying.syncFromStore()
-    await replaying.sync()
+    await replaying.caughtUp()
     expect(replaying.session.checkpointBaseOf('app')).toBeUndefined()
     expect((await replaying.query<{ n: number }>('counter', null)).n).toBe(45)
     expect(replaying.session.getEngine('app').computeStateRoot()).toBe(app.session.getEngine('app').computeStateRoot())
@@ -311,10 +311,10 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
       clearMLDSA65Memo()
       resetPerfCounters()
       const device = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
-      await device.sync()
+      await device.caughtUp()
       expect(device.session.heldForCheckpoint('app')).toBe(true)
       await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
-      await device.sync()
+      await device.caughtUp()
       await app.sync()
       if (peerFirst) {
         expect(await device.session.fetchGroupKeys()).toBe(1)
@@ -322,7 +322,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
         expect(device.session.holdsFacts('app')).toBe(false)
       }
       // The key comes in this sync (or came above): the next boot starts the domain from the checkpoint
-      await device.sync()
+      await device.caughtUp()
       expect([...device.checkpointNotes]).toEqual([])
       expect(device.session.heldForCheckpoint('app')).toBe(false)
       expect(device.session.checkpointBaseOf('app')?.entryCount).toBe(40)

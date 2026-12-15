@@ -218,7 +218,7 @@ describe('reading the machine at a past moment', () => {
 
     // Removed, Bob still holds the facts and keys, and reads none of the private domain's past
     await writer.removeMember(bob.publicKeyHex)
-    await reader.sync()
+    await reader.caughtUp()
     await expect(reader.readViewAt({ factId: after })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'now', domain: 'team' })
     expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'team', access: 'now' }])
   })
@@ -294,7 +294,7 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     const open = async (options: { readonly store?: MemoryBytesStore; readonly identity?: typeof owner; readonly trust?: 'none' } = {}) => {
       const app = await LogApplicationSession.open({ genesis, identity: options.identity ?? createLogIdentity(), host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0, now, ...(options.trust ? { checkpoints: { trust: options.trust } } : {}) })
       context.onTestFinished(() => app.close())
-      await app.sync()
+      await app.caughtUp()
       return app
     }
     const writer = await open({ identity: owner })
@@ -364,7 +364,7 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     // A withdrawal after a checkpoint outdates it: the read folds from the genesis, and the fact counts for nothing
     await writer.withdraw([ids[0]!])
     await settle()
-    await replay.sync()
+    await replay.caughtUp()
     expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 6 } })
   })
 })

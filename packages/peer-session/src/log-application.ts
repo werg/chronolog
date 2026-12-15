@@ -3205,7 +3205,7 @@ export class LogApplicationSession {
   #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
     return this.session.bootFromHost(this.#checkpointTrust === 'none'
       ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
-      : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+      : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromBootCheckpoints(response) } })
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true
@@ -3267,7 +3267,7 @@ export class LogApplicationSession {
   /** Held domains this device reads now that hold nothing yet. */
   #heldReadable(): string[] {
     return this.session.peerDomains().map(spec => spec.domain).filter(d =>
-      this.session.heldForCheckpoint(d) && this.#readable(d) && !this.session.holdsFacts(d) && this.session.checkpointBaseOf(d) === undefined)
+      this.session.heldForCheckpoint(d) && this.#readable(d) && this.session.checkpointBaseOf(d) === undefined)
   }
 
   /** Whether the service is not answering: no host, offline, a failed boot, or no answer within the wait. */
@@ -3310,7 +3310,7 @@ export class LogApplicationSession {
       let installed = false
       let waits = false
       for (const checkpoint of offers) {
-        if (this.#closed || this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined) break
+        if (this.#closed || !this.session.heldForCheckpoint(domain) || this.session.checkpointBaseOf(domain) !== undefined) break
         // The bundle from this device's own store: its nodes came with the offer, checked against their hashes
         const bundle = await this.#readBundle(checkpoint, true)
         if (bundle === null) { this.checkpointNotes.set(domain, 'CHECKPOINT_BUNDLE_UNAVAILABLE'); continue }
@@ -3404,9 +3404,11 @@ export class LogApplicationSession {
 
   /** A domain held for its checkpoint that this device reads now (its key arrived): boot again to try it. */
   #checkpointDue(): boolean {
+    // One reading now: what it leaves held is tried once it ends
+    if (this.#checkpointRun !== null) return false
     for (const spec of this.session.peerDomains()) {
+      // (What a held domain holds is what this device wrote meanwhile, after any checkpoint's cut)
       if (!this.session.heldForCheckpoint(spec.domain)) continue
-      if (this.session.holdsFacts(spec.domain)) { this.session.holdForCheckpoint(spec.domain, false); continue }
       if (this.#readable(spec.domain)) { perfCount('session.checkpoint.due'); return true }
     }
     return false
@@ -3972,10 +3974,26 @@ export class LogApplicationSession {
     return results
   }
 
-  /** Sync with the log service now (pushes the outbox, pulls the authority and every domain). */
+  /**
+   * Sync with the log service now: push the outbox, pull the authority and every domain this device
+   * holds. A domain held for its checkpoint is not waited for: its checkpoint is read and installed
+   * in the background, and its data arrives from it (`caughtUp` waits for that too).
+   */
   async sync(): Promise<void> {
     await this.#cycle()
     while (this.#syncing !== null) await this.#syncing
+  }
+
+  /**
+   * Sync, then wait for the checkpoints read in the background and the pulls after them: every
+   * domain this device reads then holds what the log held. A domain it cannot read yet stays held.
+   */
+  async caughtUp(): Promise<void> {
+    await this.sync()
+    while (this.#checkpointRun !== null) {
+      await this.#checkpointRun
+      await this.sync()
+    }
   }
 
   #needsBoot = true
@@ -4251,6 +4269,48 @@ export class LogApplicationSession {
   /** Per domain whose base is stale (`LogSession.staleCheckpointBases`), the newest checkpoint cut tried in its place. */
   readonly #staleTried = new Map<string, number>()
 
+  /** The background read and install of a boot answer's checkpoints (`#startFromBootCheckpoints`), while one runs. */
+  #checkpointRun: Promise<void> | null = null
+
+  /**
+   * Start each held domain from a boot's checkpoint without holding up the boot, nor the sync that
+   * booted: the log is current (and the device can write) once the authority and the domains it
+   * holds are, while the checkpoint's bundle is read and installed in the background. The domains
+   * stay held until then, so their data still arrives checkpoint-first: what the answer carried
+   * past the checkpoint, and the pull after it, follow the install (`LogSession.catchUpFromBoot`).
+   * A boot that reads no bundle starts and releases its domains at once, as before.
+   */
+  async #startFromBootCheckpoints(response: BootResponse): Promise<void | { readonly installing: Promise<void> }> {
+    if (this.#checkpointTrust === 'none') return
+    const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) => cp !== null && cp.bundle !== undefined &&
+      this.session.heldForCheckpoint(domain) && this.session.checkpointBaseOf(domain) === undefined)
+    if (!reads) return this.#startFromCheckpoints(response)
+    // One read at a time: a held domain it leaves readable is due again once it ends
+    if (this.#checkpointRun !== null) return { installing: this.#checkpointRun }
+    const held = this.session.peerDomains().map(spec => spec.domain).filter(domain => this.session.heldForCheckpoint(domain))
+    const run = (async () => {
+      try {
+        await this.#startFromCheckpoints(response)
+        for (const domain of held) {
+          if (this.#closed) return
+          if (!this.session.heldForCheckpoint(domain)) await this.session.catchUpFromBoot(response, domain)
+        }
+      } catch (err) {
+        if (this.#closed) return
+        this.#noteRetryAfter(err)
+        this.#syncError = err instanceof Error ? err.message : String(err)
+      }
+    })()
+    this.#checkpointRun = run.finally(() => {
+      this.#checkpointRun = null
+      if (this.#closed) return
+      this.#emitStatus()
+      // A domain that became readable meanwhile is tried now; otherwise the next sync goes on from here
+      void this.#cycle()
+    })
+    return { installing: this.#checkpointRun }
+  }
+
   async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
     this.#readingCheckpoints += 1
@@ -4298,7 +4358,8 @@ export class LogApplicationSession {
   async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
-      if (rebase !== undefined ? !rebase.has(domain) : (this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined)) return
+      // A held domain starts from it though it holds what this device wrote while it waited
+      if (rebase !== undefined ? !rebase.has(domain) : ((this.session.holdsFacts(domain) && !this.session.heldForCheckpoint(domain)) || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
         const bundle = await perfTimeAsync('session.checkpoint.read', () => this.#readBundle(cp, false))
         if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
@@ -5197,6 +5258,7 @@ export class LogApplicationSession {
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
+    await this.#checkpointRun
     this.#unsubscribe()
     await this.#own.settled()
     for (const w of [...this.#settleWaiters]) w()

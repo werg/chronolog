@@ -106,7 +106,7 @@ describe('a signed reducer command with a locally installed continuation adapter
         derive.maxContinuationReplaySteps = 0
         const resumed = await opening
         try {
-          if (!reopen) await resumed.sync()
+          if (!reopen) await resumed.caughtUp()
           expect(resumed.session.checkpointBaseOf('public')?.throughMs).toBe(checkpoint!.throughMs)
           expect([...resumed.session.interruptedFolds]).toEqual([])
           expect(await resumed.query('counter', null)).toEqual(second)

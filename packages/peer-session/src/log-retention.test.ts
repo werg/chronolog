@@ -71,7 +71,7 @@ describe('history retention', () => {
     // A reader that reads the start, then stays away
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms })
     await writeMany(owned, 5)
-    await reader.sync()
+    await reader.caughtUp()
     expect(await count(reader)).toBe(5)
 
     clock.ms++
@@ -95,19 +95,19 @@ describe('history retention', () => {
     expect(await lastBody(service, genesis.logId)).toBeDefined()
 
     // The reader is behind what the service keeps: it starts again from the newest checkpoint
-    await reader.sync()
+    await reader.caughtUp()
     expect(reader.status.syncError).toBeNull()
     expect(await count(reader)).toBe(await count(owned))
     expect(reader.session.prunedBehind()).toEqual([])
     // and goes on from there
     clock.ms++
     await writeMany(owned, 3)
-    await reader.sync()
+    await reader.caughtUp()
     expect(await count(reader)).toBe(1_118)
 
     // A new reader starts from the newest checkpoint and never meets the dropped bodies
     const fresh = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms })
-    await fresh.sync()
+    await fresh.caughtUp()
     expect(await count(fresh)).toBe(1_118)
     await Promise.all([reader.close(), fresh.close(), owned.close()])
   }, 300_000)
@@ -123,7 +123,7 @@ describe('history retention', () => {
     const open = () => LogApplicationSession.open({ genesis, identity: reader, host: service, store, syncIntervalMs: 0, now: () => clock.ms })
     const reader = createLogIdentity()
     let app = await open()
-    await app.sync()
+    await app.caughtUp()
     expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(early!.throughMs)
 
     // It stays away while the service drops the bodies it has not read, behind a newer checkpoint
@@ -142,7 +142,7 @@ describe('history retention', () => {
     expect(expected.n).toEqual({ n: 5 })
 
     // It starts again from the newest checkpoint, and the one it leaves still serves its cut
-    await app.sync()
+    await app.caughtUp()
     expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(late!.throughMs)
     expect(await count(app)).toBe(1_010)
     expect(app.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([early!.throughMs])
