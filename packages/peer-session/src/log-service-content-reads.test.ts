@@ -142,12 +142,14 @@ describe('a content answer from a store a round trip away', () => {
     shared.reset()
     const answer = await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })
     expect(answer.nodes.map(n => n.hash)).toEqual(expected.nodes)
-    // Every node through a batch call, each batch at most LOG_SERVICE_CONTENT_READ_AHEAD, each key once
+    // Every node through a batch call, each key once: the root, LOG_SERVICE_CONTENT_READ_AHEAD of
+    // its links, then a batch sized by what the budget has left: about 100 pages in three calls
     const keys = calls.flat()
     expect(new Set(keys).size).toBe(keys.length)
     for (const n of answer.nodes) expect(keys).toContain(`cas/pub/${n.hash}`)
-    expect(calls.every(batch => batch.length <= LOG_SERVICE_CONTENT_READ_AHEAD)).toBe(true)
-    expect(calls.length).toBeLessThanOrEqual(Math.ceil(answer.nodes.length / LOG_SERVICE_CONTENT_READ_AHEAD) + 2)
+    expect(answer.nodes.length).toBeGreaterThan(90)
+    expect(calls.length).toBeLessThanOrEqual(3)
+    expect(keys.length).toBeLessThanOrEqual(answer.nodes.length + LOG_SERVICE_CONTENT_READ_AHEAD)
     expect(shared.reads.size).toBe(0)
     // A batch call that fails whole: each of its keys is read alone, and the answer is the same
     state.failBatches = true

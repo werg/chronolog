@@ -1374,8 +1374,10 @@ makes it safe.
   always stored plain. Measured in a Node harness of a Tendriller host's own code: 1,535 nodes,
   19.6 MB, an in-memory R2 that waits on each call. At 1 ms per call, an answer went from
   359 ms to 25 ms; at 10 ms, from 3.2 s to 164 ms, and the whole tree from 32 s to 1.6 s.
-  The 16 reads go out as one batch (`ContentAddressedStore.getTransferBodies`) through a store's
-  `getMany` where it has one, so a host can serve a batch in a few ranged reads of its packs. Each
+  The reads go out as batches (`ContentAddressedStore.getTransferBodies`) through a store's
+  `getMany` where it has one, so a host can serve a batch in a few ranged reads of its packs. Once
+  the answer has taken 16 nodes, a batch is about what its budget has left, plus an eighth
+  (LOG_SERVICE_CONTENT_READ_AHEAD_MAX, 1,024, at most): a 2 MiB answer is two or three batches. Each
   node still has its own outcome. A batch call that fails is read again key by key.
   *Trusted:* nothing; every node is checked as before.
 - **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed

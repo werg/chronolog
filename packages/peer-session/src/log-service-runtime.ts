@@ -35,7 +35,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -3089,16 +3089,22 @@ export class LogService {
         }
         return out
       }
-      // Reads go out in batches of LOG_SERVICE_CONTENT_READ_AHEAD, from the node the answer takes
-      // next when it is not read yet: a store a round trip away (a host's object store) is read in
-      // a few round trips, a batch in one call (`getMany`), while the answer is still made one node
-      // after another, so it is the same nodes in the same order with the same cut-off. A read the
-      // answer never reaches (past its budget) is dropped, its failure too: fewer than one batch.
+      // Reads go out in batches from the node the answer takes next when it is not read yet: a
+      // store a round trip away (a host's object store) is read in a few round trips, a batch in
+      // one call (`getMany`), while the answer is still made one node after another, so it is the
+      // same nodes in the same order with the same cut-off. A batch is LOG_SERVICE_CONTENT_READ_AHEAD
+      // nodes until the answer has taken that many; then what the budget has left, by the nodes
+      // taken so far, and an eighth more (at most LOG_SERVICE_CONTENT_READ_AHEAD_MAX), so a 2 MiB
+      // answer is two or three batches. A read the answer never reaches (past its budget) is
+      // dropped, its failure too.
       const reads = new Map<string, Promise<Got>>()
       const readAhead = (upcoming: readonly string[], from: number) => {
         if (reads.has(upcoming[from]!)) return
+        const left = nodes.length < LOG_SERVICE_CONTENT_READ_AHEAD ? LOG_SERVICE_CONTENT_READ_AHEAD
+          : Math.ceil(Math.min((LOG_SERVICE_CONTENT_BATCH_BYTES - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 9 / 8)
+        const size = Math.min(LOG_SERVICE_CONTENT_READ_AHEAD_MAX, Math.max(LOG_SERVICE_CONTENT_READ_AHEAD, left))
         const batch: string[] = []
-        for (let at = from; at < upcoming.length && batch.length < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {
+        for (let at = from; at < upcoming.length && batch.length < size; at++) {
           const hash = upcoming[at]!
           if (sent.has(hash) || reads.has(hash) || batch.includes(hash) || typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) continue
           batch.push(hash)

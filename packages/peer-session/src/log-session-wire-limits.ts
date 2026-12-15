@@ -64,6 +64,12 @@ export const LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES = 8 * LOG_SERVICE_CONTENT_BAT
  */
 export const LOG_SERVICE_CONTENT_READ_AHEAD = 16
 
+/**
+ * Most nodes a later read-ahead batch of a `getContent` answer reads at once: a batch is sized by
+ * what the answer's budget has left (2 MiB of nodes of 512 bytes is 4,096 nodes, in four batches).
+ */
+export const LOG_SERVICE_CONTENT_READ_AHEAD_MAX = 1024
+
 /** Most nodes a `getContent` answer with `closure: true` carries, and links it queues, besides the requested ones. */
 export const LOG_SERVICE_CONTENT_CLOSURE_NODES = 4096
 

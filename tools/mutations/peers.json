@@ -1730,7 +1730,7 @@
   {
     "id": "peers-content-read-ahead-serial",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "batch.length < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {",
+    "find": "batch.length < size; at++) {",
     "replace": "batch.length < 1; at++) {",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "reads each node once, LOG_SERVICE_CONTENT_READ_AHEAD at a time, and is the answer read one node after another gives"
@@ -1782,5 +1782,21 @@
     "replace": "  } catch (error) { throw error }",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "answers a node it lacks, one whose read fails past the cut-off and one that is not what it is named, as one node after another does"
+  },
+  {
+    "id": "peers-content-read-ahead-fixed",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "const size = Math.min(LOG_SERVICE_CONTENT_READ_AHEAD_MAX, Math.max(LOG_SERVICE_CONTENT_READ_AHEAD, left))",
+    "replace": "const size = Math.min(LOG_SERVICE_CONTENT_READ_AHEAD_MAX, Math.max(LOG_SERVICE_CONTENT_READ_AHEAD, 0 * left))",
+    "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
+    "test": "reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key"
+  },
+  {
+    "id": "peers-content-read-ahead-overreads",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": " * nodes.length * 9 / 8)",
+    "replace": " * nodes.length * 2)",
+    "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
+    "test": "reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key"
   }
 ]
