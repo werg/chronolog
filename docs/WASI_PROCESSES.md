@@ -486,9 +486,11 @@ directories' cleanup work:
   - A file written since the step's last rename moves with its bytes, as a `delete` of the old
     path (when the drive held it) and a write of the new one. So does a file linked since, which
     then leaves its link's `writeTree`.
-  - A one-shot run still moves only files, as a delete and a write, and answers `NOSYS` for a
-    directory, so `shutil.move` copies the tree. Its drive has a mirror in the `posix/v1` proof
-    host (`proofs/wasi`), and the two change together.
+  - A one-shot run moves the same way: its staged commands are sealed at each such rename, then
+    the `move`, and its lookups and listings translate through its moves. Its directories in
+    `/tmp` move with everything below them, and the refusals are the resident host's. The
+    `posix/v1` proof host (`proofs/wasi/core/src/vfs.rs`) mirrors it; both answer the shared
+    vector in `proofs/wasi/fixtures/vfs-moves.json` alike, and they change together.
   - A proc-tree process may stage a `move` only with both ends within its `vfsAllow`.
 - A rename never crosses between `/tmp` and the drive. It answers `XDEV`, and `shutil.move` copies
   the file instead.

@@ -1,0 +1,168 @@
+{
+  "format": "chronolog-wasi-vfs-moves/v1",
+  "cases": [
+    {
+      "name": "drive moves by reference, with the nearest refusals",
+      "drive": [
+        {"path": "/", "kind": "dir"},
+        {"path": "/note", "kind": "dir"},
+        {"path": "/note/a", "kind": "file", "size": 1, "pageRoot": "cas:sha256-1111111111111111111111111111111111111111111111111111111111111111"},
+        {"path": "/note/sub", "kind": "dir"},
+        {"path": "/note/sub/b", "kind": "file", "size": 1, "pageRoot": "cas:sha256-2222222222222222222222222222222222222222222222222222222222222222"},
+        {"path": "/note/full", "kind": "dir"},
+        {"path": "/note/full/x", "kind": "file", "size": 1, "pageRoot": "cas:sha256-3333333333333333333333333333333333333333333333333333333333333333"}
+      ],
+      "ops": [
+        ["mkdir", "/mnt/note/d"],
+        ["write", "/mnt/note/d/f", "X"],
+        ["rename", "/mnt/note/d", "/mnt/note/e"],
+        ["rename", "/mnt/note/a", "/mnt/note/e/a"],
+        ["stat", "/mnt/note/a"],
+        ["rename", "/mnt/note/missing", "/mnt/note/z"],
+        ["rename", "/mnt/note/e", "/mnt/note/e/inner"],
+        ["rename", "/mnt/note/e", "/mnt/note/full"],
+        ["rename", "/mnt/note/e", "/mnt/note/full/x"],
+        ["rename", "/mnt/note/e", "/mnt/note/nowhere/e"],
+        ["rename", "/mnt/note/sub", "/mnt/note/e/sub"],
+        ["unlink", "/mnt/note/e/sub/b"],
+        ["write", "/mnt/note/e/g", "Y"],
+        ["rename", "/mnt/note/e/g", "/mnt/note/e/h"],
+        ["rename", "/mnt/note/e", "/mnt/note/e"],
+        ["readdir", "/mnt/note/e"],
+        ["readdir", "/mnt/note/e/sub"],
+        ["stat", "/mnt/note/e/a"],
+        ["rmdir", "/mnt/note/e/sub"],
+        ["rename", "/mnt/note/e/f", "/mnt/note/full/x"],
+        ["mkdir", "/tmp/t"],
+        ["write", "/tmp/t/u", "Z"],
+        ["rename", "/tmp/t", "/tmp/v"],
+        ["stat", "/tmp/v/u"],
+        ["rename", "/tmp/v", "/mnt/note/v"],
+        ["rename", "/mnt/note/full", "/pkg/full"],
+        ["rename", "/mnt", "/mnt/note/q"]
+      ],
+      "expect": {
+        "results": [0, 0, 0, 0, null, 44, 28, 55, 54, 44, 0, 0, 0, 0, 0, ["a", "f", "h", "sub"], [], "file", 0, 0, 0, 0, 0, "file", 75, 69, 2],
+        "commands": [
+          {"command": "mkdir", "arguments": {"path": "/note/d", "mode": 493}},
+          {"command": "writeFile", "arguments": {"path": "/note/d/f", "base64": "WA==", "mode": 420}},
+          {"command": "move", "arguments": {"from": "/note/d", "to": "/note/e"}},
+          {"command": "move", "arguments": {"from": "/note/a", "to": "/note/e/a"}},
+          {"command": "move", "arguments": {"from": "/note/sub", "to": "/note/e/sub"}},
+          {"command": "delete", "arguments": {"path": "/note/e/sub/b"}},
+          {"command": "delete", "arguments": {"path": "/note/e/sub"}},
+          {"command": "writeFile", "arguments": {"path": "/note/e/h", "base64": "WQ==", "mode": 420}},
+          {"command": "move", "arguments": {"from": "/note/e/f", "to": "/note/full/x", "overwrite": true}}
+        ],
+        "reads": {
+          "entries": {
+            "/note": "f96bbc347de6a9cdb17e0cb7098993c3cb1fe00f21d5f3ee191951c59dff3da8",
+            "/note/a": "ab8f421eb5f2aef1002969f5d91c5aa05ec12a069e739a44ad9ee976b870e90b",
+            "/note/d": null,
+            "/note/d/a": null,
+            "/note/d/f": null,
+            "/note/d/g": null,
+            "/note/d/h": null,
+            "/note/d/inner": null,
+            "/note/d/sub": null,
+            "/note/e": null,
+            "/note/full": "f96bbc347de6a9cdb17e0cb7098993c3cb1fe00f21d5f3ee191951c59dff3da8",
+            "/note/full/x": "be67fa78a7d40ae14582a63c9c9b30ae6f22ac5dde3b0537659be1d79fed441b",
+            "/note/missing": null,
+            "/note/nowhere": null,
+            "/note/nowhere/e": null,
+            "/note/sub": "f96bbc347de6a9cdb17e0cb7098993c3cb1fe00f21d5f3ee191951c59dff3da8",
+            "/note/sub/b": "37fbc5054f86dfe19d6185754ef45332868232782eb3e8b1226faff31dd84c94"
+          },
+          "dirs": {
+            "/note/d": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "/note/full": "cd65ea2c2ad99e94a85b1b6df72efef9cb2ed0ae933a60c32ce16317f7d7d6aa",
+            "/note/sub": "a8950f05d3443e7921e7ec6fbe06c8febe40966a5db58b15f767a995d561290b"
+          }
+        },
+        "witness": {
+          "entries": {
+            "/note": {
+              "kind": "dir"
+            },
+            "/note/a": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-1111111111111111111111111111111111111111111111111111111111111111"
+            },
+            "/note/d": null,
+            "/note/d/a": null,
+            "/note/d/f": null,
+            "/note/d/g": null,
+            "/note/d/h": null,
+            "/note/d/inner": null,
+            "/note/d/sub": null,
+            "/note/e": null,
+            "/note/full": {
+              "kind": "dir"
+            },
+            "/note/full/x": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-3333333333333333333333333333333333333333333333333333333333333333"
+            },
+            "/note/missing": null,
+            "/note/nowhere": null,
+            "/note/nowhere/e": null,
+            "/note/sub": {
+              "kind": "dir"
+            },
+            "/note/sub/b": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-2222222222222222222222222222222222222222222222222222222222222222"
+            }
+          },
+          "dirs": {
+            "/note/d": [],
+            "/note/full": [
+              "x"
+            ],
+            "/note/sub": [
+              "b"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "without a drive tree a drive directory does not move",
+      "drive": null,
+      "ops": [
+        ["mkdir", "/mnt/d"],
+        ["rename", "/mnt/d", "/mnt/e"],
+        ["write", "/mnt/f", "W"],
+        ["rename", "/mnt/f", "/mnt/g"],
+        ["readdir", "/mnt"]
+      ],
+      "expect": {
+        "results": [0, 52, 0, 0, ["d", "g"]],
+        "commands": [
+          {"command": "mkdir", "arguments": {"path": "/d", "mode": 493}},
+          {"command": "writeFile", "arguments": {"path": "/g", "base64": "Vw==", "mode": 420}}
+        ],
+        "reads": {
+          "entries": {
+            "/": "c785d1901fda5090f910179088a80887dcabcf4ed181fddef99ae1ca9078bb76",
+            "/d": null,
+            "/e": null,
+            "/f": null,
+            "/g": null
+          },
+          "dirs": {
+            "/": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          }
+        },
+        "witness": {
+          "entries": {},
+          "dirs": {}
+        }
+      }
+    }
+  ]
+}

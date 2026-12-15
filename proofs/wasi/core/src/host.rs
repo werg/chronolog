@@ -1200,10 +1200,17 @@ impl Process {
                 sh.charge_host(inst, u64::from(u(2)) + u64::from(u(5)))?;
                 let from = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))?;
                 let to = self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5))?;
-                match (from, to) {
-                    (Some(from), Some(to)) => sh.vfs.rename(&from, &to),
-                    _ => Ok(ERRNO_INVAL),
+                let (Some(from), Some(to)) = (from, to) else { return Ok(ERRNO_INVAL) };
+                let rc = sh.vfs.rename(&from, &to)?;
+                // This process's descriptions of what moved go with it
+                if rc == vfs::ERRNO_SUCCESS {
+                    for &i in self.table.files.values() {
+                        if let Some(next) = vfs::moved_path(&sh.descs[i].path, &from, &to) {
+                            sh.descs[i].path = next;
+                        }
+                    }
                 }
+                Ok(rc)
             }
             ("wasi_snapshot_preview1", "path_readlink") => {
                 sh.charge_host(inst, u64::from(u(2)))?;

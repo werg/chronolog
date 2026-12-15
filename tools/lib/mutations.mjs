@@ -5,8 +5,18 @@ import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
 const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 120, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 257 }
-const rustSource = /^protocols\/(?:src|abi\/src)\/(?:[\w-]+\/)*[\w-]+\.rs$/u
-const rustSuite = /^protocols\/tests\/\w+\.rs$/u
+/**
+ * The Rust workspaces cases run in: a case's source and its suite (an integration test file) lie in
+ * one, whose `package` (when set) holds the test.
+ */
+export const RUST_WORKSPACES = [
+  { root: 'protocols', source: /^protocols\/(?:src|abi\/src)\/(?:[\w-]+\/)*[\w-]+\.rs$/u, suite: /^protocols\/tests\/\w+\.rs$/u, package: null },
+  // The proof host's file namespace and its parity vector (proofs/wasi/fixtures/vfs-moves.json)
+  { root: 'proofs/wasi', source: /^proofs\/wasi\/core\/src\/(?:[\w-]+\/)*[\w-]+\.rs$/u, suite: /^proofs\/wasi\/core\/tests\/\w+\.rs$/u, package: 'chronolog-wasi-proof-core' },
+]
+
+/** The workspace a Rust suite runs in, or null. */
+export const rustWorkspaceOf = suite => RUST_WORKSPACES.find(w => w.suite.test(suite)) ?? null
 
 /** A case whose suite is a Rust integration test file runs through cargo, its test name the filter. */
 export const isCargoCase = c => typeof c.suite === 'string' && c.suite.endsWith('.rs')
@@ -62,7 +72,7 @@ export function inventory(directory = join(root, 'tools/mutations')) {
       const proof = group === 'proofs'
       const validTarget = proof
         ? /^specs\/lean\/\w+\.lean$/u.test(source) && typeof c.diagnostic === 'string' && c.diagnostic.trim()
-        : isCargoCase(c) ? rustSource.test(source) && rustSuite.test(suite)
+        : isCargoCase(c) ? rustWorkspaceOf(suite)?.source.test(source) === true
         : (/^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) ||
             source === 'packages/materializer/src/std-programs.generated.ts') &&
           /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)

@@ -28,6 +28,7 @@ pub const ERRNO_NOSYS: u32 = 52;
 pub const ERRNO_NOTDIR: u32 = 54;
 pub const ERRNO_NOTEMPTY: u32 = 55;
 pub const ERRNO_ROFS: u32 = 69;
+pub const ERRNO_XDEV: u32 = 75;
 
 pub const DEVICE_NAMES: [&str; 6] = ["full", "null", "stderr", "stdin", "stdout", "zero"];
 
@@ -121,6 +122,9 @@ pub struct OverlayNode {
     pub bytes: Rc<Vec<u8>>,
     pub target: Option<String>,
     pub updated_at_ms: i64,
+    /// The run's phase that wrote it on the drive (`rename`): only the current phase's nodes are
+    /// staged with it. `None` in `/tmp`.
+    pub phase: Option<i64>,
 }
 
 /// `DemandVfs.stat`'s result.
@@ -205,6 +209,78 @@ fn split(raw: &str) -> Option<(Ns, String)> {
     pick("/mnt", Ns::Mnt).or_else(|| pick("/pkg", Ns::Pkg)).or_else(|| pick("/dev", Ns::Dev)).or_else(|| pick("/tmp", Ns::Tmp))
 }
 
+/// `movedPath`: `path` moved along with `from` to `to` (`from` itself or a path below it), or `None`.
+pub fn moved_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        Some(String::from(to))
+    } else if path.starts_with(from) && path.as_bytes().get(from.len()) == Some(&b'/') {
+        Some(alloc::format!("{to}{}", &path[from.len()..]))
+    } else {
+        None
+    }
+}
+
+/// `committedPathOf`: where the entry a run sees at `path` stood in the committed tree, its moves
+/// undone; `None` when no committed entry is there (a move took it away or put another there).
+pub fn committed_path_of(moves: &[(String, String)], path: &str) -> Option<String> {
+    let mut path = String::from(path);
+    for (from, to) in moves.iter().rev() {
+        if let Some(back) = moved_path(&path, to, from) {
+            path = back;
+        } else if moved_path(&path, from, to).is_some() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// `movedInNames`: the names the run's moves put in its directory `dir`, each where the later
+/// moves left it.
+pub fn moved_in_names(moves: &[(String, String)], dir: &str) -> Vec<String> {
+    let prefix = if dir == "/" { String::from("/") } else { alloc::format!("{dir}/") };
+    let mut names = Vec::new();
+    for (i, (_, first)) in moves.iter().enumerate() {
+        let mut path = Some(first.clone());
+        for (from, to) in &moves[i + 1..] {
+            let Some(p) = path.take() else { break };
+            path = match moved_path(&p, from, to) {
+                Some(next) => Some(next),
+                None if p == *to => None,
+                None => Some(p),
+            };
+        }
+        if let Some(p) = path {
+            if p.starts_with(&prefix) && !p[prefix.len()..].contains('/') {
+                names.push(String::from(&p[prefix.len()..]));
+            }
+        }
+    }
+    names
+}
+
+/// `moveKeys`: a rename's effect on a run's paths: what stood at or below `to` goes, what stood at
+/// or below `from` moves there.
+pub fn move_keys<V>(paths: &mut BTreeMap<String, V>, from: &str, to: &str) {
+    let keys: Vec<String> = paths.keys().filter(|k| moved_path(k, from, to).is_some() || moved_path(k, to, to).is_some()).cloned().collect();
+    let mut moved = Vec::new();
+    for key in keys {
+        let value = paths.remove(&key);
+        if let (Some(next), Some(value)) = (moved_path(&key, from, to), value) {
+            moved.push((next, value));
+        }
+    }
+    for (key, value) in moved {
+        paths.insert(key, value);
+    }
+}
+
+/// `moveKeys` over a set of paths.
+pub fn move_set(paths: &mut BTreeSet<String>, from: &str, to: &str) {
+    let mut map: BTreeMap<String, ()> = core::mem::take(paths).into_iter().map(|p| (p, ())).collect();
+    move_keys(&mut map, from, to);
+    *paths = map.into_keys().collect();
+}
+
 fn missing(what: &str, key: &str) -> Stop {
     Stop::Fault(alloc::format!("WITNESS_MISSING: {what} {key}"))
 }
@@ -222,6 +298,16 @@ pub struct Vfs {
     pub read_entries: BTreeMap<String, Option<String>>,
     pub read_dirs: BTreeMap<String, String>,
     next_ino: i64,
+    // A drive rename of a directory, or of a file the drive holds as the phase begins, moves it by
+    // reference: the commands for what the run did before it (its phase) are sealed, then a
+    // `move` is staged. Committed lookups and listings translate through the run's moves.
+    moves: Vec<(String, String)>,
+    phase: i64,
+    /// The current phase's deletes: those of `mnt_deleted` the phase made.
+    phase_deleted: BTreeSet<String>,
+    sealed: Vec<Json>,
+    sealed_present: BTreeSet<String>,
+    sealed_gone: BTreeSet<String>,
 }
 
 impl Default for Vfs {
@@ -233,7 +319,7 @@ impl Default for Vfs {
 impl Vfs {
     pub fn new(drive: DriveWitness, packages: Vec<String>, path_inodes: bool, time_ms: i64) -> Vfs {
         let mut tmp_nodes = BTreeMap::new();
-        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: time_ms });
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: time_ms, phase: None });
         Vfs {
             drive,
             packages,
@@ -245,6 +331,12 @@ impl Vfs {
             read_entries: BTreeMap::new(),
             read_dirs: BTreeMap::new(),
             next_ino: 1_000_000,
+            moves: Vec::new(),
+            phase: 0,
+            phase_deleted: BTreeSet::new(),
+            sealed: Vec::new(),
+            sealed_present: BTreeSet::new(),
+            sealed_gone: BTreeSet::new(),
         }
     }
 
@@ -269,19 +361,36 @@ impl Vfs {
         self.drive.entries.get(sub).cloned().ok_or_else(|| missing("entry", sub))
     }
 
-    fn prolly_children(&self, dir: &str) -> Result<Vec<String>, Stop> {
-        if !self.drive.mounted {
-            return Ok(Vec::new());
+    /// The committed names of the run's directory `dir`, listed and recorded where it stood (none
+    /// when no committed entry is there).
+    fn prolly_children(&mut self, dir: &str) -> Result<Vec<String>, Stop> {
+        let Some(at) = committed_path_of(&self.moves, dir) else { return Ok(Vec::new()) };
+        let names = if self.drive.mounted { self.drive.dirs.get(&at).cloned().ok_or_else(|| missing("listing", &at))? } else { Vec::new() };
+        if !self.read_dirs.contains_key(&at) {
+            let list = Json::Array(names.iter().map(|n| Json::Str(n.clone())).collect());
+            self.read_dirs.insert(at, digest_str(&list.canonical_string()));
         }
-        self.drive.dirs.get(dir).cloned().ok_or_else(|| missing("listing", dir))
+        Ok(names)
     }
 
+    /// The committed entry the run sees at `sub`, looked up and recorded where it stood before the
+    /// run's moves.
     pub fn record_mnt_read(&mut self, sub: &str) -> Result<Option<VfsEntry>, Stop> {
-        let entry = self.prolly_get(sub)?;
-        if !self.read_entries.contains_key(sub) {
-            self.read_entries.insert(String::from(sub), vfs_entry_digest(entry.as_ref()));
+        let Some(at) = committed_path_of(&self.moves, sub) else { return Ok(None) };
+        let entry = self.prolly_get(&at)?;
+        if !self.read_entries.contains_key(&at) {
+            self.read_entries.insert(at, vfs_entry_digest(entry.as_ref()));
         }
         Ok(entry)
+    }
+
+    /// Whether the drive holds `sub` as the current phase begins: the committed tree, moved, and
+    /// what sealed phases put there or took away.
+    fn at_phase_start(&mut self, sub: &str) -> Result<bool, Stop> {
+        if self.sealed_gone.contains(sub) {
+            return Ok(false);
+        }
+        Ok(self.sealed_present.contains(sub) || self.record_mnt_read(sub)?.is_some())
     }
 
     fn mnt_deleted_anc(&self, sub: &str) -> bool {
@@ -500,10 +609,12 @@ impl Vfs {
                 }
                 let mut by_name: BTreeMap<String, (NodeKind, i64)> = BTreeMap::new();
                 if !self.mnt_deleted_anc(&sub) {
-                    let names = self.prolly_children(&sub)?;
-                    if !self.read_dirs.contains_key(&sub) {
-                        let list = Json::Array(names.iter().map(|n| Json::Str(n.clone())).collect());
-                        self.read_dirs.insert(sub.clone(), digest_str(&list.canonical_string()));
+                    let mut names = self.prolly_children(&sub)?;
+                    // The names the run's moves put there, after the committed ones
+                    for name in moved_in_names(&self.moves, &sub) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
                     }
                     for name in &names {
                         let child = if sub == "/" { alloc::format!("/{name}") } else { alloc::format!("{sub}/{name}") };
@@ -556,11 +667,13 @@ impl Vfs {
                 self.next_ino - 1
             }
         };
-        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, target: None, updated_at_ms: self.time_ms };
+        let phase = (ns == Ns::Mnt).then_some(self.phase);
+        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, target: None, updated_at_ms: self.time_ms, phase };
         if ns == Ns::Tmp {
             self.tmp_nodes.insert(sub, node);
         } else {
             self.mnt_deleted.remove(&sub);
+            self.phase_deleted.remove(&sub);
             self.mnt_overlay.insert(sub, node);
         }
         Ok(ERRNO_SUCCESS)
@@ -585,11 +698,13 @@ impl Vfs {
             _ => {}
         }
         self.next_ino += 1;
-        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: self.time_ms };
+        let phase = (ns == Ns::Mnt).then_some(self.phase);
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: self.time_ms, phase };
         if ns == Ns::Tmp {
             self.tmp_nodes.insert(sub, node);
         } else {
             self.mnt_deleted.remove(&sub);
+            self.phase_deleted.remove(&sub);
             self.mnt_overlay.insert(sub, node);
         }
         Ok(ERRNO_SUCCESS)
@@ -621,38 +736,97 @@ impl Vfs {
             self.tmp_nodes.remove(&sub);
         } else {
             self.mnt_overlay.remove(&sub);
-            self.mnt_deleted.insert(sub);
+            self.mnt_deleted.insert(sub.clone());
+            self.phase_deleted.insert(sub);
         }
         Ok(ERRNO_SUCCESS)
     }
 
+    /// `rename`: within `/tmp` or within the drive (between them EXDEV). A directory moves whole:
+    /// in `/tmp` its nodes are rekeyed; on the drive, as is a file the drive holds as the phase
+    /// begins, it moves by reference (the phase's commands are sealed, then a `move` is staged). A
+    /// file the current phase wrote moves with its bytes.
     pub fn rename(&mut self, from_raw: &str, to_raw: &str) -> Result<u32, Stop> {
-        let (Some((from_ns, _)), Some((to_ns, _))) = (split(from_raw), split(to_raw)) else { return Ok(ERRNO_INVAL) };
-        if from_ns != to_ns || (from_ns != Ns::Tmp && from_ns != Ns::Mnt) {
+        let (Some((from_ns, from)), Some((to_ns, to))) = (split(from_raw), split(to_raw)) else { return Ok(ERRNO_INVAL) };
+        let writable = |ns: Ns| ns == Ns::Tmp || ns == Ns::Mnt;
+        if from_ns != to_ns {
+            return Ok(if writable(from_ns) && writable(to_ns) { ERRNO_XDEV } else { ERRNO_ROFS });
+        }
+        if !writable(from_ns) {
             return Ok(ERRNO_ROFS);
         }
-        let Some(st) = self.stat(from_raw)? else { return Ok(ERRNO_NOENT) };
-        if st.kind == NodeKind::File {
-            let bytes = match self.open_committed(from_raw)? {
-                // `readRange(0, st.size)`: zero-padded or cut to the stat size.
-                Some(mut b) => {
-                    b.resize(st.size.max(0) as usize, 0);
-                    b
-                }
-                None => self.read_overlay(from_raw),
-            };
-            let rc = self.write_file(to_raw, bytes, st.mode)?;
-            if rc != ERRNO_SUCCESS {
-                return Ok(rc);
-            }
-            return self.unlink(from_raw, false);
+        if from == "/" || to == "/" {
+            return Ok(ERRNO_ACCES);
         }
-        Ok(ERRNO_NOSYS)
+        let Some(st) = self.stat(from_raw)? else { return Ok(ERRNO_NOENT) };
+        if from == to {
+            return Ok(ERRNO_SUCCESS);
+        }
+        let dst = self.stat(to_raw)?;
+        if st.kind == NodeKind::Dir {
+            if from_ns == Ns::Mnt && !self.drive.mounted {
+                return Ok(ERRNO_NOSYS);
+            }
+            if matches!(&dst, Some(d) if d.kind != NodeKind::Dir) {
+                return Ok(ERRNO_NOTDIR);
+            }
+            if to.starts_with(&alloc::format!("{from}/")) {
+                return Ok(ERRNO_INVAL);
+            }
+            if dst.is_some() && self.readdir(to_raw)?.is_some_and(|c| !c.is_empty()) {
+                return Ok(ERRNO_NOTEMPTY);
+            }
+        } else if st.kind != NodeKind::File {
+            return Ok(ERRNO_NOSYS);
+        } else if matches!(&dst, Some(d) if d.kind == NodeKind::Dir) {
+            return Ok(ERRNO_ISDIR);
+        }
+        if dst.is_none() {
+            let parent = parent_of(&to);
+            let parent_full = alloc::format!("/{}{}", ns_name(to_ns), if parent == "/" { "" } else { &parent });
+            match self.stat(&parent_full)? {
+                None => return Ok(ERRNO_NOENT),
+                Some(p) if p.kind != NodeKind::Dir => return Ok(ERRNO_NOTDIR),
+                _ => {}
+            }
+        }
+        if st.kind == NodeKind::Dir && from_ns == Ns::Tmp {
+            move_keys(&mut self.tmp_nodes, &from, &to);
+            return Ok(ERRNO_SUCCESS);
+        }
+        let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains(&from));
+        if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {
+            self.seal()?;
+            let mut args = alloc::vec![(String::from("from"), Json::Str(from.clone())), (String::from("to"), Json::Str(to.clone()))];
+            if dst.is_some() {
+                args.push((String::from("overwrite"), Json::Bool(true)));
+            }
+            self.sealed.push(Json::Object(alloc::vec![(String::from("command"), Json::Str(String::from("move"))), (String::from("arguments"), Json::Object(args))]));
+            move_keys(&mut self.mnt_overlay, &from, &to);
+            move_set(&mut self.mnt_deleted, &from, &to);
+            move_set(&mut self.sealed_present, &from, &to);
+            move_set(&mut self.sealed_gone, &from, &to);
+            self.moves.push((from, to));
+            return Ok(ERRNO_SUCCESS);
+        }
+        let bytes = match self.open_committed(from_raw)? {
+            // `readRange(0, st.size)`: zero-padded or cut to the stat size.
+            Some(mut b) => {
+                b.resize(st.size.max(0) as usize, 0);
+                b
+            }
+            None => self.read_overlay(from_raw),
+        };
+        let rc = self.write_file(to_raw, bytes, st.mode)?;
+        if rc != ERRNO_SUCCESS {
+            return Ok(rc);
+        }
+        self.unlink(from_raw, false)
     }
 
-    /// `stagedVfsCommands`: the drive commands a replica applies. A deleted path counts only if it
-    /// is committed, which the run observes (and records) here.
-    pub fn staged_commands(&mut self) -> Result<Vec<Json>, Stop> {
+    /// The commands for what the run did on the drive in its current phase. A deleted path counts
+    /// only if the drive holds it as the phase begins, which the run observes (and records) here.
+    fn phase_commands(&mut self) -> Result<Vec<Json>, Stop> {
         let mut cmds = Vec::new();
         let cmd = |command: &str, args: Vec<(&str, Json)>| {
             Json::Object(alloc::vec![
@@ -661,18 +835,19 @@ impl Vfs {
             ])
         };
         let len16 = |s: &str| s.encode_utf16().count();
-        let mut deleted: Vec<String> = self.mnt_deleted.iter().cloned().collect();
+        let mut deleted: Vec<String> = self.phase_deleted.iter().cloned().collect();
         deleted.sort_by(|a, b| len16(b).cmp(&len16(a)).then_with(|| if js_cmp(a, b) == core::cmp::Ordering::Less { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }));
         for p in deleted {
             if self.mnt_overlay.contains_key(&p) {
                 continue;
             }
-            if self.record_mnt_read(&p)?.is_none() {
+            if !self.at_phase_start(&p)? {
                 continue;
             }
             cmds.push(cmd("delete", alloc::vec![("path", Json::Str(p))]));
         }
-        let mut entries: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().collect();
+        let phase = Some(self.phase);
+        let mut entries: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().filter(|(_, n)| n.phase == phase).collect();
         entries.sort_by(|a, b| js_cmp(a.0, b.0));
         let mut dirs: Vec<&(&String, &OverlayNode)> = entries.iter().filter(|(_, n)| n.kind == NodeKind::Dir).collect();
         dirs.sort_by(|a, b| len16(a.0).cmp(&len16(b.0)).then_with(|| js_cmp(a.0, b.0)));
@@ -688,6 +863,32 @@ impl Vfs {
                 alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes))), ("mode", Json::Int(e.mode))],
             ));
         }
+        Ok(cmds)
+    }
+
+    /// Stage the phase's commands, and begin the next phase on the drive they leave.
+    fn seal(&mut self) -> Result<(), Stop> {
+        let cmds = self.phase_commands()?;
+        self.sealed.extend(cmds);
+        for p in core::mem::take(&mut self.phase_deleted) {
+            self.sealed_present.remove(&p);
+            self.sealed_gone.insert(p);
+        }
+        let phase = Some(self.phase);
+        for (p, n) in &self.mnt_overlay {
+            if n.phase == phase {
+                self.sealed_gone.remove(p);
+                self.sealed_present.insert(p.clone());
+            }
+        }
+        self.phase += 1;
+        Ok(())
+    }
+
+    /// `stagedVfsCommands`: the drive commands a replica applies, sealed phases first.
+    pub fn staged_commands(&mut self) -> Result<Vec<Json>, Stop> {
+        let mut cmds = self.sealed.clone();
+        cmds.extend(self.phase_commands()?);
         Ok(cmds)
     }
 }

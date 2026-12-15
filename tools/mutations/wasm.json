@@ -2134,5 +2134,157 @@
     "replace": "    index = (words << 2) + 1\n",
     "suite": "packages/canonical/src/equal-bytes.test.ts",
     "test": "compares bytes equal at any alignment and any length, and unequal at any one changed byte"
+  },
+  {
+    "id": "wasm-oneshot-move-across-tmp-rofs",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (from.ns !== to.ns) return writable(from.ns) && writable(to.ns) ? ERRNO_XDEV : ERRNO_ROFS",
+    "replace": "if (from.ns !== to.ns) return ERRNO_ROFS",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run and the proof host answer the shared vector of drive moves alike: each answer, the staged commands, the reads and what they look at"
+  },
+  {
+    "id": "wasm-oneshot-move-into-itself",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL",
+    "replace": "if (to.sub === from.sub + '/') return ERRNO_INVAL",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot descriptor goes with what a rename moves, and stays where it was when the rename is refused"
+  },
+  {
+    "id": "wasm-oneshot-move-onto-nonempty",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (dst !== null && (this.readdir(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY",
+    "replace": "if (dst !== null && (this.readdir(toRaw)?.length ?? 0) > 9) return ERRNO_NOTEMPTY",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads"
+  },
+  {
+    "id": "wasm-oneshot-move-reads-unmoved",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    const at = committedPathOf(this.#moves, vfsPath)\n    if (at === null) return null\n    const entry = this.#prollyGet(at)",
+    "replace": "    const at: string | null = vfsPath\n    if (at === null) return null\n    const entry = this.#prollyGet(at)",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads"
+  },
+  {
+    "id": "wasm-oneshot-move-lists-unmoved",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "for (const name of movedInNames(this.#moves, s.sub)) if (!names.includes(name)) names.push(name)",
+    "replace": "for (const name of movedInNames([], s.sub)) if (!names.includes(name)) names.push(name)",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads"
+  },
+  {
+    "id": "wasm-oneshot-move-restages-sealed",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "const entries = [...this.mntOverlay.entries()].filter(([, n]) => n.phase === this.#phase)",
+    "replace": "const entries = [...this.mntOverlay.entries()]",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads"
+  },
+  {
+    "id": "wasm-oneshot-move-forgets-sealed",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "return !this.#sealedGone.has(sub) && (this.#sealedPresent.has(sub) || this.#recordMntRead(sub) !== null)",
+    "replace": "return this.#recordMntRead(sub) !== null",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads"
+  },
+  {
+    "id": "wasm-oneshot-move-copies-committed",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (from.ns === 'mnt' && (st.kind === 'dir' || (this.#treeRoot !== null && !phaseOwns && this.#atPhaseStart(from.sub)))) {",
+    "replace": "if (from.ns === 'mnt' && (st.kind === 'dir' || (this.#treeRoot !== null && phaseOwns))) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads"
+  },
+  {
+    "id": "wasm-oneshot-move-without-tree",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (from.ns === 'mnt' && this.#treeRoot === null) return ERRNO_NOSYS",
+    "replace": "if (from.ns === 'pkg' && this.#treeRoot === null) return ERRNO_NOSYS",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot run and the proof host answer the shared vector of drive moves alike: each answer, the staged commands, the reads and what they look at"
+  },
+  {
+    "id": "wasm-oneshot-move-fd-stays",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path",
+    "replace": "if (rc === ERRNO_INVAL) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "a one-shot descriptor goes with what a rename moves, and stays where it was when the rename is refused"
+  },
+  {
+    "id": "wasm-proof-move-across-tmp-rofs",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "return Ok(if writable(from_ns) && writable(to_ns) { ERRNO_XDEV } else { ERRNO_ROFS });",
+    "replace": "return Ok(ERRNO_ROFS);",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-into-itself",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "if to.starts_with(&alloc::format!(\"{from}/\")) {",
+    "replace": "if to == alloc::format!(\"{from}/\") {",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-onto-nonempty",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "if dst.is_some() && self.readdir(to_raw)?.is_some_and(|c| !c.is_empty()) {",
+    "replace": "if dst.is_some() && self.readdir(to_raw)?.is_some_and(|c| c.len() > 9) {",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-reads-unmoved",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "let Some(at) = committed_path_of(&self.moves, sub) else { return Ok(None) };",
+    "replace": "let Some(at) = committed_path_of(&[], sub) else { return Ok(None) };",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-lists-unmoved",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "for name in moved_in_names(&self.moves, &sub) {",
+    "replace": "for name in moved_in_names(&[], &sub) {",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-restages-sealed",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": ".filter(|(_, n)| n.phase == phase).collect();",
+    "replace": ".filter(|(_, n)| n.phase.is_some() || phase.is_some()).collect();",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-forgets-sealed",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "Ok(self.sealed_present.contains(sub) || self.record_mnt_read(sub)?.is_some())",
+    "replace": "Ok(self.record_mnt_read(sub)?.is_some())",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-copies-committed",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {",
+    "replace": "if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && phase_owns)) {",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-proof-move-without-tree",
+    "source": "proofs/wasi/core/src/vfs.rs",
+    "find": "if from_ns == Ns::Mnt && !self.drive.mounted {",
+    "replace": "if from_ns == Ns::Pkg && !self.drive.mounted {",
+    "suite": "proofs/wasi/core/tests/vfs_moves.rs",
+    "test": "drive_moves_match_the_one_shot_runtime"
   }
 ]

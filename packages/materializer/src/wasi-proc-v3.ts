@@ -25,8 +25,9 @@ import {
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  digestStr, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
-  readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
+  committedPathOf, digestStr, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
+  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
+  type CommittedVfsFile, type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
@@ -178,6 +179,7 @@ const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
+const ERRNO_XDEV = 75
 
 // Per-invocation character devices. No host device paths or ambient entropy.
 const DEVICE_INODES: Readonly<Record<string, number>> = { chronolog: 27, full: 21, null: 22, stderr: 23, stdin: 24, stdout: 25, zero: 26 }
@@ -657,6 +659,8 @@ interface OverlayNode {
   bytes: Uint8Array
   target?: string
   updatedAtMs: number
+  /** The run's phase that wrote it on the drive (`DemandVfs.rename`): only the current phase's nodes are staged with it. */
+  phase?: number
 }
 
 function normPath(raw: string): string | null {
@@ -680,7 +684,8 @@ function parentOf(p: string): string {
   return idx <= 0 ? '/' : p.slice(0, idx)
 }
 
-class DemandVfs {
+/** The one-shot file namespace. Exported for the proof host's parity vector (proofs/wasi/fixtures/vfs-moves.json). */
+export class DemandVfs {
   readonly #cas: ContentAddressedStore
   readonly #partition: CasPartition | 'any'
   readonly #treeRoot: string | null
@@ -695,6 +700,19 @@ class DemandVfs {
   readonly readDirs = new Map<string, string>()
   readonly #committed = new Map<string, VfsEntry | null>()
   #nextIno = 1_000_000
+  // A drive rename of a directory, or of a file the drive holds as the phase began, moves it by
+  // reference: the commands for what the run did before it (its phase) are sealed, then a `move`
+  // is staged, as a resident step does (docs/WASI_PROCESSES.md). Committed lookups and listings
+  // translate through the run's moves; what sealed phases put on the drive or took away decides
+  // what a later delete stages.
+  readonly #moves: DriveMove[] = []
+  #phase = 0
+  /** The current phase's deletes: those of `mntDeleted` the phase made. */
+  readonly #phaseDeleted = new Set<string>()
+  readonly #sealed: DriveCommand[] = []
+  readonly #sealedBlobs: Uint8Array[] = []
+  readonly #sealedPresent = new Set<string>()
+  readonly #sealedGone = new Set<string>()
 
   constructor(options: {
     readonly cas: ContentAddressedStore
@@ -725,15 +743,27 @@ class DemandVfs {
     return entry
   }
 
+  /** The committed names of the run's directory `vfsDir`, read where it stood (none when no committed entry is there). */
   #prollyChildren(vfsDir: string): string[] {
-    if (this.#treeRoot === null) return []
-    return getCommittedVfsChildren(this.#cas, this.#treeRoot, vfsDir, this.#partition, this.#onMissing)
+    const at = committedPathOf(this.#moves, vfsDir)
+    if (at === null) return []
+    const names = this.#treeRoot === null ? [] : getCommittedVfsChildren(this.#cas, this.#treeRoot, at, this.#partition, this.#onMissing)
+    if (!this.readDirs.has(at)) this.readDirs.set(at, digestStr(canonicalJson(names)))
+    return names
   }
 
+  /** The committed entry the run sees at `vfsPath`, looked up and recorded where it stood before the run's moves. */
   #recordMntRead(vfsPath: string): VfsEntry | null {
-    const entry = this.#prollyGet(vfsPath)
-    if (!this.readEntries.has(vfsPath)) this.readEntries.set(vfsPath, vfsEntryDigest(entry))
+    const at = committedPathOf(this.#moves, vfsPath)
+    if (at === null) return null
+    const entry = this.#prollyGet(at)
+    if (!this.readEntries.has(at)) this.readEntries.set(at, vfsEntryDigest(entry))
     return entry
+  }
+
+  /** Whether the drive holds `sub` as the current phase begins: the committed tree, moved, and what sealed phases put there or took away. */
+  #atPhaseStart(sub: string): boolean {
+    return !this.#sealedGone.has(sub) && (this.#sealedPresent.has(sub) || this.#recordMntRead(sub) !== null)
   }
 
   openCommitted(rawPath: string): CommittedVfsFile | undefined {
@@ -835,8 +865,9 @@ class DemandVfs {
     if (st === null || st.kind !== 'dir') return null
     const byName = new Map<string, { kind: 'file' | 'dir' | 'symlink'; ino: number }>()
     if (!this.#mntDeletedAnc(s.sub)) {
-      const names = this.#prollyChildren(s.sub)
-      if (!this.readDirs.has(s.sub)) this.readDirs.set(s.sub, digestStr(canonicalJson(names)))
+      const names = [...this.#prollyChildren(s.sub)]
+      // The names the run's moves put there, after the committed ones
+      for (const name of movedInNames(this.#moves, s.sub)) if (!names.includes(name)) names.push(name)
       for (const name of names) {
         const childSub = s.sub === '/' ? `/${name}` : `${s.sub}/${name}`
         if (this.mntDeleted.has(childSub) && !this.mntOverlay.has(childSub)) continue
@@ -868,8 +899,11 @@ class DemandVfs {
     const cur = this.stat(rawPath)
     if (cur !== null && cur.kind === 'dir') return ERRNO_ISDIR
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: cur?.mode ?? mode, bytes, updatedAtMs: this.#timeMs })
-    if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
+    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: cur?.mode ?? mode, bytes, updatedAtMs: this.#timeMs, ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    if (s.ns === 'mnt') {
+      this.mntDeleted.delete(s.sub)
+      this.#phaseDeleted.delete(s.sub)
+    }
     return ERRNO_SUCCESS
   }
 
@@ -884,8 +918,11 @@ class DemandVfs {
     if (pst === null) return ERRNO_NOENT
     if (pst.kind !== 'dir') return ERRNO_NOTDIR
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    map.set(s.sub, { kind: 'dir', ino: this.#nextIno++, mode, bytes: new Uint8Array(0), updatedAtMs: this.#timeMs })
-    if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
+    map.set(s.sub, { kind: 'dir', ino: this.#nextIno++, mode, bytes: new Uint8Array(0), updatedAtMs: this.#timeMs, ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
+    if (s.ns === 'mnt') {
+      this.mntDeleted.delete(s.sub)
+      this.#phaseDeleted.delete(s.sub)
+    }
     return ERRNO_SUCCESS
   }
 
@@ -907,37 +944,77 @@ class DemandVfs {
     } else {
       this.mntOverlay.delete(s.sub)
       this.mntDeleted.add(s.sub)
+      this.#phaseDeleted.add(s.sub)
     }
     return ERRNO_SUCCESS
   }
 
+  /**
+   * Rename within `/tmp` or within the drive (between them EXDEV: the caller copies). A directory
+   * moves whole: in `/tmp` its nodes are rekeyed; on the drive, as is a file the drive holds as the
+   * phase begins, it moves by reference (the phase's commands are sealed, then a `move` is staged).
+   * A file the current phase wrote moves with its bytes. Refused as a resident step refuses it: a
+   * directory onto a file (NOTDIR), onto a non-empty directory (NOTEMPTY), below itself (INVAL), a
+   * drive directory without a drive tree (NOSYS).
+   */
   rename(fromRaw: string, toRaw: string): number {
     const from = this.#split(fromRaw)
     const to = this.#split(toRaw)
     if (from === null || to === null) return ERRNO_INVAL
-    if (from.ns !== to.ns || (from.ns !== 'tmp' && from.ns !== 'mnt')) return ERRNO_ROFS
+    const writable = (ns: string) => ns === 'tmp' || ns === 'mnt'
+    if (from.ns !== to.ns) return writable(from.ns) && writable(to.ns) ? ERRNO_XDEV : ERRNO_ROFS
+    if (!writable(from.ns)) return ERRNO_ROFS
+    if (from.sub === '/' || to.sub === '/') return ERRNO_ACCES
     const st = this.stat(fromRaw)
     if (st === null) return ERRNO_NOENT
-    if (st.kind === 'file') {
-      const committed = this.openCommitted(fromRaw)
-      const bytes = committed === undefined ? this.readOverlay(fromRaw) : readCommittedVfsFile(committed)
-      const rc = this.writeFile(toRaw, bytes, st.mode)
-      if (rc !== ERRNO_SUCCESS) return rc
-      return this.unlink(fromRaw, false)
+    if (from.sub === to.sub) return ERRNO_SUCCESS
+    const dst = this.stat(toRaw)
+    if (st.kind === 'dir') {
+      if (from.ns === 'mnt' && this.#treeRoot === null) return ERRNO_NOSYS
+      if (dst !== null && dst.kind !== 'dir') return ERRNO_NOTDIR
+      if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL
+      if (dst !== null && (this.readdir(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY
+    } else if (st.kind !== 'file') {
+      return ERRNO_NOSYS
+    } else if (dst?.kind === 'dir') {
+      return ERRNO_ISDIR
     }
-    return ERRNO_NOSYS
+    if (dst === null) {
+      const parent = parentOf(to.sub)
+      const pst = this.stat(`/${to.ns}${parent === '/' ? '' : parent}`)
+      if (pst === null) return ERRNO_NOENT
+      if (pst.kind !== 'dir') return ERRNO_NOTDIR
+    }
+    if (st.kind === 'dir' && from.ns === 'tmp') {
+      moveKeys(this.tmpNodes, from.sub, to.sub)
+      return ERRNO_SUCCESS
+    }
+    const node = from.ns === 'mnt' ? this.mntOverlay.get(from.sub) : undefined
+    const phaseOwns = node?.phase === this.#phase || this.#phaseDeleted.has(from.sub)
+    if (from.ns === 'mnt' && (st.kind === 'dir' || (this.#treeRoot !== null && !phaseOwns && this.#atPhaseStart(from.sub)))) {
+      this.#seal()
+      this.#sealed.push({ command: 'move', arguments: { from: from.sub, to: to.sub, ...(dst !== null ? { overwrite: true } : {}) } })
+      this.#moves.push({ from: from.sub, to: to.sub })
+      for (const keys of [this.mntOverlay, this.mntDeleted, this.#sealedPresent, this.#sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(keys, from.sub, to.sub)
+      return ERRNO_SUCCESS
+    }
+    const committed = this.openCommitted(fromRaw)
+    const bytes = committed === undefined ? this.readOverlay(fromRaw) : readCommittedVfsFile(committed)
+    const rc = this.writeFile(toRaw, bytes, st.mode)
+    if (rc !== ERRNO_SUCCESS) return rc
+    return this.unlink(fromRaw, false)
   }
 
-  /** The drive commands this run stages; `blobs` receives the files recorded by reference. */
-  stagedVfsCommands(blobs: Uint8Array[]): readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[] {
-    const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
-    for (const p of [...this.mntDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
+  /** The commands for what the run did on the drive in its current phase; `blobs` receives the files recorded by reference. */
+  #phaseCommands(blobs: Uint8Array[]): DriveCommand[] {
+    const cmds: DriveCommand[] = []
+    for (const p of [...this.#phaseDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
       if (this.mntOverlay.has(p)) continue
-      // Whether the run deletes a committed path depends on the drive: record the lookup.
-      if (this.#recordMntRead(p) === null) continue
+      // Whether the run deletes a path depends on the drive: a committed lookup is recorded.
+      if (!this.#atPhaseStart(p)) continue
       cmds.push({ command: 'delete', arguments: { path: p } })
     }
-    const entries = [...this.mntOverlay.entries()]
+    const entries = [...this.mntOverlay.entries()].filter(([, n]) => n.phase === this.#phase)
     const byPath = (a: [string, OverlayNode], b: [string, OverlayNode]) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
     for (const [p, e] of entries.filter(([, n]) => n.kind === 'dir').sort((a, b) => a[0].length - b[0].length || byPath(a, b))) {
       cmds.push({ command: 'mkdir', arguments: { path: p, mode: e.mode } })
@@ -951,9 +1028,29 @@ class DemandVfs {
     // A writeTree makes the directories above its files: a mkdir of one of them, of its mode, is not staged.
     const made = driveTreeDirs(trees)
     const kept = cmds.filter(c => c.command !== 'mkdir' || c.arguments.mode !== 0o755 || !made.has(c.arguments.path as string))
-    cmds.length = 0
-    cmds.push(...kept, ...driveTreeCommands(trees, blobs), ...writes)
-    return cmds
+    return [...kept, ...driveTreeCommands(trees, blobs), ...writes]
+  }
+
+  /** Stage the phase's commands, and begin the next phase on the drive they leave. */
+  #seal(): void {
+    this.#sealed.push(...this.#phaseCommands(this.#sealedBlobs))
+    for (const p of this.#phaseDeleted) {
+      this.#sealedGone.add(p)
+      this.#sealedPresent.delete(p)
+    }
+    for (const [p, node] of this.mntOverlay) {
+      if (node.phase !== this.#phase) continue
+      this.#sealedPresent.add(p)
+      this.#sealedGone.delete(p)
+    }
+    this.#phaseDeleted.clear()
+    this.#phase++
+  }
+
+  /** The drive commands this run stages, sealed phases first; `blobs` receives the files recorded by reference. */
+  stagedVfsCommands(blobs: Uint8Array[]): readonly DriveCommand[] {
+    blobs.push(...this.#sealedBlobs)
+    return [...this.#sealed, ...this.#phaseCommands(blobs)]
   }
 
   /** Snapshot read sets (excluding paths created/modified purely inside overlay before any prior read). */
@@ -1150,7 +1247,8 @@ const RUN_BUDGET: FuelBudget = { floor: 0, own: false }
 
 interface OpenFd {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
-  readonly path: string
+  /** Where it is: a rename of it, or of a directory above it, moves it (`path_rename`). */
+  path: string
   readonly writable: boolean
   append: boolean
   offset: number
@@ -1877,7 +1975,11 @@ function runSingleWasmInstance(
       chargeHost((oldLen >>> 0) + (newLen >>> 0))
       const from = resolveRel(oldFd, oldPtr, oldLen)
       const to = resolveRel(newFd, newPtr, newLen)
-      return from === null || to === null ? ERRNO_INVAL : shared.vfs.rename(from, to)
+      if (from === null || to === null) return ERRNO_INVAL
+      const rc = shared.vfs.rename(from, to)
+      // This invocation's descriptors of what moved go with it
+      if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path
+      return rc
     },
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       chargeHost(pathLen >>> 0)

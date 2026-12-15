@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, spawnFailure, theoremLines } from './lib/mutations.mjs'
+import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, rustWorkspaceOf, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 const { values } = parseArgs({ options: { json: { type: 'string' }, group: { type: 'string' } } })
 const root = resolve(import.meta.dirname, '..')
@@ -46,15 +46,20 @@ function vitest(suite, mutation) {
   }
 }
 
-// Rust cases run in one copy of protocols/ under the temporary directory: the checkout is
-// never edited. Each run first restores the file the previous run changed. Build output
-// goes to protocols/target/mutations, so dependencies compile once across runs.
-let crateCopy = null, changedSource = null
+// Rust cases run in one copy of their workspace (protocols/, proofs/wasi/) under the temporary
+// directory: the checkout is never edited. Each run first restores the file the previous run
+// changed. Build output goes to <workspace>/target/mutations, so dependencies compile once across runs.
+const crateCopies = new Map()
+let changedSource = null
 function cargo(suite, mutation) {
-  if (crateCopy === null) {
-    crateCopy = join(dir, 'protocols')
-    const target = join(root, 'protocols/target')
-    cpSync(join(root, 'protocols'), crateCopy, { recursive: true, filter: path => path !== target && !path.startsWith(target + '/') })
+  const workspace = rustWorkspaceOf(suite)
+  if (workspace === null) throw new Error('No Rust workspace for ' + suite)
+  let crateCopy = crateCopies.get(workspace.root)
+  if (crateCopy === undefined) {
+    crateCopy = join(dir, workspace.root)
+    const target = join(root, workspace.root, 'target')
+    cpSync(join(root, workspace.root), crateCopy, { recursive: true, filter: path => path !== target && !path.startsWith(target + '/') })
+    crateCopies.set(workspace.root, crateCopy)
   }
   if (changedSource !== null) {
     writeFileSync(join(dir, changedSource), readFileSync(join(root, changedSource)))
@@ -66,9 +71,9 @@ function cargo(suite, mutation) {
     changedSource = mutation.source
   }
   const result = spawnSync(process.execPath, ['tools/protocol-cargo.mjs', 'test', '--locked', '--manifest-path',
-    join(crateCopy, 'Cargo.toml'), '--test', basename(suite, '.rs')], {
+    join(crateCopy, 'Cargo.toml'), ...(workspace.package === null ? [] : ['-p', workspace.package]), '--test', basename(suite, '.rs')], {
     cwd: root, encoding: 'utf8', timeout: 1_800_000, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024,
-    env: { ...process.env, CARGO_TARGET_DIR: join(root, 'protocols/target/mutations'), RUST_BACKTRACE: '0' },
+    env: { ...process.env, CARGO_TARGET_DIR: join(root, workspace.root, 'target/mutations'), RUST_BACKTRACE: '0' },
   })
   if (result.error) throw result.error
   if (result.signal || ![0, 101].includes(result.status)) throw new Error('Abnormal exit: ' + (result.signal ?? result.status))
