@@ -1990,5 +1990,37 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
     "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-compile-budget-off-by-one",
+    "source": "packages/materializer/src/wasm-compile-budget.ts",
+    "find": "if (locals * blocks > WASM_COMPILE_BUDGET) return",
+    "replace": "if (locals * blocks >= WASM_COMPILE_BUDGET) return",
+    "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
+    "test": "names the first function over the budget with its counts, and passes one under it"
+  },
+  {
+    "id": "wasm-compile-budget-generic-rejection",
+    "source": "packages/materializer/src/wasm-compile-budget.ts",
+    "find": "return err instanceof WasmCompileBudgetError ? err.rejection : 'wasi:module_rejected'",
+    "replace": "return 'wasi:module_rejected'",
+    "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
+    "test": "names the first function over the budget with its counts, and passes one under it"
+  },
+  {
+    "id": "wasm-v3-compile-budget-skipped",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  assertWasmCompileBudget(instrumented.bytes)\n  const mod: CompiledV3Module",
+    "replace": "  const mod: CompiledV3Module",
+    "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
+    "test": "refuses a one-shot run before any engine compiles it, with the jet's engine as without it"
+  },
+  {
+    "id": "wasm-continuation-compile-budget-skipped",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "    assertWasmCompileBudget(program.bytes)\n    modulePromise = WebAssembly.compile(",
+    "replace": "    modulePromise = WebAssembly.compile(",
+    "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
+    "test": "refuses a continuation program before compiling it"
   }
 ]

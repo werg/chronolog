@@ -1,3 +1,4 @@
+import { moduleRejection } from './wasm-compile-budget.js'
 import { ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import {
@@ -2701,7 +2702,8 @@ interface QuantumResult {
  */
 export function continuationRejection(err: unknown): string {
   if (err instanceof WasmContinuationFailure) return `wasi:${err.code.toLowerCase()}`
-  if (err instanceof WebAssembly.CompileError || err instanceof WebAssembly.LinkError || err instanceof WasmModuleRejectedError) return 'wasi:module_rejected'
+  if (err instanceof WasmModuleRejectedError) return moduleRejection(err)
+  if (err instanceof WebAssembly.CompileError || err instanceof WebAssembly.LinkError) return 'wasi:module_rejected'
   if (err instanceof WebAssembly.RuntimeError) return 'wasi:wasm_continuation_guest_trap'
   return 'wasi:run_failed'
 }

@@ -1,3 +1,4 @@
+import { isModuleRejection } from './wasm-compile-budget.js'
 import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -504,7 +505,7 @@ export async function runWasiProcessForProof(
   const rootMaxFuel = invocation.programLimits?.maxFuel
   const rootFloor = rootMaxFuel !== undefined && rootMaxFuel < invocation.maxFuel ? invocation.maxFuel - rootMaxFuel : 0
   const fuelUsed = out.rejected === 'wasi:fuel_exhausted' ? invocation.maxFuel
-    : out.rejected === 'wasi:module_rejected' ? 0
+    : isModuleRejection(out.rejected) ? 0
       : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)
   const journal = wasiProcessJournal({ module: moduleRef, metered, invocation, reads: observed, output: result.output, fuelUsed })
 

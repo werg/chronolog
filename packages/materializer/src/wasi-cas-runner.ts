@@ -1,3 +1,4 @@
+import { assertWasmCompileBudget } from './wasm-compile-budget.js'
 import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -85,6 +86,7 @@ export async function compileInstrumentedWasiModule(
   options: { readonly maxMemoryBytes: number },
 ): Promise<WebAssembly.Module> {
   const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes })
+  assertWasmCompileBudget(instrumented.bytes)
   const mod = await compileWasm(instrumented.bytes, 'wasi-cas')
   for (const imp of WebAssembly.Module.imports(mod)) {
     if (imp.module !== 'wasi_snapshot_preview1') {
@@ -637,6 +639,7 @@ export async function compileWasiProcessModule(
     throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_INVALID_MODULE')
   }
   checkProcessSignatures(compileBytes)
+  assertWasmCompileBudget(compileBytes)
   const mod = await compileWasm(compileBytes, 'wasi-process')
   checkProcessImports(mod)
   return mod

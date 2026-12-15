@@ -1,3 +1,4 @@
+import { assertWasmCompileBudget, moduleRejection } from './wasm-compile-budget.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -397,6 +398,7 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number):
   const hit = compiledSideCache.get(key)
   if (hit !== undefined) return hit
   const instrumented = instrumentWasmModule(lowerWasmExceptions(side.prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes })
+  assertWasmCompileBudget(instrumented.bytes)
   const module = compileWasmSync(instrumented.bytes, 'wasi-proc-v3.side')
   if (compiledSideCache.size >= MAX_COMPILED_CACHE) compiledSideCache.delete(compiledSideCache.keys().next().value!)
   compiledSideCache.set(key, module)
@@ -442,6 +444,8 @@ function compileV3Module(
     memoryMaxBytes: maxMemoryBytes,
     ...(dynamic ? { linking: 'main' as const } : {}),
   })
+  // Refused before it is cached, so every run of it is refused alike, whichever engine would compile it.
+  assertWasmCompileBudget(instrumented.bytes)
   const mod: CompiledV3Module = { bytes: instrumented.bytes, dynamic }
   if (compiledV3Cache.size >= MAX_COMPILED_CACHE) {
     const oldest = compiledV3Cache.keys().next().value
@@ -2360,7 +2364,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           if (err instanceof FuelExhaustedError) return { output: { rejected: 'wasi:fuel_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasmStackExhaustedError) return { output: { rejected: 'wasi:stack_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasiGuestTrap) return { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
-          if (err instanceof WasmModuleRejectedError) return { output: { rejected: 'wasi:module_rejected' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+          if (err instanceof WasmModuleRejectedError) return { output: { rejected: moduleRejection(err) }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           throw err
         }
       }

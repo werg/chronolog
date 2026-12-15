@@ -3,6 +3,7 @@
  * This is not a derivation profile, a WASI process, or evidence that a received state is correct.
  * The offline compiler in tools/prototypes creates the trusted program description below.
  */
+import { assertWasmCompileBudget } from './wasm-compile-budget.js'
 import {
   assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
   equalBytes, sha256Sync, type CborValue,
@@ -492,6 +493,7 @@ function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
   let module = compiledSides.get(program.moduleHash)
   if (module === undefined) {
     if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
+    assertWasmCompileBudget(program.bytes)
     module = new WebAssembly.Module(program.bytes as Uint8Array<ArrayBuffer>)
     compiledSides.set(program.moduleHash, module)
     if (compiledSides.size > 64) compiledSides.delete(compiledSides.keys().next().value!)
@@ -529,6 +531,8 @@ export async function runWasmContinuationQuantum(
   const commitment = programCommitment(program)
   let modulePromise = compiled.get(program.moduleHash)
   if (modulePromise === undefined) {
+    // Read once a program, before any engine compiles it (docs/WASI_PROCESSES.md, "The compile budget").
+    assertWasmCompileBudget(program.bytes)
     modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
     compiled.set(program.moduleHash, modulePromise)
     if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)

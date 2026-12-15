@@ -1,3 +1,4 @@
+import { assertWasmCompileBudget } from './wasm-compile-budget.js'
 import {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH,
@@ -313,6 +314,7 @@ export class WasmSandbox {
     }
     const bytes = readBlobDagSync(host.cas, wasmHash, host.readPartition, host.onMissingCas)
     const instrumented = instrumentWasmModule(bytes, { forbidFloats })
+    assertWasmCompileBudget(instrumented.bytes)
     if (compileAsyncFirst(instrumented.bytes) && !this.#compileSync.has(key)) {
       // Never compiled in the call: a `PendingWasmCompileError`, whose `compile()` the caller awaits
       // before running the call again (which finds the entry here)

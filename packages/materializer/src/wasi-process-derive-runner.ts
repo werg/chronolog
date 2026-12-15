@@ -1,3 +1,4 @@
+import { moduleRejection } from './wasm-compile-budget.js'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import { CanonicalError, compareEntryKeys, utf8 } from '@chronolog/canonical'
 import { CasMissingNodeError, casRef, putDerivationNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
@@ -84,7 +85,7 @@ async function executeWasiProcessDescriptor(
     if (error instanceof WasiProcessRejectedError) return { rejected: error.rejection }
     if (error instanceof FuelExhaustedError) return { rejected: 'wasi:fuel_exhausted' }
     if (error instanceof WasmStackExhaustedError) return { rejected: 'wasi:stack_exhausted' }
-    if (error instanceof WasmModuleRejectedError) return { rejected: 'wasi:module_rejected' }
+    if (error instanceof WasmModuleRejectedError) return { rejected: moduleRejection(error) }
     // Storage failures, unavailable runtimes and arbitrary host exceptions interrupt the fold.
     throw error
   }

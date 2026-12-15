@@ -296,6 +296,32 @@ The final files tree and process-result metadata each fit the normal 4 MiB CAS p
 
 `limits.maxFuel` is a positive safe integer. Wasm instruction usage and weighted host usage each obey the existing `wasi-proc-v2` fuel limits. The result records the complete deterministic `UsageVector`. Host storage or compilation failures leave evaluation unavailable; they do not establish a different valid process output.
 
+### The compile budget
+
+A host compiles a program before any of it runs, so fuel and the memory limit cannot bound what
+compiling costs. An engine's baseline compiler (V8's Liftoff, and its optimizing tier too) keeps
+the state of every local at each open or merged block, loop, `if`, `try` and `try_table`, and
+frees it only when the whole function is compiled. Its memory grows with locals × control
+constructs of one function, at about 17 to 25 bytes for each pair. A continuation build of CPython
+made without local coalescing had an eval loop of 39,246 locals and 18,509 blocks: compiling it
+took 12 to 15 GB of host memory, after which the engine's stack ran out.
+
+So no function of a program may have more than 2^24 pairs (`WASM_COMPILE_BUDGET`, 16,777,216:
+a few hundred MB to compile). The count includes parameters and, for a one-shot run, the module as
+instrumented (fuel charges add blocks). Programs built as usual stay far below it: the largest
+function measured, a coalesced bison continuation, has 2.7 million pairs, LLVM's 0.3 million, a
+Qt application's 1.3 million. A build that leaves locals uncoalesced (no `-O`, no
+`--coalesce-locals`) can exceed it.
+
+The host reads the counts from the bytes before any engine compiles them, once a program (the
+compiled-module caches still hold what passed). A program over the budget is refused as
+`wasi:module_too_complex:function_<index>:locals_<n>:blocks_<n>`: the first function over it in
+index order, and its counts. The refusal is a pure function of the bytes, so Node, every browser
+and a native jet (which compiles the module that admission produced) refuse alike, and every
+replica records the same outcome. A replica that adopts an attested outcome compiles nothing.
+One-shot runs, proc-tree processes, side modules, `wasi-proc-v2` runs and Wasm reducers
+(`vm:module_rejected`, detail `compile_cost`) are all checked.
+
 ## Results, failures and retention
 
 `readWasiProcessResultNode(cas, refOrHash, partition)` checks the canonical metadata and its exact CAS graph links. It does not verify computation. The node has these fields:
@@ -522,6 +548,7 @@ step that throws is named by what it threw (`continuationRejection`):
 - The runner's own refusals (`WasmContinuationFailure`) keep their code:
   `wasi:wasm_continuation_<reason>`.
 - A module the engine will not compile or link is `wasi:module_rejected`.
+- A module over the compile budget (below) is `wasi:module_too_complex:function_<index>:locals_<n>:blocks_<n>`.
 - A trap outside the runner's watch is `wasi:wasm_continuation_guest_trap`.
 - Anything else is `wasi:run_failed`.
 
