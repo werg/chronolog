@@ -121,7 +121,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 1060 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite, cargo test file or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 1065 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite, cargo test file or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
