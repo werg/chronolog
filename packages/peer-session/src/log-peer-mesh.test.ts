@@ -100,6 +100,9 @@ describe('the peer mesh of a page log', () => {
     const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
     const [owner, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
+    // The transport can report a link before both peer sessions register it.
+    await expect.poll(() => [owner.peers.list().length, reader.peers.list().length], { timeout: 30_000 }).toEqual([1, 1])
+    await Promise.all([owner.peers.settled(), reader.peers.settled()])
     // Only the link brings the reader statements
     page.gates[1]!.paused = true
     const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.statementsSent

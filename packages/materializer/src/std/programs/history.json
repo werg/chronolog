@@ -225,7 +225,7 @@
       ]
     },
     "chronolog/release-channel": {
-      "current": "cas:sha256-44e10509440ce7d8b10850c9518a44643c0de2a42f979ab577fc2f8db57f7032",
+      "current": "cas:sha256-2b4fc0c23323312f0b04167c2f94f7dc913762938134e67ca94c9a4419e54cad",
       "superseded": [
         "cas:sha256-31fd867e1730d0d210c116ba8971a2d4c0a6a213bf277c6505e16a66e6b89f6c",
         "cas:sha256-7ba256d5f43bd9a9d15defa226e3af67dcfc0f4b094adc7494bd3002d7375c1b",
@@ -233,7 +233,8 @@
         "cas:sha256-a18aa1ba622e9d57566a9e95cea4dd5b63c589fe02ae366ceaf79e90df0eea78",
         "cas:sha256-2b1daa9f2b6508b980c7cd80ccd8760fd3a288c928c1a3e80525615f5ac57058",
         "cas:sha256-c0fdf2853797064c30e3c0bccfda542fee634aee306afd4b2f8e12f983597968",
-        "cas:sha256-cf24750d456d7103e858034c0a3621240c144f7d28bd0e2f8f9e7588c6f8a764"
+        "cas:sha256-cf24750d456d7103e858034c0a3621240c144f7d28bd0e2f8f9e7588c6f8a764",
+        "cas:sha256-44e10509440ce7d8b10850c9518a44643c0de2a42f979ab577fc2f8db57f7032"
       ]
     },
     "chronolog/retention": {

@@ -1,5 +1,13 @@
 [
   {
+    "id": "authority-release-rotation-signature",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "!verifyMLDSA65(vote.key, bytes,",
+    "replace": "false && !verifyMLDSA65(vote.key, bytes,",
+    "suite": "packages/pack/src/release-channel.test.ts",
+    "test": "changes an enrolled release roster only with a contiguous outgoing quorum certificate"
+  },
+  {
     "id": "authority-source-recovery-signature",
     "source": "packages/materializer/src/std-programs.generated.ts",
     "find": "!verifyMLDSA65(policy.recovery,",

@@ -13,7 +13,7 @@
  *      un-pardoned `fail` verdicts exist for the candidate commit.
  */
 
-import { canonicalJson, sha256 } from 'chronolog:crypto';
+import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
 
 const STREAM_RE = /^channel\/[a-z0-9][a-z0-9._-]{0,63}$/;
 const KEY_RE = /^(?:std|pkg|template|verifier|shell|advisory)\/[A-Za-z0-9._:/-]{1,127}$/;
@@ -176,7 +176,61 @@ function stageWrites(state, tx, commitSha, branch, entries) {
   return { ok: true, state: { ...state, staged: { opId: tx.opId, topics: { source, packages } } } };
 }
 
-const KNOWN_ACTIONS = new Set(['configure', 'recordBuild', 'recordAudit', 'stage', 'approve', 'publishAdvisory', 'yank']);
+// Canonical CBOR for the five-field QuorumRotationCert signed by the SDK.
+// Only unsigned safe integers, arrays and validated ASCII hex strings occur.
+function rotationBytes(log, seq, keys, threshold, at) {
+  const bytes = [];
+  function header(tag, n) {
+    if (n < 24) { bytes.push(tag + n); return; }
+    const width = n <= 255 ? 1 : n <= 65535 ? 2 : n <= 4294967295 ? 4 : 8;
+    bytes.push(tag + ({ 1: 24, 2: 25, 4: 26, 8: 27 })[width]);
+    for (let i = width - 1; i >= 0; i--) bytes.push(Math.floor(n / 256 ** i) % 256);
+  }
+  function ascii(text) {
+    for (let i = 0; i < text.length; i++) bytes.push(text.charCodeAt(i));
+  }
+  ascii('chronolog/quorum-rotation/v1');
+  header(128, 5);
+  header(96, log.length); ascii(log);
+  header(0, seq);
+  header(128, keys.length);
+  for (const key of keys) { header(96, key.length); ascii(key); }
+  header(0, threshold);
+  header(0, at);
+  return new Uint8Array(bytes);
+}
+
+function rotate(s, p, tx, ctx) {
+  const { logId, authoritySeq, nextSigners, nextThreshold, effectiveAtMs, signatures } = p;
+  const cfg = s.config;
+  const invalid = { ok: false, code: 'release:invalid_rotation' };
+  const chain = s.rotationChain || [];
+  if (!isAdmin(ctx, tx.author) || !cfg.maintainers.includes(tx.author) || !ctx.logId || logId !== ctx.logId ||
+      authoritySeq !== chain.length + 1 || !Number.isSafeInteger(effectiveAtMs) || effectiveAtMs <= (chain.at(-1)?.effectiveAtMs || 0) ||
+      effectiveAtMs > tx.authorTimestampMs || !Array.isArray(nextSigners) || nextSigners.length !== cfg.maintainers.length ||
+      nextThreshold !== cfg.quorumThreshold || !Array.isArray(signatures) || signatures.length < cfg.quorumThreshold ||
+      signatures.length > cfg.maintainers.length) return invalid;
+  for (let i = 0; i < nextSigners.length; i++) {
+    const key = nextSigners[i];
+    if (typeof key !== 'string' || !/^[0-9a-f]{3904}$/.test(key) || (i > 0 && key <= nextSigners[i - 1]) ||
+        !ctx.can('administrator', key) || cfg.builders?.includes(key) || cfg.requiredStagingVerifiers.includes(key)) return invalid;
+  }
+  if (nextSigners.every(k => cfg.maintainers.includes(k))) return invalid;
+  const bytes = rotationBytes(logId, authoritySeq, nextSigners, nextThreshold, effectiveAtMs);
+  const seen = new Set();
+  const votes = [];
+  for (const vote of signatures) {
+    if (!vote || !cfg.maintainers.includes(vote.key) || seen.has(vote.key) || !ctx.can('administrator', vote.key) ||
+        typeof vote.signature !== 'string' || !/^[0-9a-f]{6618}$/.test(vote.signature) ||
+        !verifyMLDSA65(vote.key, bytes, vote.signature)) return invalid;
+    seen.add(vote.key);
+    votes.push({ key: vote.key, signature: vote.signature });
+  }
+  const cert = { logId, authoritySeq, nextSigners, nextThreshold, effectiveAtMs, signatures: votes };
+  return { ok: true, state: { ...s, config: { ...cfg, authoritySeq, maintainers: nextSigners }, rotationChain: [...chain, cert] } };
+}
+
+const KNOWN_ACTIONS = new Set(['rotate', 'configure', 'recordBuild', 'recordAudit', 'stage', 'approve', 'publishAdvisory', 'yank']);
 
 export const releaseChannel = {
   reduce(prevState, tx, ctx) {
@@ -185,7 +239,9 @@ export const releaseChannel = {
     if (!p) return { ok: false, code: 'release:invalid_payload' };
     const action = KNOWN_ACTIONS.has(tx.intent) ? tx.intent : (typeof p.action === 'string' ? p.action : tx.intent);
 
+    if (action === 'rotate') return rotate(s, p, tx, ctx);
     if (action === 'configure') {
+      if (s.config.maintainers.length) return { ok: false, code: 'release:rotation_required' };
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'release:admin_required' };
       const cfg = {
         ...s.config,
@@ -429,7 +485,7 @@ export const releaseChannel = {
       const map = (s.streams && s.streams[stream]) || {};
       return Object.keys(map).sort().filter(k => k.startsWith('advisory/') && map[k] && !map[k].revoked).map(k => map[k]);
     }
-    return { config: s.config, streams: Object.keys(s.streams || {}).sort() };
+    return { config: s.config, rotationChain: s.rotationChain || [], streams: Object.keys(s.streams || {}).sort() };
   },
 };
 

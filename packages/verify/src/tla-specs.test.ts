@@ -333,6 +333,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a delayed receipt accepted by a fork', '(incarnation = 1 /\\ checkpoint = 1', '(checkpoint = 1', 'NoCrossFork'],
     ['reusing a receipt for a later wait', 'checkpoint = 1 /\\ step = 1)', 'checkpoint = 1)', 'NoStaleWait'],
   ],
+  ReleaseRotation: [
+    ['counting a replacement vote', 'Enough == Cardinality(votes \\cap {1,2,3}) >= 2', 'Enough == Cardinality(votes) >= 2', 'OutgoingQuorum'],
+    ['skipping a signer generation', "epoch' = epoch + 1", "epoch' = epoch + 2", 'Contiguous'],
+  ],
   ProtectedMerge: [
     ['accepting administrator-only recovery', 'Recoverable == admin /\\ offline', 'Recoverable == admin', 'RecoveryAuthorized'],
     ['accepting a pre-recovery receipt', 'Approved /\\ owner /\\ ~rotated', 'Approved /\\ owner', 'OldApprovalInvalid'],

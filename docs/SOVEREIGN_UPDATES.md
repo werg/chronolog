@@ -71,9 +71,12 @@ claims and audits, and approves a candidate by ID. Authorizing an exported
 view is a separate step. Each signer should derive the full ordered view from
 its own replica, verify the artifact bytes and policy, and sign the same cut.
 Collect detached signatures. Never consolidate maintainers' secret keys in CI.
-A policy change needs separate governance. A single administrator can currently
-call the release reducer's `configure` command, so signer devices must check
-their own reviewed roster before signing.
+After the initial maintainer roster is set, the reducer refuses another
+`configure`. To replace a signer, submit `rotate` with a certificate for the
+next authority sequence signed by the outgoing quorum. The roster size and
+threshold stay fixed. Verify the complete chain against genesis and check
+the current roster on each signing device. Rebuild candidate evidence after
+rotation. Source protection and log membership have their own recovery steps.
 
 Tendriller's `docs/RELEASE_ADMINISTRATION.md` describes its host and kit
 deployment checks. A host binary or workspace upgrade does not subscribe

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import {
+  signQuorumRotationCert,
   admitPrincipal,
   ChannelFollowerPool,
   createLog,
@@ -31,6 +32,30 @@ import {
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 
 describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgrade planner, and VM upgrade runners', () => {
+  it('changes an enrolled release roster only with a contiguous outgoing quorum certificate', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const devices = Array.from({ length: 4 }, () => createLogIdentity())
+    const keys = devices.map(device => device.publicKeyHex)
+    const creator = devices[0]!
+    const genesis = await createReleaseChannelLog(host, { creator })
+    for (const principalHex of keys.slice(1)) await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex, role: 'admin' })
+    const session = await LogApplicationSession.open({ genesis, identity: creator, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    try {
+      const client = await ReleaseChannelClient.bind(session)
+      await client.configure({ maintainers: keys.slice(0, 3), quorumThreshold: 2 })
+      await expect(client.configure({ quorumThreshold: 1 })).rejects.toThrow('rotation_required')
+      const body = { logId: genesis.logId, authoritySeq: 1, nextSigners: [keys[0]!, keys[1]!, keys[3]!].sort(), nextThreshold: 2, effectiveAtMs: Date.now() }
+      const cert = signQuorumRotationCert(devices.slice(0, 2), body)
+      const signatures = cert.signatures.map(s => ({ key: s.key, signature: bytesToHex(s.signature) }))
+      const rotate = async (input: unknown) => (await (await session.submit({ updates: [{ topic: 'releases', command: 'rotate', input }] })).materialized()).outcome
+      expect(await rotate({ ...body, signatures: [signatures[0], signatures[0]] })).toBe('rejected')
+      expect(await rotate({ ...body, signatures, effectiveAtMs: body.effectiveAtMs - 1 })).toBe('rejected')
+      expect(await rotate({ ...body, signatures })).toBe('accepted')
+      expect(await rotate({ ...body, signatures })).toBe('rejected')
+      expect(await session.query('releases', { kind: 'config' })).toMatchObject({ config: { maintainers: body.nextSigners, authoritySeq: 1 }, rotationChain: [{ ...body, signatures }] })
+    } finally { await session.close() }
+  }, 30000)
+
   it('runs the full dev -> staging -> production pipeline on one co-located domain, publishes quorum cuts, plans upgrades, and performs schema-safe emergency roll-forward yank', async () => {
     const svcId = createLogIdentity()
     const host = new LogService({ identity: svcId, store: new MemoryBytesStore() })
