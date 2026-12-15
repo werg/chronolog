@@ -34,8 +34,8 @@ async function notesLog() {
   const open = (s = store) => LogApplicationSession.open({ genesis, identity: owner, host, store: s, syncIntervalMs: 0 })
   const a = await open()
   const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-  await a.sync()
-  await b.sync()
+  await a.caughtUp()
+  await b.caughtUp()
   return { a, b, open, store }
 }
 
