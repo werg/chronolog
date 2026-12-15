@@ -462,11 +462,18 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const held = new Promise<void>(resolve => { release = resolve })
     const get = device.content.get.bind(device.content)
     let reads = 0
-    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { reads++; await held; return get(...args) })
+    // Release even on a failed assertion so close() can drain the checkpoint task.
+    context.onTestFinished(release)
+    let reading!: () => void
+    const started = new Promise<void>(resolve => { reading = resolve })
+    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { reads++; reading(); await held; return get(...args) })
     resetPerfCounters()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    await Promise.race([device.sync(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the first sync waited for the checkpoint')), 10_000) })])
-    clearTimeout(timer)
+    // The in-memory host can finish boot in this turn. A sync awaiting the held
+    // bundle cannot make progress even after the read starts and microtasks drain.
+    const sync = device.sync()
+    await Promise.race([started, sync])
+    const first = await Promise.race([sync.then(() => 'synced'), new Promise<string>(resolve => setTimeout(() => resolve('blocked'), 0))])
+    expect(first).toBe('synced')
     // The read began with the boot answer; the domain waits for it, holding nothing yet
     expect(reads).toBeGreaterThan(0)
     expect(device.session.heldForCheckpoint('app')).toBe(true)

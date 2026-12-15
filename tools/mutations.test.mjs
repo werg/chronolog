@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { trackedConflictMarkers } from './check-conflict-markers.mjs'
-import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
+import { mergeMutationReports, mutationShards, applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 test('the checked-in inventory contains every group and only unique, applicable edits', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mutation-inventory-'))
@@ -142,4 +142,25 @@ test('a run takes every case, one group or the named ids, and refuses an unknown
 
 test('no tracked text file carries a merge conflict marker', () => {
   assert.deepEqual(trackedConflictMarkers(join(import.meta.dirname, '..')), [])
+})
+
+test('shards share no suites and require exactly the designated witness for every edit', () => {
+  const cases = inventory()
+  const parts = mutationShards(cases, 12)
+  const reports = parts.map(group => ({
+    ok: true, killed: group.length, total: group.length, invalid: 0, survived: 0,
+    cases: group.map(({ id, suite, source, test }) => ({ id, suite, source, test, status: 'killed' })),
+    baselines: Object.fromEntries(group.map(c => [c.suite ?? c.source, { ms: 10 }])),
+  }))
+  const merged = mergeMutationReports(cases, reports)
+  assert.equal(merged.complete, true)
+  assert.deepEqual(merged.cases.map(c => c.id), cases.map(c => c.id))
+  assert.equal(Object.keys(merged.baselines).length, reports.reduce((n, r) => n + Object.keys(r.baselines).length, 0))
+  assert.throws(() => mutationShards(cases, cases.length + 1), /Invalid mutation shard count/u)
+  assert.throws(() => mergeMutationReports(cases, reports.slice(1)), /Incomplete|Missing/u)
+  for (const edit of [{ status: 'survived' }, { test: 'unrelated' }, { id: reports[0].cases[1].id }]) {
+    const changed = globalThis.structuredClone(reports)
+    Object.assign(changed[0].cases[0], edit)
+    assert.throws(() => mergeMutationReports(cases, changed), /Missing or invalid witness/u)
+  }
 })

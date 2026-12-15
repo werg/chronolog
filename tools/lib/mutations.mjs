@@ -219,3 +219,34 @@ export function evaluateProof(exit, diagnostics, mutation, range) {
   }
   return 'killed'
 }
+
+// Keep each suite together so its original runs once across all workers.
+export function mutationShards(cases, count) {
+  const suites = Map.groupBy(cases, c => c.suite ?? c.source)
+  if (!Number.isSafeInteger(count) || count < 1 || count > suites.size) throw new Error('Invalid mutation shard count')
+  const shards = Array.from({ length: count }, () => [])
+  for (const suite of [...suites.values()].sort((a, b) => b.length - a.length)) {
+    shards.reduce((a, b) => a.length <= b.length ? a : b).push(...suite)
+  }
+  return shards
+}
+
+export function mergeMutationReports(cases, reports) {
+  const expected = mutationShards(cases, reports.length)
+  const baselines = {}, rows = new Map()
+  for (const [i, report] of reports.entries()) {
+    const size = expected[i].length
+    if (report.ok !== true || report.total !== size || report.killed !== size || report.invalid !== 0 ||
+        report.survived !== 0 || report.cases.length !== size) throw new Error('Incomplete mutation shard ' + i)
+    const actual = new Map(report.cases.map(row => [row.id, row]))
+    for (const c of expected[i]) {
+      const row = actual.get(c.id)
+      if (row?.status !== 'killed' || row.source !== c.source || row.suite !== c.suite || row.test !== c.test ||
+          !report.baselines[c.suite ?? c.source]) throw new Error('Missing or invalid witness: ' + c.id)
+      rows.set(c.id, row)
+    }
+    Object.assign(baselines, report.baselines)
+  }
+  return { ok: true, complete: true, total: cases.length, killed: cases.length, survived: 0, invalid: 0,
+    baselines, cases: cases.map(c => rows.get(c.id)) }
+}

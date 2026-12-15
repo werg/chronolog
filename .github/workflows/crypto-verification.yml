@@ -14,7 +14,71 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  crypto-proofs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - id: plan
+        run: |
+          shards=$(node tools/mutation-shards.mjs matrix)
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+
+  mutations:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Install Lean and leanexport
+        if: matrix.lean
+        run: bash tools/install-lean.sh "$RUNNER_TEMP/lean"
+      - name: Install pinned Rust toolchain and fetch protocol crates
+        if: matrix.rust
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
+      - name: Detect implementation, Rust engine and Lean definition mutations
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -o pipefail
+          export PATH="$RUNNER_TEMP/lean/bin:$PATH"
+          ids=$(node tools/mutation-shards.mjs ids "$SHARD")
+          pnpm test:mutations --ids "$ids" --json "artifacts/mutations-$SHARD.json" 2>&1 | tee "mutation-tests-$SHARD.log"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: mutation-shard-${{ matrix.shard }}
+          overwrite: true
+          path: |
+            artifacts/mutations-*.json
+            mutation-tests-*.log
+          if-no-files-found: error
+          retention-days: 30
+
+  formal:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -40,13 +104,6 @@ jobs:
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --no-self-update
           node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
-      - name: Detect implementation, Rust engine and Lean definition mutations
-        if: ${{ !cancelled() && steps.lean.outcome == 'success' && steps.rust.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          export PATH="$RUNNER_TEMP/lean/bin:$PATH"
-          pnpm test:mutations --json artifacts/mutations.json 2>&1 | tee mutation-tests.log
       - name: Verify all four layers without skips
         if: ${{ !cancelled() && steps.provers.outcome == 'success' }}
         shell: bash
@@ -58,11 +115,34 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: crypto-proofs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: formal-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            artifacts/mutations.json
-            mutation-tests.log
             artifacts/formal-summary.json
             formal-verification.log
           if-no-files-found: error
           retention-days: 30
+
+  crypto-proofs:
+    needs: [formal, mutations]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutation-shard-*
+          merge-multiple: true
+      - run: node tools/mutation-shards.mjs merge
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crypto-proofs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/mutations.json
+          if-no-files-found: error
+          retention-days: 30
+      - if: needs.formal.result != 'success' || needs.mutations.result != 'success'
+        run: exit 1
