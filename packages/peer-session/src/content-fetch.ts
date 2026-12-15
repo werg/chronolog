@@ -1,4 +1,4 @@
-import { compressedCasBodyPlainLength, computeCasHash, decodeCasBody, decodeCasNode, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
+import { compressedCasBodyPlainLength, computeCasHash, decodeCasNode, inflateCasTransferFrame, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
 
 /** Local admission limits for one public content-graph traversal, including cached nodes. */
 export interface ContentFetchLimits {
@@ -132,7 +132,8 @@ export async function fetchBoundedContent(
       if (Math.max(item.encoded.byteLength, compressedCasBodyPlainLength(item.encoded) ?? 0) > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
       let encoded: Uint8Array = new Uint8Array(item.encoded)
       if (isCompressedCasBody(encoded)) {
-        try { encoded = decodeCasBody(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
+        // The store keeps the frame as it came (`putManyVerified`), never compressing the node again
+        try { encoded = inflateCasTransferFrame(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
       }
       const links = admit(item.hash, encoded, true)
       answered.add(item.hash)

@@ -15,7 +15,7 @@ import {
 import { deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, decodeCasBody, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -38,7 +38,8 @@ export interface CasPublication {
   finish(update?: CasRetentionUpdate, options?: { readonly revision?: CasRetentionRevision }): Promise<boolean>
   abort(): Promise<void>
 }
-interface WriteNode { readonly hash: string; readonly encoded: Uint8Array; readonly node: CasNode; readonly partition: CasPartition; readonly force?: boolean }
+/** `body`: a compressed frame that inflates to `encoded` (a transferred one), stored as it came instead of compressing `encoded` again. */
+interface WriteNode { readonly hash: string; readonly encoded: Uint8Array; readonly node: CasNode; readonly partition: CasPartition; readonly force?: boolean; readonly body?: Uint8Array }
 
 const PREPARED_NODE = Symbol('chronolog.preparedCasNode')
 /** An immutable, already encoded and hashed node; constructing one does not store it anywhere. */
@@ -231,7 +232,28 @@ export function plainCasTransferBody(
   try { plain = decodeCasBody(body, maxPlainBytes) } catch { return body }
   budget.inflated += plain.byteLength
   if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) throw new Error('CAS_TRANSFER_TOO_LARGE')
-  return hashCasNode(plain) === expectedHash ? plain : body
+  if (hashCasNode(plain) !== expectedHash) return body
+  transferFrames.set(plain, copyBytes(body))
+  return plain
+}
+
+/**
+ * The compressed frames plain transferred bytes were inflated from (`inflateCasTransferFrame`,
+ * `plainCasTransferBody`), by the plain bytes. Only an inflate here records one, so a frame is
+ * known to inflate to its key: `putManyVerified` stores it as it came, never compressing the node
+ * again (the encoding is physical framing; the store still verifies the plain bytes' hash).
+ */
+const transferFrames = new WeakMap<Uint8Array, Uint8Array>()
+
+/**
+ * The canonical bytes of a compressed transfer frame (`decodeCasBody`), remembered with the frame
+ * so that `putManyVerified` of the result stores the frame instead of compressing again. `frame`
+ * must be the caller's own copy (it is kept, not copied).
+ */
+export function inflateCasTransferFrame(frame: Uint8Array, maxPlainBytes: number): Uint8Array {
+  const plain = decodeCasBody(frame, maxPlainBytes)
+  if (plain !== frame) transferFrames.set(plain, frame)
+  return plain
 }
 
 export function computeCasHash(bytes: Uint8Array, links: readonly string[] = []): string {
@@ -390,7 +412,7 @@ export class ContentAddressedStore {
 
   async #prepareWrite(node: WriteNode): Promise<BytesStoreEntry> {
     const key = this.#key(node.partition, node.hash)
-    const body = encodeCasBody(node.encoded, this.#compression)
+    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body : encodeCasBody(node.encoded, this.#compression)
     if (node.partition === 'public') return { key, value: body === node.encoded ? copyBytes(body) : body }
     const old = await this.#store.get(key)
     const envelope = old === null ? null : decodePrivateCasEnvelope(old, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
@@ -945,15 +967,17 @@ export class ContentAddressedStore {
     items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[],
     publication?: PublicationData,
   ): Promise<number> {
-    const stagedMeta: { hash: string; encoded: Uint8Array; node: CasNode; partition: CasPartition }[] = []
+    const stagedMeta: WriteNode[] = []
     const budget = { inflated: 0 }
     for (const item of items) {
       assertHashHex(item.hash)
       if (item.bytes.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
+      // The frame plain bytes were inflated from, or the frame given itself: kept as it came
+      let frame = transferFrames.get(item.bytes)
       let captured = copyBytes(item.bytes)
       if (isCompressedCasBody(captured)) {
         const plain = this.#inflateTransferred(captured, budget)
-        if (plain !== null && hashAgainstExpected(item.hash, plain) === item.hash) captured = plain
+        if (plain !== null && hashAgainstExpected(item.hash, plain) === item.hash) { frame = captured; captured = plain }
       }
       let encoded: Uint8Array
       let node: CasNode
@@ -975,7 +999,8 @@ export class ContentAddressedStore {
       } else {
         throw new Error(`CAS_NODE_HASH_MISMATCH:${item.hash}`)
       }
-      stagedMeta.push({ hash: item.hash, encoded, node, partition: item.partition })
+      const body = frame !== undefined && compressedCasBodyPlainLength(frame) === encoded.byteLength ? { body: frame } : {}
+      stagedMeta.push({ hash: item.hash, encoded, node, partition: item.partition, ...body })
     }
     const written = await this.#persistNodes(stagedMeta, publication)
     for (const meta of stagedMeta) {
@@ -1262,11 +1287,16 @@ export class ContentAddressedStore {
    * when it is stored compressed, else its plain bytes as `getRaw` returns them. Never compresses
    * anything itself: a body stored plain did not save enough to be worth it.
    */
-  async getTransferBody(hash: string, compression: CasCompression = 'deflate-raw'): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number } | null> {
+  async getTransferBody(hash: string, compression?: CasCompression): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number } | null>
+  /** With `links`: also the node's links, read from the bytes just checked (no second read of the node). */
+  async getTransferBody(hash: string, compression: CasCompression, options: { readonly links: true }): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] } | null>
+  async getTransferBody(hash: string, compression: CasCompression = 'deflate-raw', options: { readonly links?: boolean } = {}): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] } | null> {
     assertHashHex(hash)
     const got = compression === 'none' ? await this.getRaw(hash, 'public') : await this.#getTransferPublic(hash)
     if (got === null) return null
-    return got instanceof Uint8Array ? { body: got, plainByteLength: got.byteLength } : { body: got.body, plainByteLength: got.plain.byteLength }
+    const plain = got instanceof Uint8Array ? got : got.plain
+    const links = options.links === true ? { links: decodeCasNodeTrusted(plain).links } : {}
+    return got instanceof Uint8Array ? { body: got, plainByteLength: got.byteLength, ...links } : { body: got.body, plainByteLength: got.plain.byteLength, ...links }
   }
 
   async #getTransferPublic(hash: string): Promise<Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null> {

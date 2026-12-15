@@ -3047,12 +3047,12 @@ export class LogService {
       let bytes = 0, plainBytes = 0
       const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
         // The log's own content first, then content shared beyond it (an admitted image)
-        let from = this.cas
-        let got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getTransferBody(hash, compression)
-        if (got === null && this.#shared !== null) {
-          from = this.#shared.cas
-          got = await this.#shared.cas.getTransferBody(hash, compression)
-        }
+        // With a closure, the node's links come with its body, from the one read that checks it
+        const transfer = (cas: ContentAddressedStore) => options?.closure === true
+          ? cas.getTransferBody(hash, compression, { links: true })
+          : cas.getTransferBody(hash, compression).then(body => body === null ? null : { ...body, links: [] })
+        let got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await transfer(this.cas)
+        if (got === null && this.#shared !== null) got = await transfer(this.#shared.cas)
         if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
@@ -3060,10 +3060,7 @@ export class LogService {
         sent.add(hash)
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength
-        if (options?.closure === true) {
-          const node = await from.get(hash, 'public')
-          if (node !== null) for (const link of node.links) if (linked.length < 16 * LOG_SERVICE_CONTENT_CLOSURE_NODES) linked.push(link)
-        }
+        if (options?.closure === true) for (const link of got.links) if (linked.length < 16 * LOG_SERVICE_CONTENT_CLOSURE_NODES) linked.push(link)
         return 'added'
       }
       for (const hash of hashes) {

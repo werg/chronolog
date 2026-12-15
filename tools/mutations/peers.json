@@ -746,8 +746,8 @@
   {
     "id": "peers-host-closure-ignored",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "        if (options?.closure === true) {",
-    "replace": "        if (options?.closure === false) {",
+    "find": "        if (options?.closure === true) for (const link of got.links)",
+    "replace": "        if (options?.closure === false) for (const link of got.links)",
     "suite": "packages/peer-session/src/content-fetch.test.ts",
     "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
   },

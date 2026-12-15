@@ -730,8 +730,8 @@
   {
     "id": "lazy-shared-not-read-through",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "        if (got === null && this.#shared !== null) {",
-    "replace": "        if (got === null && this.#shared === null) {",
+    "find": "        if (got === null && this.#shared !== null) got = await transfer(this.#shared.cas)",
+    "replace": "        if (got === null && this.#shared === null) got = await transfer(this.#shared.cas)",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
@@ -910,5 +910,45 @@
     "replace": "          if (fresh.length < 0 && fresh.every(h => named.has(h))) {\n",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a package root whose fellow root the host lacks is still fetched alone, never with its package"
+  },
+  {
+    "id": "lazy-received-frame-compressed-again",
+    "source": "packages/records/src/cas.ts",
+    "find": "    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body : encodeCasBody(node.encoded, this.#compression)",
+    "replace": "    const body = encodeCasBody(node.encoded, this.#compression)",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "keeps a frame it received as it came instead of compressing the node again, and still checks the node"
+  },
+  {
+    "id": "lazy-transfer-frame-forgotten",
+    "source": "packages/records/src/cas.ts",
+    "find": "  if (hashCasNode(plain) !== expectedHash) return body\n  transferFrames.set(plain, copyBytes(body))\n",
+    "replace": "  if (hashCasNode(plain) !== expectedHash) return body\n",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "keeps a frame it received as it came instead of compressing the node again, and still checks the node"
+  },
+  {
+    "id": "lazy-fetched-frame-forgotten",
+    "source": "packages/records/src/cas.ts",
+    "find": "  if (plain !== frame) transferFrames.set(plain, frame)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "stores the compressed bodies a host answers as they came, by a bounded fetch and by the session's own, and reads the same nodes"
+  },
+  {
+    "id": "lazy-transfer-links-dropped",
+    "source": "packages/records/src/cas.ts",
+    "find": "    const links = options.links === true ? { links: decodeCasNodeTrusted(plain).links } : {}",
+    "replace": "    const links = options.links === true ? { links: [] } : {}",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "answers a node's links with its transfer body, from the one read that checks it"
+  },
+  {
+    "id": "lazy-closure-links-unread",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "for (const link of got.links) if (linked.length",
+    "replace": "for (const link of got.links.slice(1)) if (linked.length",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
   }
 ]

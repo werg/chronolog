@@ -1,6 +1,6 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeCasHash, ContentAddressedStore, encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, deflateRawDeterministic, encodeCasBody, encodeCasNode, hashCasNode, MemoryBytesStore, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
 import { LogApplicationSession } from './log-application.js'
@@ -320,6 +320,47 @@ describe('bounded public content retrieval', () => {
     await expect(victim.session.fetchContent([root])).rejects.toThrow('CONTENT_FETCH_RESPONSE_INVALID')
     expect(await victim.cas.get(stray, 'public')).toBeNull()
     requests.mockRestore()
+  })
+
+  it('stores the compressed bodies a host answers as they came, by a bounded fetch and by the session\'s own, and reads the same nodes', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    // Two compressible pages under a small root (sent plain), compressed by another encoder than
+    // this one's (fflate at level 1), as another host may have: frames no store here would write
+    const page = (n: number) => utf8(`page ${n}: ${'compressible text '.repeat(400)}`)
+    const foreign = (plain: Uint8Array) => {
+      const deflated = deflateRawDeterministic(plain, 1)
+      const out = new Uint8Array(8 + deflated.byteLength)
+      out.set([0x43, 0x5a, 0x42, 0x01]); new DataView(out.buffer).setUint32(4, plain.byteLength); out.set(deflated, 8)
+      expect(out).not.toEqual(encodeCasBody(plain))
+      return out
+    }
+    const pages = [computeCasHash(page(1)), computeCasHash(page(2))].sort()
+    await app.cas.putManyVerified([1, 2].map(n => ({ hash: computeCasHash(page(n)), bytes: foreign(encodeCasNode(page(n), [])), partition: 'public' as const })))
+    const root = await app.cas.put(utf8('root'), pages, 'public')
+    await app.session.publishContent([root])
+    const answer = await host.getContent(genesis.logId, [root], { encodings: ['deflate-raw'], closure: true })
+    const sent = new Map(answer.nodes.map(n => [n.hash, n.encoded]))
+    expect([...sent.keys()].sort()).toEqual([root, ...pages].sort())
+    for (const n of [1, 2]) expect(sent.get(computeCasHash(page(n)))).toEqual(foreign(encodeCasNode(page(n), [])))
+    const check = async (store: MemoryBytesStore, cas: ContentAddressedStore) => {
+      for (const hash of pages) expect(await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`)).toEqual(sent.get(hash))
+      for (const [i, hash] of [page(1), page(2)].map(p => [p, computeCasHash(p)] as const)) expect((await cas.get(hash, 'public'))!.bytes).toEqual(i)
+      expect((await cas.get(root, 'public'))!.links).toEqual(pages)
+    }
+    const store = new MemoryBytesStore()
+    const cold = new ContentAddressedStore({ store, maxCacheBytes: 1 })
+    expect(await fetchBoundedContent(cold, [root], CONTENT_TREE_FETCH_LIMITS,
+      hashes => host.getContent(genesis.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', { closure: true })).toBe(3)
+    await check(store, cold)
+    const readerStore = new MemoryBytesStore()
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: readerStore, syncIntervalMs: 0, prefetch: false })
+    context.onTestFinished(() => reader.close())
+    expect(await reader.session.fetchContent([root])).toBe(3)
+    await check(readerStore, reader.cas)
   })
 
   it('refuses a closure answer that carries a node no admitted node links, or counts past the node limit', async () => {

@@ -11,7 +11,7 @@ import {
   inflateRawBounded,
   isCompressedCasBody,
 } from './cas-body-encoding.js'
-import { ContentAddressedStore, encodeCasNode, hashCasNode, plainCasTransferBody, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
+import { ContentAddressedStore, encodeCasNode, hashCasNode, inflateCasTransferFrame, plainCasTransferBody, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
 import { MemoryBytesStore, type BytesStore } from './bytes-store.js'
 import { NativeBytesStore } from './native.js'
 import { plainPrivateCasValue } from './private-cas-envelope.js'
@@ -33,6 +33,7 @@ function randomBytes(length: number, seed: number): Uint8Array {
   for (let i = 0; i < length; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; out[i] = x & 0xff }
   return out
 }
+function utf8Small(text: string): Uint8Array { return new TextEncoder().encode(text) }
 function frame(plainLength: number, deflated: Uint8Array): Uint8Array {
   const out = new Uint8Array(8 + deflated.byteLength)
   out.set([0x43, 0x5a, 0x42, 0x01])
@@ -190,6 +191,49 @@ describe('CAS transfer bodies', () => {
     const other = encodeCasBody(encodeCasNode(ramPage(13)))
     await expect(sink.putManyVerified([{ hash: leaf, bytes: other, partition: 'public' }])).rejects.toThrow(/HASH_MISMATCH/u)
     await expect(sink.putRaw(leaf, other, 'public')).rejects.toThrow(/HASH_MISMATCH/u)
+  })
+
+  it('keeps a frame it received as it came instead of compressing the node again, and still checks the node', async () => {
+    const plain = encodeCasNode(textPage(21), [])
+    const hash = hashCasNode(plain)
+    // Another host's encoder (fflate at level 1): a frame this store would never write itself
+    const foreign = frame(plain.byteLength, deflateSync(plain, { level: 1 }))
+    expect(foreign).not.toEqual(encodeCasBody(plain))
+    const stored = async (bytes: (store: ContentAddressedStore) => Uint8Array, compression: 'deflate-raw' | 'none' = 'deflate-raw') => {
+      const store = new MemoryBytesStore()
+      const cas = new ContentAddressedStore({ store, compression })
+      expect(await cas.putManyVerified([{ hash, bytes: bytes(cas), partition: 'public' }])).toBe(1)
+      expect((await cas.get(hash, 'public'))!.bytes).toEqual(textPage(21))
+      const reopened = new ContentAddressedStore({ store, compression })
+      expect((await reopened.get(hash, 'public'))!.bytes).toEqual(textPage(21))
+      return (await store.get(`cas/pub/${hash}`))!
+    }
+    // The frame itself, the plain bytes a fetch inflated from it, or a transfer's checked plain bytes
+    expect(await stored(() => foreign.slice())).toEqual(foreign)
+    expect(await stored(() => inflateCasTransferFrame(foreign.slice(), 1 << 20))).toEqual(foreign)
+    expect(await stored(() => plainCasTransferBody(hash, foreign, 1 << 20))).toEqual(foreign)
+    // Plain bytes no frame stands for are compressed by the store, as before; a store that keeps
+    // bodies plain keeps them plain whatever came.
+    expect(await stored(() => plain.slice())).toEqual(encodeCasBody(plain))
+    expect(await stored(() => inflateCasTransferFrame(foreign.slice(), 1 << 20), 'none')).toEqual(plain)
+    // A frame that inflates to other bytes than the name is refused, never stored.
+    const other = frame(encodeCasNode(textPage(22), []).byteLength, deflateSync(encodeCasNode(textPage(22), []), { level: 1 }))
+    const store = new MemoryBytesStore()
+    await expect(new ContentAddressedStore({ store }).putManyVerified([{ hash, bytes: other, partition: 'public' }])).rejects.toThrow(/HASH_MISMATCH/u)
+    await expect(new ContentAddressedStore({ store }).putManyVerified([{ hash, bytes: inflateCasTransferFrame(other, 1 << 20), partition: 'public' }])).rejects.toThrow(/HASH_MISMATCH/u)
+    expect(await store.get(`cas/pub/${hash}`)).toBeNull()
+  })
+
+  it('answers a node\'s links with its transfer body, from the one read that checks it', async () => {
+    const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const leaf = await source.put(ramPage(31), [], 'public')
+    const small = await source.put(utf8Small('small'), [], 'public')
+    const root = await source.put(textPage(32), [leaf, small].sort(), 'public')
+    for (const compression of ['deflate-raw', 'none'] as const) {
+      expect((await source.getTransferBody(root, compression, { links: true }))!.links).toEqual([leaf, small].sort())
+      expect((await source.getTransferBody(leaf, compression, { links: true }))!.links).toEqual([])
+      expect(await source.getTransferBody(root, compression)).not.toHaveProperty('links')
+    }
   })
 
   it('bounds the bytes one transfer may inflate', () => {
