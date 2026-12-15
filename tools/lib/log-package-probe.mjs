@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   bindApplicationSession, createLiveView, createLog, createLogIdentity, createSessionEffects,
-  defineApplication, isVerifiedEffectRelease, LogApplicationSession, LogService, notaryPolicy, verifyAnchorStatement, verifyCheckpointClaim,
+  createEffectDeliverySupervisor, createTransactionalEffectSink, defineApplication, LogApplicationSession, LogService, notaryPolicy, verifyAnchorStatement, verifyCheckpointClaim,
 } from '@chronolog/peer-session'
 import { bindLogEffects, effectPayloadDigest } from '@chronolog/peer-session/effects'
 import { NativeBytesStore } from '@chronolog/peer-session/native'
@@ -45,13 +45,13 @@ async function withStore(run) {
   const store = await NativeBytesStore.open(join(directory, 'offline.sqlite'))
   try {
     const session = await LogApplicationSession.open({ host, genesis, identity, store, now, syncIntervalMs: 0 })
-    try { return await run(session, bindApplicationSession(session, definition)) }
+    try { return await run(session, bindApplicationSession(session, definition), store) }
     finally { await session.close() }
   } finally { await store.close() }
 }
 
 try {
-  const id = await withStore(async (session, app) => {
+  const id = await withStore(async (session, app, store) => {
     await session.sync()
     const hash = await session.cas.put(new globalThis.TextEncoder().encode(source), [], 'public')
     await session.bindTopic({ topic: 'items', module: 'cas:sha256-' + hash })
@@ -81,8 +81,15 @@ try {
       assert.equal((await request.finalized({ signal: globalThis.AbortSignal.timeout(15000) })).outcome, 'accepted')
       const result = await effects.release(item.id)
       assert.equal(result.kind, 'released')
-      assert.equal(isVerifiedEffectRelease(result.release), true)
-      assert.equal(isVerifiedEffectRelease(globalThis.structuredClone(result.release)), false)
+      const sink = createTransactionalEffectSink({
+        session, store, destination: 'audit', initialState: [],
+        transition: (state, payload) => ({ state: [...state, payload], result: payload.id }),
+      })
+      const supervisor = createEffectDeliverySupervisor({ store, owner: effects.owner, sink, now })
+      await assert.rejects(supervisor.execute({ release: globalThis.structuredClone(result.release) }), /EFFECT_RELEASE_NOT_VERIFIED/u)
+      assert.deepEqual(await sink.readState(), [])
+      assert.equal((await supervisor.execute({ release: result.release })).status, 'completed')
+      assert.deepEqual(await sink.readState(), [{ id: 'a' }])
       const statements = session.session.anchorStatements('app')
       const decision = statements.find(s => s.covers.some(([id]) => id === request.id))
       assert.ok(decision)

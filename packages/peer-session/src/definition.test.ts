@@ -13,6 +13,14 @@ const definition = (runtime = '1'.repeat(64), program = '2'.repeat(64)) => defin
 })
 
 describe('declarative application interfaces', () => {
+  it('gives inline and explicitly defined object schemas the same interface digest', async () => {
+    const route = { ...command, input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } } as const
+    const inline = defineApplication({ ...definition(), commands: { put: route } })
+    const explicit = defineApplication({ ...definition(), commands: { put: defineCommand(route) } })
+    expect(await applicationInterfaceDigest(inline)).toBe(await applicationInterfaceDigest(explicit))
+    expect(() => applicationCommand(inline.commands.put, { id: 'value', unknown: true })).toThrow('APPLICATION_INPUT_INVALID')
+  })
+
   it('constructs one invocation and validates before it is signed', () => {
     expect(applicationCommand(command, 'hello')).toEqual({ topic: 'values', input: { command: 'put', arguments: 'hello' } })
     expect(() => applicationCommand(command, '')).toThrow()

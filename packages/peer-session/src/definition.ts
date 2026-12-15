@@ -140,7 +140,7 @@ export function defineApplication<
 
 export function describeApplication(definition: ApplicationDefinition): ApplicationDescription {
   const describe = (entries: Readonly<Record<string, { readonly description: string; readonly input: ApplicationInputSchema }>>) =>
-    Object.keys(entries).sort().map(name => ({ name, description: entries[name]!.description, input: entries[name]!.input }))
+    Object.keys(entries).sort().map(name => ({ name, description: entries[name]!.description, input: checkedApplicationInputSchema(entries[name]!.input) }))
   return validateApplicationDescription({ id: definition.id, version: definition.version, commands: describe(definition.commands), queries: describe(definition.queries) })
 }
 
