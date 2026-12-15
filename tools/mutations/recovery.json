@@ -74,7 +74,7 @@
   {
     "id": "recovery-close-drops-running-writes",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "      await Promise.all([...this.#domainLocks.values()])\n",
+    "find": "      while (this.#writesRunning.size > 0) await Promise.all([...this.#writesRunning])\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"

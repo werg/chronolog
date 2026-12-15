@@ -1683,6 +1683,10 @@ export class LogSession {
     if (this.#closing !== null) return this.#closing
     this.#idle?.close()
     this.#closing = (async () => {
+      // A write started before close is running from its call on (`#startWriting`), though it takes
+      // its domain's lock only once it is signed, with the turn's other writes (`signAuthored`):
+      // wait for every one, then for whatever else holds a domain
+      while (this.#writesRunning.size > 0) await Promise.all([...this.#writesRunning])
       await Promise.all([...this.#domainLocks.values()])
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
       this.#saveFolds()
@@ -5374,14 +5378,22 @@ export class LogSession {
   /** Per domain, the author times of this device's writes being written now (`commitAuthored`), by token. */
   readonly #writing = new Map<string, Map<object, number>>()
 
+  /** This device's writes being written now, each settled when it is stored or failed: `close` waits for them. */
+  readonly #writesRunning = new Set<Promise<void>>()
+
   #startWriting(domain: string, authorTime: number): () => void {
     let times = this.#writing.get(domain)
     if (times === undefined) this.#writing.set(domain, times = new Map<object, number>())
     const token = {}
     times.set(token, authorTime)
+    let done!: () => void
+    const running = new Promise<void>(resolve => { done = resolve })
+    this.#writesRunning.add(running)
     return () => {
       times.delete(token)
       if (times.size === 0 && this.#writing.get(domain) === times) this.#writing.delete(domain)
+      this.#writesRunning.delete(running)
+      done()
     }
   }
 
