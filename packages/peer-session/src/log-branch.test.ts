@@ -143,8 +143,9 @@ describe('LogBranch with an AbortSignal', () => {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: casRef(await app.cas.put(SPIN, [], 'public')), maxMemoryBytes: 1024 * 1024, maxFuel,
     })
-    // A runaway (about ten seconds here), and one that runs out of fuel at once.
-    const descriptors = [await descriptor(20_000_000_000), await descriptor(1_000_000)]
+    // A runaway, and one that runs out of fuel at once. The runaway's budget is the largest there is:
+    // optimized code spends 20e9 fuel in under a second, so a smaller one could end before the abort.
+    const descriptors = [await descriptor(Number.MAX_SAFE_INTEGER), await descriptor(1_000_000)]
     const module = casRef(await app.cas.put(utf8(RUN_MODULE), [], 'public'))
     expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
     await app.sync()

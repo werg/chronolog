@@ -96,8 +96,9 @@ async function fixture(context: TestContext) {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: casRef(await app.cas.put(bytes, [], 'public')), maxMemoryBytes: 4 * 1024 * 1024, maxFuel,
   })
-  // A program that runs for about ten seconds here (a runaway), one that ends, and one that runs out of fuel at once.
-  const descriptors = [await descriptor(SPIN, 20_000_000_000), await descriptor(HELLO, 1_000_000), await descriptor(SPIN, 1_000_000)]
+  // A runaway, one that ends, and one that runs out of fuel at once. The runaway's budget is the largest
+  // there is: optimized code spends 20e9 fuel in under a second, so a smaller one could end before the abort.
+  const descriptors = [await descriptor(SPIN, Number.MAX_SAFE_INTEGER), await descriptor(HELLO, 1_000_000), await descriptor(SPIN, 1_000_000)]
   const module = casRef(await app.cas.put(utf8(REDUCER), [], 'public'))
   expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
   await app.sync()
