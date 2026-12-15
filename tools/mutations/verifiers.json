@@ -136,20 +136,36 @@
     "test": "rejects historical native authority proof statements in every projection form before they can influence target policy"
   },
   {
-    "id": "verifiers-share-replays-private-or-proved",
+    "id": "verifiers-share-replays-proved-export",
     "source": "packages/peer-session/src/log-observations.ts",
-    "find": "    if (replays && (label !== 'public' || hasProof)) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
+    "find": "      if (entry.evidence === 'proof' && options.evidence === 'replay') throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-observations.test.ts",
-    "test": "never replays a private domain, even when asked: its export is shared by proof or attestation only, and never published by replay through the outbox"
+    "test": "a proved export of a public domain is never replayed, even when asked and before a proof is attached; its domain's other exports still replay"
   },
   {
-    "id": "verifiers-prepare-replays-private",
+    "id": "verifiers-share-proved-export-replays-by-default",
     "source": "packages/peer-session/src/log-observations.ts",
-    "find": "    if (domainLabel(this.#host.genesis.domains.find(d => d.domain === input.domain)) !== 'public') throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
+    "find": "options.evidence === undefined && entry.evidence !== 'proof' && (proved === null",
+    "replace": "options.evidence === undefined && (proved === null",
+    "suite": "packages/peer-session/src/log-observations.test.ts",
+    "test": "a proved export of a public domain is never replayed, even when asked and before a proof is attached; its domain's other exports still replay"
+  },
+  {
+    "id": "verifiers-prepare-replays-proved-domain",
+    "source": "packages/peer-session/src/log-observations.ts",
+    "find": "      && (await this.exports()).some(e => e.evidence === 'proof' && e.domain === input.domain)) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
+    "replace": "      && false) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
+    "suite": "packages/peer-session/src/log-observations.test.ts",
+    "test": "a proved export of a private domain is never replayed, even when asked and before a proof is attached; nor is the private domain it covers"
+  },
+  {
+    "id": "verifiers-share-replays-private-unasked",
+    "source": "packages/peer-session/src/log-observations.ts",
+    "find": "      throw new Error('PAGE_OBSERVATION_REPLAY_UNASKED')\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-observations.test.ts",
-    "test": "never replays a private domain, even when asked: its export is shared by proof or attestation only, and never published by replay through the outbox"
+    "test": "shares from a private domain by disclosing its inner facts to the recipient only"
   },
   {
     "id": "verifiers-page-verifier-ref-unchecked",

@@ -32,8 +32,13 @@ const observationLib = () => import('./page-observation.js')
 export interface PageExport {
   readonly name: string
   readonly domain: string
-  /** A replayed projection, or a proved page program (`{ kind: 'page-sequence', program }`: shared with proofs only). */
+  /** A replayed projection, or a page program (`{ kind: 'page-sequence', program }`), shared by replay or by proof. */
   readonly projection: PageExportProjection
+  /**
+   * `'proof'`: a proved export (a `page-sequence` program only). It is shared with its proof (or
+   * members' attestations), never by replay, whether a proof is attached yet or not.
+   */
+  readonly evidence?: 'proof'
 }
 
 /** What a receiving page expects of a source: a received certificate counts for it only when all of it matches. */
@@ -155,14 +160,17 @@ export class PageObservations {
 
   /**
    * Name a projection of one of this page's domains to share: a replayed projection (`json-path`,
-   * `query`) or a proved page program (`{ kind: 'page-sequence', program }`), shared only with an
-   * attached proof. Exports are local to this device; consent to share one is on the log (`consent`).
+   * `query`) or a page program (`{ kind: 'page-sequence', program }`). `evidence: 'proof'` declares
+   * a page program a proved export: it is never shared by replay (`share`), and a private domain it
+   * covers is never replayed (`prepare`). Exports are local to this device; consent to share one is
+   * on the log (`consent`).
    */
   async defineExport(input: PageExport): Promise<PageExport> {
     const lib = await observationLib()
     if (!NAME.test(input.name)) throw new Error('PAGE_OBSERVATION_NAME_INVALID')
     if (input.domain === AUTHORITY_DOMAIN || !this.#host.genesis.domains.some(d => d.domain === input.domain)) throw new Error(`PAGE_OBSERVATION_UNKNOWN_DOMAIN:${input.domain}`)
-    const entry: PageExport = { name: input.name, domain: input.domain, projection: lib.normalizeExportProjection(input.projection) }
+    if (input.evidence !== undefined && (input.evidence !== 'proof' || input.projection?.kind !== 'page-sequence')) throw new Error('PAGE_OBSERVATION_EVIDENCE_INVALID')
+    const entry: PageExport = { name: input.name, domain: input.domain, projection: lib.normalizeExportProjection(input.projection), ...(input.evidence === 'proof' ? { evidence: 'proof' as const } : {}) }
     const all = (await this.exports()).filter(e => e.name !== entry.name)
     await this.#writeJson('exports', [...all, entry].sort((a, b) => a.name < b.name ? -1 : 1))
     return entry
@@ -265,12 +273,14 @@ export class PageObservations {
   /**
    * A replay packet for `projection` over `domain`, covering every fact this device holds of the
    * domain and of the authority domain. Throws `PAGE_OBSERVATION_HISTORY_UNAVAILABLE` when the device
-   * started the domain from a checkpoint (it lacks the earlier facts), and
-   * `PAGE_OBSERVATION_REPLAY_REFUSED` for a private domain (a replay would disclose its facts).
+   * started the domain from a checkpoint (it lacks the earlier facts). Over a private domain it
+   * discloses the domain's inner facts to whoever gets the packet: an owner's explicit disclosure,
+   * to hand to its recipient only. A private domain a proved export covers (`evidence: 'proof'`) is
+   * never replayed: `PAGE_OBSERVATION_REPLAY_REFUSED`, before a fact is read.
    */
   async prepare(input: { readonly domain: string; readonly projection: PageObservationProjection; readonly consent?: PageObservationPacket }): Promise<PageObservationPacket> {
-    // A replay hands the receiver the facts it covers: a private domain's are never replayed
-    if (domainLabel(this.#host.genesis.domains.find(d => d.domain === input.domain)) !== 'public') throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')
+    if (domainLabel(this.#host.genesis.domains.find(d => d.domain === input.domain)) !== 'public'
+      && (await this.exports()).some(e => e.evidence === 'proof' && e.domain === input.domain)) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')
     const lib = await observationLib()
     await this.#host.flush()
     const facts = this.#host.session.heldFacts(input.domain), authority = this.#host.session.heldFacts(AUTHORITY_DOMAIN)
@@ -283,10 +293,11 @@ export class PageObservations {
    * A packet for export `name`, carrying the log's consent for it when declared: a fresh replay
    * certificate, or for a `page-sequence` export the attached proof (`attachProof`) or a replay of
    * the domain's signed facts. A `page-sequence` export of a public domain replays when no proof is
-   * attached. A replay discloses every fact it covers to whoever gets the packet, so an export over
-   * a private domain, or one with a proof attached, is never shared by replay: asked for (or the
-   * only evidence its projection has), it throws `PAGE_OBSERVATION_REPLAY_REFUSED` before anything
-   * is replayed. Such an export is shared with its proof or members' attestations.
+   * attached; over a private domain a replay is made only when asked for (`evidence: 'replay'`;
+   * otherwise `PAGE_OBSERVATION_PROOF_UNAVAILABLE` or `PAGE_OBSERVATION_REPLAY_UNASKED`). A replay
+   * over a private domain discloses its inner facts to whoever gets the packet: hand it to the
+   * recipient only. A proved export (`evidence: 'proof'`) is never replayed, even when asked:
+   * `PAGE_OBSERVATION_REPLAY_REFUSED`, before a fact is read.
    */
   async share(name: string, options: {
     /** `attested`: members' attestations of the statement this device states (`attest`), as many as the consent's quorum asks. */
@@ -301,13 +312,13 @@ export class PageObservations {
     const lib = await observationLib()
     const entry = await this.#export(name)
     const label = domainLabel(this.#host.genesis.domains.find(d => d.domain === entry.domain))
-    const proved = entry.projection.kind === 'page-sequence' ? await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`)) : null
-    const hasProof = proved !== null && proved.byteLength > 0
-    // A replay would hand the receiver the facts it covers: never of a private domain or a proved export
-    const replays = entry.projection.kind === 'page-sequence'
-      ? options.evidence === 'replay' || (options.evidence === undefined && !hasProof && label === 'public')
-      : options.evidence !== 'proof'
-    if (replays && (label !== 'public' || hasProof)) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')
+    if (entry.projection.kind === 'page-sequence') {
+      // A proved export goes by its proof (or attestations), never by replay: asked for, refused
+      if (entry.evidence === 'proof' && options.evidence === 'replay') throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')
+    } else if (label !== 'public' && options.evidence !== 'replay' && options.evidence !== 'proof') {
+      // A replay of a private domain discloses its inner facts: made only when the owner asks for one
+      throw new Error('PAGE_OBSERVATION_REPLAY_UNASKED')
+    }
     const consent = await this.#consentPacket(name)
     if (entry.projection.kind === 'page-sequence' && options.evidence === 'attested') {
       if (consent === undefined) throw new Error('PAGE_OBSERVATION_ATTESTATION_UNDECLARED')
@@ -317,7 +328,8 @@ export class PageObservations {
         attestations: (listed ?? []).map(a => ({ key: hexToBytes(a.key), signature: base64ToBytes(a.signature) })) })
     }
     if (entry.projection.kind === 'page-sequence') {
-      if (replays) {
+      const proved = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
+      if (options.evidence === 'replay' || (options.evidence === undefined && entry.evidence !== 'proof' && (proved === null || proved.byteLength === 0) && label === 'public')) {
         await this.#host.flush()
         const session = this.#host.session
         const facts = session.heldFacts(entry.domain)
@@ -340,8 +352,9 @@ export class PageObservations {
         return lib.createPageSequenceReplayObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts: covered,
           ...(consent === undefined ? {} : { consent }), ...(finality === undefined ? {} : { finality }) })
       }
-      if (!hasProof) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
-      const stored = JSON.parse(new TextDecoder().decode(proved!)) as StoredProof
+      const raw = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
+      if (raw === null || raw.byteLength === 0) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+      const stored = JSON.parse(new TextDecoder().decode(raw)) as StoredProof
       if (canonicalJson(stored.program as JsonValue) !== canonicalJson(entry.projection.program as unknown as JsonValue) || stored.domain !== entry.domain) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
       return lib.createPageProofObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, bundle: decodeBundle(stored.bundle),
         ...(consent === undefined ? {} : { consent }) })
@@ -636,7 +649,7 @@ export class PageOutbox {
    * for it), publish the packet as public content of this log, and write a delivery fact declaring
    * that content (a service settles it only once it holds the packet). The export must be consented
    * to `target` (`observations.consent`). Replay evidence over a private domain is refused: it would
-   * publish the domain's inner facts. Export a proved program, or have members attest it.
+   * publish the domain's inner facts. Share those packets directly, or export a proved program.
    */
   async send(name: string, target: string, options: { readonly evidence?: 'replay' | 'proof' | 'attested' } = {}): Promise<{ readonly certificate: string }> {
     const lib = await observationLib()

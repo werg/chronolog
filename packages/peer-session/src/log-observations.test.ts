@@ -207,7 +207,7 @@ describe('verified observations between page logs', () => {
     await follower.stop()
   }, 180_000)
 
-  it('never shares a private domain\'s export by replay, which would disclose its inner facts, nor publishes one through the outbox', async () => {
+  it('shares from a private domain by disclosing its inner facts to the recipient only', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const source = await page(service, { private: true })
     const target = await page(service)
@@ -217,10 +217,13 @@ describe('verified observations between page logs', () => {
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
     await source.owner.outbox.install('outbox')
     await source.owner.observations.consent('tally', [target.genesis.logId])
-    // A query projection has only replay evidence: a private domain's is never shared
-    await expect(source.owner.observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
-    await expect(source.owner.observations.share('tally', { evidence: 'replay' })).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
-    await expect(source.owner.observations.share('tally', { evidence: 'proof' })).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+    // A replay is its only evidence, and it discloses the inner facts: made only when the owner asks
+    await expect(source.owner.observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_REPLAY_UNASKED')
+    const packet = await source.owner.observations.share('tally', { evidence: 'replay' })
+    expect(packet.certificate.result.value).toEqual({ red: 2 })
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
+    await target.owner.observations.receive(packet)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { red: 2 } } })
     // The outbox would publish the inner facts as public content: refused
     await expect(source.owner.outbox.send('tally', target.genesis.logId)).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
@@ -310,27 +313,51 @@ describe('page-sequence programs verified by replay (Tier R)', () => {
     await follower.stop()
   }, 180_000)
 
-  it('never replays a private domain, even when asked: its export is shared by proof or attestation only, and never published by replay through the outbox', async () => {
+  it('replays a private domain\'s program only when asked, and never publishes it through the outbox', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const source = await page(service, { private: true })
     const target = await page(service)
     await vote(source.owner, 'yes')
     await vote(source.voter, 'no')
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
-    await source.owner.observations.defineExport({ name: 'raw', domain: 'poll', projection: TALLY })
     await expect(source.owner.observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
-    // Refused before anything is replayed: not one of the domain's facts is read for it
-    const read = vi.spyOn(source.owner.session, 'heldFacts')
-    for (const share of [() => source.owner.observations.share('tally', { evidence: 'replay' }), () => source.owner.observations.share('tally', { evidence: 'replay', final: true }),
-      () => source.owner.observations.share('raw'), () => source.owner.observations.prepare({ domain: 'poll', projection: TALLY })]) {
-      await expect(share()).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
-    }
-    expect(read).not.toHaveBeenCalled()
-    read.mockRestore()
+    const packet = await source.owner.observations.share('tally', { evidence: 'replay' })
+    expect(await verifyPageObservation(packet)).toMatchObject({ evidence: 'replay', result: { value: { yes: 1, no: 1 } } })
     await source.owner.outbox.install('outbox')
     await source.owner.observations.consent('tally', [target.genesis.logId])
     await expect(source.owner.outbox.send('tally', target.genesis.logId, { evidence: 'replay' })).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
+})
+
+describe('proved exports (evidence: proof)', () => {
+  for (const isPrivate of [false, true]) {
+    it(`a proved export of a ${isPrivate ? 'private' : 'public'} domain is never replayed, even when asked and before a proof is attached; ${isPrivate ? 'nor is the private domain it covers' : 'its domain\'s other exports still replay'}`, async () => {
+      const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      const source = await page(service, { private: isPrivate })
+      await vote(source.owner, 'yes')
+      await vote(source.voter, 'no')
+      const observations = source.owner.observations
+      await expect(observations.defineExport({ name: 'raw', domain: 'poll', projection: TALLY, evidence: 'proof' })).rejects.toThrow('PAGE_OBSERVATION_EVIDENCE_INVALID')
+      // Before the declaration, the owner may replay the domain when it asks (`prepare`, `share`)
+      expect((await observations.prepare({ domain: 'poll', projection: TALLY })).certificate.result.value).toEqual({ yes: 1, no: 1 })
+      await observations.defineExport({ name: 'open-tally', domain: 'poll', projection: SEQUENCE })
+      expect((await observations.share('open-tally', { evidence: 'replay' })).certificate.result.value).toEqual({ yes: 1, no: 1 })
+      expect(await observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE, evidence: 'proof' })).toMatchObject({ evidence: 'proof' })
+      expect((await observations.exports()).find(e => e.name === 'tally')).toMatchObject({ evidence: 'proof' })
+      // Refused by name before a fact is read: no replay ever starts
+      const read = vi.spyOn(source.owner.session, 'heldFacts')
+      for (const options of [{ evidence: 'replay' }, { evidence: 'replay', final: true }] as const) {
+        await expect(observations.share('tally', options)).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
+      }
+      // Unasked, it looks for its proof, even on a public domain where an export without one replays
+      await expect(observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+      if (isPrivate) await expect(observations.prepare({ domain: 'poll', projection: TALLY })).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
+      expect(read).not.toHaveBeenCalled()
+      read.mockRestore()
+      // A public domain's facts are anyone's to read: its other exports and replays go on
+      if (!isPrivate) expect((await observations.share('open-tally')).certificate.result.value).toEqual({ yes: 1, no: 1 })
+    }, 180_000)
+  }
 })
 
 describe('page-sequence results attested by members (Tier A)', () => {

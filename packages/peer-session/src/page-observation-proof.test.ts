@@ -110,14 +110,14 @@ describe('page-fact proofs', () => {
     const strangerIdentity = createLogIdentity()
     const stranger = await open(await createLog(service, { creator: strangerIdentity }), strangerIdentity)
 
-    await owner.observations.defineExport({ name: 'secret-tally', domain: source.domain, projection: { kind: 'page-sequence', program: source.program } })
+    await owner.observations.defineExport({ name: 'secret-tally', domain: source.domain, projection: { kind: 'page-sequence', program: source.program }, evidence: 'proof' })
     await expect(owner.observations.share('secret-tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
     // A proof of another program is refused for this export
     await owner.observations.defineExport({ name: 'every-ballot', domain: source.domain, projection: { kind: 'page-sequence', program: { ...source.program, distinct: { op: 'field', path: ['id'] } } } })
     await expect(owner.observations.attachProof('every-ballot', { bundle, verifierWasm: wasm })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     const attached = await owner.observations.attachProof('secret-tally', { bundle, verifierWasm: wasm })
     expect(attached).toMatchObject({ evidence: 'page-proof', result: { value: expected } })
-    // Proved, over a private domain: shared with its proof, never by replay
+    // A proved export with its proof attached: shared with the proof, never by replay
     await expect(owner.observations.share('secret-tally', { evidence: 'replay' })).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
 
     // Delivery needs the outbox and the source's signed consent naming the receiver

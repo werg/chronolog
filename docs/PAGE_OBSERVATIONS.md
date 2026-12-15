@@ -118,18 +118,20 @@ inserted earlier in authored order refolds from the genesis.
 
 ## Private logs
 
-A private domain's facts travel as envelopes. Replay evidence over a private domain would have to
-disclose the **decrypted inner facts** (each carries its author's signature, so a receiver could
-check authorship, target and order, and replay): full disclosure of the covered facts to whoever
-gets the packet, and onward. A page never makes one. `observations.share` refuses replay evidence
-for an export over a private domain, and for any export with a proof attached, with
-`PAGE_OBSERVATION_REPLAY_REFUSED`, before it reads a fact; `observations.prepare` refuses a private
-domain the same way, and the outbox refuses to publish one (`PAGE_OUTBOX_PRIVATE_REPLAY`). Such an
-export is shared by proof or by members' attestations. A receiver still verifies a replay packet
-over a private domain made elsewhere; its coverage is "these signed facts", not "the domain's
-envelopes" (the receiver lacks the key to compare them).
+A private domain's facts travel as envelopes. Replay evidence over a private domain must disclose
+the **decrypted inner facts**: each carries its author's signature, so the receiver can check
+authorship, target and order, and replay. That is full disclosure of the covered facts to the
+receiver, decided by the source when it shares: `share` makes such a replay only when asked
+(`evidence: 'replay'`, otherwise `PAGE_OBSERVATION_REPLAY_UNASKED` or, for a page program,
+`PAGE_OBSERVATION_PROOF_UNAVAILABLE`), the owner hands it to its recipient only, and the outbox never
+publishes one (`PAGE_OUTBOX_PRIVATE_REPLAY`). The receiver cannot check that the disclosed inner
+facts are exactly the envelopes stored on the log (it lacks the key), so coverage there is "these
+signed facts", not "the domain's envelopes".
 
-Proofs avoid that disclosure. A page-fact proof lets a receiver check a narrow result (a count, a
+Proofs avoid that disclosure. An export declared `evidence: 'proof'` (a page program only) is a
+proved export: it is shared with its proof or members' attestations, never by replay, even when
+asked and before a proof is attached (`PAGE_OBSERVATION_REPLAY_REFUSED`, before a fact is read), on
+a public domain too. `prepare` never replays a private domain a proved export covers. A page-fact proof lets a receiver check a narrow result (a count, a
 sum, a tally, a threshold, a record snapshot commitment) over private facts while seeing only their
 ids, their count, the program and the output. This is the zero-knowledge value: a private poll
 publishes a verified tally without publishing the ballots.
