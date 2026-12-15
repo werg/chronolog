@@ -1231,7 +1231,9 @@ export async function validateWasiProcV3Reads(
         break
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
+          // Checking reads against another drive reads its entries along those paths, nothing
+          // else: a fold fetches the node alone, never what it links (another drive's closure)
+          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err instanceof MissingContentNodesError ? err : new MissingContentNodesError(err.hash)
           continue
         }
         throw err

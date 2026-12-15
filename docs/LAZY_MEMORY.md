@@ -278,6 +278,18 @@ longer than the work between them, as in a browser.
 
 The TLA+ model's state space is unchanged, for the same reason as idle prefetch's.
 
+## A claim checked against another drive
+
+A run's derivation leaves its context out, so a claim made over one drive is a candidate for the
+same run over another. The candidate is checked by looking up, in this drive, each entry and
+directory the claimed run read (`validateWasiProcV3Reads`): it is taken where they match, without
+running. A node that lookup lacks faults as one read alone (`MissingContentNodesError`), so a
+fold fetches the drive's nodes along those paths, a level at a time, and never what they link.
+Before, the fold fetched the drive's root with its whole closure. On a 48 KB file no run read,
+the reader fetched 113 KB with the old behaviour and 56 KB now, in 3 more requests of a few
+hundred bytes each (wasi-package-faults). Which claims are candidates, and what a match decides,
+are unchanged, and so is the TLA+ state space.
+
 ## Recommendation
 
 - **Machines: D, done** (above).

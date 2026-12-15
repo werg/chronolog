@@ -382,6 +382,51 @@ describe('a run\'s package faults', () => {
     expect(await scratch.query('tool', null)).toEqual(expected)
   }, 60_000)
 
+  it('a claim over one drive is checked against another drive by the entries it read, fetched alone: never that drive\'s closure, and taken where they match', async context => {
+    // Bytes no run here reads, that a fetch of a drive's closure brings
+    const unreadText = Array.from(noise(99, 48 * 1024), b => b.toString(16).padStart(2, '0')).join('')
+    const log = await packageLog(context, () => ['tool', 'cat', '/mnt/notes.txt', ';;', 'stat', '/pkg/lib0/lib'], {
+      write: false, drives: {
+        first: { '/notes.txt': 'first notes\n' },
+        // Other notes: the claim over `first` does not answer a run over it
+        second: { '/notes.txt': 'second notes\n', '/unread.txt': unreadText },
+        // The same notes: the claim answers a run over it
+        third: { '/notes.txt': 'first notes\n', '/unread.txt': unreadText.split('').reverse().join('') },
+      },
+    })
+    const { writer, cold, requests, program, drive } = log
+    const unread = async (name: string) => await writer.cas.reachable([drive[name]!.pageRoots['/unread.txt']!])
+    const over = async (name: string, attest: boolean) => expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: name } }], attest })).finalized()).toMatchObject({ outcome: 'accepted' })
+    await over('first', true)
+    const claimed = await writer.query('tool', null)
+    const reader = await cold({ trust: true })
+    expect(reader.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 0 })
+    expect(await reader.query('tool', null)).toEqual(claimed)
+    const closureOf = (name: string) => requests.filter(r => r.closure && r.hashes.includes(drive[name]!.treeRoot.slice('cas:sha256-'.length)))
+
+    // Over `second` (the same derivation, unclaimed): the reader runs it, with what a run where all is held gives
+    await over('second', false)
+    const second = await writer.query('tool', null)
+    expect((second as { last: string }).last).toContain('second notes')
+    requests.length = 0
+    await reader.sync()
+    expect(await reader.query('tool', null)).toEqual(second)
+    expect(reader.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 1 })
+    expect(closureOf('second')).toEqual([])
+    expect(overlap(fetched(requests), await unread('second'))).toEqual([])
+
+    // Over `third`: the claim over `first` answers it, without the program and without the file it does not read
+    await over('third', false)
+    expect(await writer.query('tool', null)).toEqual(claimed)
+    requests.length = 0
+    await reader.sync()
+    expect(await reader.query('tool', null)).toEqual(claimed)
+    expect(reader.costs()).toMatchObject({ trustedSteps: 2, executedSteps: 1 })
+    expect(closureOf('third')).toEqual([])
+    expect(overlap(fetched(requests), await unread('third'))).toEqual([])
+    expect(fetched(requests).has(program)).toBe(false)
+  }, 90_000)
+
   it('a package root whose fellow root the host lacks is still fetched alone, never with its package', async context => {
     const { expected, cold, requests, withheld, packages, unread, libraries } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])

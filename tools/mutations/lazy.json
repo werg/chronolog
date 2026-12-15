@@ -1054,5 +1054,21 @@
     "replace": "",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a trusting replica that runs a step nobody claimed asks for what the run reads at once before its first attempt, the drive file as the claimed answer read"
+  },
+  {
+    "id": "lazy-claim-check-fault-linked",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err instanceof MissingContentNodesError ? err : new MissingContentNodesError(err.hash)",
+    "replace": "          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a claim over one drive is checked against another drive by the entries it read, fetched alone: never that drive's closure, and taken where they match"
+  },
+  {
+    "id": "lazy-claim-check-miss-rejects",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err instanceof MissingContentNodesError ? err : new MissingContentNodesError(err.hash)",
+    "replace": "          if (!await loadWasiFault(cas, err, partition, hydrated)) return false",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a claim over one drive is checked against another drive by the entries it read, fetched alone: never that drive's closure, and taken where they match"
   }
 ]
