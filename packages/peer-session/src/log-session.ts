@@ -483,6 +483,47 @@ class TaggedFacts extends Map<string, SignedFact> {
  */
 const MAX_LATE_REWRITES = 3
 
+/** What `bindTopic` and `bindTopics` take for each topic. */
+export interface BindTopicParams {
+  readonly domain: string
+  readonly topic: string
+  readonly module: string
+  readonly exportName?: string
+  readonly imports?: Readonly<Record<string, string>>
+  readonly builtins?: Readonly<Record<string, string>>
+  readonly initialState?: unknown
+  /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
+  readonly config?: unknown
+  /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
+  readonly interpreter?: string
+}
+
+function assertBindConfig(params: { readonly config?: unknown }): void {
+  if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
+    throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
+  }
+}
+
+/** The content a binding declares (its module, imports, config and initial state). */
+function bindContent(params: BindTopicParams): readonly string[] {
+  return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
+}
+
+function bindAssertion(params: BindTopicParams): AuthorityAssertion {
+  return {
+    relation: 'bind',
+    topic: params.topic,
+    domain: params.domain,
+    module: params.module,
+    exportName: params.exportName ?? 'default',
+    imports: params.imports ?? {},
+    builtins: params.builtins ?? {},
+    initialState: params.initialState ?? null,
+    ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
+    interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
+  }
+}
+
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -2642,43 +2683,58 @@ export class LogSession {
    * (`AUTHORITY_REBIND_STALE`) if another rebind settled first. The topic's live state is kept
    * either way: a binding change never re-seeds a topic.
    */
-  async bindTopic(params: {
-    readonly domain: string
-    readonly topic: string
-    readonly module: string
-    readonly exportName?: string
-    readonly imports?: Readonly<Record<string, string>>
-    readonly builtins?: Readonly<Record<string, string>>
-    readonly initialState?: unknown
-    /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
-    readonly config?: unknown
-    /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
-    readonly interpreter?: string
-  }): Promise<BindTopicResult> {
+  async bindTopic(params: BindTopicParams): Promise<BindTopicResult> {
     this.#assertOpen()
-    if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
-      throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
-    }
+    assertBindConfig(params)
     const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
     if (bound !== undefined && bound.domain === params.domain) {
       const { domain: _domain, ...rebind } = params
       return this.rebindTopic(rebind)
     }
-    const imports = params.imports ?? {}
     // The binding declares what it names: the service settles it only once it holds all of it
-    if (this.host) await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))
-    return this.submitAuthority([{
-      relation: 'bind',
-      topic: params.topic,
-      domain: params.domain,
-      module: params.module,
-      exportName: params.exportName ?? 'default',
-      imports,
-      builtins: params.builtins ?? {},
-      initialState: params.initialState ?? null,
-      ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
-      interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
-    }])
+    if (this.host) await this.publishContent(bindContent(params))
+    return this.submitAuthority([bindAssertion(params)])
+  }
+
+  /**
+   * `bindTopic` for several topics at once: what they name published together, and the new
+   * bindings in as few authority facts as fit a request body (one, usually), each taking effect at
+   * its fact's authority position as one `bindTopic` each would. A topic already bound in its
+   * domain is rebound on its own (`rebindTopic`: nothing submitted when it runs the program
+   * already). Results in the order given; a refused fact refuses every binding it carries.
+   */
+  async bindTopics(list: readonly BindTopicParams[]): Promise<BindTopicResult[]> {
+    this.#assertOpen()
+    for (const params of list) assertBindConfig(params)
+    const bindings = this.#authorityView?.latest().registers.bindings
+    const results: (BindTopicResult | undefined)[] = list.map(() => undefined)
+    const fresh: number[] = []
+    for (const [i, params] of list.entries()) {
+      const bound = bindings?.get(params.topic)
+      if (bound !== undefined && bound.domain === params.domain) {
+        const { domain: _domain, ...rebind } = params
+        results[i] = await this.rebindTopic(rebind)
+      } else {
+        fresh.push(i)
+      }
+    }
+    if (fresh.length > 0) {
+      if (this.host) await this.publishContent([...new Set(fresh.flatMap(i => bindContent(list[i]!)))])
+      // Facts within a request body: half of it for the assertions leaves room for the signature
+      const groups: number[][] = []
+      let bytes = 0
+      for (const i of fresh) {
+        const size = encodeLogWire(bindAssertion(list[i]!)).length
+        if (groups.length === 0 || bytes + size > LOG_BATCH_BYTES / 2) { groups.push([]); bytes = 0 }
+        groups.at(-1)!.push(i)
+        bytes += size
+      }
+      for (const group of groups) {
+        const res = await this.submitAuthority(group.map(i => bindAssertion(list[i]!)))
+        for (const i of group) results[i] = res
+      }
+    }
+    return results as BindTopicResult[]
   }
 
   /**

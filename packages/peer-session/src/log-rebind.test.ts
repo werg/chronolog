@@ -243,6 +243,56 @@ describe('bind on a bound topic', () => {
     expect(cold.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual({ reset: true })
   }, 120_000)
 
+  it('bindTopics binds new topics in one authority fact, publishes what they name in one round, rebinds a bound one alone, and a refused fact refuses all it carries', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const [owner, writer] = [createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board', 'notes', 'tags'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const a = await device(host, genesis, owner)
+    const [v1, v2] = [await put(a.cas, 1), await put(a.cas, 2)]
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
+    await post(a.session, 'kept')
+    const calls = new Map<string, number>()
+    for (const name of ['submitAuthorityFact', 'putContent', 'holdsContent'] as const) {
+      const original = host[name].bind(host) as (...args: unknown[]) => unknown
+      ;(host as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => { calls.set(name, (calls.get(name) ?? 0) + 1); return original(...args) }
+    }
+    const results = await a.session.bindTopics([
+      { domain: 'board', topic: 'notes', module: v1, initialState: [] },
+      { domain: 'board', topic: 'board', module: v2 },
+      { domain: 'board', topic: 'tags', module: v2, initialState: [{ v: 0, text: 'seed' }] },
+    ])
+    expect(results.map(r => r.ok)).toEqual([true, true, true])
+    // The two new bindings in one fact; the rebind in its own
+    expect(calls.get('submitAuthorityFact')).toBe(2)
+    expect(calls.get('holdsContent') ?? 0).toBeLessThanOrEqual(2)
+    expect(results[0]).toEqual(results[2])
+    expect(a.session.bindings().map(b => b.topic).sort()).toEqual(['board', 'notes', 'tags'])
+    expect(results[1]).toMatchObject({ ok: true, submitted: true })
+    // Each runs: the rebound topic kept its state, the new ones start from theirs
+    const res = await a.session.authorCommand({ domain: 'board', topic: 'tags', command: 'post', input: { text: 'more' } })
+    expect(res.provisionalOutcome?.status).toBe('accepted')
+    await post(a.session, 'after')
+    expect(await a.session.query('board', 'board', null)).toEqual({ v: 2, size: 2 })
+    expect(await a.session.query('board', 'tags', null)).toEqual({ v: 2, size: 2 })
+    // Asked again: nothing new is bound, nothing submitted
+    calls.clear()
+    const again = await a.session.bindTopics([{ domain: 'board', topic: 'notes', module: v1, initialState: [] }, { domain: 'board', topic: 'board', module: v2 }])
+    expect(again.every(r => r.ok)).toBe(true)
+    expect(calls.get('submitAuthorityFact') ?? 0).toBe(0)
+
+    // A writer may not bind: the one fact carrying both is refused, and neither is bound
+    const w = await device(host, genesis, writer)
+    const refused = await w.session.bindTopics([
+      { domain: 'board', topic: 'x1', module: v1, initialState: [] },
+      { domain: 'board', topic: 'x2', module: v1, initialState: [] },
+    ])
+    expect(refused.map(r => r.ok)).toEqual([false, false])
+    expect(refused[0]).toEqual(refused[1])
+    await w.session.syncWithHost()
+    expect(w.session.bindings().map(b => b.topic).sort()).toEqual(['board', 'notes', 'tags'])
+  })
+
   it('refuses to open a session on a genesis that is not v2, GENESIS_INVALID', async () => {
     const { genesis, owner } = await log()
     const old = { ...genesis, v: 1 } as unknown as DomainLogGenesis

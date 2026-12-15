@@ -42,8 +42,8 @@
   {
     "id": "checkpoint-bind-needs-host",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "    if (this.host) await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))",
-    "replace": "    await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))",
+    "find": "    if (this.host) await this.publishContent(bindContent(params))",
+    "replace": "    await this.publishContent(bindContent(params))",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
   },
