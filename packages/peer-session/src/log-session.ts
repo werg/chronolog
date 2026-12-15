@@ -763,6 +763,11 @@ export class LogSession {
     return fact !== undefined && bytesToHex(fact.author) !== this.identity.publicKeyHex
   }
 
+  /** The latest derivation answer this replica learned for a descriptor (`cas:sha256-…`): what a run of it read last. */
+  #latestAnswer(fn: string): DerivationAnswer | undefined {
+    return this.#latestAnswers.get(fn)
+  }
+
   /** Every derivation answer this replica's folds learned, and how it knows it (`basis`: executed, claimed or proven). */
   derivationAnswers(): readonly DerivationAnswer[] {
     return [...this.#derivationAnswers.values()]
@@ -842,6 +847,8 @@ export class LogSession {
   }
   /** Derivation answers this session's folds learned, by execution key: how each is known (executed or claimed). */
   readonly #derivationAnswers = new Map<string, DerivationAnswer>()
+  /** The latest of `#derivationAnswers` for each descriptor (`#latestAnswer`). */
+  readonly #latestAnswers = new Map<string, DerivationAnswer>()
   /** Only the exact preflight fact may contribute evidence. Simulations share the binding and its table. */
   readonly #derivationUses = new Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>()
   /** Writes this device prepares that an abort may stop, by fact id (`attestDerivations`, `simulate`). */
@@ -1262,6 +1269,9 @@ export class LogSession {
             // The program and packages with all they link: about one answer per byte budget
             if (node !== null) await this.fetchContent(node.links)
           },
+          // A run's program, package roots and earlier drive files, before its first attempt
+          prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined, request?.links === false ? { links: false } : undefined),
+          earlierAnswer: fn => this.#latestAnswer(fn),
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
           ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
@@ -1278,6 +1288,7 @@ export class LogSession {
             // A process this replica follows by claims: its program may come while idle
             if (a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(a.request.fn)
             this.#derivationAnswers.set(a.keys.execKey, a)
+            this.#latestAnswers.set(a.request.fn, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed fact once authoring completes.
             if ((derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
@@ -1757,6 +1768,7 @@ export class LogSession {
       this.#subscriptionsByGroup.clear()
       this.#derivationTables.clear()
       this.#derivationAnswers.clear()
+      this.#latestAnswers.clear()
       this.#derivationUses.clear()
       this.#engines.clear()
       this.#settledEngines.clear()
@@ -6774,6 +6786,7 @@ export class LogSession {
       deriveOptions: this.#deriveOptions,
       get derivations() { return session.#derivations },
       fetchContentInto: (...args) => this.#fetchContentInto(...args),
+      latestAnswer: fn => this.#latestAnswer(fn),
       openCandidate: (...args) => this.openCandidate(...args),
       programs: this.#programs,
       initialBindings: this.#initialBindings,

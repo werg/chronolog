@@ -35,6 +35,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
+import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import type {
   DomainRecord,
   DomainLogGenesis,
@@ -88,6 +89,8 @@ export interface LogSessionBranchesAccess {
     readonly links?: false
   }): Promise<number>
   readonly openCandidate: LogSession['openCandidate']
+  /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
+  latestAnswer(fn: string): DerivationAnswer | undefined
   readonly programs: Map<string, DomainProgram>
   readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }>
   baseEngine(domain: string): Promise<DomainFoldEngine>
@@ -245,6 +248,10 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
           ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
           abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),
           isDeterministicCode: isDeterministicSandboxCode,
+          // Into the scratchpad, as its faults are: a run's program, package roots and the drive
+          // files the session's latest answer of its descriptor read, before its first attempt
+          prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, { signal: abort.signal, ...(request?.links === false ? { links: false as const } : {}) }),
+          earlierAnswer: fn => session.latestAnswer(fn),
         })
       },
     })

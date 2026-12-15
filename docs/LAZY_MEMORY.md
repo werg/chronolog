@@ -251,6 +251,33 @@ The TLA+ model's state space is unchanged. Idle prefetch adds no transition to t
 or the derivation state: it moves content into a store that the model already treats as able to
 hold any node at any time (a demand fetch can do the same).
 
+## Run prefetch
+
+A `wasi-proc-v3` run this replica is about to execute fetches, before its first attempt, what it
+reads at once (`DerivationTable` option `prefetchRun`, which the session gives its own tables and
+each scratchpad's). Without it, a cold run faults on each in turn and starts again after each
+fetch: on its program, then the image node, then the package roots, then each drive file. With
+it, all of these are in flight together:
+
+- the program, with all it links;
+- the image node, then every mounted package's root, alone (what the first `/pkg` lookup of a run
+  fetches anyway, never a package's files);
+- the drive files that the latest answer this replica knows for the same descriptor read (executed
+  or claimed: `earlierAnswer`), looked up in this run's drive as it is now, each with all it links.
+  The drive's nodes on the way are fetched alone, a level at a time, up to 8 levels.
+
+Only nodes not held are asked for, through the same requests as any fault (`#getContentOnce`), so
+a run's prefetch and an idle job asking for the same node share one request. A program fetch for
+a descriptor taken alone (`fetchProgram`) and the image fetch go out alongside. It is best effort and
+timing only: a fetch that fails leaves the run to fault on what is missing, as without it, and no
+output, read set, fuel, key or claim depends on it. A scratchpad's prefetch goes into its overlay,
+as its faults do. What a run reads only after it starts (a package's library, a Python standard
+library) still comes by its faults; on the cold scratchpad Python run in Node (`python3 -c`) the
+two restarts this saves are each well under 100 ms, so the gain shows where each request takes
+longer than the work between them, as in a browser.
+
+The TLA+ model's state space is unchanged, for the same reason as idle prefetch's.
+
 ## Recommendation
 
 - **Machines: D, done** (above).

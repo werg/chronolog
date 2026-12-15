@@ -510,9 +510,11 @@ same package map an inline descriptor would give.
 
 The descriptor names the image without linking it. A descriptor and what it links stay small, so a
 replica that faults a descriptor in fetches its program, not the image. Before it runs or adopts a
-proof, the derivation table fetches the image node by itself (`fetchClaimNodes`), and the run then
-loads only the packages it reads, each as a tree (below). Where the table cannot fetch it first (a
-scratchpad branch's table), the run's read of the image faults on that node alone
+proof, the derivation table fetches the image node by itself (`fetchClaimNodes`), and before it
+runs, the image node and every package's root alone, with the program and the drive files the
+descriptor's latest answer read ([run prefetch](LAZY_MEMORY.md#run-prefetch)); the run then loads
+only the packages it reads, each as a tree (below). Where the table can fetch none of these first
+(a table without `prefetchRun`), the run's read of the image faults on that node alone
 (`MissingContentNodesError` from `readWasiImage`), so the fold fetches it by itself, never with
 every package it links. Whoever binds such a descriptor declares
 the image as content (in the binding's config), so the log, or a host's shared store

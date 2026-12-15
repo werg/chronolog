@@ -13,7 +13,7 @@ import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  describeWasiProcV3Reads, readWasiProcV3Descriptor, validateWasiProcV3Reads,
+  describeWasiProcV3Reads, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
@@ -229,6 +229,22 @@ export interface DerivationTableOptions {
    * run of a descriptor this table fetched by itself. A replica that only takes claims never calls it.
    */
   readonly fetchProgram?: (descriptorRef: string) => Promise<void>
+  /**
+   * Fetch content for a `wasi-proc-v3` run this replica is about to execute, before its first
+   * attempt (docs/LAZY_MEMORY.md#run-prefetch): nodes with all they link, or (`links: false`) alone.
+   * A cold run would fault on each in turn and start again after each fetch; fetched first, in
+   * parallel, it does not. The table asks for its program with all it links, the image node and
+   * its packages' roots alone, and the drive files the latest earlier answer of its descriptor
+   * read (as the drive holds them now) with all they link, each only while not held. Timing only:
+   * a run reads the same with or without it, and a fetch that fails leaves the run to fault on
+   * what is missing, as without it.
+   */
+  readonly prefetchRun?: (hashes: readonly string[], options?: { readonly links?: false }) => Promise<unknown>
+  /**
+   * The latest answer this replica knows for a descriptor (`cas:sha256-…`), executed or claimed (a
+   * scratchpad's table: its session's). Its read set names the drive files `prefetchRun` fetches.
+   */
+  readonly earlierAnswer?: (fn: string) => DerivationAnswer | undefined
   readonly partition?: CasPartition
   readonly logId?: string | null
   /** Called once per answer as it becomes known. */
@@ -346,6 +362,8 @@ function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): stri
 }
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
+/** Drive tree levels a run's prefetch fetches to find the files an earlier answer read (`prefetchRun`). */
+const RUN_PREFETCH_DRIVE_LEVELS = 8
 const HOST_SPECIFIER = 'chronolog/machine-host'
 /** Roots and working-set nodes a table remembers for prefetching machine resumes (each map, oldest dropped first). */
 const HOT_PAGES_ROOTS = 256
@@ -684,7 +702,6 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#pending.delete(keys.execKey)
-    await this.#prefetchProgram(request.fn)
     this.#learn(await this.#executed(d, request, keys, view, undefined, this.#options.abortFor?.(factId), run))
   }
 
@@ -732,7 +749,6 @@ export class DerivationTable implements DeriveHost {
       const taken = policy.mode === 'execute' ? null : await this.#fromClaims(p.d, p.request, p.keys, policy, p.view)
       this.#pending.delete(execKey)
       try {
-        if (taken === null || taken === 'disputed') await this.#prefetchProgram(p.request.fn)
         this.#learn(taken !== null && taken !== 'disputed' ? taken : await this.#executed(p.d, p.request, p.keys, p.view))
       } catch (err) {
         // Still pending if the run stops (for content it reaches for): it is asked again
@@ -772,7 +788,8 @@ export class DerivationTable implements DeriveHost {
 
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
     view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal, scheduling?: DeriveScheduling): Promise<DerivationAnswer> {
-    await this.#fetchImage(d)
+    // What the run reads at once comes before its first attempt, all of it in parallel
+    await Promise.all([this.#fetchImage(d), this.#prefetchProgram(request.fn), this.#prefetchRun(d, request)])
     const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling)
     signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
@@ -808,6 +825,61 @@ export class DerivationTable implements DeriveHost {
     const hash = parseCasRef(d.image)
     if ((await this.#options.cas.get(hash, this.#options.partition ?? 'public')) !== null) return
     await fetch([hash]).catch(() => {})
+  }
+
+  /**
+   * Before a `wasi-proc-v3` run's first attempt, what it reads at once (`prefetchRun`): its
+   * program with all it links, and the image node, then the packages' roots, alone, in parallel
+   * with it; then the drive files the latest earlier answer of the descriptor read, with all they
+   * link. Only nodes not held are asked for. Best effort and timing only: nothing here decides
+   * what the run reads, and whatever did not come the run faults on.
+   */
+  async #prefetchRun(d: DerivationDescriptor, request: DeriveRequest): Promise<void> {
+    const fetch = this.#options.prefetchRun
+    if (fetch === undefined || d.profile !== WASI_PROC_V3_PROFILE) return
+    const cas = this.#options.cas
+    const partition = this.#options.partition ?? 'public'
+    const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
+      const out: string[] = []
+      for (const h of new Set(hashes)) if ((await cas.get(h, partition)) === null) out.push(h)
+      return out
+    }
+    const program = async (): Promise<void> => {
+      const want = await unheld([parseCasRef(d.program)])
+      if (want.length > 0) await fetch(want)
+    }
+    const roots = async (): Promise<void> => {
+      if (d.image !== undefined) {
+        const image = await unheld([parseCasRef(d.image)])
+        if (image.length > 0) await fetch(image, { links: false })
+      }
+      const record = (v: JsonValue | undefined): Readonly<Record<string, JsonValue>> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Readonly<Record<string, JsonValue>> : {}
+      const given = record(record(request.inputs).packages)
+      const refs = [...Object.values(await wasiProcV3Packages(cas, d, partition)), ...Object.values(given)]
+      const want = await unheld(refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)).map(parseCasRef))
+      if (want.length > 0) await fetch(want, { links: false })
+    }
+    const files = async (): Promise<void> => {
+      const earlier = this.#options.earlierAnswer?.(request.fn)
+      if (earlier === undefined) return
+      // The paths it read, in this run's drive as it is now: the drive's nodes on their way come
+      // alone (the run looks the paths up through them too), one level at a time
+      const describe = async (): Promise<DeriveReadSet | null> => {
+        for (let level = 0; ; level++) {
+          try {
+            return await describeWasiProcV3Reads(cas, partition, request.context, earlier.reads)
+          } catch (error) {
+            if (!(error instanceof MissingDependencyError) || level >= RUN_PREFETCH_DRIVE_LEVELS) return null
+            await fetch([error.hash], { links: false })
+          }
+        }
+      }
+      const now = await describe()
+      const refs = Object.values(now?.entries ?? {}).flatMap(e => e?.kind === 'file' && e.contentRef !== null ? [e.contentRef] : [])
+      const want = await unheld(refs.filter(ref => CAS_REF.test(ref)).map(parseCasRef))
+      if (want.length > 0) await fetch(want)
+    }
+    await Promise.all([program(), roots(), files()].map(p => p.catch(() => {})))
   }
 
   /** Whether this replica runs derivations (every policy but `claims-only`). */
@@ -852,7 +924,6 @@ export class DerivationTable implements DeriveHost {
 
   async #verifyAnswer(a: DerivationAnswer): Promise<DerivationOverturn | null> {
     const d = await this.#descriptor(a.request.fn)
-    await this.#prefetchProgram(a.request.fn)
     const executed = await this.#executed(d, a.request, a.keys, a.view)
     if (this.#answers.get(a.keys.execKey) === a) this.#learn(executed)
     this.#displaced.delete(a)

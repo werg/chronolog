@@ -762,10 +762,10 @@
   {
     "id": "lazy-image-fetched-whole",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    await this.#fetchImage(d)\n    const run = await this.#execute(",
-    "replace": "    const run = await this.#execute(",
+    "find": "        if (image.length > 0) await fetch(image, { links: false })",
+    "replace": "        if (image.length > 0) await fetch(image)",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
-    "test": "fetches the descriptor, its program, the image node and the one package it reads: never another package"
+    "test": "fetches the descriptor, its program, the image node and the one package it reads: of another package its root alone"
   },
   {
     "id": "lazy-reopen-lists-nothing-reads-singly",
@@ -966,5 +966,93 @@
     "replace": "      compressWrites: this.#compressWrites,",
     "suite": "packages/records/src/cas-compression.test.ts",
     "test": "a disposable overlay deflates none of its own writes, keeps what it received as it came, and sends both readably"
+  },
+  {
+    "id": "lazy-run-prefetch-skipped",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    await Promise.all([this.#fetchImage(d), this.#prefetchProgram(request.fn), this.#prefetchRun(d, request)])",
+    "replace": "    await Promise.all([this.#fetchImage(d), this.#prefetchProgram(request.fn)])",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-program-unasked",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      const want = await unheld([parseCasRef(d.program)])\n      if (want.length > 0) await fetch(want)",
+    "replace": "      const want = await unheld([parseCasRef(d.program)])",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-roots-unasked",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    const files",
+    "replace": "    }\n    const files",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-roots-whole",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    const files",
+    "replace": "      if (want.length > 0) await fetch(want)\n    }\n    const files",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-files-unasked",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (want.length > 0) await fetch(want)\n    }\n    await Promise.all([program()",
+    "replace": "    }\n    await Promise.all([program()",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-drive-unfetched",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "          await fetch([error.hash], { links: false })",
+    "replace": "          await Promise.resolve(error.hash)",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-failure-thrown",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    await Promise.all([program(), roots(), files()].map(p => p.catch(() => {})))",
+    "replace": "    await Promise.all([program(), roots(), files()])",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a run whose drive file the host lacks faults on it as without the prefetch, and gives the same answer once the host has it"
+  },
+  {
+    "id": "lazy-run-prefetch-scratch-unadvised",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "          earlierAnswer: fn => session.latestAnswer(fn),\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-scratch-into-replica",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes,",
+    "replace": "prefetchRun: (hashes, request) => session.fetchContentInto(parent.cas, hashes,",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
+  },
+  {
+    "id": "lazy-run-prefetch-replica-unadvised",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          earlierAnswer: fn => this.#latestAnswer(fn),\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a trusting replica that runs a step nobody claimed asks for what the run reads at once before its first attempt, the drive file as the claimed answer read"
+  },
+  {
+    "id": "lazy-run-prefetch-latest-unrecorded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            this.#latestAnswers.set(a.request.fn, a)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a trusting replica that runs a step nobody claimed asks for what the run reads at once before its first attempt, the drive file as the claimed answer read"
   }
 ]
