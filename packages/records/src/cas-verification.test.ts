@@ -1,9 +1,32 @@
 import { describe, expect, it } from 'vitest'
-import { encodeCanonicalCbor, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hashDomainSync, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore, computeCasHash, encodeCasNode, hashCasNode } from './cas.js'
 
 describe('exact-byte CAS verification reuse', () => {
+  it('checks a bare leaf once, reuses verified bytes and refuses a changed payload', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const bytes = utf8('plain leaf for warm page imports')
+    const hash = bytesToHex(hashDomainSync('cas', encodeCasNode(bytes)))
+    const cold = perfCounters().sha256Sync ?? 0
+    expect(await cas.putManyVerified([{ hash, bytes, partition: 'private' }])).toBe(1)
+    expect((perfCounters().sha256Sync ?? 0) - cold).toBe(1)
+    const before = perfCounters().sha256Sync ?? 0
+    const independent = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    expect(await independent.putManyVerified([{ hash, bytes, partition: 'private' }])).toBe(1)
+    expect((perfCounters().sha256Sync ?? 0) - before).toBe(0)
+    expect(await store.get(`cas/priv/${hash}`)).toEqual(encodeCasNode(bytes))
+    bytes[0] = 0
+    await expect(cas.putManyVerified([{ hash, bytes, partition: 'public' }])).rejects.toThrow('CAS_NODE_HASH_MISMATCH')
+    expect(await cas.get(hash, 'public')).toBeNull()
+    // A bare leaf can itself contain a complete encoded node.
+    const nested = encodeCasNode(bytes)
+    const outer = computeCasHash(nested)
+    await cas.putManyVerified([{ hash: outer, bytes: nested, partition: 'public' }])
+    expect((await cas.get(outer, 'public'))?.bytes).toEqual(nested)
+  })
+
   it('reuses already validated canonical structure without skipping a new partition write', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const encoded = encodeCasNode(utf8('same canonical structure, separate durable partition'))

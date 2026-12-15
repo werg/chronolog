@@ -1070,17 +1070,26 @@ export class ContentAddressedStore {
         // below still rechecks the sweep epoch and requested partition independently.
         encoded = cached.encoded
         node = this.#nodeOf(cached)
-      } else if (hashAgainstExpected(item.hash, captured) === item.hash) {
-        if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
-        node = decodeCasNode(captured)
-        assertStrictlyAscendingLinks(node.links)
-        encoded = captured
-      } else if (computeCasHash(captured, []) === item.hash) {
-        if (captured.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
-        encoded = encodeCasNode(captured, [])
-        node = { bytes: captured, links: [] }
       } else {
-        throw new Error(`CAS_NODE_HASH_MISMATCH:${item.hash}`)
+        // Canonical [bytes, links] starts with 0x82. Use that only to choose
+        // which representation to check first. A leaf may start with any byte.
+        const canonicalFirst = captured[0] === 0x82
+        const canonical = canonicalFirst && hashAgainstExpected(item.hash, captured) === item.hash
+        const leaf = canonical ? null : encodeCasNode(captured)
+        if (leaf !== null && hashAgainstExpected(item.hash, leaf) === item.hash) {
+          if (captured.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
+          encoded = leaf
+          node = { bytes: captured, links: [] }
+        } else if (canonical || (!canonicalFirst && hashAgainstExpected(item.hash, captured) === item.hash)) {
+          // A malformed node whose bytes match the supplied hash still gets
+          // its precise decoder error, even with a noncanonical array header.
+          if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
+          node = decodeCasNode(captured)
+          assertStrictlyAscendingLinks(node.links)
+          encoded = captured
+        } else {
+          throw new Error(`CAS_NODE_HASH_MISMATCH:${item.hash}`)
+        }
       }
       const body = frame !== undefined && compressedCasBodyPlainLength(frame) === encoded.byteLength ? { body: frame } : {}
       stagedMeta.push({ hash: item.hash, encoded, node, partition: item.partition, ...body })

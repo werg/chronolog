@@ -1830,5 +1830,13 @@
     "replace": "if (this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0)",
     "suite": "packages/peer-session/src/log-solo-join.test.ts",
     "test": "a private page whose host seals the joiner the keys in its join's answer: it reads at once and asks for no lockbox"
+  },
+  {
+    "id": "peers-bare-leaf-unchecked",
+    "source": "packages/records/src/cas.ts",
+    "find": "leaf !== null && hashAgainstExpected(item.hash, leaf) === item.hash",
+    "replace": "leaf !== null",
+    "suite": "packages/records/src/cas-verification.test.ts",
+    "test": "checks a bare leaf once, reuses verified bytes and refuses a changed payload"
   }
 ]
