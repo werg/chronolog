@@ -145,9 +145,9 @@
   },
   {
     "id": "wasm-v3-large-write-inline",
-    "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "      if (inline + e.bytes.byteLength <= WASI_PROC_V3_INLINE_WRITE_BYTES) {",
-    "replace": "      if (true) {",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {",
+    "replace": "    if (true) {",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
     "test": "records a 307200 byte write by reference, a small one inline, and stores the blob with the answer"
   },
@@ -634,8 +634,8 @@
   {
     "id": "wasm-chronolog-device-oneshot-http",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "    if (req.call === 'http') return { error: 'chronolog:unavailable' }\n",
-    "replace": "",
+    "find": "    if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }\n",
+    "replace": "    if (req.call === 'link') return { error: 'chronolog:unavailable' }\n",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
   },
@@ -1657,9 +1657,9 @@
   },
   {
     "id": "wasm-quantum-write-inline-unbounded",
-    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
     "find": "if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {",
-    "replace": "if (true) {",
+    "replace": "if (inline + bytes.byteLength <= Number.MAX_SAFE_INTEGER) {",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "stages a written file over the inline bound by reference, its blob stored with the answer"
   },
