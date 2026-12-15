@@ -370,7 +370,8 @@ describe('restoring a log onto its service', () => {
       expect(content.absent).toEqual([unrelated, withdrawn])
       const fresh = await open(createLogIdentity())
       try {
-        await fresh.sync()
+        // A fresh device installs its first checkpoint after sync returns.
+        await fresh.caughtUp()
         expect(await fresh.query('notes', null)).toEqual({ mark: 'restored', state: ref(initial) })
       } finally { await fresh.close() }
     } finally { await app.close() }
