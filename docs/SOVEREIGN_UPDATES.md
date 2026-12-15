@@ -1,11 +1,38 @@
 # Sovereign updates: Chronolog-as-Git dev → staging → production, release channel logs, cross-log auto-updating, and on-log VM upgrades
 
-Status: comprehensive design specification, 2026-12-15 (full day-one scope, nothing deferred).
+This document describes the target architecture as of 2026-12-15. It is not a production deployment record.
 Builds on [Sovereign domains](SOVEREIGN_DOMAINS.md), [One authority model](AUTHORITY_MODEL.md),
 [Log templates](TEMPLATES.md), [Verified observations](PAGE_OBSERVATIONS.md),
 [Peer-to-peer page logs](PAGE_PEERS.md), [Packages and derivations](PACKAGES_AND_DERIVATIONS.md),
 [Derivations, claims, challenges and sanctions](DERIVATIONS.md), and
 [Deterministic WASI processes](WASI_PROCESSES.md).
+
+## What operators must provision
+
+The Chronolog release workflow publishes packages to npm. That workflow does
+not create an official release log, issue a quorum cut, or subscribe any page.
+A release log needs an independently distributed genesis ID, a reachable log
+service, maintainers with distinct signing devices, independent builders, and
+staging reviewers. The deployment operator should record the source log ID,
+stream, cut time and view root alongside the exact artifact hashes.
+
+The `@chronolog/pack` API creates a log with co-located source, builder,
+package and release topics. Its release client stages entries, records build
+claims and audits, and approves a candidate by ID. Authorizing an exported
+view is a separate step. Each signer should derive the full ordered view from
+its own replica, verify the artifact bytes and policy, and sign the same cut.
+Collect detached signatures. Never consolidate maintainers' secret keys in CI.
+A policy change needs separate governance. A single administrator can currently
+call the release reducer's `configure` command, so signer devices must check
+their own reviewed roster before signing.
+
+Tendriller's `docs/RELEASE_ADMINISTRATION.md` describes its host and kit
+deployment checks. A host binary or workspace upgrade does not subscribe
+application reducers. To opt in, pin the correct artifact keys at creation,
+run the follower below and check the page's actual rule and applied version.
+Treat a missing publisher, rule, or running follower as an incomplete rollout.
+For a first-party deployment, require all three before advertising automatic
+updates. The examples below use caller-supplied log IDs.
 
 ## Using the tracking APIs in this repository
 
