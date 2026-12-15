@@ -634,7 +634,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
       ...options, identity: createLogIdentity(), store: new MemoryBytesStore(), checkpoints: { trust },
     })
     try {
-      await reader.sync()
+      await reader.caughtUp()
       const session: LogSession = reader.session
       assert((session.checkpointBaseOf('app') !== undefined) === (trust === 'admins'), 'unexpected checkpoint selection')
       assert(reader.topic<{ value: number }>('kv')?.value === 2 * batchSize, 'catch-up lost the tip')
