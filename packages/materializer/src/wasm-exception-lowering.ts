@@ -106,8 +106,10 @@ type Part = readonly number[] | Uint8Array
 
 /** A growable byte buffer; a compiler-sized function as number[] would cost 8 bytes a byte. */
 class Bytes {
-  #buf = new Uint8Array(256)
+  #buf: Uint8Array
   length = 0
+  /** Room for `capacity` bytes before it grows */
+  constructor(capacity = 256) { this.#buf = new Uint8Array(capacity) }
   #room(n: number): void {
     if (this.length + n > this.#buf.length) {
       const next = new Uint8Array(Math.max(this.#buf.length * 2, this.length + n))
@@ -500,13 +502,19 @@ function lowerBody(body: Uint8Array, ctx: {
 }): Part[] {
   const r = new WasmReader(body)
   const { groups } = readLocals(r)
-  const localTypes = [...ctx.type.params]
-  for (const [count, t] of groups) for (let i = 0; i < count; i++) localTypes.push(t)
-  const firstHandle = localTypes.length
+  // Each local's type matters only to tell an exnref's ref.is_null: a function without one keeps no list
+  const firstHandle = groups.reduce((n, [count]) => n + count, ctx.type.params.length)
+  const exnrefLocal = ctx.type.params.includes(EXNREF) || groups.some(([, t]) => t === EXNREF)
+  const localTypes: number[] = []
+  if (exnrefLocal) {
+    localTypes.push(...ctx.type.params)
+    for (const [count, t] of groups) for (let i = 0; i < count; i++) localTypes.push(t)
+  }
   const scratch = firstHandle + ctx.tries
   // A try's handle: the local of its nesting depth among the open tries (`BodyScan.tries`)
   const handleOfNext = (): number => firstHandle + frames.reduce((n, f) => n + (f.kind === 'try' || f.kind === 'try_table' ? 1 : 0), 0)
-  const out = new Bytes()
+  // The body grows by its checks: a quarter more is room for most
+  const out = new Bytes(body.length + (body.length >> 2) + 16)
   const g = encodeU32(ctx.exnGlobal)
   let depth = 1 // output labels open; the function body is label 0
   const frames: Frame[] = [{ kind: 'func', target: 0, unwind: 'return' }]
@@ -748,7 +756,7 @@ function lowerBody(body: Uint8Array, ctx: {
         break
       }
       case 0xd1: {
-        if (wasLocalGet >= 0 && localTypes[wasLocalGet] === EXNREF) out.push(0x50)
+        if (exnrefLocal && wasLocalGet >= 0 && localTypes[wasLocalGet] === EXNREF) out.push(0x50)
         else out.push(0xd1)
         break
       }
