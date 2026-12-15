@@ -398,5 +398,29 @@
     "replace": "if (false && guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
+  },
+  {
+    "id": "guests-interrupt-key-needs-signal-rule",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "!(typed && checkPermission(existing.permissions.deliver, existing, tx, ctx))",
+    "replace": "true",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets whoever may type into a terminal press its interrupt keys, while ending a process from outside stays with the signal rule"
+  },
+  {
+    "id": "guests-any-signal-follows-deliver",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const typed = TERMINAL_SIGNALS.has(sig) && input.immediate !== true;",
+    "replace": "const typed = true;",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets whoever may type into a terminal press its interrupt keys, while ending a process from outside stays with the signal rule"
+  },
+  {
+    "id": "guests-immediate-interrupt-follows-deliver",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const typed = TERMINAL_SIGNALS.has(sig) && input.immediate !== true;",
+    "replace": "const typed = TERMINAL_SIGNALS.has(sig);",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "lets whoever may type into a terminal press its interrupt keys, while ending a process from outside stays with the signal rule"
   }
 ]

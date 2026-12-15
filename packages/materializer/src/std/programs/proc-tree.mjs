@@ -15,7 +15,8 @@ import { componentProgram } from 'chronolog/reducer';
  *   them on a running process (`setPermissions`), for its child processes too.
  * - Deterministic `deliver` inbox (`stdin` | `message`) driving incoming information into a
  *   suspended continuation (with optional immediate `step: true` in the same fact).
- * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`).
+ * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
+ *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
  *   `ramRoot` + `checkpointRoot` + optional atomic `vfs.applyFrom` (`driveOutput`).
  * - O(1) CoW `fork` cloning a child PID sharing `checkpointRoot` & `ramRoot` with zero bytes copied.
@@ -52,6 +53,10 @@ const CAS_REF_RE = /^cas:sha256-[a-f0-9]{64}$/;
 const PIPE_CAPACITY = 65536;
 const SIGXCPU = 24;
 const PERMISSION_KINDS = ['compute', 'deliver', 'signal', 'fork'];
+
+// The signals a terminal's keys raise (^C, ^\): typed input the tty turns into a signal, so whoever
+// may type into a process may send them, as the line discipline does for its own ISIG characters.
+const TERMINAL_SIGNALS = new Set(['SIGINT', 'SIGQUIT']);
 
 const SIGNAL_NUMBERS = {
   SIGHUP: 1,
@@ -1199,13 +1204,17 @@ export const procTreeComponent = {
     }
 
     if (action === 'signal') {
-      if (!checkPermission(existing.permissions.signal, existing, tx, ctx)) {
+      const sig = typeof input.signal === 'string' && Object.hasOwn(SIGNAL_NUMBERS, input.signal) ? input.signal : 'SIGTERM';
+      // An interrupt key follows the deliver rule too; ending a process from outside (SIGTERM,
+      // SIGKILL, an immediate signal) stays with the signal rule.
+      const typed = TERMINAL_SIGNALS.has(sig) && input.immediate !== true;
+      if (!checkPermission(existing.permissions.signal, existing, tx, ctx) &&
+          !(typed && checkPermission(existing.permissions.deliver, existing, tx, ctx))) {
         return { ok: false, code: 'proc:signal_denied' };
       }
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:already_terminated' };
       }
-      const sig = typeof input.signal === 'string' && Object.hasOwn(SIGNAL_NUMBERS, input.signal) ? input.signal : 'SIGTERM';
       const signo = SIGNAL_NUMBERS[sig];
       if (sig === 'SIGKILL' || input.immediate === true) {
         // Its child processes end with it; a parent waiting for it goes on.

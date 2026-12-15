@@ -206,6 +206,21 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members' } })).toMatchObject({ ok: false, code: 'proc:terminated' })
   })
 
+  it('lets whoever may type into a terminal press its interrupt keys, while ending a process from outside stays with the signal rule', async context => {
+    const { run, state } = await harness(context)
+    // A room where guests type and fork, and only a process's owner ends it (Tendriller's roomProcessPermissions)
+    expect(await run('spawn', { pid: 'term', permissions: { compute: 'anyone', deliver: 'anyone', signal: 'owner', fork: 'anyone' } })).toMatchObject({ ok: true })
+    // ^C and ^\ are typed input a tty turns into a signal
+    expect(await run('signal', { pid: 'term', signal: 'SIGINT' }, GUEST, anonymous), 'a guest who may type interrupts').toMatchObject({ ok: true })
+    expect(await run('signal', { pid: 'term', signal: 'SIGQUIT' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    // Ending it is not typing: SIGTERM, SIGKILL, an unnamed signal and an immediate interrupt stay with its owner
+    for (const args of [{ signal: 'SIGTERM' }, { signal: 'SIGKILL' }, { signal: 'SIGSTOP' }, { signal: 'SIGINT', immediate: true }, { signal: 'SIGHUP' }]) {
+      expect(await run('signal', { pid: 'term', ...args }, GUEST, anonymous), `a guest cannot send ${JSON.stringify(args)}`).toMatchObject({ ok: false, code: 'proc:signal_denied' })
+    }
+    expect(state().procs['term']?.permissions).toMatchObject({ signal: 'owner' })
+    expect(await run('signal', { pid: 'term', signal: 'SIGKILL' })).toMatchObject({ ok: true })
+  })
+
   it('takes members at spawn: a guest is refused even with a writer grant, a member is not', async context => {
     const { run } = await harness(context)
     expect(await run('spawn', { pid: 'p', permissions: { deliver: 'members' } })).toMatchObject({ ok: true })
