@@ -164,21 +164,22 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     // An empty public domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
-    // On a fresh log the service's first page already answers an empty pull.
-    // Either page may be byte-limited, but the service always returns its first
-    // item. Missing pages, retained cursors and checkpoint cuts still need a pull.
-    const emptyPage = (domain: string): PullAfterResponse | undefined =>
-      response.emptyLog === true && cursors[domain] === undefined && !session.serviceCursors.has(domain) &&
-      response.bestCheckpoints[domain] === null && response.cursors?.[domain] === '' &&
-      response.deltaEntries[domain]?.length === 0 && response.anchors?.[domain]?.length === 0
-        ? { entries: [], anchors: [], next: '', nextAnchors: '', more: false } : undefined
+    // Only a complete first page answers the initial pull. Older services,
+    // a retained cursor, partial pages and checkpoint cuts still need a pull.
+    const firstPage = (domain: string): PullAfterResponse | undefined => {
+      const next = response.cursors?.[domain], nextAnchors = response.completeAnchorCursors?.[domain]
+      const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain]
+      if (cursors[domain] !== undefined || session.serviceCursors.has(domain) || response.bestCheckpoints[domain] !== null ||
+        typeof next !== 'string' || typeof nextAnchors !== 'string' || !entries || !anchors) return undefined
+      return { entries, anchors, next, nextAnchors, more: false }
+    }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => cp?.bundle !== undefined &&
         domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     try {
-      const page = emptyPage(AUTHORITY_DOMAIN)
+      const page = firstPage(AUTHORITY_DOMAIN)
       await session.pullAuthority(page ? { from: { entries: '', anchors: '' }, page } : undefined)
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
@@ -208,7 +209,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only
       // usable if this device installed that checkpoint (otherwise it replays from the start)
       const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
-      const page = emptyPage(domain)
+      const page = firstPage(domain)
       if (!page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
       await session.pullDomain(domain, page)
     }))

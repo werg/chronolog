@@ -45,26 +45,39 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
-  it('uses the empty boot pages once and still polls every domain on explicit sync', async () => {
+  it.each(['public', 'private', 'legacy'])('uses complete boot pages once and still polls every domain on explicit sync (%s)', async variant => {
+    const sealed = variant !== 'public'
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
-    const genesis = await createLog(host, { creator: identity, domains: [
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const group = 'ab'.repeat(32), secret = generateEpochKey()
+    const genesis = await createLog(host, { creator: identity, ...(sealed ? { initialGroups: [groupEpoch(group, secret)] } : {}), domains: [
       { domain: 'tasks', isDefaultDomain: true, topics: ['tasks'] },
-      { domain: 'os', topics: ['vfs'] },
+      { domain: 'os', topics: ['vfs'], ...(sealed ? { privacy: { content: { group } } } : {}) },
     ] })
     // Count only client requests. The service also calls its own pullAfter
     // to return the authority page with the owner's wrap key submission.
     const pulls = vi.fn(host.pullAfter.bind(host))
     const link = new Proxy(host, { get(target, key) {
+      if (key === 'boot' && variant === 'legacy') return async (request: Parameters<typeof host.boot>[0]) => {
+        const response = await host.boot(request)
+        const { completeAnchorCursors, ...legacy } = response
+        expect(completeAnchorCursors).toBeDefined()
+        return legacy
+      }
       if (key === 'pullAfter') return pulls
       const value = Reflect.get(target, key, target) as unknown
       return typeof value === 'function' ? value.bind(target) : value
     } })
     const app = await LogApplicationSession.open({ host: link, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    if (sealed) app.session.setGroupKey(group, 1, secret)
     await app.caughtUp()
-    expect(pulls.mock.calls.map(call => call[1])).toEqual([])
+    const domains = [AUTHORITY_DOMAIN, 'os', 'tasks'].sort()
+    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(variant === 'legacy' ? domains : [])
+    pulls.mockClear()
     await app.sync()
-    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual([AUTHORITY_DOMAIN, 'os', 'tasks'].sort())
+    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(domains)
+    await app.close()
   })
 
   it('writes locally first, settles in the background, notifies changes, and reopens from the device', async () => {

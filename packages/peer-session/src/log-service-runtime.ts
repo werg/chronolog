@@ -1364,6 +1364,8 @@ export class LogService {
       const cursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
+      const completeAnchorCursors: Record<string, string> = {}
+      let initial = true
       const seqNow = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
       for (const spec of logRecordsOf(log.genesis)) {
         if (domainLabel(spec) !== 'public' && !authenticated) continue
@@ -1377,16 +1379,26 @@ export class LogService {
         const known = request.cursors?.[domain]
         const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
         const page = await this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES)
+        // Only a new log with no application writes can use the first
+        // pages directly. Retained reads and checkpoint tails go through
+        // the normal catch-up path, including exported views.
+        if (known !== undefined || best !== null || request.anchorsFrom?.[domain] !== undefined ||
+          page.more || (domain !== AUTHORITY_DOMAIN && page.entries.length > 0)) initial = false
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
         // A device offered a checkpoint reads the statements once it starts from it, from the heads
         // the checkpoint names (`pullAfter`'s `anchorsFrom`): none here, where it would read every
         // chain from its start
         if (known === undefined && best !== null) continue
-        anchors[domain] = finalityOf(log.authority, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain]))).anchors
+        const statements = finalityOf(log.authority, domain) === null
+          ? { anchors: [], more: false, next: '' }
+          : await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain]))
+        anchors[domain] = statements.anchors
+        if (statements.more) initial = false
+        completeAnchorCursors[domain] = statements.next
       }
       return { authenticated, principalHex, genesis: log.genesis,
-        ...(seqNow === 0 ? { emptyLog: true as const } : {}),
+        ...(initial ? { completeAnchorCursors } : {}),
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
     })
