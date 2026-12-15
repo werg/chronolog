@@ -424,6 +424,20 @@ export class AnchorBook {
     return { c, length: c.forkedAt === null ? c.statements.length : Math.min(c.forkedAt, c.statements.length) }
   }
 
+  /**
+   * Start `head.signer`'s chain again at `head`, for a later checkpoint replacing the one it started
+   * from: what it holds from the head on is linked again, nothing before it is kept. A forked chain
+   * stays as it is (no head names one). False when it stays.
+   */
+  restartAt(head: AnchorChainHead): boolean {
+    const old = this.#chains.get(head.signer)
+    if (old !== undefined && old.forkedAt !== null) return false
+    this.#chains.delete(head.signer)
+    this.startAt(head)
+    if (old !== undefined) for (const s of [...old.statements, ...old.waiting.values()]) if (s.seq >= head.seq) this.add(s, true)
+    return true
+  }
+
   /** Every statement held (linked ones, then those waiting on a gap), for storage and peers. */
   statements(): AnchorStatement[] {
     const out: AnchorStatement[] = []
@@ -570,6 +584,53 @@ export function anchorHeadsAt(book: AnchorBook, floor: number, placedAt: (id: st
     out.push({ signer: c.signer, seq: c.base + at, hash: c.hashes[at]!, carried })
   }
   return out.sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0))
+}
+
+/** The most ids a checkpoint names settled past its heads (`settledTailAt`). */
+export const MAX_SETTLED_TAIL = 4096
+
+/**
+ * The ids of facts at or before a checkpoint's cut that a signer named in `heads` lists in its head
+ * or may still list after it (docs/FINALITY.md "Statements from a checkpoint"), every alias of each.
+ * A signer lists a fact only while its last statement is dated before `t + slackMs`, so after its
+ * head only a fact dated past the head's time less `slackMs`, and only one it had not listed by its
+ * head; a reader holds the head itself, so what the head lists counts as listed after the cut. A
+ * reader that starts from the checkpoint holds none of them, so such a listing (a hidden time
+ * blocks the cut until a refusal quorum vetoes it, and the lister's own refusal may be needed)
+ * would hold its cut where a replica holding the fact passes it: the reader takes these ids as
+ * decided. `placed` are the facts the checkpoint settles whose listings hide their time. Null when
+ * there are more than `MAX_SETTLED_TAIL`.
+ */
+export function settledTailAt(book: AnchorBook, heads: readonly AnchorChainHead[], slackMs: number, placed: Iterable<{ readonly aliases: readonly string[]; readonly t: number }>): string[] | null {
+  const chains = new Map(book.chainsFrom().map(c => [c.signer, c]))
+  const named: { readonly from: number; readonly listed: ReadonlySet<string>; readonly atHead: ReadonlySet<string> }[] = []
+  for (const h of heads) {
+    const c = chains.get(h.signer)
+    const at = c === undefined ? -1 : h.seq - c.base
+    if (c === undefined || at < 0 || at >= c.statements.length) continue
+    const listed = new Set<string>(c.carried.map(([id]) => id))
+    for (let i = 0; i <= at; i++) for (const [id] of c.statements[i]!.covers) listed.add(id)
+    named.push({ from: c.statements[at]!.atMs - slackMs, listed, atHead: new Set(c.statements[at]!.covers.map(([id]) => id)) })
+  }
+  const out = new Set<string>()
+  for (const f of placed) {
+    // Listed by the head itself (a reader holds the head), or listable after it
+    if (!named.some(n => f.aliases.some(a => n.atHead.has(a)) || (f.t > n.from && !f.aliases.some(a => n.listed.has(a))))) continue
+    for (const a of f.aliases) out.add(a)
+    if (out.size > MAX_SETTLED_TAIL) return null
+  }
+  return [...out].sort()
+}
+
+/** Whether `ids` is a well-formed `LogCheckpointHeader.settled`: sorted, distinct ids, at most `MAX_SETTLED_TAIL`. */
+export function validSettledTail(ids: unknown): ids is readonly string[] {
+  if (!Array.isArray(ids) || ids.length > MAX_SETTLED_TAIL) return false
+  let last = ''
+  for (const id of ids as unknown[]) {
+    if (typeof id !== 'string' || !HASH.test(id) || id <= last) return false
+    last = id
+  }
+  return true
 }
 
 /** Whether `heads` is a well-formed `LogCheckpointHeader.anchorHeads` (signers distinct). */

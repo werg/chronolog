@@ -35,7 +35,7 @@ function anchoringService() {
     await host.anchor()
     for (const app of apps) { await app.sync(); await app.sync() }
   }
-  return { host, now, settlement, settle }
+  return { host, now, settlement, settle, clock }
 }
 
 async function publicPage(options: { readonly sql?: boolean; readonly extraDomains?: readonly string[] } = {}) {
@@ -806,6 +806,123 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(reduces()).toBeLessThan(10)
     for (const s of [m, m2, app]) await s.close()
   }, 120_000)
+
+  it('a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running', async () => {
+    const { host, now, settlement, settle, clock } = anchoringService()
+    const { createPseudonym } = await import('./log-session-identity.js')
+    const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
+    const { checkpointStateRoot } = await import('./log-session.js')
+    const { decodeLogWire, encodeLogWire } = await import('./log-wire.js')
+    const owner = createLogIdentity()
+    const member = createLogIdentity()
+    const groupId = 'b2'.repeat(32)
+    const key = generateEpochKey()
+    const pseudonym = createPseudonym()
+    const genesis = await createLog(host, {
+      creator: owner,
+      finality: settlement,
+      domains: [{ domain: 'app', privacy: { content: { group: groupId }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['counter'] }],
+      initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    setup.setGroupKey(groupId, 1, key, pseudonym.seed)
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
+    await app.sync()
+    await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+    const m = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+    await m.sync()
+    await settle(app, m)
+    await m.close()
+    for (let i = 0; i < 6; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    // A write the notary lists after the cut a checkpoint takes: listed (hidden) 800 ms on; the next
+    // statements, listing what comes 900 ms later, close a window past the first write but not past
+    // that listing (the blind notary closes its own windows a slack after its listings)
+    await app.write('counter', 'inc', { late: true })
+    await app.sync()
+    clock.offsetMs += 800
+    await host.anchor()
+    clock.offsetMs += 900
+    await app.write('counter', 'inc', { next: true })
+    // (and an admission, so the authority domain, which bounds the application domain's cut, has a statement then too)
+    await app.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await app.sync()
+    await host.anchor()
+    await app.sync()
+    await app.sync()
+    const published = app.session.finality('app').finalCount
+    expect(published).toBe(7)
+    const cutAt = app.session.finality('app').finalThroughMs!
+    expect(app.session.anchorStatements('app').some(st => st.atMs > cutAt && st.covers.length > 0 && st.atMs < cutAt + SLACK)).toBe(true)
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+
+    const baseKey = async (store: MemoryBytesStore) => (await store.keys()).find(k => k.endsWith('/cb/app'))!
+    const headerOf = async (store: MemoryBytesStore) => decodeLogWire((decodeKernelCbor((await store.get(await baseKey(store)))!) as { header: string }).header) as { settled?: string[]; throughMs: number }
+    const follow = async (reader: LogApplicationSession) => {
+      for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { after: i })
+      await settle(app, reader)
+      return { cut: reader.session.finality('app').finalThroughMs, count: reader.session.finality('app').finalCount }
+    }
+    const store = new MemoryBytesStore()
+    const reader = await LogApplicationSession.open({ genesis, identity: member, host, store, syncIntervalMs: 0, now })
+    await reader.sync()
+    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    // The checkpoint names the late write (its every alias) settled
+    const header = await headerOf(store)
+    expect(header.settled?.length).toBeGreaterThan(0)
+    expect(reader.session.staleCheckpointBases()).toEqual([])
+    expect(await follow(reader)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(11)
+    await reader.close()
+
+    // A base from before `settled` (stripped, under a root of its own): the listing holds its cut at the checkpoint's
+    const old = new MemoryBytesStore()
+    const stuck = await LogApplicationSession.open({ genesis, identity: member, host, store: old, syncIntervalMs: 0, now })
+    await stuck.sync()
+    await stuck.close()
+    const k = await baseKey(old)
+    const { settled: _settled, ...stripped } = await headerOf(old)
+    const text = encodeLogWire(stripped)
+    await old.put(k, encodeKernelCbor({ stateRoot: checkpointStateRoot(text), header: text }))
+    const again = await LogApplicationSession.open({ genesis, identity: member, host, store: old, syncIntervalMs: 0, now })
+    await again.sync()
+    expect(again.session.staleCheckpointBases()).toEqual(['app'])
+    const floor = stripped.throughMs
+    expect((await follow(again)).cut).toBe(floor)
+    // While running: a newer checkpoint, asked for once the reboot interval passed, replaces the base
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+    await again.sync()
+    expect(again.session.staleCheckpointBases()).toEqual(['app'])
+    clock.offsetMs += 60_000
+    expect(await follow(again)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
+    expect(again.session.staleCheckpointBases()).toEqual([])
+    expect((await again.query<{ n: number }>('counter', null)).n).toBe(17)
+    await again.close()
+
+    // On reopen: a device holding a base from before `settled` installs the newest checkpoint at boot
+    const older = new MemoryBytesStore()
+    const pre = await LogApplicationSession.open({ genesis, identity: member, host, store: older, syncIntervalMs: 0, now })
+    await pre.sync()
+    await pre.close()
+    const k2 = await baseKey(older)
+    const { settled: _s2, ...stripped2 } = await headerOf(older)
+    const text2 = encodeLogWire(stripped2)
+    await older.put(k2, encodeKernelCbor({ stateRoot: checkpointStateRoot(text2), header: text2 }))
+    for (let i = 0; i < 2; i++) await app.write('counter', 'inc', { more: i })
+    await settle(app)
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+    const reopened = await LogApplicationSession.open({ genesis, identity: member, host, store: older, syncIntervalMs: 0, now })
+    await reopened.sync()
+    expect(reopened.session.staleCheckpointBases()).toEqual([])
+    expect(await follow(reopened)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
+    expect((await reopened.query<{ n: number }>('counter', null)).n).toBe(22)
+    for (const s of [reopened, app]) await s.close()
+  }, 180_000)
 
   it('a reopened device reads its stored content ahead: one fault brings the faulted node\'s neighbours', async () => {
     const { host, now, settlement } = anchoringService()

@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, AnchorChains, anchorHeadsAt, anchorStatementHash, validAnchorHeads, committeePolicy, decideDomain as decideBook, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorHeadsAt, anchorStatementHash, settledTailAt, validAnchorHeads, validSettledTail, committeePolicy, decideDomain as decideBook, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -347,7 +347,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     const signers = [alice, bob, carol]
     const keys = signers.map(x => x.publicKeyHex)
     const slack = 10, floor = 50
-    let compared = 0, carriedSeen = 0, cutsCompared = 0
+    let compared = 0, carriedSeen = 0, cutsCompared = 0, tailCompared = 0
     for (let round = 0; round < 1000; round++) {
       const facts = Array.from({ length: 10 }, (_, i) => ({ n: 100 + i, t: 1 + int(100) }))
       // Some facts past the cut are listed but held by no replica here
@@ -394,21 +394,75 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
       const input = { policy: policy('majority', slack), segments: one(keys), signersKnownThrough: Number.POSITIVE_INFINITY }
       // The whole history, every fact held; and the replica that started from the checkpoint
       const whole = decideDomain({ ...input, book: all, facts: held })
-      const started = decideDomain({ ...input, book: from, facts: past, floor })
+      // The facts the checkpoint settles that a named signer may list past its head (the session
+      // holds them as decided: `LogCheckpointHeader.settled`)
+      const tail = new Set(settledTailAt(all, heads, slack, [...placed].filter(([, t]) => t <= floor).map(([i, t]) => ({ aliases: [i], t }))) ?? [])
+      const started = decideDomain({ ...input, book: from, facts: past, floor, decidedElsewhere: tail })
       for (const f of past) { expect(started.decisions.get(f.id)).toBe(whole.decisions.get(f.id)); compared++ }
       // A checkpoint through the floor exists only where the whole history is final through it. A
-      // statement past the heads listing a fact the checkpoint settled under a hidden time or one
-      // past the floor holds any replica that started from a checkpoint at the floor, heads or not
-      // (it does not hold that fact): the cut is compared where none does
-      const stray = chains.flat().some(st => {
+      // statement past the heads listing a fact the checkpoint settled, not in its tail, under a
+      // hidden time or one past the floor holds a replica that started there (only a signer listing
+      // a fact twice, or one it could no longer list, does that): the cut is compared where none does
+      const listsSettled = (covered: boolean) => chains.flat().some(st => {
         const head = heads.find(h => h.signer === st.signer)
-        return (head === undefined || st.seq >= head.seq) && st.covers.some(([i, t]) => { const p = placed.get(i); return p !== undefined && p <= floor && (t === null || t > floor) })
+        return (head === undefined || st.seq >= head.seq) && st.covers.some(([i, t]) => { const p = placed.get(i); return p !== undefined && p <= floor && (t === null || t > floor) && tail.has(i) === covered })
       })
-      if (!stray && whole.finalThroughMs !== null && whole.finalThroughMs >= floor) { expect(started.finalThroughMs).toBe(whole.finalThroughMs); cutsCompared++ }
+      if (!listsSettled(false) && whole.finalThroughMs !== null && whole.finalThroughMs >= floor) {
+        expect(started.finalThroughMs).toBe(whole.finalThroughMs)
+        cutsCompared++
+        if (listsSettled(true)) tailCompared++
+      }
     }
     // The histories exercised what the heads are for
     expect(compared).toBeGreaterThan(500)
     expect(carriedSeen).toBeGreaterThan(50)
     expect(cutsCompared).toBeGreaterThan(50)
+    expect(tailCompared).toBeGreaterThan(10)
+  })
+
+  it('a settled fact listed past the heads under a hidden time holds a reader that started from a checkpoint no longer: the checkpoint names it, and the reader decides as one holding it (one signer, a committee, any quorum)', () => {
+    const slack = 100, floor = 300
+    const check = (n: number, quorum: 'majority' | 'all' | 'any') => {
+      const ids = [alice, bob, carol].slice(0, n)
+      const cs = ids.map(s => chain(s))
+      for (const c of cs) { c.next(100); c.next(200) }
+      // F (290) is listed hidden by the others before their heads, by the first after its head
+      // (its last statement, at 300, is before 290 + slack: it may still list it)
+      cs[0]!.next(300)
+      for (const c of cs.slice(1)) { c.next(295, [[id(1), null]]); c.next(300) }
+      cs[0]!.next(350, [[id(1), null]])
+      for (const at of [500, 650, 1000, 5000, 50000]) for (const c of cs) c.next(at, at === 650 ? [[id(2), null]] : [])
+      const all = new AnchorBook(logId, domain)
+      for (const c of cs) for (const s of c.out) all.add(s)
+      const whole0 = { policy: policy(quorum, slack), segments: one(ids.map(s => s.publicKeyHex)), signersKnownThrough: Number.POSITIVE_INFINITY }
+      const input = { ...whole0, floor }
+      const g = [fact(2, 600)]
+      const whole = decideDomain({ ...whole0, book: all, facts: [fact(1, 290), ...g] })
+      const heads = anchorHeadsAt(all, floor, i => (i === id(1) ? 290 : undefined))
+      const tail = settledTailAt(all, heads, slack, [{ aliases: [id(1)], t: 290 }])!
+      expect(validSettledTail(tail)).toBe(true)
+      expect(tail).toEqual([id(1)])
+      const from = new AnchorBook(logId, domain)
+      for (const h of heads) from.startAt(h)
+      for (const c of cs) for (const s of c.out) from.add(s)
+      const started = decideDomain({ ...input, book: from, facts: g, decidedElsewhere: new Set(tail) })
+      expect(started.finalThroughMs).toBe(whole.finalThroughMs)
+      expect(started.decisions.get(id(2))).toBe('accepted')
+      // Without the tail, the listing holds the cut at the floor where the first signer's refusal is needed
+      const without = decideDomain({ ...input, book: from, facts: g })
+      return without.finalThroughMs
+    }
+    expect(check(1, 'all')).toBe(300)
+    expect(check(3, 'any')).toBe(300)
+    expect(check(3, 'majority')).toBe(49_900)
+    expect(check(3, 'all')).toBe(49_900)
+    // A fact every named signer listed by its head, or dated before a head's time less the slack, is not named
+    const c = chain(alice)
+    c.next(100, [[id(1), null]]); c.next(300)
+    const book = new AnchorBook(logId, domain)
+    for (const s of c.out) book.add(s)
+    const heads = anchorHeadsAt(book, 300, () => 50)
+    expect(settledTailAt(book, heads, 100, [{ aliases: [id(1)], t: 250 }, { aliases: [id(3)], t: 150 }, { aliases: [id(4), id(5)], t: 260 }])).toEqual([id(4), id(5)])
+    expect(validSettledTail([id(2), id(1)])).toBe(false)
   })
 })

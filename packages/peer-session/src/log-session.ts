@@ -5,7 +5,7 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_PO
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { AnchorBook, anchorHeadsAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -1955,6 +1955,17 @@ export class LogSession {
     if (base) return { throughMs: base.throughMs, entryCount: base.entryCount, withdrawn: base.withdrawn ?? 0 }
   }
 
+  /**
+   * Domains whose checkpoint base is from before `LogCheckpointHeader.settled`, in a domain whose
+   * listings hide author times: a listing of a fact the checkpoint settled may hold its cut there
+   * for good. A newer checkpoint that names them replaces the base (`installCheckpoints` with `rebase`).
+   */
+  staleCheckpointBases(): readonly string[] {
+    const out: string[] = []
+    for (const [domain, base] of this.#checkpointBases) if (base.settled === undefined && metadataHiddenAt(this, domain, base.throughMs)) out.push(domain)
+    return out
+  }
+
   /** The chain heads the checkpoint a domain started from names (docs/FINALITY.md "Statements from a checkpoint"); empty without. */
   checkpointAnchorHeads(domain: string): readonly AnchorChainHead[] {
     return this.#checkpointBases.get(domain)?.anchorHeads ?? []
@@ -3845,6 +3856,26 @@ export class LogSession {
   }
 
   /**
+   * A later checkpoint replaced `domain`'s base (a rebase): each chain it names starts again at its
+   * head, as on a device that started there, so listings before the head of facts the new base
+   * settled (facts this device no longer holds) hold nothing; the verifier states are seeded again.
+   */
+  #restartChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void {
+    if (heads === undefined || heads.length === 0) return
+    const book = this.#anchorBook(domain)
+    const from = new Map(this.#anchorsFrom.get(domain) ?? [])
+    let restarted = false
+    for (const head of heads) {
+      if (!book.restartAt(head)) continue
+      from.set(this.#verifiers.signerId(head.signer), head.seq)
+      restarted = true
+    }
+    if (!restarted) return
+    this.#anchorsFrom.set(domain, from)
+    this.#verifiers.forget(domain)
+  }
+
+  /**
    * The chain heads a checkpoint of `domain` through `throughMs` names: none unless the
    * anchor-quorum program decides every segment from the cut on (`anchorHeadsAt` is its rule). A
    * listing is settled when its id is a fact this device holds dated at or before the cut.
@@ -3859,6 +3890,26 @@ export class LogSession {
       for (const alias of this.#aliases(domain, id)) placed.set(alias, t)
     }
     return anchorHeadsAt(book, throughMs, id => placed.get(id))
+  }
+
+  /**
+   * `LogCheckpointHeader.settled` for a checkpoint of `domain` through `throughMs` naming `heads`
+   * (`settledTailAt`, over the facts this device holds at or before the cut whose listings hide
+   * their time, with the largest slack of the domain's bindings): undefined where listings show
+   * times, null past `MAX_SETTLED_TAIL`.
+   */
+  #settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined {
+    if (!metadataHiddenAt(this, domain, throughMs)) return undefined
+    const book = this.#anchors.get(domain)
+    if (book === undefined || heads.length === 0) return []
+    let slackMs = 0
+    for (const b of this.#finalityBindings(domain)) slackMs = Math.max(slackMs, resolveSettlement(b.verifier.policy)?.slackMs ?? 0)
+    const placed: { aliases: readonly string[]; t: number }[] = []
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      const t = fact.authorTime ?? 0
+      if (t <= throughMs && metadataHiddenAt(this, domain, t)) placed.push({ aliases: this.#aliases(domain, id), t })
+    }
+    return settledTailAt(book, heads, slackMs, placed)
   }
 
   /** The finality verifier runtime: per domain and binding segment, the verifier state and decision record. */
@@ -4141,7 +4192,9 @@ export class LogSession {
         continue
       }
       const base = this.#checkpointBases.get(domain)
-      if (base && e.authorTime <= base.throughMs) continue
+      // Behind the checkpoint by the time it shows; one whose time is sealed shows none (0): its
+      // time is its fact's, and what is dated at or before the cut is never folded or decided here
+      if (base && e.authorTime <= base.throughMs && !(e.encryptedEnvelope !== undefined && typeof e.encryptedEnvelope.authorTime !== 'number')) continue
       const { state: result, factId: innerId } = await this.#ingestStoredEntry(domain, e, signaturesChecked)
       if (result !== 'invalid' && result !== 'locked' && result !== 'withdrawn' && result !== 'future') ingested.push(innerId)
       if (result === 'locked') {
@@ -4475,6 +4528,16 @@ export class LogSession {
       if (base && t <= base.throughMs) continue
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
+    // The facts the checkpoint names settled past its heads: held as decided (never proposed), so a
+    // listing of one holds nothing, as for a replica holding it. Only the checkpoint's signed set
+    // says so; an id a fact held past the cut is known by stays that fact's
+    let decidedHere = excluded
+    if (base?.settled !== undefined && base.settled.length > 0) {
+      const heldAliases = new Set(facts.flatMap(f => f.aliases))
+      const settled = base.settled.filter(id => !heldAliases.has(id))
+      for (const id of settled) facts.push({ id, aliases: [id], t: base.throughMs })
+      decidedHere = new Set([...(excluded ?? []), ...settled])
+    }
     const book = this.#anchorBook(domain)
     const result = this.#verifiers.decide(domain, {
       resolve: (name, position) => this.#resolveRegistry(name, position),
@@ -4482,7 +4545,7 @@ export class LogSession {
       segmentsOf: policy => view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }],
       ...(base ? { floor: base.throughMs } : {}),
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
-      ...(excluded !== null ? { excluded } : {}),
+      ...(decidedHere !== null ? { excluded: decidedHere } : {}),
       ...(commit ? {} : { commit: false }),
     })
     // The verifier's own decisions, before the guest limits mark anything: what `#decidePublic`
@@ -6744,7 +6807,10 @@ export class LogSession {
       decide: domain => this.#decide(domain),
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       anchorHeads: (domain, throughMs) => this.#anchorHeads(domain, throughMs),
+      settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
+      staleCheckpointBase: domain => this.staleCheckpointBases().includes(domain),
       startChains: (domain, heads) => this.#startChains(domain, heads),
+      restartChains: (domain, heads) => this.#restartChains(domain, heads),
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       forgetFolds: domain => { this.#liveFolds.delete(domain); this.#pastKept.delete(domain) },
       settledHistory: this.#settledHistory,

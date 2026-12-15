@@ -1,7 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
-import { validAnchorHeads, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
+import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
@@ -38,8 +38,14 @@ export interface LogSessionCheckpointsAccess {
   guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
   /** The chain heads a checkpoint of `domain` through `throughMs` names (`anchorHeadsAt`). */
   anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
+  /** The facts a checkpoint naming `heads` settles past them (`LogCheckpointHeader.settled`): undefined for none to name, null past the bound. */
+  settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined
+  /** Whether `domain`'s base is from before `LogCheckpointHeader.settled` (`LogSession.staleCheckpointBases`). */
+  staleCheckpointBase(domain: string): boolean
   /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
+  /** Start them again at a later checkpoint's heads, the chains held already included (a rebase). */
+  restartChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
@@ -68,12 +74,16 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const workingSet = isPublic
         ? contentResourceHashes([...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain).flatMap(b => [b.module, b.imports, b.config]))
         : []
+      const heads = session.anchorHeads(domain, throughMs)
+      // More facts than a checkpoint names may still be listed past its heads: the next cut publishes
+      const settled = session.settledTail(domain, throughMs, heads)
+      if (settled === null) return null
       const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet)
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
         ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
-        ...(heads => heads.length > 0 ? { anchorHeads: heads } : {})(session.anchorHeads(domain, throughMs)) }
+        ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}) }
       return { header, nodes, externalPublicRoots, stateRoot: checkpointStateRoot(header) }
   })
 }
@@ -167,6 +177,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
   if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
+  if (header.settled !== undefined && !validSettledTail(header.settled)) throw new Error('CHECKPOINT_HEADS_INVALID')
   return { domain, header, nodes, headerText, claim }
 }
 
@@ -208,7 +219,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       try {
         const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
-          if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+          // A base from before `settled` is replaced only by one that names them
+          const stale = session.staleCheckpointBase(domain)
+          if (!(session.prunedBehind.has(domain) || (stale && header.settled !== undefined)) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
         } else if (session.checkpointBases.has(domain) || session.knownFacts.get(domain)?.size) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
         await takeContent(session, header, nodes)
         const base = { ...header, stateRoot: claim.stateRoot }
@@ -230,8 +243,10 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
-        // Its statements from the heads it names on (a chain held already goes on as it is)
-        session.startChains(domain, header.anchorHeads)
+        // Its statements from the heads it names on (a chain held already goes on as it is, but on a
+        // rebase, which drops the facts the new base settles, starts again at the new head)
+        if (rebase.has(domain)) session.restartChains(domain, header.anchorHeads)
+        else session.startChains(domain, header.anchorHeads)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

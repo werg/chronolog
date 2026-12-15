@@ -438,5 +438,53 @@
     "replace": "session.checkpointBases.set(d,b) }",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a reader starting from a checkpoint reads each signer's statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen"
+  },
+  {
+    "id": "finality-settled-tail-leaves-out-what-the-head-lists",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "    if (!named.some(n => f.aliases.some(a => n.atHead.has(a)) || (f.t > n.from && !f.aliases.some(a => n.listed.has(a))))) continue",
+    "replace": "    if (!named.some(n => f.t > n.from && !f.aliases.some(a => n.listed.has(a)))) continue",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running"
+  },
+  {
+    "id": "finality-settled-tail-names-what-a-signer-can-no-longer-list-only",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "    if (!named.some(n => f.aliases.some(a => n.atHead.has(a)) || (f.t > n.from && !f.aliases.some(a => n.listed.has(a))))) continue",
+    "replace": "    if (!named.some(n => f.aliases.some(a => n.atHead.has(a)) || (f.t <= n.from && !f.aliases.some(a => n.listed.has(a))))) continue",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a settled fact listed past the heads under a hidden time holds a reader that started from a checkpoint no longer: the checkpoint names it, and the reader decides as one holding it (one signer, a committee, any quorum)"
+  },
+  {
+    "id": "finality-checkpoint-reader-ignores-the-settled-tail",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (base?.settled !== undefined && base.settled.length > 0) {",
+    "replace": "    if (base?.settled !== undefined && base.settled.length < 0) {",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running"
+  },
+  {
+    "id": "finality-checkpoint-rebase-keeps-the-old-chains",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "        if (rebase.has(domain)) session.restartChains(domain, header.anchorHeads)",
+    "replace": "        if (rebase.has(domain) && false) session.restartChains(domain, header.anchorHeads)",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running"
+  },
+  {
+    "id": "finality-stale-checkpoint-base-never-asks-again",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      (this.session.staleCheckpointBases().length > 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)",
+    "replace": "      (this.session.staleCheckpointBases().length < 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running"
+  },
+  {
+    "id": "finality-checkpoint-reader-drops-sealed-entries",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "&& !(e.encryptedEnvelope !== undefined && typeof e.encryptedEnvelope.authorTime !== 'number')) continue",
+    "replace": ") continue",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running"
   }
 ]

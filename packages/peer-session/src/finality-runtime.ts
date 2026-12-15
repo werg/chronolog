@@ -305,6 +305,11 @@ export class FinalityRuntime {
     return e
   }
 
+  /** Drop `domain`'s verifier states and record: its next evaluation seeds them again (its chains started again). */
+  forget(domain: string): void {
+    this.#domains.delete(domain)
+  }
+
   /** The domain's decision record. */
   record(domain: string): DomainDecisionRecord {
     return this.#domains.get(domain)?.record ?? emptyRecord(domain)

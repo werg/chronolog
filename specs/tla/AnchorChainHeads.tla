@@ -16,7 +16,13 @@
 \* - HiddenBoundAgrees: the time through which the signer vetoes a fact whatever time it carries
 \*   (`vetoesThrough`, what a hidden listing of a fact nobody holds blocks the cut at), lifted to the
 \*   reader's floor as the reader lifts it, is the whole chain's lifted alike;
-\* - LatestAgrees: the signer's last statement time (what seals the cut) is the same.
+\* - LatestAgrees: the signer's last statement time (what seals the cut) is the same;
+\* - SettledTailCovers: an honest signer (each fact listed once, under its real or a hidden time,
+\*   only while its last statement is dated before `t + Slack`) lists the settled fact in the
+\*   reader's chain in a way that would hold the reader's cut (hidden, or shown past Fl) only if
+\*   the checkpoint names it (`settledTailAt`: listed by the head, or dated past the head's time
+\*   less Slack and not listed by then), and a named fact is held as decided, as by a replica
+\*   holding it. A signer listing a fact twice or under a wrong time is outside it (FINALITY.md).
 EXTENDS Naturals
 
 CONSTANTS N, T, Fl, Slack
@@ -74,6 +80,15 @@ HeadThrough(f) == LET k == HeadFirst(f) IN IF k = 0 THEN at[n] - Slack ELSE IF k
 
 Max(a, b) == IF a > b THEN a ELSE b
 
+\* The facts the checkpoint names settled past the head, and an honest chain
+InTail(f) == Head # 0 /\ (cov[Head][f] # "none" \/ (AT[f] + Slack > at[Head] /\ FirstIn(f, 1, Head) = 0))
+Honest == \A k \in 1..n, f \in Facts : cov[k][f] # "none" =>
+  /\ cov[k][f] \in {"real", "hidden"}
+  /\ FirstIn(f, 1, n) = k
+  /\ (k = 1 \/ at[k - 1] < AT[f] + Slack)
+\* A listing in the reader's chain that holds its cut (the reader does not hold a settled fact)
+ReaderBlocks(f) == \E k \in Head..n : cov[k][f] = "hidden" \/ (cov[k][f] # "none" /\ Shown(f, k) > Fl)
+
 TypeOK ==
   /\ n \in 0..N
   /\ \A k \in 1..N : at[k] \in 0..T /\ cov[k] \in [Facts -> Kinds]
@@ -82,4 +97,5 @@ TypeOK ==
 HeadVotesAgree == Head # 0 => \A f \in Facts : ~Settled(f) => HeadVote(f) = FullVote(f)
 HiddenBoundAgrees == Head # 0 => \A f \in Facts : ~Settled(f) => Max(HeadThrough(f), Fl) = Max(FullThrough(f), Fl)
 LatestAgrees == Head # 0 => at[n] = Last
+SettledTailCovers == Head # 0 /\ Honest => \A f \in Facts : Settled(f) /\ ReaderBlocks(f) => InTail(f)
 ====

@@ -1003,6 +1003,9 @@ export interface LogContent {
   readonly store: ApplicationContent
 }
 
+/** How often a device whose checkpoint base is stale (`LogSession.staleCheckpointBases`) asks for the newest checkpoints. */
+const STALE_BASE_REBOOT_MS = 60_000
+
 export class LogApplicationSession {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
@@ -1165,6 +1168,7 @@ export class LogApplicationSession {
     this.#intervalMs = options.syncIntervalMs ?? 2_000
     this.#writeTarget = options.writeTarget ?? 'log'
     this.#checkpointTrust = options.checkpoints?.trust ?? 'admins'
+    this.#clock = options.now ?? Date.now
     this.#checkpointEvery = Math.max(0, Math.floor(options.checkpoints?.publishEvery ?? DEFAULT_CHECKPOINT_EVERY))
     this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
@@ -3807,7 +3811,10 @@ export class LogApplicationSession {
       clearTimeout(this.#timer)
       this.#timer = null
     }
-    const boot = this.#needsBoot || this.#checkpointDue()
+    // A stale base asks again for the newest checkpoints (one may name what holds its cut) every
+    // `STALE_BASE_REBOOT_MS`, until one replaces it
+    const boot = this.#needsBoot || this.#checkpointDue() ||
+      (this.session.staleCheckpointBases().length > 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
     this.#syncing = this.#runSync(boot).finally(() => {
       this.#syncing = null
       if (this.#closed) return
@@ -4005,6 +4012,7 @@ export class LogApplicationSession {
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
       if (boot) {
+        this.#bootedAtMs = this.#clock()
         const { response } = await this.#bootFromHost()
         afterBoot = response
         this.#needsBoot = false
@@ -4013,8 +4021,16 @@ export class LogApplicationSession {
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there
       const behind = this.session.prunedBehind()
-      if (behind.length > 0 && this.#checkpointTrust !== 'none') {
-        const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
+      // A base from before `LogCheckpointHeader.settled` in a domain hiding author times may hold
+      // its cut for good: a newer checkpoint (one each, tried once) replaces it as a rebase does
+      const stale = this.session.staleCheckpointBases().filter(d => {
+        const offered = this.session.lastBootResponse?.bestCheckpoints[d]?.claim.throughMs
+        if (offered === undefined || offered <= (this.session.checkpointBaseOf(d)?.throughMs ?? Number.POSITIVE_INFINITY) || offered <= (this.#staleTried.get(d) ?? Number.NEGATIVE_INFINITY)) return false
+        this.#staleTried.set(d, offered)
+        return true
+      })
+      if (behind.length + stale.length > 0 && this.#checkpointTrust !== 'none') {
+        const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set([...behind, ...stale])) })
         res = await this.session.syncWithHost(response)
       }
       await this.#checkpointIfDue()
@@ -4047,6 +4063,11 @@ export class LogApplicationSession {
    * claimer's role. A refused or missing checkpoint leaves the domain to replay from the genesis.
    */
   #readingCheckpoints = 0
+  readonly #clock: () => number
+  /** When this device last asked the service for its boot answer (its newest checkpoints), on `#clock`. */
+  #bootedAtMs = Number.NEGATIVE_INFINITY
+  /** Per domain whose base is stale (`LogSession.staleCheckpointBases`), the newest checkpoint cut tried in its place. */
+  readonly #staleTried = new Map<string, number>()
 
   async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return

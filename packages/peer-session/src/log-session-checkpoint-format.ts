@@ -35,6 +35,13 @@ export interface LogCheckpointHeader {
    * "Statements from a checkpoint"); a signer not named is read from its first statement.
    */
   readonly anchorHeads?: readonly AnchorChainHead[]
+  /**
+   * In a domain whose listings hide author times: the ids of facts at or before `throughMs` a signer
+   * may still list after its head (`settledTailAt`), every alias, sorted. A device starting from
+   * this checkpoint takes them as decided, as a replica holding them does, so such a listing holds
+   * nothing. A base without it in such a domain is from before it (`LogSession.staleCheckpointBases`).
+   */
+  readonly settled?: readonly string[]
 }
 
 /** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */

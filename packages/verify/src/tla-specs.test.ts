@@ -21,6 +21,8 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a head dated past the floor by more than the slack', 'BeforeFloor(k) == at[k] <= Fl', 'BeforeFloor(k) == at[k] <= Fl + Slack + 1', 'HeadVotesAgree'],
     ['dropping the listings before the head', 'Carried(f) == IF Settled(f) THEN 0 ELSE FirstIn(f, 1, Head - 1)', 'Carried(f) == 0', 'HeadVotesAgree'],
     ['taking a fact as settled by the time its listings show', 'Settled(f) == AT[f] <= Fl', 'Settled(f) == \\A k \\in 1..n : cov[k][f] = "none" \\/ (Shown(f, k) # 0 /\\ Shown(f, k) <= Fl)', 'HeadVotesAgree'],
+    ['a tail that leaves out what the head lists', 'InTail(f) == Head # 0 /\\ (cov[Head][f] # "none" \\/ (AT[f] + Slack > at[Head] /\\ FirstIn(f, 1, Head) = 0))', 'InTail(f) == Head # 0 /\\ (AT[f] + Slack > at[Head] /\\ FirstIn(f, 1, Head) = 0)', 'SettledTailCovers'],
+    ['a tail of the facts a signer can no longer list', 'AT[f] + Slack > at[Head]', 'AT[f] + Slack <= at[Head]', 'SettledTailCovers'],
   ],
   AuthorityAndTakeover: [
     [

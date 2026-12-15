@@ -546,10 +546,28 @@ dated after it, per signer. A forked signer, one that signed nothing by the cut,
 verifier is not `anchor-quorum` from the cut on gets no head: that chain is read whole. A chain a
 device held before installing a checkpoint (a domain started again past pruned history) goes on as
 it is. A device keeps its heads with its base and starts its chains there again on reopen, before
-it takes its stored statements. Heads leave one older difference as it was: a statement after the
-head listing a fact the checkpoint settled, under a hidden time or a time past the cut, holds the
-cut of a device that started from the checkpoint (which does not hold that fact) where a replica of
-the whole history passes it; no decision differs.
+it takes its stored statements. A device that moves to a later checkpoint (a rebase) starts each
+chain the new one names again at its head and seeds its verifier states again.
+
+A listing that hides its time blocks the cut, for a fact nobody holds, until a refusal quorum
+vetoes that fact whatever its time; with one signer, or wherever the lister's own refusal is
+needed, that is never. A device that started from a checkpoint holds no fact dated at or before
+the cut, so where author times are sealed, a listing in the head, or after it, of such a fact would
+hold its cut at the floor for good, where a replica holding the fact passes it. An honest signer
+lists a fact once, only while its last statement is dated before `t + slackMs`: after its head
+only a fact dated past the head's time less `slackMs` that it had not listed by then. The
+checkpoint names those facts (`settled`: `settledTailAt`, every alias, at most 4,096; a cut with
+more waits for the next), with the ones the head lists, and the device holds their ids as decided,
+never proposed, as a replica holding them does: the verifier skips listings of held ids. The
+checkpoint's signed `settled` is the only source; nothing a statement says adds to it.
+`AnchorChainHeads.tla` checks that an honest signer's listings of a settled fact hold nothing
+outside it (`SettledTailCovers`). A signer that lists a fact twice, or shows a wrong time past the
+cut, still holds such a device's cut where a replica of the whole history passes it; no decision
+differs. A device whose base predates `settled` in a domain with sealed author times
+(`staleCheckpointBases`) asks the service for its newest checkpoint at boot and every minute, and
+moves to the first newer one that names them. Entries whose author time is sealed show none, so a
+device that started from a checkpoint takes them past the cut whatever the time shown, and decides
+them by their facts' own times.
 
 #### Checkpoints from peers
 

@@ -111,6 +111,11 @@ export class SessionFinality {
     return { ...e, signer: this.signerId(e.signer) }
   }
 
+  /** Seed `domain`'s verifier states again from its book (`FinalityRuntime.forget`). */
+  forget(domain: string): void {
+    this.runtime.forget(domain)
+  }
+
   /** Evidence a domain's book linked (a statement, a fork). */
   evidence(domain: string, e: AnchorEvidence): void {
     this.runtime.evidence(domain, this.#evidence(e))
