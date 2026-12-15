@@ -346,6 +346,46 @@ describe('the application session over a log service', () => {
 })
 
 describe('final outcomes', () => {
+  it('a change that shows a write comes after the write is inspectable by its operation id, online and offline, and a write the store refused leaves no operation', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    // A device store that can fail its writes (a full disk)
+    let failing = false
+    class FlakyStore extends MemoryBytesStore {
+      override put(key: string, bytes: Uint8Array) { return failing ? Promise.reject(new Error('DISK_FULL')) : super.put(key, bytes) }
+      override conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>) { return failing ? Promise.reject(new Error('DISK_FULL')) : super.conditionalBatch(...args) }
+    }
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new FlakyStore(), syncIntervalMs: 0 })
+    await app.sync()
+    for (const online of [true, false]) {
+      app.setOnline(online)
+      const operationId = `shown-${online ? 'online' : 'offline'}`
+      // What a page does when a change shows the note: read the write's signed fact id at once
+      const seen: Promise<string>[] = []
+      const stop = app.onChange(() => { seen.push(app.operations.get(operationId).then(op => op === null ? 'none' : op.inspect().then(i => i.opId))) })
+      const op = await app.submit({ operationId, updates: [{ topic: 'notes', command: 'add', input: operationId }] })
+      stop()
+      const { opId } = await op.inspect()
+      expect(opId).toMatch(/^[0-9a-f]{64}$/)
+      expect(seen.length).toBeGreaterThan(0)
+      expect(await Promise.all(seen)).toEqual(seen.map(() => opId))
+    }
+    // A write the device could not store is undone: no operation is left under its id
+    failing = true
+    await expect(app.submit({ operationId: 'never-stored', updates: [{ topic: 'notes', command: 'add', input: 'lost' }] })).rejects.toThrow('DISK_FULL')
+    failing = false
+    expect(await app.operations.get('never-stored')).toBeNull()
+    expect(await app.query('notes', null)).toEqual(['shown-online', 'shown-offline'])
+  })
+
   it('a device that wrote offline, reloaded, came back online and admitted another settles every write under its operation id: none stays unfinal (the first app\'s flow)', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

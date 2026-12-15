@@ -1698,32 +1698,49 @@ export class LogApplicationSession {
       await this.session.publishContent([ref.slice('cas:sha256-'.length)])
       preview = { topic, ref, bytes: bytes.byteLength, mediaType }
     }
-    const authored = await this.session.authorCommand({
+    const visibility: StoredOperation['visibility'] = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted'
+    const recordOf = (factId: string, fact: SignedFact): StoredOperation => ({
       domain,
-      topic: first.topic,
-      ...(target !== undefined ? { target } : {}),
-      command: commandOf(first),
-      input: first.input,
-      authorTimeMs,
-      ...(datedByClock ? { datedByClock } : {}),
-      ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
-      // The caller's operation id is the request's command id: programs see it as `tx.operationId`
-      ...(operationId !== undefined ? { commandId: operationId } : {}),
-      ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
-      ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
-      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
-      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
-      ...(preview !== undefined ? { previews: [preview] } : {}),
-    })
-    this.#hints?.authored([first, ...rest])
-    const record: StoredOperation = {
-      domain,
-      factId: authored.factId,
+      factId,
       // Its commands (a guest's credential, an evidence part, comes after them and has no outcome)
-      parts: authored.fact.parts.filter(p => p.kind !== 'assertion').length,
+      parts: fact.parts.filter(p => p.kind !== 'assertion').length,
       authorTimeMs,
-      visibility: domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted',
+      visibility,
+    })
+    // Known by its operation id before the fold shows it: a change that shows the write is never
+    // ahead of `operations.get` (a page reads the write's fact id as soon as it renders it)
+    let early: string | null = null
+    const onFactId = (factId: string, fact: SignedFact) => {
+      early = operationId ?? factId
+      this.#operations.set(early, recordOf(factId, fact))
     }
+    let authored: Awaited<ReturnType<LogSession['authorCommand']>>
+    try {
+      authored = await this.session.authorCommand({
+        onFactId,
+        domain,
+        topic: first.topic,
+        ...(target !== undefined ? { target } : {}),
+        command: commandOf(first),
+        input: first.input,
+        authorTimeMs,
+        ...(datedByClock ? { datedByClock } : {}),
+        ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
+        // The caller's operation id is the request's command id: programs see it as `tx.operationId`
+        ...(operationId !== undefined ? { commandId: operationId } : {}),
+        ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+        ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+        ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+        ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+        ...(preview !== undefined ? { previews: [preview] } : {}),
+      })
+    } catch (error) {
+      // Not stored (refused, aborted, or the store failed and the write was undone)
+      if (early !== null) this.#operations.delete(early)
+      throw error
+    }
+    this.#hints?.authored([first, ...rest])
+    const record = recordOf(authored.factId, authored.fact)
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
     // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the

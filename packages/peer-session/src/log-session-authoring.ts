@@ -133,6 +133,8 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   readonly overrideNoticeTags?: readonly string[]
   /** More commands of the same domain in the same fact (one atomic write). */
   readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+  /** The write's final fact id, before it is folded or shown (`commitAuthored`'s `onFactId`). */
+  readonly onFactId?: (factId: string, fact: SignedFact) => void
   /** The request's command id (`COMMAND_ID_RE`), signed into the fact: a retry of it keeps it. */
   readonly commandId?: string
   /** Topics' last writes the fact assumes (`UnsignedFact.assumes`): refused whole once one moved. */
@@ -236,6 +238,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.content !== undefined ? { content: params.content } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
     ...(companionPreviews !== undefined ? { previews: companionPreviews } : {}),
+    ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
   })
 }
 
@@ -299,6 +302,11 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly previews?: readonly PreviewAttachment[]
   /** The fact `unsigned` declares, already signed (a companion signed in its write's batch). */
   readonly signed?: SignedFact
+  /**
+   * Called with the write's final fact id (after any claims are signed into it), in the domain's
+   * lock, before it is folded or any change names it: whatever shows the write can find it by then.
+   */
+  readonly onFactId?: (factId: string, fact: SignedFact) => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
 }): Promise<{
@@ -411,6 +419,7 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
     // Before anything can refuse it: a write dated where the caller asked is never written again
     // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
     // A write of commands: a fact of claims or previews alone answers to the write it serves
+    options.onFactId?.(factId, fact)
     if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.backdated === true)
     session.knownFacts.get(domain)!.set(factId, fact)
     session.ingestClaims(fact)

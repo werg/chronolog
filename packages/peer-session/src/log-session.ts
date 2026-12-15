@@ -3545,6 +3545,8 @@ export class LogSession {
     readonly attest?: boolean | 'deferred'
     /** Abort while the write is prepared here, before it is stored (`authorCommand`). */
     readonly signal?: AbortSignal
+    /** The write's final fact id, called before it is folded or any change shows it. */
+    readonly onFactId?: (factId: string, fact: SignedFact) => void
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
