@@ -12,7 +12,7 @@ import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, DemandVfs, executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { getCommittedVfsChildren, getCommittedVfsEntry } from './wasi-proc-v3-vfs.js'
+import { getCommittedVfsChildren, getCommittedVfsEntry, loadWasiFault } from './wasi-proc-v3-vfs.js'
 
 // A resident process renames directories, and files already on the drive, by reference: each
 // rename stages the commands for what the step did before it, then a `move`
@@ -377,18 +377,38 @@ it('a one-shot run and the proof host answer the shared vector of drive moves al
   for (const c of vector.cases) expect(runVectorCase(c), c.name).toEqual(c.expect)
 })
 
-it('lists directory names without loading a value per descendant on a cold drive', () => {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+it('lists directory names without loading a value per descendant on a cold drive', async () => {
+  const store = new MemoryBytesStore()
+  const cas = new ContentAddressedStore({ store })
+  const batch = cas.beginBatch()
   const empty = createEmptyProllyTreeSync(cas, { partition: 'public', keyMode: 'order-keyed' })
   const paths = ['/lib2/other', '/lib/version', ...Array.from({ length: 950 }, (_, i) => `/lib/python/${i}.py`)]
   const root = mutateProllyTreeSync(cas, empty, paths.map(path => ({
     type: 'set' as const, key: utf8(path), value: utf8(JSON.stringify({ kind: 'file', path })),
   })), { partition: 'public' })
+  await cas.flushBatch(batch)
   const reads = vi.spyOn(cas, 'getSync')
   const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
   expect(getCommittedVfsChildren(cas, root, '/lib', 'public', missing)).toEqual(['python', 'version'])
   // A quantum can restart at most 256 times for missing nodes.
   expect(new Set(reads.mock.calls.map(([hash]) => hash)).size).toBeLessThan(256)
+  // A directory scan can leave the index warm but every file detail cold.
+  const cold = new ContentAddressedStore({ store })
+  cold.markPartial()
+  for (const [hash] of reads.mock.calls) await cold.ensureLoaded(hash, 'public', { prefetch: false })
+  const miss = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
+  let faults = 0
+  for (const path of paths.slice(2)) {
+    try {
+      expect(getCommittedVfsEntry(cold, root, path, 'public', miss)?.path).toBe(path)
+    } catch (error) {
+      if (!(error instanceof MissingDependencyError)) throw error
+      faults++
+      expect(await loadWasiFault(cold, error, 'public', new Set())).toBe(true)
+      expect(getCommittedVfsEntry(cold, root, path, 'public', miss)?.path).toBe(path)
+    }
+  }
+  expect(faults).toBeLessThan(256)
   expect(getCommittedVfsEntry(cas, root, '/lib/version', 'public', missing)?.path).toBe('/lib/version')
   expect(() => getCommittedVfsChildren(cas, 'f'.repeat(64), '/lib', 'public', missing)).toThrow(MissingDependencyError)
 })

@@ -1034,7 +1034,7 @@ function buildQuantumWasiHost(init: {
   const links: string[] = []
   const linked = new Map<string, { readonly ref: string; readonly size: number; readonly group: number }>()
   const linkedDirs = new Set<string>()
-  const onMissingCas = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
+  const onMissingCas = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
   const committed = new Map<string, VfsEntry | null>()
   // The step's renames on the drive, in order: each is staged as a `move` after the commands for
   // what came before it, so a committed entry the step sees may stand elsewhere in the tree.

@@ -37,7 +37,8 @@ import type {
 } from './tree.js'
 
 export interface ProllySyncReadOptions extends ProllyReadOptions {
-  readonly onMissingCas?: (hash: string) => never
+  /** A missing point value names its leaf so a reader can read ahead adjacent values. */
+  readonly onMissingCas?: (hash: string, parent?: string) => never
 }
 
 export interface ProllySyncWriteOptions extends ProllyWriteOptions {
@@ -82,12 +83,13 @@ function getCasSync(
   store: ContentAddressedStore,
   hash: string,
   partition: CasPartition | 'any',
-  onMissingCas?: (hash: string) => never,
+  onMissingCas?: (hash: string, parent?: string) => never,
   kind: ProllyMissingNodeError['kind'] = 'node',
+  parent?: string,
 ): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
   const node = store.getSync(hash, partition)
   if (node === null) {
-    if (onMissingCas !== undefined) onMissingCas(hash)
+    if (onMissingCas !== undefined) onMissingCas(hash, parent)
     throw new ProllyMissingNodeError(hash, kind)
   }
   return node
@@ -373,7 +375,7 @@ export function getProllyEntrySync(
   const entryIdx = findEntryIndex(leaf.entries, storageKey)
   if (entryIdx < 0) return null
   const valHash = leaf.entries[entryIdx]!.valueHash
-  const valNode = getCasSync(store, valHash, partition, options.onMissingCas, 'value')
+  const valNode = getCasSync(store, valHash, partition, options.onMissingCas, 'value', currentHash)
   return valNode.bytes
 }
 

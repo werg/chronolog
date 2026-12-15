@@ -236,7 +236,7 @@ function nextPrefixEnd(prefix: Uint8Array): Uint8Array | undefined {
 
 export function getCommittedVfsEntry(
   cas: ContentAddressedStore, treeRoot: string, vfsPath: string,
-  partition: CasPartition | 'any', onMissingCas: (hash: string) => never,
+  partition: CasPartition | 'any', onMissingCas: (hash: string, parent?: string) => never,
 ): VfsEntry | null {
   const raw = getProllyEntrySync(cas, treeRoot, utf8(vfsPath), { partition, onMissingCas })
   return raw === null ? null : JSON.parse(decodeUtf8(raw)) as VfsEntry
