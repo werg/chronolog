@@ -374,5 +374,45 @@
     "replace": "const paths = c?.command === 'move' ? [args?.from]",
     "suite": "packages/materializer/src/proc-tree-history.test.ts",
     "test": "rejects malformed or out-of-scope drive writes even without a vfsAllow ceiling"
+  },
+  {
+    "id": "ecosystem-std-history-forgets-former-ref",
+    "source": "packages/materializer/src/std-history.ts",
+    "find": "superseded: entry.superseded.includes(entry.current) ? [...entry.superseded] : [...entry.superseded, entry.current],",
+    "replace": "superseded: [...entry.superseded],",
+    "suite": "packages/materializer/src/std-history.test.ts",
+    "test": "lists a program's former ref when its ref changes, keeps a program no longer shipped, and only grows"
+  },
+  {
+    "id": "ecosystem-std-history-drops-superseded",
+    "source": "packages/materializer/src/std-history.ts",
+    "find": "    for (const ref of before.superseded) if (!after!.superseded.includes(ref)) removed(specifier, ref)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/std-history.test.ts",
+    "test": "refuses a history that drops a superseded ref, a former current ref or a program"
+  },
+  {
+    "id": "ecosystem-std-history-drops-former-current",
+    "source": "packages/materializer/src/std-history.ts",
+    "find": "    if (after!.current !== before.current && !after!.superseded.includes(before.current)) removed(specifier, before.current)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/std-history.test.ts",
+    "test": "refuses a history that drops a superseded ref, a former current ref or a program"
+  },
+  {
+    "id": "ecosystem-std-history-drops-program",
+    "source": "packages/materializer/src/std-history.ts",
+    "find": "    if (after === undefined) removed(specifier, before.current)\n",
+    "replace": "    if (after === undefined) continue\n",
+    "suite": "packages/materializer/src/std-history.test.ts",
+    "test": "refuses a history that drops a superseded ref, a former current ref or a program"
+  },
+  {
+    "id": "ecosystem-std-superseded-any-ref",
+    "source": "packages/materializer/src/std-modules.ts",
+    "find": "return STANDARD_PROGRAM_SUPERSEDED[specifier]?.includes(ref) === true && ",
+    "replace": "return ",
+    "suite": "packages/materializer/src/std-history.test.ts",
+    "test": "ships a history whose current refs are this build's, which knows the process tree before its interrupt keys"
   }
 ]

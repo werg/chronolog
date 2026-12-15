@@ -5,13 +5,28 @@ import {
   type ChronologBuiltinName,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { STANDARD_PROGRAM_BUILTINS, STANDARD_PROGRAM_SOURCES } from './std-programs.generated.js'
+import { STANDARD_PROGRAM_BUILTINS, STANDARD_PROGRAM_SOURCES, STANDARD_PROGRAM_SUPERSEDED } from './std-programs.generated.js'
 
 /** Every standard `chronolog/*` program source (compiled from `std/programs`, see its manifest). */
 export const STANDARD_MODULE_SOURCES: Readonly<Record<string, string>> = STANDARD_PROGRAM_SOURCES
 
 /** The exact builtins each standard program may import. */
 export const STANDARD_MODULE_BUILTINS: Readonly<Record<string, readonly ChronologBuiltinName[]>> = STANDARD_PROGRAM_BUILTINS
+
+/**
+ * Each standard program's former refs, oldest first (`std/programs/history.json`, which only
+ * grows): a binding that imports one runs a program this build replaced.
+ */
+export const STANDARD_MODULE_SUPERSEDED: Readonly<Record<string, readonly string[]>> = STANDARD_PROGRAM_SUPERSEDED
+
+/**
+ * Whether `ref` is a standard program `specifier` shipped under before this build's: a page may move
+ * a binding at it to this build's ref. A ref this build does not know (a newer build's, or any
+ * other program) is not: an older build never moves a page back.
+ */
+export function supersededStandardModule(specifier: string, ref: string): boolean {
+  return STANDARD_PROGRAM_SUPERSEDED[specifier]?.includes(ref) === true && STANDARD_MODULE_IMPORTS[specifier] !== ref
+}
 
 /** The pinned source of one standard program. */
 export function standardProgramSource(name: string): string {
