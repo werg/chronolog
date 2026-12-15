@@ -607,14 +607,32 @@ describe('signals on the mesh and the relay', () => {
     // send an unsigned link-only frame, which nobody can forward.
     const allPresent = () => members.every(i => members.every(j =>
       i === j || page.apps[i]!.presence.get(keys[j]!)?.online === true))
+    // Forwarders use the neighbours' last advertised links, which can still describe
+    // a previous graph after the transport has settled. Keep the relay until every
+    // member has the same view of the links that this test is about to exercise.
+    const digests = page.apps.map((app, i) => linkDigestOf(keys[i]!, app.signals.session))
+    const linksAdvertised = () => {
+      const current = new Set(page.network.links())
+      return members.every(of => {
+        const neighbours = members.filter(i => current.has([String(i), String(of)].sort().join('|')))
+        return members.every(by => {
+          if (by === of) return true
+          const advertised = page.apps[by]!.presence.get(keys[of]!)?.links
+          return advertised?.length === neighbours.length && neighbours.every(i => advertised.includes(digests[i]!))
+        })
+      })
+    }
     let seen = '', since = Date.now()
-    await until(() => {
+    const settled = () => {
       const now = JSON.stringify(page.network.links())
       if (now !== seen) { seen = now; since = Date.now() }
-      return allPresent() && want.every(l => page.network.links().includes(l)) && Date.now() - since >= 3_000
-    }, 60_000)
+      return Date.now() - since >= 3_000 && allPresent() && want.every(l => page.network.links().includes(l)) && linksAdvertised()
+    }
+    await until(settled, 60_000)
+    expect(settled()).toBe(true)
     expect(page.network.links()).toEqual(expect.arrayContaining(want))
     expect(allPresent()).toBe(true)
+    expect(linksAdvertised()).toBe(true)
     // Links only from now on
     for (const gate of page.gates) gate.muted = true
     // An author some member has no link to: that member can hear it only from a forwarder
