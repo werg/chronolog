@@ -5,7 +5,7 @@
  */
 import { assertWasmCompileBudget } from './wasm-compile-budget.js'
 import {
-  assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
+  assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
   equalBytes, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
@@ -486,6 +486,34 @@ function readCheckpoint(
 }
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
+/**
+ * Bytes that hashed to their program's `moduleHash`, by hash (at most `VERIFIED_PROGRAM_BYTES` of
+ * them): a later quantum of the program compares what it is given with them, word by word, instead
+ * of hashing them again. A resident CPython's every quantum and restart hashed 10-15 MB, 2 s of
+ * JavaScript SHA-256 in a browser's first Python run. Other bytes under the hash are still refused.
+ */
+const verifiedPrograms = new Map<string, Uint8Array>()
+const VERIFIED_PROGRAM_BYTES = 64 * 1024 * 1024
+let verifiedProgramBytes = 0
+
+/** Whether `program.bytes` (the caller's, captured) are the bytes its `moduleHash` names. */
+function hasIdentity(program: WasmContinuationProgram): boolean {
+  const known = verifiedPrograms.get(program.moduleHash)
+  if (known !== undefined) return equalBytes(known, program.bytes)
+  perfCount('wasm-continuation.program-hash')
+  if (digest(program.bytes) !== program.moduleHash) return false
+  if (program.bytes.byteLength <= VERIFIED_PROGRAM_BYTES) {
+    verifiedPrograms.set(program.moduleHash, program.bytes)
+    verifiedProgramBytes += program.bytes.byteLength
+    while (verifiedProgramBytes > VERIFIED_PROGRAM_BYTES) {
+      const [hash, bytes] = verifiedPrograms.entries().next().value!
+      verifiedPrograms.delete(hash)
+      verifiedProgramBytes -= bytes.byteLength
+    }
+  }
+  return true
+}
+
 /** Side modules compile while the main runs, inside its `dlopen`. */
 const compiledSides = new Map<string, WebAssembly.Module>()
 const knownTransform = (format: string): boolean => format === WASM_CONTINUATION_TRANSFORM || format === WASM_CONTINUATION_RESIDENT_TRANSFORM
@@ -519,7 +547,7 @@ export async function runWasmContinuationQuantum(
   }
   const { entry: entryName, fuelPolicy, maxFuel, quantumFuel } = options
   const args = [...(options.args ?? [])]
-  if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
+  if (!knownTransform(program.format) || !hasIdentity(program)) fail('PROGRAM_IDENTITY')
   const residentProgram = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM
   const lazy = options.lazyMemory
   if (lazy !== undefined && (!residentProgram || checkpoint === undefined)) fail('LAZY_MEMORY_UNSUPPORTED')

@@ -53,10 +53,22 @@ export function compareBytes(left: Uint8Array, right: Uint8Array): number {
   return left.length === right.length ? 0 : left.length < right.length ? -1 : 1
 }
 
+/**
+ * Whether two byte strings are equal, in time that depends on their length only: four bytes at a
+ * time where both are aligned to four (a CAS node's canonical check and a resident program's
+ * identity compare megabytes), one at a time otherwise and for the rest.
+ */
 export function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false
   let difference = 0
-  for (let index = 0; index < left.length; index += 1) difference |= left[index]! ^ right[index]!
+  let index = 0
+  if ((left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0) {
+    const words = left.length >>> 2
+    const a = new Uint32Array(left.buffer, left.byteOffset, words), b = new Uint32Array(right.buffer, right.byteOffset, words)
+    for (let word = 0; word < words; word += 1) difference |= a[word]! ^ b[word]!
+    index = words << 2
+  }
+  for (; index < left.length; index += 1) difference |= left[index]! ^ right[index]!
   return difference === 0
 }
 

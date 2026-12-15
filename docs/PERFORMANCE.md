@@ -1347,6 +1347,14 @@ makes it safe.
   reads alone (a package root, an image node) is fetched alone even past a failed request for the
   nodes named with it, never with what it links. *Trusted:* nothing; every node is hash
   checked as it arrives (`fetchBoundedContent`).
+- **A continuation program hashed once.** `runWasmContinuationQuantum` checks a program's bytes
+  against its `moduleHash` the first time it sees them. It keeps them (64 MiB at most), and a later
+  quantum compares the bytes it is given with them instead of hashing them again. A resident
+  CPython hashed 10-15 MB at every quantum and restart: 2 s of JavaScript SHA-256 in a browser's
+  first Python run. Other bytes under the same hash are still refused (`PROGRAM_IDENTITY`).
+  `equalBytes` compares four bytes at a time where both inputs are aligned, still in time that
+  depends on the length only. It was 1.2 s of the same run, mostly the canonical checks of
+  arriving CAS nodes. *Trusted:* nothing.
 - **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed
   bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) it read, least recently read first out. A cached body
   is served while the handle holds the store's shared Web Lock; taking it reads the latest change

@@ -1,7 +1,7 @@
 import binaryen from 'binaryen'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCounters, resetPerfCounters, type CborValue } from '@chronolog/canonical'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 import {
@@ -293,6 +293,35 @@ describe('Layer 3 — portable continuation prototype', () => {
       (func (export "run") (result i32) (i32.load (i32.const 0))))`)
     await expect(compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE }))
       .rejects.toThrow('WASM_MODULE_REJECTED:start_function')
+  })
+
+  it('hashes a program\'s bytes once: a later quantum compares the bytes it is given, and refuses others under the hash', async () => {
+    const program = await compileWasmContinuation(wasm(LIVE_STATE_WAT), { maxMemoryBytes: 4 * PAGE, stackMemoryBytes: PAGE })
+    const options = { entry: 'run', args: [9], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 1 } as const
+    const hashed = () => perfCounters()['wasm-continuation.program-hash'] ?? 0
+    resetPerfCounters()
+    const first = await runWasmContinuationQuantum({ ...program, bytes: program.bytes.slice() }, options)
+    if (first.status !== 'suspended') throw new Error('expected live checkpoint')
+    // Hashed here, or by an earlier run of the same program
+    expect(hashed()).toBeLessThanOrEqual(1)
+    const before = hashed()
+    // The same bytes again, in another buffer (as read from the store for each quantum): not hashed
+    const again = await runWasmContinuationQuantum({ ...program, bytes: program.bytes.slice() }, options, first.checkpoint)
+    expect(hashed()).toBe(before)
+    // The same transition as from a program hashed now
+    const control = await runWasmContinuationQuantum({ ...program, bytes: program.bytes.slice() }, options, first.checkpoint)
+    expect(again).toEqual(control)
+    // A byte changed, or one fewer, under the same hash: refused
+    const changed = program.bytes.slice()
+    changed[changed.length - 1]! ^= 1
+    await expect(runWasmContinuationQuantum({ ...program, bytes: changed }, options, first.checkpoint)).rejects.toThrow('WASM_CONTINUATION_PROGRAM_IDENTITY')
+    await expect(runWasmContinuationQuantum({ ...program, bytes: program.bytes.slice(0, -1) }, options, first.checkpoint)).rejects.toThrow('WASM_CONTINUATION_PROGRAM_IDENTITY')
+    // Unaligned bytes compare as well as aligned ones
+    const shifted = new Uint8Array(program.bytes.byteLength + 1)
+    shifted.set(program.bytes, 1)
+    expect(await runWasmContinuationQuantum({ ...program, bytes: shifted.subarray(1) }, options, first.checkpoint)).toEqual(control)
+    shifted[1]! ^= 1
+    await expect(runWasmContinuationQuantum({ ...program, bytes: shifted.subarray(1) }, options, first.checkpoint)).rejects.toThrow('WASM_CONTINUATION_PROGRAM_IDENTITY')
   })
 
   it('validates bit-image sizes and private-stack bounds before accepting a resumed transition', async () => {

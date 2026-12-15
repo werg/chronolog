@@ -2094,5 +2094,45 @@
     "replace": "      compile: side => compileWasiSideModule(side, program.memory),",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "keeps the builds of the side modules a dynamic main loads, and takes them with the main's"
+  },
+  {
+    "id": "wasm-continuation-program-rehashed",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "  if (known !== undefined) return equalBytes(known, program.bytes)",
+    "replace": "  if (known !== undefined && program.bytes.byteLength < 0) return equalBytes(known, program.bytes)",
+    "suite": "packages/verify/src/wasm-continuation-prototype.test.ts",
+    "test": "hashes a program's bytes once: a later quantum compares the bytes it is given, and refuses others under the hash"
+  },
+  {
+    "id": "wasm-continuation-program-uncompared",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "  if (known !== undefined) return equalBytes(known, program.bytes)",
+    "replace": "  if (known !== undefined) return known.byteLength === program.bytes.byteLength",
+    "suite": "packages/verify/src/wasm-continuation-prototype.test.ts",
+    "test": "hashes a program's bytes once: a later quantum compares the bytes it is given, and refuses others under the hash"
+  },
+  {
+    "id": "wasm-equal-bytes-rest-unchecked",
+    "source": "packages/canonical/src/bytes.ts",
+    "find": "  for (; index < left.length; index += 1) difference |= left[index]! ^ right[index]!",
+    "replace": "",
+    "suite": "packages/canonical/src/equal-bytes.test.ts",
+    "test": "compares bytes equal at any alignment and any length, and unequal at any one changed byte"
+  },
+  {
+    "id": "wasm-equal-bytes-words-unchecked",
+    "source": "packages/canonical/src/bytes.ts",
+    "find": "    for (let word = 0; word < words; word += 1) difference |= a[word]! ^ b[word]!",
+    "replace": "",
+    "suite": "packages/canonical/src/equal-bytes.test.ts",
+    "test": "compares bytes equal at any alignment and any length, and unequal at any one changed byte"
+  },
+  {
+    "id": "wasm-equal-bytes-rest-starts-late",
+    "source": "packages/canonical/src/bytes.ts",
+    "find": "    index = words << 2\n",
+    "replace": "    index = (words << 2) + 1\n",
+    "suite": "packages/canonical/src/equal-bytes.test.ts",
+    "test": "compares bytes equal at any alignment and any length, and unequal at any one changed byte"
   }
 ]
