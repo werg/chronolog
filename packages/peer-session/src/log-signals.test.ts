@@ -6,7 +6,7 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { signHostRequest } from './datalog-authority.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
@@ -19,6 +19,20 @@ async function until(check: () => boolean | Promise<boolean>, timeoutMs: number)
 }
 
 describe('signals on the mesh and the relay', () => {
+  it('reuses the recipient digest across frames without aliasing distinct device keys', () => {
+    const first = createLogIdentity().publicKeyHex
+    const second = createLogIdentity().publicKeyHex
+    const digest = signalRecipientDigest(first), id = signalKeyId(first)
+    expect(id).not.toBe(digest)
+    expect(signalRecipientDigest(second)).not.toBe(digest)
+    const calls = perfCounters().sha256Sync
+    for (let i = 0; i < 13; i++) {
+      expect(signalRecipientDigest(first)).toBe(digest)
+      expect(signalKeyId(first)).toBe(id)
+    }
+    expect(perfCounters().sha256Sync).toBe(calls)
+  })
+
   it('rejects frames a relay forged or altered, and delivers the genuine ones', async () => {
     const page = await meshPage(2, { mesh: false })
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]

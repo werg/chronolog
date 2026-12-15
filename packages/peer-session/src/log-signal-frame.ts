@@ -128,16 +128,31 @@ export class LogSignalAuthorUnknownError extends LogSignalFrameError {
 /** A device key (hex) the log's authority lists under `keyId` (`signalKeyId`), or null. */
 export type SignalKeyResolver = (keyId: string) => string | null
 
+// Frames repeatedly name the same public keys. Cache only the two pure
+// digests, never a resolution, signature verdict or membership decision.
+const keyIds = new Map<string, string>()
+const recipients = new Map<string, string>()
+function deviceDigest(cache: Map<string, string>, key: string, compute: (bytes: Uint8Array) => string): string {
+  const prior = cache.get(key)
+  if (prior !== undefined) return prior
+  const digest = compute(hexToBytes(key))
+  if (key.length === MLDSA65_PUBLIC_KEY_BYTES * 2) {
+    if (cache.size >= 128) cache.clear()
+    cache.set(key, digest)
+  }
+  return digest
+}
+
 /** A device key's id in frames: its principal id (hex), the subject the log's authority lists it under. */
 export function signalKeyId(publicKeyHex: string): string {
-  return principalIdHexSync(hexToBytes(publicKeyHex))
+  return deviceDigest(keyIds, publicKeyHex, principalIdHexSync)
 }
 
 const KEY_ID_BYTES = 32
 
 /** SHA-256 (hex) of a device key: how a frame names its recipient. */
 export function signalRecipientDigest(publicKeyHex: string): string {
-  return bytesToHex(sha256Sync(hexToBytes(publicKeyHex)))
+  return deviceDigest(recipients, publicKeyHex, bytes => bytesToHex(sha256Sync(bytes)))
 }
 
 function bodyCbor(body: LogSignalBody): CborValue {

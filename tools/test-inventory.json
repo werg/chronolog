@@ -177,7 +177,7 @@
   "packages/peer-session/src/log-shared-content.test.ts": 10,
   "packages/peer-session/src/log-side-builds.test.ts": 4,
   "packages/peer-session/src/log-signal-reconnect.test.ts": 2,
-  "packages/peer-session/src/log-signals.test.ts": 26,
+  "packages/peer-session/src/log-signals.test.ts": 27,
   "packages/peer-session/src/log-signature-census.test.ts": 1,
   "packages/peer-session/src/log-solo-join.test.ts": 5,
   "packages/peer-session/src/log-source.test.ts": 2,
