@@ -31,7 +31,7 @@ import { assertKnownOptions, bytesToHex, optionKeys, perfCount, perfTime, perfTi
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
@@ -1846,6 +1846,11 @@ export class LogSession {
       const program = await this.#programFor(b, programs)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       engine.rebind(b.topic, program.hash, b.initialState)
+    }
+    // When each topic is first bound, bound by `cutTimeMs` or later: a command dated before it is
+    // refused alike in a live fold (bound now) and a settled one (not bound yet at that fact)
+    for (const [topic, since] of this.#authorityView.boundSince(domain)) {
+      if (engine.boundSince(topic) !== since) engine.setBoundSince(topic, since)
     }
   }
 
@@ -4676,6 +4681,25 @@ export class LogSession {
     return again
   }
 
+  /**
+   * The previews this device's companion facts give its write `fact` of `domain` (a write for the
+   * fork family: `log-previews.ts`): its own log-targeted facts at the write's author time that
+   * name the write's intent id.
+   */
+  #companionPreviews(domain: string, fact: SignedFact): PreviewAttachment[] {
+    const me = this.identity.publicKeyHex
+    let intentId: string | null = null
+    const out: PreviewAttachment[] = []
+    for (const f of this.#knownFacts.get(domain)?.values() ?? []) {
+      if (f.authorTime !== fact.authorTime || f.target.kind !== 'log' || bytesToHex(f.author) !== me) continue
+      for (const p of previewsOfWrites(f)) {
+        intentId ??= computeIntentId(fact)
+        if (p.intentId === intentId) out.push({ topic: p.topic, ref: p.ref, bytes: p.bytes, mediaType: p.mediaType })
+      }
+    }
+    return out
+  }
+
   /** Writes of this device the guest limits refused, waiting to be written again in a later window. */
   readonly #quotaBounced = new Map<string, { readonly domain: string; readonly fact: SignedFact }>()
   #requeueing: Promise<void> | null = null
@@ -4739,6 +4763,9 @@ export class LogSession {
         const authorTime = this.#authorNow(domain)
         // A group's write goes out under the group's current epoch
         const epoch = fact.label === 'public' ? undefined : (this.getGroupKey(fact.label)?.epoch ?? fact.epoch ?? 1)
+        // A write for the fork family carries its previews in a companion naming its intent id: the
+        // new write gets a companion of its own (`commitAuthored`), the old one names a refused write
+        const previews = fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact)
         await commitAuthored(this.#authoringAccess, domain, {
           ...rest,
           authorTime,
@@ -4747,7 +4774,7 @@ export class LogSession {
           // Claims are made again for the new fact; its previews and sign-in stay with it
           parts: fact.parts.filter(part => !isEvidenceAssertionPart(part) || (part.kind === 'assertion' && (part.relation === 'preview' || part.relation === 'credential' || part.relation === 'guest_name'))),
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-        }, { nowMs: authorTime, attest: false, ...(epoch !== undefined ? { currentEpoch: epoch } : {}) })
+        }, { nowMs: authorTime, attest: false, ...(epoch !== undefined ? { currentEpoch: epoch } : {}), ...(previews.length > 0 ? { previews } : {}) })
         perfCount('session.ownWrite.rewritten:late')
         written++
         continue
@@ -4815,7 +4842,7 @@ export class LogSession {
   requeuePending(factId: string): boolean {
     if (this.revisedWrite(factId) !== undefined) return false
     // Refused as late, dated by the clock: written again shortly (`#lateRewritable`)
-    for (const [domain, ids] of this.#ownUndecided) if (ids.has(factId)) return this.#lateRewritable(domain, factId)
+    for (const [domain, ids] of this.#ownUndecided) if (ids.has(factId) && this.#lateRewritable(domain, factId)) return true
     let fact = this.#quotaBounced.get(factId)?.fact
     if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
     if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
@@ -5202,6 +5229,20 @@ export class LogSession {
     const genesis = this.#genesis
     if (genesis !== null && authorTimeMs < genesis.createdAtMs) {
       throw new Error(`AUTHOR_TIME_BEFORE_GENESIS: ${authorTimeMs} precedes the log's creation at ${genesis.createdAtMs}`)
+    }
+  }
+
+  /**
+   * An explicit author time must not precede the on-log binding of a topic the write commands: every
+   * replica would refuse the command (`TOPIC_UNBOUND_AT_TIME`), so the caller hears it now.
+   */
+  #assertBoundAt(domain: string, topics: readonly string[], authorTimeMs: number): void {
+    const bound = this.#authorityView?.boundSince(domain)
+    for (const topic of topics) {
+      const since = bound?.get(topic)
+      if (since !== undefined && authorTimeMs < since) {
+        throw Object.assign(new Error(`AUTHOR_TIME_BEFORE_BINDING: ${authorTimeMs} precedes the binding of ${topic} at ${since}`), { code: 'AUTHOR_TIME_BEFORE_BINDING' })
+      }
     }
   }
 
@@ -6727,6 +6768,7 @@ export class LogSession {
       authorNow: domain => this.#authorNow(domain),
       privacyAt: (domain, position) => this.privacyAt(domain, position),
       assertAfterGenesis: authorTimeMs => this.#assertAfterGenesis(authorTimeMs),
+      assertBoundAt: (domain, topics, authorTimeMs) => this.#assertBoundAt(domain, topics, authorTimeMs),
       pseudonymFor: (...args) => this.#pseudonymFor(...args),
       modulePrograms: this.#modulePrograms,
       hostHolds: this.#hostHolds,
@@ -6804,7 +6846,9 @@ export class LogSession {
       ingestClaims: (...args) => this.#ingestClaims(...args),
       restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
       restoreBackdated: factId => { this.#backdated.add(factId) },
-      restoreOwnWrite: (domain, factId, fact) => { if (bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId) },
+      restoreOwnWrite: (domain, factId, fact) => {
+        if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId)
+      },
       pendingOutbox: this.#pendingOutbox,
       disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),

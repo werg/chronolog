@@ -49,6 +49,8 @@ export interface LogSessionAuthoringAccess {
   authorNow(domain: string): number
   /** Throws `AUTHOR_TIME_BEFORE_GENESIS` for an explicit author time before the log's genesis. */
   assertAfterGenesis(authorTimeMs: number): void
+  /** Throws `AUTHOR_TIME_BEFORE_BINDING` for an explicit author time before a commanded topic's on-log binding. */
+  assertBoundAt(domain: string, topics: readonly string[], authorTimeMs: number): void
   readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -68,7 +70,7 @@ export interface LogSessionAuthoringAccess {
    */
   writing(domain: string, authorTime: number): () => void
   /**
-   * Note this device's write `factId` of `domain`, before anything can decide it: its signers'
+   * Note this device's write `factId` of `domain` (a fact of commands), before anything can decide it: its signers'
    * decision is looked for after each fold (one refused as late is written again, unless
    * `backdated`, dated at a time asked for: that one stays refused).
    */
@@ -173,7 +175,11 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   const spec = session.domainSpecs.get(params.domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
 
-  if (params.authorTimeMs !== undefined) session.assertAfterGenesis(params.authorTimeMs)
+  if (params.authorTimeMs !== undefined) {
+    session.assertAfterGenesis(params.authorTimeMs)
+    // A time the caller chose (not this device's clock): one before a topic's binding fails now
+    if (params.datedByClock !== true) session.assertBoundAt(params.domain, [params.topic, ...(params.more ?? []).map(m => m.topic)], params.authorTimeMs)
+  }
   const nowMs = params.authorTimeMs ?? session.authorNow(params.domain)
   const currentEpoch =
     domainLabel(spec) === 'public'
@@ -404,7 +410,8 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
 
     // Before anything can refuse it: a write dated where the caller asked is never written again
     // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
-    session.ownWrite(domain, factId, options.backdated === true)
+    // A write of commands: a fact of claims or previews alone answers to the write it serves
+    if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.backdated === true)
     session.knownFacts.get(domain)!.set(factId, fact)
     session.ingestClaims(fact)
     if (deferExecution) {

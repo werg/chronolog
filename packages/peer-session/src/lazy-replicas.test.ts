@@ -475,6 +475,38 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
 
+  it('a write for the fork family refused as late is written again with its preview: a new companion names the new write', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
+    ] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(async () => { await app.close(); await other.close() })
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
+    await app.sync()
+    await other.sync()
+    // Written offline, delivered after the owner's other device closed its window
+    app.setOnline(false)
+    const op = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'away' } }], preview: { bytes: new Uint8Array(700).fill(3), mediaType: 'image/webp' } })
+    await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
+    expect((await (await other.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'later' } }] })).finalized()).outcome).toBe('accepted')
+    app.setOnline(true)
+    expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
+    const inspected = await op.inspect()
+    expect(inspected.revisions).toEqual([{ factId: op.id, code: 'late' }])
+    const held = app.session.heldFacts('os')!
+    const again = held.find(f => computeFactId(f) !== op.id && f.parts.some(p => p.kind === 'command' && (p as { input: { title?: string } }).input.title === 'away'))!
+    expect(again.target.kind).toBe('family')
+    // Its own companion, naming the new write's intent id, with the same preview
+    const companions = held.filter(f => f.authorTime === again.authorTime && previewsOfWrites(f).some(p => p.intentId === computeIntentId(again)))
+    expect(companions.map(f => previewsOfWrites(f).map(({ topic, bytes, mediaType }) => ({ topic, bytes, mediaType })))).toEqual([[{ topic: 'windows', bytes: 700, mediaType: 'image/webp' }]])
+    expect(await app.query('windows', null)).toEqual([{ title: 'later' }, { title: 'away' }])
+  }, 60_000)
+
   it('serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client', async context => {
     const lying = new QuickJsSandbox()
     context.onTestFinished(() => lying.dispose?.())

@@ -538,6 +538,13 @@ export class DomainFoldEngine {
   readonly familyRootLogId: string | undefined
   readonly #programs = new Map<string, DomainProgram>()
   readonly #bindings = new Map<string, string>() // topic -> programHash
+  /**
+   * When each topic was first bound on-log (author time; `setBoundSince`): a command dated before it
+   * finds the topic unbound (`TOPIC_UNBOUND_AT_TIME`), whatever binding this engine holds now and
+   * whether or not the fold has reached the binding. Configuration from the log's authority, like
+   * the bindings: not part of the state.
+   */
+  readonly #boundSince = new Map<string, number>()
   readonly #prefixBindings = new Map<string, string>() // topicPrefix -> default programHash for dynamic topics
   readonly #state = new Map<string, unknown>()   // topic -> current topic state
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
@@ -636,6 +643,19 @@ export class DomainFoldEngine {
 
   getBinding(topic: string): string | undefined {
     return this.#bindings.get(topic)
+  }
+
+  /**
+   * Tell the engine that the log first binds `topic` at author time `ms` (an on-log `bind`, known
+   * before the fold reaches it): a command on it dated earlier is refused (`TOPIC_UNBOUND_AT_TIME`).
+   */
+  setBoundSince(topic: string, ms: number): void {
+    this.#boundSince.set(topic, ms)
+  }
+
+  /** When `topic` was first bound on-log, as `setBoundSince` was told (undefined: from the genesis, or not told). */
+  boundSince(topic: string): number | undefined {
+    return this.#boundSince.get(topic)
   }
 
   /** The program hash each bound topic runs (shared map: callers must not change it), as a write's `ctx.topicPrograms()` sees it. */
@@ -1099,6 +1119,11 @@ export class DomainFoldEngine {
               }
             } else {
               const progHash = getStagedBinding(part.topic)
+              // The log binds the topic only after the command's author time: every replica answers
+              // the same (the live fold holding the binding, the settled fold not yet), so the
+              // command is refused and the fold goes on
+              const since = stagedBindings.has(part.topic) ? undefined : this.#boundSince.get(part.topic)
+              if (since !== undefined && effectiveTimeMs < since) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${part.topic}`)
               const prog = progHash ? this.#programs.get(progHash) : undefined
               // The log bound the topic to this program: a device that does not have it cannot decide
               if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${part.topic}@${progHash ?? 'unbound'}` })
@@ -1215,6 +1240,7 @@ export class DomainFoldEngine {
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
     for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
+    for (const [topic, ms] of this.#boundSince) copy.#boundSince.set(topic, ms)
     for (const [prefix, hash] of this.#prefixBindings) copy.#prefixBindings.set(prefix, hash)
     for (const [topic, state] of this.#state) copy.#state.set(topic, state)
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)

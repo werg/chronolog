@@ -209,8 +209,9 @@ describe('the application session over a log service', () => {
     expect((await first.finalized()).outcome).toBe('accepted')
     expect((await second.finalized()).outcome).toBe('accepted')
     expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
-    // A time behind a window the signer closed: refused as late (the time was signed as asked)
-    const old = await app.write('notes', 'add', 'old', { authorTimeMs: genesis.createdAtMs + 1 })
+    // A time behind a window the signer closed: refused as late (the time was signed as asked).
+    // After the topic's binding (before it, the write is refused at submit: AUTHOR_TIME_BEFORE_BINDING)
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: app.history().commands[0]!.authorTimeMs! + 1 })
     await app.sync()
     expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
     expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
@@ -345,6 +346,101 @@ describe('the application session over a log service', () => {
 })
 
 describe('final outcomes', () => {
+  it('a device that wrote offline, reloaded, came back online and admitted another settles every write under its operation id: none stays unfinal (the first app\'s flow)', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const boundAt = Date.now()
+    const store = new MemoryBytesStore()
+    const put = (app: LogApplicationSession, text: string, operationId: string) => app.submit({ operationId, updates: [{ topic: 'notes', command: 'add', input: text }] })
+    let app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    await app.sync()
+    const original = await put(app, 'online', 'original-op')
+    expect((await original.materialized()).outcome).toBe('accepted')
+    // Dated where the app asked, before the original (as the first app's late earlier note)
+    const earlier = await app.submit({ operationId: 'earlier-op', authorTimeMs: Math.max(boundAt + 1, Date.now() - 300), updates: [{ topic: 'notes', command: 'add', input: 'earlier' }] })
+    expect((await earlier.materialized()).outcome).toBe('accepted')
+    await app.sync()
+    // Offline: a write, then a reload, longer than the window
+    app.setOnline(false)
+    expect((await (await put(app, 'offline', 'offline-op')).materialized()).outcome).toBe('accepted')
+    await new Promise(resolve => setTimeout(resolve, 1_300))
+    await setup.publishAnchors()
+    await app.close()
+    app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    app.setOnline(false)
+    await new Promise(resolve => setTimeout(resolve, 1_300))
+    app.setOnline(true)
+    await app.sync()
+    // Back online, the device admits another, which writes, edits and deletes
+    const peer = createLogIdentity()
+    await app.admitMember({ principalHex: peer.publicKeyHex, role: 'writer' })
+    await app.sync()
+    const other = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect((await (await put(other, 'peer', 'peer-op')).materialized()).outcome).toBe('accepted')
+    await other.sync()
+    await app.sync()
+    // The earlier write settles as it was; the late one answers under its operation id
+    const again = await app.operations.get('original-op')
+    const settled = await Promise.race([again!.finalized(), new Promise(resolve => setTimeout(() => resolve('timed out'), 20_000))])
+    expect(settled).toMatchObject({ outcome: 'accepted' })
+    expect((await again!.inspect()).finalized).toBe(true)
+    const late = (await app.operations.get('offline-op'))!
+    expect(await Promise.race([late.finalized(), new Promise(resolve => setTimeout(() => resolve('timed out'), 20_000))])).toMatchObject({ outcome: 'accepted' })
+    expect((await late.inspect()).finalized).toBe(true)
+    expect((await (await app.operations.get('earlier-op'))!.finalized()).outcome).toBe('accepted')
+    expect(await app.query('notes', null)).toEqual(['earlier', 'online', 'offline', 'peer'])
+    await other.close()
+    await app.close()
+  }, 90_000)
+
+  it('a write dated before its topic\'s binding is refused by every fold alike (TOPIC_UNBOUND_AT_TIME) and stops no finality; an explicit time before the binding is refused at submit', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    const store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    await app.sync()
+    // Written before anything binds the topic, then the topic is bound
+    const early = await app.submit({ operationId: 'early-op', updates: [{ topic: 'notes', command: 'add', input: 'early' }] })
+    const beforeBinding = Date.now()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    await app.sync()
+    const bound = await app.submit({ operationId: 'bound-op', updates: [{ topic: 'notes', command: 'add', input: 'bound' }] })
+    expect((await bound.materialized()).outcome).toBe('accepted')
+    await app.sync()
+    const timed = <T,>(p: Promise<T>) => Promise.race([p, new Promise<string>(resolve => setTimeout(() => resolve('timed out'), 20_000))])
+    // Refused, not a fault of this device: the settled fold goes past it and the later write is final
+    expect(await timed(early.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'TOPIC_UNBOUND_AT_TIME:notes' })
+    expect(await timed(bound.finalized())).toMatchObject({ outcome: 'accepted' })
+    expect(app.session.interruptedFolds.size).toBe(0)
+    expect(await app.query('notes', null)).toEqual(['bound'])
+    // Another device folds it the same
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect(await other.query('notes', null)).toEqual(['bound'])
+    expect(other.session.interruptedFolds.size).toBe(0)
+    await other.close()
+    // A time the app chose before the binding: every replica would refuse it, so the app hears it now
+    await expect(app.submit({ operationId: 'backdated-op', authorTimeMs: beforeBinding, updates: [{ topic: 'notes', command: 'add', input: 'backdated' }] })).rejects.toThrow(/AUTHOR_TIME_BEFORE_BINDING/u)
+    await app.close()
+  }, 90_000)
+
   it('a submitted write is not final until the signers\' decision is pulled, and an offline write authored before a closed window is refused as late, then written again', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

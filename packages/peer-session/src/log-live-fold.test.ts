@@ -249,8 +249,7 @@ describe('the live fold goes on from itself', () => {
     expect((await allHistory(app)).length).toBe(100)
 
     // A new program for the topic and a first one for another topic, from a time after the fold's
-    // tip, and writes authored between the two: they run the programs before (none for the other
-    // topic), as a refold runs them
+    // tip, and a write authored between the two: it runs the program before, as a refold runs it
     const tip = (await allHistory(app)).at(-1)!.authorTimeMs!
     clock.offsetMs += 10 * STEP_MS
     await rebind(LEDGER.replace('+ v + 7', '+ v + 11'))
@@ -261,7 +260,9 @@ describe('the live fold goes on from itself', () => {
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
     expect([...bound.values()].some(b => b.topic === 'ledger')).toBe(true)
     await app.write('ledger', 'add', { v: 5 }, { authorTimeMs: tip + STEP_MS / 2 })
-    await app.write('extra', 'add', { v: 5 }, { authorTimeMs: tip + STEP_MS / 2 + 1 })
+    // A time asked for before the other topic's binding: every fold would refuse it
+    // (TOPIC_UNBOUND_AT_TIME), so the write is refused at once
+    await expect(app.write('extra', 'add', { v: 5 }, { authorTimeMs: tip + STEP_MS / 2 + 1 })).rejects.toThrow(/AUTHOR_TIME_BEFORE_BINDING/u)
     await app.sync()
     expect(await app.query('extra', null).catch(() => 'unbound')).toEqual({ n: 0, h: 0 })
     expect((await app.query<{ n: number }>('ledger', null)).n).toBe(61)

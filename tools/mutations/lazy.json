@@ -806,5 +806,13 @@
     "replace": "    const peers: BodyPeer[] = []",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails"
+  },
+  {
+    "id": "lazy-preview-companion-dropped-on-late-rewrite",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        const previews = fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact)\n",
+    "replace": "        const previews: PreviewAttachment[] = []\n",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "a write for the fork family refused as late is written again with its preview: a new companion names the new write"
   }
 ]

@@ -382,5 +382,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "a submitted write is not final until the signers' decision is pulled, and an offline write authored before a closed window is refused as late, then written again"
+  },
+  {
+    "id": "finality-command-before-binding-interrupts-fold",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "              if (since !== undefined && effectiveTimeMs < since) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${part.topic}`)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a write dated before its topic's binding is refused by every fold alike (TOPIC_UNBOUND_AT_TIME) and stops no finality; an explicit time before the binding is refused at submit"
   }
 ]

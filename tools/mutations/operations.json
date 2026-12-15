@@ -206,5 +206,13 @@
     "replace": "abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', { ...submission, signal: undefined }, opened.id)",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
+  },
+  {
+    "id": "operations-explicit-time-before-binding-accepted-at-submit",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "    if (params.datedByClock !== true) session.assertBoundAt(params.domain, [params.topic, ...(params.more ?? []).map(m => m.topic)], params.authorTimeMs)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a write dated before its topic's binding is refused by every fold alike (TOPIC_UNBOUND_AT_TIME) and stops no finality; an explicit time before the binding is refused at submit"
   }
 ]

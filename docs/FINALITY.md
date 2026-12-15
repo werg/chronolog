@@ -175,6 +175,15 @@ fact dated before a copy was created is refused the same way: the copy's base ho
 An import itself is dated when the copy's device signs it, so it is never late, however old the
 command it carries ([forks](FORKS.md#fork-families-following-and-merging)).
 
+A command dated before its topic's first on-log binding is **refused** by the fold
+(`TOPIC_UNBOUND_AT_TIME:<topic>`). Each fold knows the binding's author time from the authority
+timeline, so the answer is the same whether the fold already holds the binding (a live fold, bound
+at the newest time) or has not reached it yet (a settled fold, bound at each fact's time). The fold
+goes on past the refused command, and the facts after it can still become final. Treating the
+command as a fault of the device would stop the settled fold for good. A session will not author
+such a command at an explicit time (`AUTHOR_TIME_BEFORE_BINDING`). A write dated by the device's
+own clock before the binding arrived is folded and refused like any other write.
+
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
 

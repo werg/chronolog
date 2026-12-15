@@ -66,6 +66,8 @@ function wordsOf(caps: readonly string[], account: string | undefined): string[]
   return words
 }
 
+const EMPTY_TIMES: ReadonlyMap<string, number> = new Map()
+
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
   readonly #initial: AuthorityRegisters
@@ -324,5 +326,29 @@ export class LogAuthorityView {
 
   bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
     return this.atTime(cutTimeMs).registers.bindings
+  }
+
+  #boundSince: { readonly version: number; readonly byDomain: ReadonlyMap<string, ReadonlyMap<string, number>> } | null = null
+
+  /**
+   * When each topic of `domain` is first bound on-log (author time), across the whole timeline;
+   * topics the genesis binds are absent. A command dated before it finds the topic unbound
+   * (`DomainFoldEngine.setBoundSince`). One pass over the timeline per authority change.
+   */
+  boundSince(domain: string): ReadonlyMap<string, number> {
+    if (this.#boundSince?.version !== this.#version) {
+      const initial = new Set([...this.#initial.bindings.values()].map(b => `${b.domain}\0${b.topic}`))
+      const byDomain = new Map<string, Map<string, number>>()
+      for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
+        for (const b of snapshot.bindings.values()) {
+          if (initial.has(`${b.domain}\0${b.topic}`)) continue
+          let times = byDomain.get(b.domain)
+          if (times === undefined) byDomain.set(b.domain, times = new Map<string, number>())
+          if (!times.has(b.topic)) times.set(b.topic, ms)
+        }
+      }
+      this.#boundSince = { version: this.#version, byDomain }
+    }
+    return this.#boundSince.byDomain.get(domain) ?? EMPTY_TIMES
   }
 }
