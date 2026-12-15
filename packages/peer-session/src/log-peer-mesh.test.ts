@@ -84,6 +84,9 @@ describe('the peer mesh of a page log', () => {
     // Only the link brings the reader these facts: each is new to it when the link's frame arrives
     page.gates[1]!.paused = true
     const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.factsSent
+    // A connected transport can still be reconciling its opening history. A
+    // concurrent write then travels both as a push and as a reconciliation reply.
+    await Promise.all([writer.peers.settled(), reader.peers.settled()])
     const before = { writer: sent(writer), reader: sent(reader) }
     for (const text of ['one', 'two', 'three']) await writer.write('feed', 'add', text)
     await expect.poll(() => query(reader, 'feed'), { timeout: 10_000 }).toEqual(['one', 'two', 'three'])

@@ -171,8 +171,12 @@ describe('signals on the mesh and the relay', () => {
     const page = await meshPage(3, { clockOffsetsMs: [0, 47_000, -47_000] })
     await expect.poll(() => page.network.links(), { timeout: 60_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
     const apps = page.apps
-    for (const app of apps) app.presence.start()
-    for (const app of apps) for (const other of apps) if (other !== app) await expect.poll(() => app.presence.get(other.publicKeyHex)?.online ?? false, { timeout: 15_000 }).toBe(true)
+    // The mesh already started presence. Send a fresh frame across the established
+    // links so a cached announcement from the relay cannot satisfy this check.
+    await Promise.all(apps.map(app => app.presence.set('linked')))
+    for (const app of apps) for (const other of apps) if (other !== app) {
+      await expect.poll(() => app.presence.get(other.publicKeyHex), { timeout: 15_000 }).toMatchObject({ online: true, state: 'linked' })
+    }
     const got = apps.map(() => [] as unknown[])
     const stop = new AbortController()
     for (const [i, app] of apps.entries()) void (async () => { for await (const s of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got[i]!.push(s.payload) })()
@@ -626,9 +630,15 @@ describe('signals on the mesh and the relay', () => {
     const settled = () => {
       const now = JSON.stringify(page.network.links())
       if (now !== seen) { seen = now; since = Date.now() }
-      return Date.now() - since >= 3_000 && allPresent() && want.every(l => page.network.links().includes(l)) && linksAdvertised()
+      return Date.now() - since >= 3_000 && want.every(l => page.network.links().includes(l))
     }
+    const deadline = Date.now() + 60_000
     await until(settled, 60_000)
+    expect(settled()).toBe(true)
+    // Initial announcements can predate the final links. A chain tick refreshes
+    // an existing announcement but cannot teach a peer a missing anchor.
+    await Promise.all(page.apps.map(app => app.presence.set('linked')))
+    await until(() => settled() && allPresent() && linksAdvertised(), deadline - Date.now())
     expect(settled()).toBe(true)
     expect(page.network.links()).toEqual(expect.arrayContaining(want))
     expect(allPresent()).toBe(true)
