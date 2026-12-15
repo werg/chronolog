@@ -1654,5 +1654,29 @@
     "replace": "      if (!lacking()) this.#kick(0)\n",
     "suite": "packages/peer-session/src/log-idle-page.test.ts",
     "test": "a member no link reaches syncs for a change notice only when it names an entry the member does not hold"
+  },
+  {
+    "id": "peers-bounded-round-serial",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "    const parts = fetchParts(missing)",
+    "replace": "    const parts = [missing]",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "asks for a wide tree's next level in parallel requests, each answered to the host's budget, and admits a node two answers carry once"
+  },
+  {
+    "id": "peers-bounded-round-carried-twice",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "        if (visited.has(item.hash)) {\n          if (requested.has(item.hash)) answered.add(item.hash)\n          continue\n        }",
+    "replace": "        if (!requested.has(item.hash) && visited.has(item.hash)) continue",
+    "suite": "packages/peer-session/src/content-fetch.test.ts",
+    "test": "asks for a wide tree's next level in parallel requests, each answered to the host's budget, and admits a node two answers carry once"
+  },
+  {
+    "id": "peers-bounded-round-small-split",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "Math.floor(missing.length / CONTENT_FETCH_PART_NODES)",
+    "replace": "missing.length",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
   }
 ]

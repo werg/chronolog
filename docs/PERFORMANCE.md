@@ -1339,7 +1339,11 @@ makes it safe.
   sibling nodes ahead, in parallel requests of 24 (one request's limit), each charged to the fold's
   budget of 16 requests. A scratchpad branch reads ahead into its own overlay, never the session's
   store, and closing it cancels the requests still out; a tree its run reads whole comes the same
-  way as on the session (one closure answer per byte budget), into that overlay. A node a reader
+  way as on the session (closure answers, each to the host's byte budget), into that overlay. Each
+  round of a whole-tree fetch asks for the next level in up to 6 parallel requests of at least 64
+  nodes each (`CONTENT_FETCH_PARALLEL`), so a tree of N budgets comes in about N / 6 round trips:
+  a Desktop Python run's 25 MB library tree took 13 serial answers of 2 MB (9 s in the browser).
+  A node two answers of a round carry is admitted once. A node a reader
   reads alone (a package root, an image node) is fetched alone even past a failed request for the
   nodes named with it, never with what it links. *Trusted:* nothing; every node is hash
   checked as it arrives (`fetchBoundedContent`).

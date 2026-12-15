@@ -4,7 +4,7 @@ import { computeCasHash, ContentAddressedStore, deflateRawDeterministic, encodeC
 import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
 import { LogApplicationSession } from './log-application.js'
-import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { CONTENT_FETCH_PARALLEL, CONTENT_FETCH_PART_NODES, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import { domainRecordOf } from './domain-records.js'
 import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogService, LogSession } from './log-session.js'
 
@@ -389,6 +389,65 @@ describe('bounded public content retrieval', () => {
     const down = vi.fn(async () => ({ nodes: rows, absent: [] }))
     await expect(fetchBoundedContent(fresh(), [chain[0]!], limits({ maxNodes: 2 }), down, 'tree', closure)).rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
     expect(await fetchBoundedContent(fresh(), [chain[0]!], limits({ maxNodes: 4 }), down, 'tree', closure)).toBe(4)
+  })
+
+  it('asks for a wide tree\'s next level in parallel requests, each answered to the host\'s budget, and admits a node two answers carry once', async () => {
+    const source = fresh()
+    // A root over 384 subtrees of one leaf each, and a node every subtree links: whichever request
+    // asks for it, an answer before it in the round carries it too
+    const shared = await source.put(utf8('shared by every subtree'), [], 'public')
+    const middles: string[] = []
+    for (let i = 0; middles.length < 384; i++) {
+      const leaf = await source.put(utf8(`leaf ${i} `.padEnd(512, '.')), [], 'public')
+      middles.push(await source.put(utf8(`subtree ${i}`), [leaf, shared].sort(), 'public'))
+    }
+    // The shared node sorts after the first request's share of the root's links: a later request asks for it
+    const sorted = [...middles].sort()
+    expect(shared > sorted[CONTENT_FETCH_PART_NODES]!).toBe(true)
+    const root = await source.put(utf8('wide root'), [...middles, shared].sort(), 'public')
+    const all = await source.reachable([root])
+    const encoded = new Map<string, Uint8Array>()
+    for (const hash of all) encoded.set(hash, (await source.getRaw(hash, 'public'))!)
+    const total = [...encoded.values()].reduce((sum, bytes) => sum + bytes.length, 0)
+    // A host whose closure answer stops at 16 KiB, breadth first from what was asked
+    const BUDGET = 16 * 1024
+    let inFlight = 0, most = 0
+    const asked: (readonly string[])[] = []
+    const host = vi.fn(async (hashes: readonly string[]) => {
+      asked.push(hashes)
+      inFlight++
+      most = Math.max(most, inFlight)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      inFlight--
+      const nodes: { hash: string; encoded: Uint8Array; partition: 'public' }[] = []
+      const queue = [...hashes]
+      const seen = new Set<string>()
+      let bytes = 0
+      while (queue.length > 0) {
+        const hash = queue.shift()!
+        if (seen.has(hash)) continue
+        seen.add(hash)
+        const body = encoded.get(hash)!
+        if (nodes.length > 0 && bytes + body.length > BUDGET) break
+        bytes += body.length
+        nodes.push({ hash, encoded: body, partition: 'public' })
+        queue.push(...(await source.get(hash, 'public'))!.links)
+      }
+      return { nodes, absent: [] }
+    })
+    const cas = fresh()
+    const bounds = { maxRoots: 1, maxNodes: all.size, maxEdges: 2 * all.size, maxBytes: total }
+    // Every node once, within a budget of exactly the tree's bytes
+    await expect(fetchBoundedContent(cas, [root], bounds, host, 'tree', { closure: true })).resolves.toBe(all.size)
+    for (const hash of all) expect(await cas.getRaw(hash, 'public')).toEqual(encoded.get(hash))
+    // The root's level went out as CONTENT_FETCH_PARALLEL requests at once, each of a run of its links
+    expect(most).toBe(CONTENT_FETCH_PARALLEL)
+    expect(asked[1]!.length).toBeGreaterThanOrEqual(CONTENT_FETCH_PART_NODES)
+    // About total / (budget × parallel) rounds, not total / budget answers one after another
+    const serial = Math.ceil(total / BUDGET)
+    expect(host.mock.calls.length).toBeLessThan(serial * 2)
+    const rounds = asked.length / CONTENT_FETCH_PARALLEL
+    expect(rounds).toBeLessThan(serial / 2)
   })
 
   it('captures immutable limits and roots before awaiting an untrusted source', async () => {

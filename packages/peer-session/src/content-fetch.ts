@@ -27,6 +27,24 @@ interface ContentResponse {
 }
 
 const HASH = /^[0-9a-f]{64}$/u
+
+/**
+ * Requests one round of a traversal sends at once, and the fewest nodes each asks for. A host stops
+ * each answer at its byte budget (2 MB over the wire), so a tree of N budgets came in N round trips,
+ * one after the other (25 MB of a Python library: 13 round trips, 9 s in a browser); split, a round
+ * brings up to this many budgets. A round of fewer than twice the share goes as one request.
+ */
+export const CONTENT_FETCH_PARALLEL = 6
+export const CONTENT_FETCH_PART_NODES = 64
+
+/** `missing` in up to `CONTENT_FETCH_PARALLEL` runs of at least `CONTENT_FETCH_PART_NODES`, in order. */
+function fetchParts(missing: readonly string[]): string[][] {
+  const count = Math.max(1, Math.min(CONTENT_FETCH_PARALLEL, Math.floor(missing.length / CONTENT_FETCH_PART_NODES)))
+  const size = Math.ceil(missing.length / count)
+  const parts: string[][] = []
+  for (let at = 0; at < missing.length; at += size) parts.push(missing.slice(at, at + size))
+  return parts
+}
 // Preserve the readonly API types; Array.isArray's built-in predicate narrows them to any[].
 const isArray = (value: unknown): boolean => Array.isArray(value)
 
@@ -106,59 +124,68 @@ export async function fetchBoundedContent(
     }
     if (missing.length === 0) continue
     if (fetch === undefined) throw new Error(`CONTENT_MISSING:${missing[0]}`)
-    const response = await fetch(missing)
-    const requested = new Set(missing)
-    if (response === null || typeof response !== 'object' || !isArray(response.nodes) || !isArray(response.absent) ||
-        (!closure && response.nodes.length > missing.length) || response.absent.length > missing.length ||
-        response.absent.some(hash => !requested.has(hash))) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
-    if (response.absent.length > 0) throw new Error(`CONTENT_MISSING:${response.absent[0]}`)
-    if (response.nodes.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
-    const answered = new Set<string>()
-    const captured: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
-    const children = new Set<string>()
-    // Closure answers: what the answer may still carry, the links of the nodes admitted from it.
-    const linked = new Set<string>()
-    let unasked = 0
-    for (const item of response.nodes) {
-      if (item === null || typeof item !== 'object' || answered.has(item.hash) ||
-          !(requested.has(item.hash) || (closure && linked.has(item.hash))) ||
-          item.partition !== 'public' || !(item.encoded instanceof Uint8Array)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
-      // The host cannot know what this store holds: a carried node already traversed is skipped.
-      if (!requested.has(item.hash) && visited.has(item.hash)) continue
-      if (!requested.has(item.hash) && !discovered.has(item.hash)) unasked++
-      // Check the budget before copying a response buffer. The private copy is also what CAS
-      // verifies and stores, so a host cannot mutate bytes between inspection and persistence.
-      // A compressed body is held to the budget by the plain length it declares, before inflating.
-      if (Math.max(item.encoded.byteLength, compressedCasBodyPlainLength(item.encoded) ?? 0) > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
-      let encoded: Uint8Array = new Uint8Array(item.encoded)
-      if (isCompressedCasBody(encoded)) {
-        // The store keeps the frame as it came (`putManyVerified`), never compressing the node again
-        try { encoded = inflateCasTransferFrame(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
+    // In parallel, each answered up to the host's budget; admitted one answer after another, in order
+    const parts = fetchParts(missing)
+    const responses = await Promise.all(parts.map(part => fetch(part)))
+    for (const [index, part] of parts.entries()) {
+      const response = responses[index]!
+      const requested = new Set(part)
+      if (response === null || typeof response !== 'object' || !isArray(response.nodes) || !isArray(response.absent) ||
+          (!closure && response.nodes.length > part.length) || response.absent.length > part.length ||
+          response.absent.some(hash => !requested.has(hash))) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+      if (response.absent.length > 0) throw new Error(`CONTENT_MISSING:${response.absent[0]}`)
+      if (response.nodes.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
+      const answered = new Set<string>()
+      const captured: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
+      const children = new Set<string>()
+      // Closure answers: what the answer may still carry, the links of the nodes admitted from it.
+      const linked = new Set<string>()
+      let unasked = 0
+      for (const item of response.nodes) {
+        if (item === null || typeof item !== 'object' || answered.has(item.hash) ||
+            !(requested.has(item.hash) || (closure && linked.has(item.hash))) ||
+            item.partition !== 'public' || !(item.encoded instanceof Uint8Array)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+        // The host cannot know what this store holds: a node already traversed (carried, or an
+        // answer before this one of the round brought it) is skipped; a requested one counts as answered.
+        if (visited.has(item.hash)) {
+          if (requested.has(item.hash)) answered.add(item.hash)
+          continue
+        }
+        if (!requested.has(item.hash) && !discovered.has(item.hash)) unasked++
+        // Check the budget before copying a response buffer. The private copy is also what CAS
+        // verifies and stores, so a host cannot mutate bytes between inspection and persistence.
+        // A compressed body is held to the budget by the plain length it declares, before inflating.
+        if (Math.max(item.encoded.byteLength, compressedCasBodyPlainLength(item.encoded) ?? 0) > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+        let encoded: Uint8Array = new Uint8Array(item.encoded)
+        if (isCompressedCasBody(encoded)) {
+          // The store keeps the frame as it came (`putManyVerified`), never compressing the node again
+          try { encoded = inflateCasTransferFrame(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
+        }
+        const links = admit(item.hash, encoded, true)
+        answered.add(item.hash)
+        children.delete(item.hash)
+        captured.push({ hash: item.hash, bytes: encoded, partition: 'public' })
+        for (const link of links) {
+          if (closure) linked.add(link)
+          if (!discovered.has(link) && !answered.has(link)) children.add(link)
+        }
+        if (children.size + unasked > maxNodes - discovered.size) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
       }
-      const links = admit(item.hash, encoded, true)
-      answered.add(item.hash)
-      children.delete(item.hash)
-      captured.push({ hash: item.hash, bytes: encoded, partition: 'public' })
-      for (const link of links) {
-        if (closure) linked.add(link)
-        if (!discovered.has(link) && !answered.has(link)) children.add(link)
+      // Progress is an answered request: carried nodes alone could repeat forever.
+      if (!part.some(hash => answered.has(hash))) throw new Error('CONTENT_FETCH_NO_PROGRESS')
+      await cas.putManyVerified(captured)
+      fetched += captured.length
+      options.onAnswer?.()
+      for (const hash of answered) {
+        // A node the answer carried unasked is discovered here, and is not asked for again.
+        if (!discovered.has(hash)) discovered.add(hash)
+        visited.add(hash)
       }
-      if (children.size + unasked > maxNodes - discovered.size) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
+      for (const link of children) discover(link)
+      // A real host may stop a response at its byte cap. Require progress, then retry only the
+      // unanswered requested nodes; they remain within the original distinct-node budget.
+      for (const hash of part) if (!answered.has(hash)) pending.push(hash)
     }
-    // Progress is an answered request: carried nodes alone could repeat forever.
-    if (!missing.some(hash => answered.has(hash))) throw new Error('CONTENT_FETCH_NO_PROGRESS')
-    await cas.putManyVerified(captured)
-    fetched += captured.length
-    options.onAnswer?.()
-    for (const hash of answered) {
-      // A node the answer carried unasked is discovered here, and is not asked for again.
-      if (!discovered.has(hash)) discovered.add(hash)
-      visited.add(hash)
-    }
-    for (const link of children) discover(link)
-    // A real host may stop a response at its byte cap. Require progress, then retry only the
-    // unanswered requested nodes; they remain within the original distinct-node budget.
-    for (const hash of missing) if (!answered.has(hash)) pending.push(hash)
   }
   return fetched
 }
