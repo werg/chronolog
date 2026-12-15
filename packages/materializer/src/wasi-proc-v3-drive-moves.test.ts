@@ -1,7 +1,7 @@
 import binaryen from 'binaryen'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
@@ -375,4 +375,20 @@ it('a one-shot run and the proof host answer the shared vector of drive moves al
   expect(vector.cases.length).toBeGreaterThan(1)
   // proofs/wasi/core/tests/vfs_moves.rs runs the same ops on the proof host and expects these
   for (const c of vector.cases) expect(runVectorCase(c), c.name).toEqual(c.expect)
+})
+
+it('lists directory names without loading a value per descendant on a cold drive', () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const empty = createEmptyProllyTreeSync(cas, { partition: 'public', keyMode: 'order-keyed' })
+  const paths = ['/lib2/other', '/lib/version', ...Array.from({ length: 950 }, (_, i) => `/lib/python/${i}.py`)]
+  const root = mutateProllyTreeSync(cas, empty, paths.map(path => ({
+    type: 'set' as const, key: utf8(path), value: utf8(JSON.stringify({ kind: 'file', path })),
+  })), { partition: 'public' })
+  const reads = vi.spyOn(cas, 'getSync')
+  const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
+  expect(getCommittedVfsChildren(cas, root, '/lib', 'public', missing)).toEqual(['python', 'version'])
+  // A quantum can restart at most 256 times for missing nodes.
+  expect(new Set(reads.mock.calls.map(([hash]) => hash)).size).toBeLessThan(256)
+  expect(getCommittedVfsEntry(cas, root, '/lib/version', 'public', missing)?.path).toBe('/lib/version')
+  expect(() => getCommittedVfsChildren(cas, 'f'.repeat(64), '/lib', 'public', missing)).toThrow(MissingDependencyError)
 })

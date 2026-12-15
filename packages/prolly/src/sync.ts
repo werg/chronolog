@@ -613,6 +613,27 @@ export function rangeProllyEntriesSync(
   root: string,
   options: ProllySyncRangeOptions = {},
 ): readonly ProllyRangeEntry[] {
+  return mapRangeSync(store, root, options, (key, valueHash) => {
+    const node = getCasSync(store, valueHash, options.partition ?? 'any', options.onMissingCas, 'value')
+    return { key, value: node.bytes, valueHash }
+  })
+}
+
+/** Read the ordered keys in a range without loading the value nodes. */
+export function rangeProllyKeysSync(
+  store: ContentAddressedStore,
+  root: string,
+  options: ProllySyncRangeOptions = {},
+): readonly Uint8Array[] {
+  return mapRangeSync(store, root, options, key => key.slice())
+}
+
+function mapRangeSync<T>(
+  store: ContentAddressedStore,
+  root: string,
+  options: ProllySyncRangeOptions,
+  project: (key: Uint8Array, valueHash: string) => T,
+): readonly T[] {
   const partition = options.partition ?? 'any'
   const header = getProllyRootInfoSync(store, root, {
     partition,
@@ -628,15 +649,14 @@ export function rangeProllyEntriesSync(
   const cursor = new OldLevelCursorSync(store, header, 0, partition, options.onMissingCas)
   cursor.seekToKey(options.start ?? new Uint8Array(0))
 
-  const out: ProllyRangeEntry[] = []
+  const out: T[] = []
   for (;;) {
     const leaf = cursor.currentNode
     if (leaf.kind !== 'leaf') throw new Error('PROLLY_CORRUPT_LEVEL: expected leaf')
     for (const entry of leaf.entries) {
       if (options.start !== undefined && compareBytes(entry.storageKey, options.start) < 0) continue
       if (options.end !== undefined && compareBytes(entry.storageKey, options.end) >= 0) return out
-      const valNode = getCasSync(store, entry.valueHash, partition, options.onMissingCas, 'value')
-      out.push({ key: entry.storageKey, value: valNode.bytes, valueHash: entry.valueHash })
+      out.push(project(entry.storageKey, entry.valueHash))
       if (out.length >= limit) return out
     }
     if (!cursor.advanceNext()) break

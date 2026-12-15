@@ -1,5 +1,5 @@
 import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
+import { getProllyEntrySync, rangeProllyKeysSync } from '@chronolog/prolly'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
@@ -249,15 +249,15 @@ export function getCommittedVfsChildren(
   const prefix = vfsDir === '/' ? '/' : `${vfsDir}/`
   const prefixBytes = utf8(prefix)
   const end = nextPrefixEnd(prefixBytes)
-  const rows = rangeProllyEntriesSync(cas, treeRoot, {
+  const keys = rangeProllyKeysSync(cas, treeRoot, {
     partition,
     start: prefixBytes,
     ...(end !== undefined ? { end } : {}),
     onMissingCas,
   })
   const names = new Set<string>()
-  for (const row of rows) {
-    const p = decodeUtf8(row.key)
+  for (const key of keys) {
+    const p = decodeUtf8(key)
     if (p === vfsDir || !p.startsWith(prefix)) continue
     const rest = p.slice(prefix.length)
     const slash = rest.indexOf('/')
