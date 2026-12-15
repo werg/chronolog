@@ -9,7 +9,7 @@ import { chromium, webkit, type BrowserContext } from '@playwright/test'
 import { build } from 'esbuild'
 
 const bundle = await build({ entryPoints: ['test/browser-storage/worker.ts'], write: false, bundle: true,
-  platform: 'browser', format: 'esm', target: 'es2022' })
+  platform: 'browser', format: 'esm', external: ['module'], target: 'es2022' })
 const workerCode = bundle.outputFiles[0]!.contents
 const server = createServer((request, response) => {
   const path = new URL(request.url ?? '/', 'http://localhost').pathname
