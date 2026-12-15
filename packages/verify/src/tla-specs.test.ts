@@ -185,6 +185,17 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The service judging a guest's standing under the latest authority: a guest admitted while its write was on its way is a member there, and the write is refused
     ['a guest write judged under the admission that followed it', 'IntakeAuthority(f) == AuthorityFor(f)', 'IntakeAuthority(f) == admit', 'NoLostWrite'],
   ],
+  OwnWriteOutcomes: [
+    // The device follows its writes in memory only: a page closed after the refusal arrived forgets the write
+    ['following kept only in memory', 'Durable == TRUE', 'Durable == FALSE', 'NoSilentLoss'],
+    // A refusal let go without a record
+    ['a refusal not recorded', "     ELSE /\\ reported' = TRUE", "     ELSE /\\ reported' = FALSE", 'NoSilentLoss'],
+    // A rebase that assumes nothing: if the earlier write is refused after all, both attempts apply
+    ['a rebase that assumes nothing', 'Out2 == IF c = "present" THEN "accepted" ELSE "rejected"', 'Out2 == "accepted"', 'ExactlyOnce'],
+    ['a refusal not withdrawn when the write turns accepted', "THEN /\\ reported' = FALSE", "THEN /\\ reported' = reported", 'NeverReportAccepted'],
+    // The app re-plans a write refused at once itself: the session signing it again too doubles it
+    ['a rebase of a write refused at once', 'rebaseable /\\ first = "accepted" /\\ ~rebased', 'rebaseable /\\ ~rebased', 'RebaseOnlyLate'],
+  ],
   GuestSignals: [
     // The relay or a device learning a sign-in from a fact the fold refused (or one only held)
     ['a sign-in no accepted fact carried', '/\\ f \\in accepted \\ seen[o]', '/\\ f \\in Facts \\ seen[o]', 'OnlyAcceptedSignIns'],
@@ -424,6 +435,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PendingFold: { maxStates: 100_000, maxDepth: 14, minStates: 350 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
+  // 86 states: the earlier write's fate and arrival, the write's rechecks, one rebase, closes and reopens
+  OwnWriteOutcomes: { maxStates: 10_000, maxDepth: 32, minStates: 80 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   ChildProcesses: { maxStates: 100_000, maxDepth: 48, minStates: 100 },

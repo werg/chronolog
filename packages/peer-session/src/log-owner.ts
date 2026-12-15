@@ -48,6 +48,7 @@ import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { LogPreview, PreviewAttachment } from './log-previews.js'
 import type { ContentProgress } from './log-content-progress.js'
+import type { LogRefusal } from './log-own-writes.js'
 import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -134,8 +135,10 @@ const READ_METHODS = new Set([
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
   'prefetch', 'prefetch.cancel',
+  // The owner device's refused writes (`LogApplicationSession.refusals`)
+  'refusals',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge'])
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -361,6 +364,8 @@ export function serveLogApplication(
     },
     submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...submission, ...signal }))),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
+    refusals: () => session.refusals(),
+    'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
     'operation.materialized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).materialized(),
@@ -587,6 +592,9 @@ export interface RemoteLogApplication {
   keepPastCheckpoints(checkpoints: readonly BootCheckpoint[]): ReturnType<LogApplicationSession['keepPastCheckpoints']>
   onChange(listener: (change: LogChange) => void): () => void
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
+  /** `LogApplicationSession.refusals`, on the owner's device: read it again on each change (`onChange`). */
+  refusals(): Promise<readonly LogRefusal[]>
+  acknowledgeRefusal(operationId: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
@@ -1031,6 +1039,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     keepPastCheckpoints: checkpoints => call<Awaited<ReturnType<LogApplicationSession['keepPastCheckpoints']>>>('pastCheckpoints.keep', checkpoints),
     onChange,
     submit: async submission => operation(await abortableCall<WireOperation>('submit', submission))!,
+    refusals: () => call<readonly LogRefusal[]>('refusals'),
+    acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
     write: async (topic, command, input, writeOptions) =>
       operation(await call('submit', { updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }))!,
     operations: {

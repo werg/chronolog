@@ -246,5 +246,69 @@
     "replace": "String(nowMs)\n",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "a write that differs from the simulated one is a fresh fact and leaves it the simulation's nonce, and a repeated write is a fresh fact"
+  },
+  {
+    "id": "operations-own-write-change-unchecked",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      // A write of this device the change refused (or accepted after all) is rebased or reported\n      this.#own.schedule()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "records a late refusal on the device, lists it after a reopen until acknowledged, and announces it once"
+  },
+  {
+    "id": "operations-own-write-not-durable",
+    "source": "packages/peer-session/src/log-own-writes.ts",
+    "find": "    await this.#access.store.put(this.#ownKey(record.operationId), bytes)\n    this.#open.set",
+    "replace": "    this.#open.set",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "records a late refusal on the device, lists it after a reopen until acknowledged, and announces it once"
+  },
+  {
+    "id": "operations-own-write-acknowledge-kept",
+    "source": "packages/peer-session/src/log-own-writes.ts",
+    "find": "    await store.delete(this.#refusedKey(operationId))\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "records a late refusal on the device, lists it after a reopen until acknowledged, and announces it once"
+  },
+  {
+    "id": "operations-own-write-rebase-immediate",
+    "source": "packages/peer-session/src/log-own-writes.ts",
+    "find": "    if (late && record.onLateRefusal === 'rebase'",
+    "replace": "    if (record.onLateRefusal === 'rebase'",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "signs a rebaseable write again on the current state under its operation id: it lands exactly once"
+  },
+  {
+    "id": "operations-own-write-rebase-stale-assumptions",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "lastOpId: this.session.topicLastOp(topic) }))",
+    "replace": "lastOpId: null }))",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "signs a rebaseable write again on the current state under its operation id: it lands exactly once"
+  },
+  {
+    "id": "operations-own-write-rebase-new-command",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      commandId: own.operationId,\n",
+    "replace": "      commandId: `${own.operationId}.r`,\n",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "signs a rebaseable write again on the current state under its operation id: it lands exactly once"
+  },
+  {
+    "id": "operations-own-write-claim-unchanged",
+    "source": "packages/peer-session/src/log-own-writes.ts",
+    "find": "      record = { ...record, claim: { attempt, at: now } }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "lets one tab of two that follow a write sign it again: the one whose claim in the store holds"
+  },
+  {
+    "id": "operations-own-write-final-followed",
+    "source": "packages/peer-session/src/log-own-writes.ts",
+    "find": "      // Final and accepted: never reported, no longer followed\n      if (state.final) await this.#claim(operationId, held.bytes, null)\n      else if",
+    "replace": "      if",
+    "suite": "packages/peer-session/src/log-late-refusals.test.ts",
+    "test": "never reports a write that is accepted, and stops following it once final"
   }
 ]

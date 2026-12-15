@@ -85,6 +85,8 @@ import type { SignedFact } from '@chronolog/kernel'
 import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
+import { DEFAULT_REBASE_ON, OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
+import { encodeLogWire, decodeLogWire } from './log-wire.js'
 
 export interface LogMember {
   readonly principalHex: string
@@ -330,6 +332,19 @@ export interface LogSubmission {
    * show it (`app.previews`). It is never state.
    */
   readonly preview?: { readonly bytes: Uint8Array; readonly mediaType: string; readonly topic?: string }
+  /**
+   * What happens when the write, accepted in this device's fold, is refused later (an
+   * earlier-authored write arrived and moved a topic it assumed, its signers or the service refused
+   * it). `report` (the default): the refusal is recorded on the device (`refusals()`, `onRefusal`)
+   * until the app acknowledges it. `rebase`: when the code is one of `rebaseOn`, the session signs
+   * the same updates again on the current state, under the same `operationId` (required), each
+   * assumed topic assumed at its last write then; at most `MAX_REBASES` times, then reported. Only
+   * for a write whose effect is right on any state its assumptions allow (append-only input). A
+   * write refused at once in the fold is never rebased (the app saw that refusal), only reported.
+   */
+  readonly onLateRefusal?: 'report' | 'rebase'
+  /** Rejection codes `rebase` signs again on (each equal to the code, or `<code>:<detail>`). Default `['ASSUMPTION_FAILED']`. */
+  readonly rebaseOn?: readonly string[]
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -1173,6 +1188,13 @@ export class LogApplicationSession {
     this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
     this.#store = options.store
+    this.#own = new OwnWrites({
+      store: options.store,
+      logId: options.genesis.logId,
+      closed: () => this.#closed || this.session.closed,
+      state: record => this.#ownState(record),
+      rebase: (record, refused) => this.#rebase(record, refused),
+    })
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
       for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
@@ -1192,6 +1214,8 @@ export class LogApplicationSession {
       }
       for (const w of [...this.#settleWaiters]) w()
       for (const w of [...this.#foldWaiters]) w()
+      // A write of this device the change refused (or accepted after all) is rebased or reported
+      this.#own.schedule()
     })
     // Authority a link brought, and keys a link handed over, take effect here at once: no sync
     const stopAuthority = session.onPeerFacts(event => {
@@ -1275,6 +1299,8 @@ export class LogApplicationSession {
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
+    // Writes earlier sessions left unsettled are followed again: a refusal while closed is reported now
+    await app.#own.load()
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
     app.#watchPeerCheckpoints()
@@ -1659,6 +1685,13 @@ export class LogApplicationSession {
     }
     const [first, ...rest] = submission.updates
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
+    const onLateRefusal = submission.onLateRefusal ?? 'report'
+    if (onLateRefusal !== 'report' && onLateRefusal !== 'rebase') throw Object.assign(new Error('ON_LATE_REFUSAL_INVALID'), { code: 'ON_LATE_REFUSAL_INVALID' })
+    // A rebase is the same request signed again: it needs the request's name
+    if (onLateRefusal === 'rebase' && operationId === undefined) throw Object.assign(new Error('REBASE_NEEDS_OPERATION_ID'), { code: 'REBASE_NEEDS_OPERATION_ID' })
+    if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
+      throw Object.assign(new Error('REBASE_ON_INVALID'), { code: 'REBASE_ON_INVALID' })
+    }
     const domain = this.session.domainOfTopic(first.topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${first.topic}`)
     for (const u of rest) {
@@ -1750,8 +1783,131 @@ export class LogApplicationSession {
     await this.#store.put(this.#factOperationKey(authored.factId), bytes)
     const intentId = computeIntentId(authored.fact)
     if (intentId !== authored.factId) await this.#store.put(this.#factOperationKey(intentId), bytes)
+    // Followed until final: refused later, it is rebased or reported, never lost unseen
+    const folded = this.#outcomes(record)
+    await this.#own.track({
+      operationId: id,
+      domain,
+      parts: record.parts,
+      updates: encodeLogWire(submission.updates.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input }))),
+      assumes: (submission.assumes ?? []).map(a => a.topic),
+      onLateRefusal,
+      rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
+      ...(target !== undefined ? { family: true as const } : {}),
+      ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      first: folded === null ? null : folded.outcome,
+      attempts: [authored.factId],
+      authorTimeMs,
+    })
+    this.#own.schedule()
     this.#kick(0)
     return this.#operation(id, record)
+  }
+
+  readonly #own: OwnWrites
+
+  /**
+   * This device's writes refused (by the fold, its signers or the service) and not acknowledged,
+   * oldest first: kept in the device store, so a refusal while the page was closed, or in another
+   * tab, is listed too. A write accepted is never listed; a refusal the fold takes back is removed.
+   */
+  refusals(): Promise<readonly LogRefusal[]> {
+    return this.#own.refusals()
+  }
+
+  /** The app showed refusal `operationId`: it leaves `refusals()`, and the write is no longer followed. */
+  acknowledgeRefusal(operationId: string): Promise<void> {
+    return this.#own.acknowledge(operationId)
+  }
+
+  /** Each refusal of a write of this device as this session records it (once), and each withdrawn (`withdrawn: true`). */
+  onRefusal(listener: (refusal: LogRefusal) => void): () => void {
+    return this.#own.onRefusal(listener)
+  }
+
+  /** Recheck this device's unsettled writes now and settle what that does (rebases, reports). */
+  async recheckOwnWrites(): Promise<void> {
+    await this.#own.settled()
+    this.#own.schedule()
+    await this.#own.settled()
+  }
+
+  /**
+   * A followed write across its attempts: accepted when one is (a rebased write whose original
+   * turned accepted after all is not reported), pending while its newest has no outcome yet or the
+   * session will write it again, refused otherwise (as its newest attempt was).
+   */
+  #ownState(own: OwnWriteRecord): { readonly state: OwnWriteState; readonly attempts: readonly string[] } {
+    const attempts = [...own.attempts]
+    // Written again by the session (past the guest limits, late and dated by the clock): only a
+    // write the session refused is (`revisedWrite` scans the domain's facts, so only then)
+    while (this.session.refusalOf(attempts.at(-1)!) !== undefined) {
+      const next = this.session.revisedWrite(attempts.at(-1)!)
+      if (next === undefined || attempts.includes(next)) break
+      attempts.push(next)
+    }
+    const base: StoredOperation = { domain: own.domain, factId: own.attempts[0]!, parts: own.parts, authorTimeMs: own.authorTimeMs, visibility: 'public' }
+    let rejected: Extract<OwnWriteState, { kind: 'rejected' }> | null = null
+    for (const [i, factId] of attempts.entries()) {
+      const newest = i === attempts.length - 1
+      const refused = this.session.refusalOf(factId)
+      if (refused !== undefined) {
+        if (newest && this.session.requeuePending(factId)) return { state: { kind: 'pending' }, attempts }
+        rejected = { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
+        continue
+      }
+      const outcome = this.#outcomes({ ...base, factId })
+      const final = this.session.factStatus(own.domain, factId) === 'final'
+      if (outcome?.outcome === 'accepted') return { state: { kind: 'accepted', final }, attempts }
+      if (outcome === null) {
+        if (newest) return { state: { kind: 'pending' }, attempts }
+        continue
+      }
+      rejected = { kind: 'rejected', factId, code: outcome.rejectionCode ?? 'rejected', final }
+    }
+    return { state: rejected ?? { kind: 'pending' }, attempts }
+  }
+
+  /** Sign write `own` again on the current state, under its operation id (`onLateRefusal: 'rebase'`). */
+  async #rebase(own: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string> {
+    const [first, ...rest] = decodeLogWire(own.updates) as { readonly topic: string; readonly command: string; readonly input: unknown }[]
+    const domain = own.domain
+    const authorTimeMs = this.session.nextAuthorTime(domain)
+    const authored = await this.session.authorCommand({
+      domain,
+      topic: first!.topic,
+      command: first!.command,
+      input: first!.input,
+      authorTimeMs,
+      datedByClock: true,
+      ...(rest.length > 0 ? { more: rest } : {}),
+      ...(own.family === true ? { target: familyTarget(this.genesis) } : {}),
+      commandId: own.operationId,
+      ...(own.attest !== undefined ? { attest: own.attest } : {}),
+      // Re-planned: each topic it assumed, as it stands now
+      ...(own.assumes.length > 0 ? { assumes: own.assumes.map(topic => ({ topic, lastOpId: this.session.topicLastOp(topic) })) } : {}),
+      ...(own.content !== undefined ? { content: own.content } : {}),
+    })
+    perfCount('app.ownWrite.rebased')
+    if (!this.#operations.has(own.operationId)) await this.operations.get(own.operationId)
+    const known = this.#operations.get(own.operationId)
+    const record: StoredOperation = {
+      domain,
+      factId: authored.factId,
+      parts: own.parts,
+      authorTimeMs,
+      visibility: known?.visibility ?? (domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted'),
+      revisions: [...(known?.revisions ?? []), { factId: refused.factId, code: refused.code }],
+    }
+    this.#operations.set(own.operationId, record)
+    const bytes = utf8(JSON.stringify(record))
+    await this.#store.put(this.#operationKey(own.operationId), bytes)
+    await this.#store.put(this.#factOperationKey(authored.factId), bytes)
+    const intentId = computeIntentId(authored.fact)
+    if (intentId !== authored.factId) await this.#store.put(this.#factOperationKey(intentId), bytes)
+    this.#kick(0)
+    return authored.factId
   }
 
   /** The last simulation with an id and time chosen for it, until a submit takes or passes it. */
@@ -2103,7 +2259,8 @@ export class LogApplicationSession {
     const revisions = [...(known.revisions ?? [])]
     let record = known
     for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
-      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? 'quota' })
+      // Refused by the service or as late (`quota`, `late`), or rebased after a refusal in the fold
+      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'quota' })
       const fact = this.session.knownFact(record.domain, next)
       record = { ...record, factId: next, authorTimeMs: fact?.authorTime ?? record.authorTimeMs, revisions }
     }
@@ -5033,6 +5190,7 @@ export class LogApplicationSession {
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
+    await this.#own.settled()
     for (const w of [...this.#settleWaiters]) w()
     for (const w of [...this.#foldWaiters]) w()
     // The log session ends with the page: its writes made durable, its foreign subscriptions ended
