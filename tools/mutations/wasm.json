@@ -706,7 +706,7 @@
   {
     "id": "wasm-eh-oneshot-native-exceptions",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": ": allowExceptions ? lowerWasmExceptions(bytes) : bytes",
+    "find": ": lowering === 'static' ? lowerWasmExceptions(bytes) : bytes",
     "replace": ": bytes",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run"
@@ -786,7 +786,7 @@
   {
     "id": "wasm-dl-resident-child-no-loader",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory) } : {}),\n",
+    "find": "        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory, builds) } : {}),\n",
     "replace": "",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
@@ -2010,8 +2010,8 @@
   {
     "id": "wasm-v3-compile-budget-skipped",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  assertWasmCompileBudget(instrumented.bytes)\n  const mod: CompiledV3Module",
-    "replace": "  const mod: CompiledV3Module",
+    "find": "  assertWasmCompileBudget(program)\n  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  const mod: CompiledV3Module",
+    "replace": "  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  const mod: CompiledV3Module",
     "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
     "test": "refuses a one-shot run before any engine compiles it, with the jet's engine as without it"
   },
