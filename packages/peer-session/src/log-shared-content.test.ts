@@ -395,7 +395,8 @@ describe('a content read the host fails', () => {
 
     // With a linked peer that ran nano before: the peer gives the one node, checked against its name
     const peer = await reader(service, genesis, owner)
-    await peer.session.fetchContent([img.nano])
+    // The peer holds the package, fetched through the host's shared content
+    await expect(peer.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
     const r = await reader(host, genesis, owner)
     const linked = link(peer.session, r.session)
     try {
@@ -442,7 +443,8 @@ describe('a content read the host fails', () => {
     const owner = createLogIdentity()
     const genesis = await page(service, owner)
     const peer = await reader(service, genesis, owner)
-    await peer.session.fetchContent([img.nano])
+    // The peer holds the package, fetched through the host's shared content
+    await expect(peer.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
     const r = await reader(faulty(service, { down: true }), genesis, owner)
     // The peer's store answers a node with another node's bytes
     const real = peer.session.peerContentNode.bind(peer.session)
@@ -462,7 +464,8 @@ describe('a content read the host fails', () => {
     const owner = createLogIdentity()
     const genesis = await page(service, owner)
     const peer = await reader(service, genesis, owner)
-    await peer.session.fetchContent([img.nano])
+    // The peer holds the package, fetched through the host's shared content
+    await expect(peer.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
     const r = await reader(service, genesis, owner)
     const chunks = [...img.nanoNodes].filter(h => h !== img.nano).sort()
     const one = (await peer.session.peerContentNode(chunks[0]!))!.byteLength
