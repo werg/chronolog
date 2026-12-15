@@ -25,12 +25,11 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { readFinalityCertificate, verifyFinalityCertificate, type FinalityCertificate, type FinalityVerdict } from './finality-certificate.js'
-import {
-  verifyPageObservation,
-  type PageObservationPacket,
-  type PageReplayCertificate,
-  type PageProofCertificate,
-  type PageSequenceReplayCertificate,
+import type {
+  PageObservationPacket,
+  PageReplayCertificate,
+  PageProofCertificate,
+  PageSequenceReplayCertificate,
 } from './page-observation.js'
 import { createExportedViewCutObservation, type ExportedViewCut } from './log-signatures.js'
 import { buildProllyTree } from '@chronolog/prolly'
@@ -231,6 +230,8 @@ export async function verifyReleaseObservation(
     certificate: obsCert,
     nodes: subgraph.map(n => ({ hash: n.hash, bytes: n.bytes })),
   }
+  // The passive SDK must not load a reducer sandbox until a replay is requested.
+  const { verifyPageObservation } = await import('./page-observation.js')
   const verdict = await verifyPageObservation(packet, {
     ...(options.sandbox !== undefined ? { sandbox: options.sandbox } : {}),
   })

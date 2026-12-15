@@ -3,7 +3,7 @@ import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { parseReleaseChannelEntry, type BindRegister, type DomainLogGenesis } from '@chronolog/peer-session'
+import type { BindRegister, DomainLogGenesis } from '@chronolog/peer-session'
 import { parseChronologGitUrl, parseGitRemotePushOptions, planGitMirror } from './git-remote-chronolog.js'
 import { verifyOuterShellArtifact } from './release-channel-client.js'
 import { CHRONOLOG_VERSION } from '@chronolog/protocol'
@@ -1042,6 +1042,7 @@ async function cmdRelease(
       return 1
     }
     const bytes = await readFile(resolve(cwd, rest[fileIdx + 1]!))
+    const { parseReleaseChannelEntry } = await import('@chronolog/peer-session')
     const entry = parseReleaseChannelEntry(await readFile(resolve(cwd, rest[entryIdx + 1]!)))
     if (entry === null) {
       err('Invalid release channel entry\n')

@@ -8,20 +8,17 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
  * multi-topic `applyFrom` promotions transact atomically.
  */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import {
-  createLog,
-  signExportedViewCutQuorum,
-  signHostRequest,
-  type DomainLogGenesis,
-  type ExportedViewCut,
-  type LogApplicationSession,
-  type LogPrincipalIdentity,
-  type LogServiceApi,
-  type MigrationProgramSpec,
-  type PublishedExportView,
-  type QuorumRotationCert,
-  type ReleaseChannelEntry,
-  type SettlementPolicy,
+import type {
+  DomainLogGenesis,
+  ExportedViewCut,
+  LogApplicationSession,
+  LogPrincipalIdentity,
+  LogServiceApi,
+  MigrationProgramSpec,
+  PublishedExportView,
+  QuorumRotationCert,
+  ReleaseChannelEntry,
+  SettlementPolicy,
 } from '@chronolog/peer-session'
 
 export const RELEASE_DOMAIN = 'release'
@@ -50,6 +47,7 @@ export async function createReleaseChannelLog(
   options: CreateReleaseChannelLogOptions,
 ): Promise<DomainLogGenesis> {
   const domain = options.domain ?? RELEASE_DOMAIN
+  const { createLog } = await import('@chronolog/peer-session')
   return createLog(service, {
     creator: options.creator,
     ...(options.finality !== undefined ? { finality: options.finality } : {}),
@@ -287,6 +285,7 @@ export class ReleaseChannelClient {
     },
   ): Promise<{ readonly published: PublishedExportView; readonly cut: ExportedViewCut }> {
     const stream = options.stream ?? RELEASE_STREAMS.production
+    const { signExportedViewCutQuorum, signHostRequest } = await import('@chronolog/peer-session')
     const items = await this.streamEntries(stream)
     const entries: [string, Uint8Array][] = items.map(([k, v]) => [k, utf8(canonicalJson(v as unknown as JsonValue))])
     const nowMs = options.cutTimeMs ?? (await host.info()).nowMs

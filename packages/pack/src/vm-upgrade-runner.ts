@@ -15,7 +15,16 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 
-export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from '@chronolog/peer-session'
+import type { instantiateLocalMigrationDerivation as instantiateMigration } from '@chronolog/peer-session'
+export type { LocalMigrationDerivation } from '@chronolog/peer-session'
+
+// The packer and its offline CLI commands also run without the optional session peer.
+export async function instantiateLocalMigrationDerivation(
+  ...args: Parameters<typeof instantiateMigration>
+) {
+  const session = await import('@chronolog/peer-session')
+  return session.instantiateLocalMigrationDerivation(...args)
+}
 
 export interface MergeConflictHunk {
   readonly path: string
