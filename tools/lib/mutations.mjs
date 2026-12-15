@@ -84,6 +84,10 @@ export function inventory(directory = join(root, 'tools/mutations')) {
 
 // Require the same test inventory in the clean and mutated run. An arbitrary
 // nonzero exit (including a crash or an unrelated failing test) earns no credit.
+// An assertion failed: thrown directly, or by a fast-check property whose run threw it (`Caused by: AssertionError`)
+const assertionFailure = e => e.name === 'AssertionError' ||
+  (e.name === 'Error' && typeof e.message === 'string' && e.message.startsWith('Property failed') && e.cause === 'AssertionError')
+
 export function evaluateTests(run, suite, mutation, baseline) {
   if (run.applied !== (mutation ? 1 : 0) || run.files.length !== 1 || run.files[0] !== suite ||
       run.issues.length || !run.tests.length || run.reason === 'interrupted') {
@@ -95,7 +99,7 @@ export function evaluateTests(run, suite, mutation, baseline) {
   const failures = []
   for (const test of run.tests) {
     if (test.state === 'passed' && test.errors.length === 0) continue
-    if (test.state !== 'failed' || !test.errors.length || test.errors.some(e => e.name !== 'AssertionError')) {
+    if (test.state !== 'failed' || !test.errors.length || !test.errors.every(assertionFailure)) {
       throw new Error('Skipped test or non-assertion failure: ' + JSON.stringify(test).slice(0, 500))
     }
     failures.push(test.title)

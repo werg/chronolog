@@ -40,6 +40,12 @@ const baseline = evaluateTests(clean, suite)
 test('only a failing named assertion on the same suite kills a mutant', () => {
   const check = run => evaluateTests(run, suite, witness, baseline)
   assert.equal(check(caught), 'killed')
+  // A fast-check property that an assertion failed kills it; one that failed otherwise does not
+  const property = { name: 'Error', message: 'Property failed after 1 tests', cause: 'AssertionError' }
+  assert.equal(check({ ...caught, tests: [{ ...fail, errors: [property] }, other] }), 'killed')
+  for (const error of [{ ...property, cause: 'TypeError' }, { ...property, cause: undefined }, { ...property, message: 'timeout' }]) {
+    assert.throws(() => check({ ...caught, tests: [{ ...fail, errors: [error] }, other] }), /non-assertion/u)
+  }
   assert.equal(check({ ...clean, applied: 1 }), 'survived')
   assert.throws(() => evaluateTests({ ...caught, applied: 0 }, suite), /Unmodified/u)
   assert.throws(() => check({ ...caught, tests: [pass, { ...other, state: 'failed', errors: fail.errors }] }), /unrelated/u)

@@ -30,7 +30,7 @@ export default defineConfig({
           for (const test of file.children.allTests()) {
             const result = test.result()
             tests.push({ title: test.name, fullName: test.fullName, state: result.state,
-              errors: (result.errors ?? []).map(e => ({ name: e.name, message: e.message })) })
+              errors: (result.errors ?? []).map(e => ({ name: e.name, message: e.message, ...(e.cause?.name ? { cause: e.cause.name } : {}) })) })
           }
         }
         writeFileSync(report, JSON.stringify({
