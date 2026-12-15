@@ -43,14 +43,13 @@ async function machine(drive: NonNullable<Scenario['drive']>, maxMemoryBytes = 1
 describe('large drive files in wasi-proc-v3 runs', () => {
   for (const size of [300 * 1024, 5 * 1024 * 1024]) {
     it(`records a ${size} byte write by reference, a small one inline, and stores the blob with the answer`, async () => {
-      const big = text(size)
-      const m = await machine({ files: { '/big.txt': big } })
-      const { output, raw } = await m.run('mv', '/mnt/big.txt', '/mnt/moved.txt', ';;', 'write', '/mnt/note.txt', 'hello')
+      const big = text(size - 1) + '!'
+      const m = await machine({ files: { '/big.txt': big.slice(0, -1) } })
+      const { output, raw } = await m.run('append', '/mnt/big.txt', '!', ';;', 'write', '/mnt/note.txt', 'hello')
       expect(output.exitCode).toBe(0)
       const ref = casRef(computeBlobDagHash(utf8(big)))
       expect(output.commands).toEqual([
-        { command: 'delete', arguments: { path: '/big.txt' } },
-        { command: 'writeFile', arguments: { path: '/moved.txt', casRef: ref, mode: 0o644 } },
+        { command: 'writeFile', arguments: { path: '/big.txt', casRef: ref, mode: 0o644 } },
         { command: 'writeFile', arguments: { path: '/note.txt', base64: 'aGVsbG8=', mode: 0o644 } },
       ])
       const stored = await readBlobDag(m.cas, parseCasRef(ref), 'public')
@@ -62,13 +61,13 @@ describe('large drive files in wasi-proc-v3 runs', () => {
   }
 
   it('keeps files inline while they fit the inline budget, in path order', async () => {
-    const half = text(WASI_PROC_V3_INLINE_WRITE_BYTES / 2)
+    const half = text(WASI_PROC_V3_INLINE_WRITE_BYTES / 2 - 1)
     const m = await machine({ files: { '/a.txt': half, '/b.txt': half, '/c.txt': half } })
-    const { output, raw } = await m.run('mkdir', '/mnt/x', ';;', 'mv', '/mnt/a.txt', '/mnt/x/a.txt', ';;', 'mv', '/mnt/b.txt', '/mnt/x/b.txt', ';;', 'mv', '/mnt/c.txt', '/mnt/x/c.txt')
+    const { output, raw } = await m.run('append', '/mnt/a.txt', '!', ';;', 'append', '/mnt/b.txt', '!', ';;', 'append', '/mnt/c.txt', '!')
     const writes = output.commands.filter(c => c.command === 'writeFile').map(c => [c.arguments.path, 'base64' in c.arguments ? 'inline' : 'ref'])
-    expect(writes).toEqual([['/x/a.txt', 'inline'], ['/x/b.txt', 'inline'], ['/x/c.txt', 'ref']])
+    expect(writes).toEqual([['/a.txt', 'inline'], ['/b.txt', 'inline'], ['/c.txt', 'ref']])
     expect(isInlineWasiProcV3Output(raw)).toBe(false)
-    const two = await m.run('mkdir', '/mnt/x', ';;', 'mv', '/mnt/a.txt', '/mnt/x/a.txt', ';;', 'mv', '/mnt/b.txt', '/mnt/x/b.txt')
+    const two = await m.run('append', '/mnt/a.txt', '!', ';;', 'append', '/mnt/b.txt', '!')
     expect(isInlineWasiProcV3Output(two.raw)).toBe(true)
   })
 
@@ -147,7 +146,7 @@ describe('large drive files in wasi-proc-v3 runs', () => {
 
   it('is not provable under posix/v1 when a write goes by reference', async () => {
     const m = await machine({ files: { '/big.txt': text(WASI_PROC_V3_INLINE_WRITE_BYTES + 1) } })
-    await expect(runWasiProcessForProof({ cas: m.cas, descriptor: m.descriptor, inputs: { args: ['tool', 'mv', '/mnt/big.txt', '/mnt/moved.txt'] }, context: m.context, partition: 'public' }))
+    await expect(runWasiProcessForProof({ cas: m.cas, descriptor: m.descriptor, inputs: { args: ['tool', 'append', '/mnt/big.txt', '!'] }, context: m.context, partition: 'public' }))
       .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:large_output')
     const inline = { exitCode: 0, commands: [{ command: 'writeFile', arguments: { path: '/a', base64: 'aGk=' } }] }
     expect(isInlineWasiProcV3Output(inline)).toBe(true)

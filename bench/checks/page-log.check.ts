@@ -84,7 +84,7 @@ async function makePage(before: number) {
     const c0 = perfCounters()
     const t0 = performance.now()
     const device = await LogApplicationSession.open({ genesis, identity: reader, host: meteredHost(service, watchers, meter), store, syncIntervalMs: 0, now })
-    for (let i = 0; i < 20 && (await device.query<{ n: number }>('counter', null).catch(() => null))?.n !== before + TAIL; i++) await device.sync()
+    if ((await device.query<{ n: number }>('counter', null).catch(() => null))?.n !== before + TAIL) await device.caughtUp()
     const ms = performance.now() - t0
     expect((await device.query<{ n: number }>('counter', null)).n).toBe(before + TAIL)
     const c1 = perfCounters()

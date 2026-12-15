@@ -4,7 +4,7 @@ import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical
 import type { SignedFact } from '@chronolog/kernel'
 import { LinkKeyIds, PeerFactProtocolError, encodePeerFactMessage, type PeerFactMessage } from './log-peer-facts.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
-import { LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, signalKeyId, type LogSignalFrameFields } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, signalKeyId, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
 
 /**
@@ -16,8 +16,7 @@ import { LogSignals, type LogSignalsHost } from './log-signals.js'
 const LOG_ID = '1'.repeat(64)
 type Identity = ReturnType<typeof createLogIdentity>
 
-function fields(author: Identity, seq: number, text: string, logId = LOG_ID): LogSignalFrameFields {
-  const issuedAtMs = Date.now()
+function fields(author: Identity, seq: number, text: string, logId = LOG_ID, issuedAtMs = Date.now()): LogSignalFrameFields {
   return { logId, author: author.publicKeyHex, session: 'ab'.repeat(16), seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000, topic: 'chat', to: null, body: { kind: 'clear', text: JSON.stringify(text) } }
 }
 
@@ -101,7 +100,7 @@ describe('signal frames by key id', () => {
     const listed = new Map<string, string>()
     let clock = Date.now()
     const r = receiver(listed, () => clock)
-    const early = signLogSignalFrame(author.signingSeed, fields(author, 1, 'early'), { byKeyId: true })
+    const early = signLogSignalFrame(author.signingSeed, fields(author, 1, 'early', LOG_ID, clock), { byKeyId: true })
     expect(await r.signals.receiveRelayed({ f: early.bytes })).toBe(false)
     expect(r.signals.diagnostics().dropped.unknownAuthor).toBe(1)
     // Another authority change that does not list it keeps it held
@@ -116,9 +115,10 @@ describe('signal frames by key id', () => {
     expect(r.signals.diagnostics().dropped.unknownAuthor).toBe(0)
     // One that expires while held is not taken when its author is listed later
     const other = createLogIdentity()
-    const late = signLogSignalFrame(other.signingSeed, fields(other, 1, 'late'), { byKeyId: true })
+    const late = signLogSignalFrame(other.signingSeed, fields(other, 1, 'late', LOG_ID, clock), { byKeyId: true })
     expect(await r.signals.receiveRelayed({ f: late.bytes })).toBe(false)
-    clock += 31_000
+    // Unresolved frames retain the sender clock until the key is known.
+    clock += 30_000 + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS
     listed.set(signalKeyId(other.publicKeyHex), other.publicKeyHex)
     r.signals.authorityChanged()
     await settle()

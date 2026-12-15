@@ -1651,7 +1651,7 @@ describe('members and keys over a log service', () => {
         if (method === 'pullAfter') return { ...answer, anchors: [], nextAnchors: after }
         if (method === 'submitAuthorityFact' && answer.authorityPage) {
           const cursor = (args[2] as { catchUp?: { anchors: string } } | undefined)?.catchUp?.anchors ?? ''
-          return { ...answer, authorityPage: { ...(answer.authorityPage as object), anchors: [], nextAnchors: cursor } }
+          return { ...answer, authorityPage: { ...answer.authorityPage, anchors: [], nextAnchors: cursor } }
         }
         if (method === 'anchorsAfter') return { anchors: [], next: args[2], more: false }
         return answer

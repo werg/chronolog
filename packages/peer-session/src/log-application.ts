@@ -3992,7 +3992,9 @@ export class LogApplicationSession {
     await this.sync()
     while (this.#checkpointRun !== null) {
       await this.#checkpointRun
-      await this.sync()
+      // The install's finally block already requests the next cycle, even on failure.
+      // Drain that cycle and any queued work without scheduling another full pull.
+      while (this.#syncing !== null) await this.#syncing
     }
   }
 
