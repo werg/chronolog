@@ -123,6 +123,18 @@ describe('hosted log service', () => {
     await session.close()
   })
 
+  it('returns the accepted authority receipt if the optional pull cursor is malformed', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner })
+    const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(),
+      assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
+    const answer = await host.submitAuthorityFact(logId, fact, { catchUp: null as never })
+    expect(answer).toMatchObject({ ok: true })
+    expect(answer).not.toHaveProperty('authorityPage')
+    expect(await host.submitAuthorityFact(logId, fact)).toMatchObject({ ok: false, code: 'DUPLICATE_FACT' })
+  })
+
   it('round-trips bytes, maps, sets, bigints and undefined on the wire', () => {
     const value = { b: new Uint8Array([0, 255, 7]), m: new Map([['k', 1n]]), s: new Set(['x']), u: [undefined, null], n: -3.5 }
     const back = decodeLogWire(encodeLogWire(value)) as typeof value

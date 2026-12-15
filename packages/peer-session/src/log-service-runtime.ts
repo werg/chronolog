@@ -959,10 +959,10 @@ export class LogService {
     },
   ): Promise<AuthorityFactResult> {
     const result = await this.#run(() => this.#submitAuthorityFact(logId, fact, options))
-    if (!result.ok || options?.catchUp === undefined) return result
+    const cursor = options?.catchUp
+    if (!result.ok || typeof cursor?.entries !== 'string' || typeof cursor.anchors !== 'string') return result
     // Pull through the ordinary reader after the write commits. The pull is an optional shortcut:
     // a failure reading the page cannot undo the write or hide its accepted receipt.
-    const cursor = options.catchUp
     const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors }).catch(() => undefined)
     return authorityPage === undefined ? result : { ...result, authorityPage }
   }
