@@ -176,7 +176,10 @@ For each affected row, describe the invariant, an accepting case, a case that mu
   changed input from an exact match. Matching uses the existing intent and read validation; it adds
   no settlement transition or exception to independent claim verification.
 - **Data commands and ACLs:** `log-guest-writes.test.ts` compares ordinary VFS, SQL and process
-  commands with SQL DDL and process gateway commands that remain privileged. The seeded
+  commands with SQL DDL and process gateway commands that remain privileged.
+  `log-admitted-input.test.ts` types into a process a guest forked and was admitted during, before
+  and after the admission reaches the guest and across a reload before the input reached the host:
+  the input is accepted and final, and both tabs, both reopened stores and a cold replica hold it. The seeded
   `vfs-acl.property.test.ts` oracle distinguishes signed-in guests, anonymous guests and admins on
   a public page. Sandbox tests cover direct and staged ACLs, ancestor deletion/moves, conflict
   targets, UTF-8/padded base64, sparse growth and CAS size. These checks are reducer-local, not new
