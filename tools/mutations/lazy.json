@@ -914,8 +914,8 @@
   {
     "id": "lazy-received-frame-compressed-again",
     "source": "packages/records/src/cas.ts",
-    "find": "    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body : encodeCasBody(node.encoded, this.#compression)",
-    "replace": "    const body = encodeCasBody(node.encoded, this.#compression)",
+    "find": "    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body\n",
+    "replace": "    const body = false ? node.body\n",
     "suite": "packages/records/src/cas-compression.test.ts",
     "test": "keeps a frame it received as it came instead of compressing the node again, and still checks the node"
   },
@@ -950,5 +950,21 @@
     "replace": "for (const link of got.links.slice(1)) if (linked.length",
     "suite": "packages/peer-session/src/content-fetch.test.ts",
     "test": "fetches a whole cold tree in one closure answer, checked node by node, and only once"
+  },
+  {
+    "id": "lazy-overlay-own-writes-deflated",
+    "source": "packages/records/src/cas.ts",
+    "find": "      : this.#compressWrites ? encodeCasBody(node.encoded, this.#compression) : node.encoded",
+    "replace": "      : encodeCasBody(node.encoded, this.#compression)",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "a disposable overlay deflates none of its own writes, keeps what it received as it came, and sends both readably"
+  },
+  {
+    "id": "lazy-overlay-compress-option-ignored",
+    "source": "packages/records/src/cas.ts",
+    "find": "      compressWrites: options.compressWrites ?? this.#compressWrites,",
+    "replace": "      compressWrites: this.#compressWrites,",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "a disposable overlay deflates none of its own writes, keeps what it received as it came, and sends both readably"
   }
 ]

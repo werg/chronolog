@@ -227,7 +227,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     if (parent === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     if (domainLabel(spec) !== 'public' && session.getGroupKey(domainLabel(spec)) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
     await session.ensureDerivations()
-    const cas = parent.cas.createOverlay({ readThrough: true })
+    // Disposable and in memory: its own writes are never deflated (what it fetches stays as it came)
+    const cas = parent.cas.createOverlay({ readThrough: true, compressWrites: false })
     const derive = session.deriveOptions
     scratchPrograms = new ModulePrograms({
       ...parent, cas,

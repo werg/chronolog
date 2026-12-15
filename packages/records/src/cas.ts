@@ -84,6 +84,13 @@ export interface CasOptions {
    * encoding are always readable, and hashes cover the plain canonical bytes either way.
    */
   readonly compression?: CasCompression
+  /**
+   * `false`: never deflate a node itself, only keep the frames it receives as they came (a
+   * disposable in-memory overlay, whose own writes are read back and dropped: deflating them is
+   * work for nothing). What it holds plain it reads and sends plain, a valid encoding everywhere.
+   * Default `true`.
+   */
+  readonly compressWrites?: boolean
 }
 
 /** Default byte bound of a store's in-memory read cache (`CasOptions.maxCacheBytes`). */
@@ -324,6 +331,7 @@ export class ContentAddressedStore {
   readonly #maxRetainedBytes: number
   #gcInProgress = false
   #bytesWritten = 0
+  readonly #compressWrites: boolean
   /** Optional one-collection grace period for producers not yet named by committed state. */
   #recent: Set<string> | null = null
   /**
@@ -344,6 +352,7 @@ export class ContentAddressedStore {
     this.#maxCacheEntries = options.maxCacheEntries ?? Math.max(4096, Math.floor(this.#maxCacheBytes / 1024))
     this.#maxChunkBytes = options.maxChunkBytes ?? DEFAULT_CAS_MAX_CHUNK_BYTES
     this.#compression = options.compression ?? 'deflate-raw'
+    this.#compressWrites = options.compressWrites ?? true
   }
 
   /** `createOverlay({ readThrough: true })`: the store whose in-memory nodes synchronous reads fall back to. */
@@ -357,14 +366,16 @@ export class ContentAddressedStore {
    * Isolated candidate writes over the same immutable bytes and exact private access scope.
    * `readThrough`: synchronous reads also see this store's in-memory nodes (staged, retained,
    * cached), for synchronous engines (a scratch SQL branch) that cannot fault a node in. Writes stay
-   * in the overlay either way.
+   * in the overlay either way. `compressWrites: false`: the overlay deflates none of its own writes
+   * (`CasOptions.compressWrites`); default as this store.
    */
-  createOverlay(options: { readonly readThrough?: boolean } = {}): ContentAddressedStore {
+  createOverlay(options: { readonly readThrough?: boolean; readonly compressWrites?: boolean } = {}): ContentAddressedStore {
     const candidate = new ContentAddressedStore({
       store: new OverlayBytesStore(this.#store), prefix: this.#prefix,
       ...(this.#scope === null ? {} : { scope: this.#scope }),
       maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
       maxRetainedBytes: this.#maxRetainedBytes, compression: this.#compression,
+      compressWrites: options.compressWrites ?? this.#compressWrites,
     })
     candidate.markPartial()
     if (options.readThrough === true) candidate.#syncParent = this
@@ -412,7 +423,8 @@ export class ContentAddressedStore {
 
   async #prepareWrite(node: WriteNode): Promise<BytesStoreEntry> {
     const key = this.#key(node.partition, node.hash)
-    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body : encodeCasBody(node.encoded, this.#compression)
+    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
+      : this.#compressWrites ? encodeCasBody(node.encoded, this.#compression) : node.encoded
     if (node.partition === 'public') return { key, value: body === node.encoded ? copyBytes(body) : body }
     const old = await this.#store.get(key)
     const envelope = old === null ? null : decodePrivateCasEnvelope(old, { maxBodyBytes: this.#maxChunkBytes + 65_536 })

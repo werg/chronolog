@@ -224,6 +224,34 @@ describe('CAS transfer bodies', () => {
     expect(await store.get(`cas/pub/${hash}`)).toBeNull()
   })
 
+  it('a disposable overlay deflates none of its own writes, keeps what it received as it came, and sends both readably', async () => {
+    const parent = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const plain = encodeCasNode(textPage(41), [])
+    const received = encodeCasNode(textPage(42), [])
+    const foreign = frame(received.byteLength, deflateSync(received, { level: 1 }))
+    const overlays = { lean: parent.createOverlay({ readThrough: true, compressWrites: false }), default: parent.createOverlay() }
+    for (const [kind, overlay] of Object.entries(overlays)) {
+      const own = await overlay.put(textPage(41), [], 'public')
+      expect(own).toBe(hashCasNode(plain))
+      await overlay.putManyVerified([{ hash: hashCasNode(received), bytes: foreign.slice(), partition: 'public' }])
+      // Its own write: plain in the lean overlay, compressed by the store's default otherwise
+      expect((await overlay.getTransferBody(own))!.body).toEqual(kind === 'lean' ? plain : encodeCasBody(plain))
+      expect((await overlay.getTransferBody(hashCasNode(received)))!.body).toEqual(foreign)
+      for (const [hash, page] of [[own, textPage(41)], [hashCasNode(received), textPage(42)]] as const) {
+        expect((await overlay.get(hash, 'public'))!.bytes).toEqual(page)
+        expect(await parent.get(hash, 'public')).toBeNull()
+        // Shared onwards, either body is taken and stored by a compressing store as usual
+        const peer = new ContentAddressedStore({ store: new MemoryBytesStore() })
+        expect(await peer.putManyVerified([{ hash, bytes: (await overlay.getTransferBody(hash))!.body, partition: 'public' }])).toBe(1)
+        expect((await peer.get(hash, 'public'))!.bytes).toEqual(page)
+      }
+    }
+    // An overlay of a lean overlay is lean too; the parent store itself still compresses
+    const nested = overlays.lean.createOverlay()
+    expect((await nested.getTransferBody(await nested.put(textPage(43), [], 'public')))!.body[0]).toBe(0x82)
+    expect((await parent.getTransferBody(await parent.put(textPage(44), [], 'public')))!.body[0]).not.toBe(0x82)
+  })
+
   it('answers a node\'s links with its transfer body, from the one read that checks it', async () => {
     const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const leaf = await source.put(ramPage(31), [], 'public')
