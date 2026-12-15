@@ -413,6 +413,31 @@ A `posix/v1` process proof records every write and stream inline, so a run whose
 blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
 runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
 
+### A resident process's /tmp
+
+A one-shot run has a private `/tmp` that ends with it. A resident (proc-tree) process has one too.
+It lives as long as the process, listed at the root beside `/mnt` and `/pkg`. It is the
+process's own: never on the drive or in its history, never staged as a command, and outside
+`vfsAllow`. A program it runs inside its step (`posix_spawn`) shares it, as in a one-shot run; a
+child that runs as a process of its own starts with an empty one, and a fork with a copy, as with
+memory. A process opens, creates, writes, reads, lists, stats, removes and makes directories
+in it with the same calls as on the drive, and can run or load a program from it.
+
+Its bytes are kept in the process's checkpoint, so a step that resumes it sees what the last
+step left, on whichever replica resumes it: one that ran the last step, one that restored the
+checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v1` node (canonical JSON
+`{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size]] }`, paths below
+`/tmp` and strictly increasing, linking each file's blob). A file a step did not change keeps its
+blob, and one restored is read from it only when opened. Reading it back costs no fuel, so a
+process cut into slices is charged what it would be charged in one step. A checkpoint whose node
+is not one, names a file outside its directories, does not link its blob or holds more than the
+cap is refused (`wasi:invalid_checkpoint`).
+
+All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`: a write that would take
+it past that answers `NOSPC` and writes nothing. A process whose environment names no `HOME` gets
+`HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)
+finds a writable home that never reaches the drive.
+
 ## Images: packages many descriptors share
 
 A descriptor may name an **image** (`image: casRef`, stored with `putWasiImage`): one node

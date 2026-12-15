@@ -242,8 +242,8 @@
   {
     "id": "wasm-quantum-pkg-fd-narrowed-away",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      if (saved.builtin || pkg !== null || allowed(saved.path)) {",
-    "replace": "      if (saved.builtin || allowed(saved.path)) {",
+    "find": "      if (saved.builtin || pkg !== null || tmpSub(saved.path) !== null || allowed(saved.path)) {",
+    "replace": "      if (saved.builtin || tmpSub(saved.path) !== null || allowed(saved.path)) {",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint"
   },
@@ -1678,5 +1678,77 @@
     "replace": "if (true) cmds.push",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "stages many written files as one writeTree of the directory they share, and no mkdir it makes"
+  },
+  {
+    "id": "wasm-tmp-not-checkpointed",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      ...(tmpRoot !== undefined ? { tmpRoot } : {}),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "keeps a file written in one slice for the next, in the checkpoint and never on the drive"
+  },
+  {
+    "id": "wasm-tmp-cap-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (tmpBytes - (tmp.files.get(inTmp)?.size ?? 0) + size > init.tmpCap) return ERRNO_NOSPC\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "keeps a file written in one slice for the next, in the checkpoint and never on the drive"
+  },
+  {
+    "id": "wasm-tmp-not-written-through",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "          if (inTmp !== null) tmpPut(inTmp, entry.data)\n          else if (sub !== null",
+    "replace": "          if (sub !== null",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "keeps a file written in one slice for the next, in the checkpoint and never on the drive"
+  },
+  {
+    "id": "wasm-tmp-root-unlisted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        items.set('tmp', { kind: 'dir', path: '/', ino: TMP_ROOT_INO })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "keeps a file written in one slice for the next, in the checkpoint and never on the drive"
+  },
+  {
+    "id": "wasm-tmp-no-home",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "{ HOME: '/tmp', ...defaults, PWD: cwd",
+    "replace": "{ ...defaults, PWD: cwd",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "keeps a file written in one slice for the next, in the checkpoint and never on the drive"
+  },
+  {
+    "id": "wasm-tmp-restore-charged",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      file.bytes = bytes\n",
+    "replace": "      file.bytes = bytes\n      charge(bytes.byteLength)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "reads the same /tmp on a restored replica, and charges the same fuel as a run that never stopped"
+  },
+  {
+    "id": "wasm-tmp-restore-over-cap",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "|| (total += size) > cap) return null",
+    "replace": "|| (total += size) < 0) return null",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "refuses a checkpoint whose /tmp is malformed or holds more than the cap"
+  },
+  {
+    "id": "wasm-tmp-restore-unlinked-blob",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "!CAS_REF_RE.test(file) || !node.links.includes(parseCasRef(file)) ||",
+    "replace": "!CAS_REF_RE.test(file) ||",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "refuses a checkpoint whose /tmp is malformed or holds more than the cap"
+  },
+  {
+    "id": "wasm-tmp-restore-orphan",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    (tmpParent(path) === '/' || tmp.dirs.has(tmpParent(path)))\n",
+    "replace": "    true\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "refuses a checkpoint whose /tmp is malformed or holds more than the cap"
   }
 ]
