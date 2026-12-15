@@ -1798,5 +1798,21 @@
     "replace": " * nodes.length * 4)",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key"
+  },
+  {
+    "id": "peers-sync-fetches-keys-mid-join",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0)",
+    "replace": "if (this.isMember() && (await this.session.fetchGroupKeys()) > 0)",
+    "suite": "packages/peer-session/src/log-solo-join.test.ts",
+    "test": "a private page whose host seals the joiner the keys in its join's answer: it reads at once and asks for no lockbox"
+  },
+  {
+    "id": "peers-non-member-fetches-keys",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0)",
+    "replace": "if (this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0)",
+    "suite": "packages/peer-session/src/log-solo-join.test.ts",
+    "test": "a private page whose host seals the joiner the keys in its join's answer: it reads at once and asks for no lockbox"
   }
 ]

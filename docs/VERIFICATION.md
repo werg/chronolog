@@ -181,7 +181,10 @@ For each affected row, describe the invariant, an accepting case, a case that mu
   commands with SQL DDL and process gateway commands that remain privileged.
   `log-solo-join.test.ts` joins a page with no other device online (an open page, the host's
   sign-in attestation, an invitation made before its maker closed): each join resolves and the first
-  write is accepted at once, within `SOLO_JOIN_HOST_REQUESTS` host requests.
+  write is accepted at once, within `SOLO_JOIN_HOST_REQUESTS` host requests. On a private page whose
+  host answers the join with the keys it seals the device (Tendriller's central access), the device
+  reads at once and asks for no lockbox, even when a sync runs mid-join, within
+  `SOLO_JOIN_PRIVATE_REQUESTS` (mutations `peers-sync-fetches-keys-mid-join`, `peers-non-member-fetches-keys`).
   `log-admitted-input.test.ts` types into a process a guest forked and was admitted during, before
   and after the admission reaches the guest and across a reload before the input reached the host:
   the input is accepted and final, and both tabs, both reopened stores and a cold replica hold it. The seeded

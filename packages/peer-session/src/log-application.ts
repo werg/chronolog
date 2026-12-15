@@ -3619,6 +3619,9 @@ export class LogApplicationSession {
    * open role. The log decides; on success the device syncs as a member (its wrap key published, so
    * an online admitter seals it the group keys).
    */
+  /** Joins in flight (`join`): a sync meanwhile leaves the keys to the join's answer. */
+  #joining = 0
+
   async join(how: LogJoin): Promise<void> {
     if (this.#needsBoot) {
       await this.#bootFromHost()
@@ -3629,6 +3632,8 @@ export class LogApplicationSession {
     }
     const name = how.displayName !== undefined ? { displayName: how.displayName } : {}
     let res
+    this.#joining++
+    try {
     if ('inviteToken' in how) {
       const seed = hexToBytes(how.inviteToken)
       const key = await importSigningPrivateKey(seed)
@@ -3644,6 +3649,7 @@ export class LogApplicationSession {
     } else {
       res = await this.session.selfAdmit({ accountId: how.accountId, attestation: how.attestation, ...name })
     }
+    } finally { this.#joining-- }
     if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.reason ?? ''}`), { code: res.reason ?? 'JOIN_REJECTED' })
     await this.sync()
   }
@@ -4218,8 +4224,10 @@ export class LogApplicationSession {
         await this.session.publishContent(roots)
         for (const root of roots) this.#unpublished.delete(root)
       }
-      // Keys that arrived let the next pass read and send what waited for them
-      if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
+      // Keys that arrived let the next pass read and send what waited for them. A device that is no
+      // member yet has none sealed to it, and one joining gets its first keys in the join's answer:
+      // neither asks for any (the join's own sync asks for what the answer did not bring)
+      if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
       this.#lastSyncAtMs = Date.now()
       this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
