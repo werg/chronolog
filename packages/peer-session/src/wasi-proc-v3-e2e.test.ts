@@ -186,6 +186,9 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const programHash = wasmRef.slice('cas:sha256-'.length)
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
     expect(reader.isWriter()).toBe(false)
+    // Its own fold of the log, kept a moment after the sync folds it (`#captureFold`), is written now,
+    // not at some point during the scratchpad's run below
+    await reader.session.flush()
     const before = await readerStore.entries()
     await expect(reader.branch({ domain: 'os', shared: true, scratchpad: true })).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
     const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
@@ -226,6 +229,8 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     await scratch.close()
     await expect(scratch.query('vfs', null)).rejects.toThrow('BRANCH_CLOSED')
     await expect(scratch.exportCas!([`cas:sha256-${scratchRoot}`])).rejects.toThrow('BRANCH_CLOSED')
+    // Whatever the reader would keep later it keeps now: still nothing of the scratchpad's
+    await reader.session.flush()
     expect(await readerStore.entries()).toEqual(before)
 
     // Preview on a local branch first: runs real wasi-proc-v3 + vfs.applyFrom without touching parent log!
