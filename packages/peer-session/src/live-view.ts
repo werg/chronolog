@@ -98,15 +98,20 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   const listeners = new Set<(snapshot: Snapshot) => void>(), waiters = new Set<{ resolve(value: Snapshot): void; reject(error: unknown): void }>()
   let stopChange: () => void = () => {}, stopStatus: () => void = () => {}
   const notify = (fn: () => void): void => { try { fn() } catch { /* Observers do not control the session. */ } }
+  // An explicit refresh may change a local selection without changing the log.
+  // Only a read started after that request can satisfy it.
+  let refreshGeneration = 0
   const run = async (): Promise<void> => {
     if (closed || running) return; running = true
     try {
       while (dirty && !closed) {
         dirty = false
+        const generation = refreshGeneration
         let view: View | undefined
         try {
           view = await session.readView(); const value = await derive(view)
           if (closed) return
+          if (generation !== refreshGeneration) continue
           // Publish every completed derive even when newer facts arrived meanwhile: it is coherent
           // at its own revision, and dropping it would starve first paint under a steady fact
           // stream. Derives run one at a time, so a later publish is always of a newer read; the
@@ -120,10 +125,17 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
           if (!repeat) {
             snapshot = { revision: view.revision, value }
             persist(snapshot)
-            for (const listener of listeners) notify(() => listener(snapshot!))
+            const delivered = snapshot
+            for (const listener of listeners) notify(() => listener(delivered))
           }
+          if (generation !== refreshGeneration) continue
           for (const waiter of waiters) waiter.resolve(snapshot!); waiters.clear()
-        } catch (failure) { error = failure; notify(() => options.onError?.(failure)); for (const waiter of waiters) waiter.reject(failure); waiters.clear() }
+        } catch (failure) {
+          if (generation !== refreshGeneration) continue
+          error = failure
+          for (const waiter of waiters) waiter.reject(failure); waiters.clear()
+          notify(() => options.onError?.(failure))
+        }
         finally {
           try { await view?.release() }
           catch (failure) { if (!closed) { error = failure; notify(() => options.onError?.(failure)) } }
@@ -177,5 +189,5 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   }
   const pause = (): void => { paused = true }
   const resume = (): void => { if (!paused) return; paused = false; if (missed) invalidate() }
-  return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return paused }, pause, resume, ready, refresh() { snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
+  return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return paused }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
 }

@@ -72,6 +72,14 @@
     "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
   },
   {
+    "id": "lazy-refresh-stale-selection",
+    "source": "packages/peer-session/src/live-view.ts",
+    "find": "refresh() { refreshGeneration++; snapshot = null;",
+    "replace": "refresh() { snapshot = null;",
+    "suite": "packages/peer-session/src/live-view-readable.test.ts",
+    "test": "a selection refreshed during a held read wins even at the same revision"
+  },
+  {
     "id": "lazy-paused-view-derives",
     "source": "packages/peer-session/src/live-view.ts",
     "find": "const changed = (): void => { if (paused) missed = true; else invalidate() }",
