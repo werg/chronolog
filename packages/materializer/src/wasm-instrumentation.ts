@@ -103,6 +103,9 @@ export class WasmModuleRejectedError extends Error {
 //   (wasm-exception-lowering.ts). Default imports are limited to `chronolog.{sha256,cas_put,cas_get}`.
 // ---------------------------------------------------------------------------------------------
 
+/** 128 to the power of each LEB128 byte's place */
+const LEB_SCALE = [1, 2 ** 7, 2 ** 14, 2 ** 21, 2 ** 28]
+
 export class WasmReader {
   pos = 0
   constructor(readonly bytes: Uint8Array) {}
@@ -113,15 +116,21 @@ export class WasmReader {
     return this.bytes[this.pos++]!
   }
   u32(): number {
+    const bytes = this.bytes
+    const end = bytes.byteLength
+    let pos = this.pos
     let result = 0
     for (let i = 0; i < 5; i++) {
-      const b = this.byte()
-      result += (b & 0x7f) * 2 ** (7 * i)
+      if (pos >= end) { this.pos = pos; throw new WasmModuleRejectedError('unexpected_end') }
+      const b = bytes[pos++]!
+      result += (b & 0x7f) * LEB_SCALE[i]!
       if ((b & 0x80) === 0) {
+        this.pos = pos
         if (result > 0xffff_ffff) throw new WasmModuleRejectedError('leb_overflow')
         return result
       }
     }
+    this.pos = pos
     throw new WasmModuleRejectedError('leb_too_long')
   }
   /** Skip a signed LEB128 of at most `maxBytes` bytes. */

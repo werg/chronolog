@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { lowerWasmExceptions } from './wasm-exception-lowering.js'
+import { lowerWasmExceptions, WASM_EXCEPTION_GLOBAL } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { WASM_COMPILE_BUDGET, wasmCompileCost, wasmFunctionCost } from './wasm-compile-budget.js'
 
@@ -178,6 +178,19 @@ describe('lowering Wasm exceptions', () => {
     // (in an instance of its own: a trap ends a run, and leaves the exception in flight)
     const fresh = instance(lowered)
     expect([0, 1, 5].map(x => fresh.nested!(x)), 'the handler\'s own exception is rethrown').toEqual([0, 1, 3005])
+  })
+
+  it('moves a side module\'s own globals past the in-flight exception it imports, and copies every other instruction as it is', () => {
+    const side = lowerWasmExceptions(wasm(`(module
+      (import "env" "g" (global $g i32))
+      (global $d (mut i32) (i32.const 42))
+      (func (export "own") (result i32) (global.set $d (i32.add (global.get $d) (i32.const 1))) (global.get $d))
+      (func (export "imported") (result i32) (i32.mul (global.get $g) (i32.const 3))))`), 'side')
+    const exn = new WebAssembly.Global({ value: 'i64', mutable: true }, 0n)
+    const exports = new WebAssembly.Instance(new WebAssembly.Module(side as Uint8Array<ArrayBuffer>),
+      { env: { g: new WebAssembly.Global({ value: 'i32' }, 5), [WASM_EXCEPTION_GLOBAL]: exn } }).exports as unknown as Exports
+    expect([exports.own!(), exports.own!(), exports.imported!()]).toEqual([43, 44, 15])
+    expect(exn.value).toBe(0n)
   })
 
   it.each([

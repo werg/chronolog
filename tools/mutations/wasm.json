@@ -736,6 +736,38 @@
     "test": "keeps a function's compile cost its own: tries in sequence share one handle, and a call's check is a branch, not a block"
   },
   {
+    "id": "wasm-eh-lowering-run-dropped",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "    if (run >= 0) { out.copy(r.bytes, run, at); run = -1 }\n",
+    "replace": "    run = -1\n",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "handles both forms as the engine does, and traps where an exception would escape"
+  },
+  {
+    "id": "wasm-eh-lowering-plain-rewritten-op",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "  0x18, 0x19, 0x1c, 0x1f, 0x20, 0x23, 0x24, 0xd0, 0xd1]) REWRITTEN[op] = 1",
+    "replace": "  0x18, 0x19, 0x1c, 0x1f, 0x20, 0x24, 0xd0, 0xd1]) REWRITTEN[op] = 1",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "moves a side module's own globals past the in-flight exception it imports, and copies every other instruction as it is"
+  },
+  {
+    "id": "wasm-reader-leb-past-end",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "      if (pos >= end) { this.pos = pos; throw new WasmModuleRejectedError('unexpected_end') }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-instrumentation.test.ts",
+    "test": "reads an unsigned LEB128 of one to five bytes, and refuses one cut short, too long or past 32 bits"
+  },
+  {
+    "id": "wasm-reader-leb-scale",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "const LEB_SCALE = [1, 2 ** 7, 2 ** 14, 2 ** 21, 2 ** 28]",
+    "replace": "const LEB_SCALE = [1, 2 ** 7, 2 ** 14, 2 ** 21, 2 ** 21]",
+    "suite": "packages/materializer/src/wasm-instrumentation.test.ts",
+    "test": "reads an unsigned LEB128 of one to five bytes, and refuses one cut short, too long or past 32 bits"
+  },
+  {
     "id": "wasm-eh-oneshot-native-exceptions",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
     "find": ": lowering === 'static' ? lowerWasmExceptions(bytes) : bytes",

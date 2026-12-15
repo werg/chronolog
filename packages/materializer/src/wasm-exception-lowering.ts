@@ -108,18 +108,40 @@ type Part = readonly number[] | Uint8Array
 class Bytes {
   #buf = new Uint8Array(256)
   length = 0
-  push(...bytes: number[]): void { this.append(bytes) }
-  append(bytes: ArrayLike<number>): void {
-    if (this.length + bytes.length > this.#buf.length) {
-      const next = new Uint8Array(Math.max(this.#buf.length * 2, this.length + bytes.length))
+  #room(n: number): void {
+    if (this.length + n > this.#buf.length) {
+      const next = new Uint8Array(Math.max(this.#buf.length * 2, this.length + n))
       next.set(this.#buf.subarray(0, this.length))
       this.#buf = next
     }
-    this.#buf.set(bytes, this.length)
-    this.length += bytes.length
+  }
+  push(...bytes: number[]): void { this.append(bytes) }
+  append(bytes: ArrayLike<number>): void {
+    const n = bytes.length
+    this.#room(n)
+    // A few bytes go faster one by one than through set
+    if (n <= 16) for (let i = 0; i < n; i++) this.#buf[this.length + i] = bytes[i]!
+    else this.#buf.set(bytes, this.length)
+    this.length += n
+  }
+  /** `from[start..end)`, without a view of it. */
+  copy(from: Uint8Array, start: number, end: number): void {
+    const n = end - start
+    this.#room(n)
+    if (n <= 16) for (let i = 0; i < n; i++) this.#buf[this.length + i] = from[start + i]!
+    else this.#buf.set(from.subarray(start, end), this.length)
+    this.length += n
   }
   get bytes(): Uint8Array { return this.#buf.subarray(0, this.length) }
 }
+
+/**
+ * The instructions `lowerBody` rewrites, or must see: every other one is copied as it is, in runs
+ * (`lowerBody`'s default case).
+ */
+const REWRITTEN = new Uint8Array(256)
+for (const op of [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x13,
+  0x18, 0x19, 0x1c, 0x1f, 0x20, 0x23, 0x24, 0xd0, 0xd1]) REWRITTEN[op] = 1
 
 /** One section from parts, without spreading module-sized arrays into a call. */
 function section(id: number, parts: readonly Part[]): Part[] {
@@ -230,20 +252,24 @@ export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking
   // Which functions may let an exception escape: those that throw or call indirectly, and
   // their callers. Host imports never raise a guest exception; another module's functions may.
   const scans = bodies.map(scanBody)
-  const callers = new Map<number, number[]>()
+  // Each function's callers, once each (a callee past the functions fails validation below)
+  const callers: (number[] | undefined)[] = new Array(funcTypes.length)
   const mayThrow = new Set<number>()
   const pending: number[] = []
   scans.forEach((scan, i) => {
     const f = importedFuncs + i
+    let throws = scan.throws || scan.indirect
     for (const callee of scan.callees) {
-      const list = callers.get(callee)
-      if (list === undefined) callers.set(callee, [f])
-      else list.push(f)
+      if (callee >= callers.length) continue
+      const list = callers[callee]
+      if (list === undefined) callers[callee] = [f]
+      else if (list[list.length - 1] !== f) list.push(f)
+      if (!throws && envFunctions.has(callee)) throws = true
     }
-    if (scan.throws || scan.indirect || scan.callees.some(c => envFunctions.has(c))) { mayThrow.add(f); pending.push(f) }
+    if (throws) { mayThrow.add(f); pending.push(f) }
   })
   for (let f = pending.pop(); f !== undefined; f = pending.pop()) {
-    for (const caller of callers.get(f) ?? []) {
+    for (const caller of callers[f] ?? []) {
       if (!mayThrow.has(caller)) { mayThrow.add(caller); pending.push(caller) }
     }
   }
@@ -549,11 +575,19 @@ function lowerBody(body: Uint8Array, ctx: {
   }
   const frameAt = (label: number): Frame => frames[frames.length - 1 - label] ?? reject('label_index')
   let lastLocalGet = -1
+  // Where the instructions copied as they are begin, not yet in `out`
+  let run = -1
   while (!r.done) {
     const at = r.pos
     const op = r.byte()
     const wasLocalGet = lastLocalGet
     lastLocalGet = -1
+    if (REWRITTEN[op] === 0) {
+      skipImmediates(r, op, PLAIN)
+      if (run < 0) run = at
+      continue
+    }
+    if (run >= 0) { out.copy(r.bytes, run, at); run = -1 }
     switch (op) {
       case 0x02: case 0x03: case 0x04: {
         out.push(op, ...blockType().bytes)
@@ -702,7 +736,7 @@ function lowerBody(body: Uint8Array, ctx: {
       }
       case 0x11: {
         r.u32(); r.u32()
-        out.append(r.bytes.subarray(at, r.pos))
+        out.copy(r.bytes, at, r.pos)
         checkAfterCall()
         break
       }
@@ -736,8 +770,7 @@ function lowerBody(body: Uint8Array, ctx: {
         break
       }
       default:
-        skipImmediates(r, op, PLAIN)
-        out.append(r.bytes.subarray(at, r.pos))
+        reject('lowering_opcode')
     }
   }
   if (frames.length !== 0) reject('unbalanced_end')
