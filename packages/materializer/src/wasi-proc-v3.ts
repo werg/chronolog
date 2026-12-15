@@ -23,8 +23,8 @@ import {
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  digestStr, DRIVE_INLINE_WRITE_BYTES, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
-  readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
+  digestStr, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
+  readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
@@ -863,17 +863,14 @@ class DemandVfs {
     for (const [p, e] of entries.filter(([, n]) => n.kind === 'symlink').sort(byPath)) {
       cmds.push({ command: 'symlink', arguments: { path: p, target: e.target ?? '' } })
     }
-    let inline = 0
-    for (const [p, e] of entries.filter(([, n]) => n.kind === 'file').sort(byPath)) {
-      if (inline + e.bytes.byteLength <= WASI_PROC_V3_INLINE_WRITE_BYTES) {
-        inline += e.bytes.byteLength
-        cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(e.bytes), mode: e.mode } })
-        continue
-      }
-      // A file over the remaining budget goes by reference: its blob is stored with the answer.
-      blobs.push(e.bytes)
-      cmds.push({ command: 'writeFile', arguments: { path: p, casRef: casRef(computeBlobDagHash(e.bytes)), mode: e.mode } })
-    }
+    // Files inline while they fit, the rest by reference, many as one writeTree (stageDriveFiles).
+    const files = entries.filter(([, n]) => n.kind === 'file').sort(byPath).map(([p, e]) => [p, e.bytes, e.mode] as const)
+    const { trees, writes } = stageDriveFiles(files, undefined, blobs)
+    // A writeTree makes the directories above its files: a mkdir of one of them, of its mode, is not staged.
+    const made = driveTreeDirs(trees)
+    const kept = cmds.filter(c => c.command !== 'mkdir' || c.arguments.mode !== 0o755 || !made.has(c.arguments.path as string))
+    cmds.length = 0
+    cmds.push(...kept, ...driveTreeCommands(trees, blobs), ...writes)
     return cmds
   }
 

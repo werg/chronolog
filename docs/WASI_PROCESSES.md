@@ -384,13 +384,16 @@ refuses the answer on a drive where the same path and size name other bytes. An 
 differs from its blob faults the run (`WASI_PROC_V3_REF_FILE_SIZE_MISMATCH`). A proc-tree process
 stages each step's files the same way.
 
-Many files cost an output one command each, so a step can write only so many. A proc-tree process
-puts a whole package directory on the drive with one command instead: the `/dev/chronolog` call
-`link` (below) makes every file below a `/pkg` directory a file below a drive directory, holding the
-same blob, and the step stages them as one `writeTree { path, tree }`. `tree` is a
+A command for each file would bound how many files a run can write, so files recorded by reference
+(of mode 0o644) go together: those within one scope of the process (`vfsAllow`; without one, one
+top directory) become one `writeTree { path, tree }` of the deepest directory above them all, and
+no `mkdir` is staged for a directory it makes. A run that unpacks a thousand files stages one
+command. A proc-tree process can also put a whole package directory on the drive without copying
+it: the `/dev/chronolog` call `link` (below) makes every file below a `/pkg` directory a file below
+a drive directory, holding the same blob, and the step stages them as a `writeTree` too. `tree` is a
 `chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size], …]}` with the
 paths relative, normalized and strictly increasing, and no file also another's directory, at most
-65,536 files and 8 MiB; the output links it. The drive writes each file as `writeFile { ref, size }`
+65,536 files and 8 MiB (a run splits a longer one); the output links it. The drive writes each file as `writeFile { ref, size }`
 would, makes the directories they need, and replaces what stands at their paths: a file where a
 directory goes, a directory and everything below it where a file goes. Each path must pass the
 drive's policy, and under a size bound each blob is checked against it. A list that is none answers

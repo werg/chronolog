@@ -1,8 +1,8 @@
-import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
-  decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
+  casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
   type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
 } from '@chronolog/records'
 import { MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
@@ -30,6 +30,97 @@ export const DRIVE_FILE_LIST_MAX_FILES = 65_536
 export function driveFileList(files: readonly (readonly [string, string, number])[]): Uint8Array {
   const json = JSON.stringify({ format: DRIVE_FILE_LIST_FORMAT, files })
   return utf8(json.replace(/[\u0080-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
+}
+
+/** A drive command a run stages. */
+export interface DriveCommand { readonly command: string; readonly arguments: Record<string, JsonValue> }
+/** Files a `writeTree` puts below `path`: `[path relative to it, blob ref, size]`. */
+export interface DriveTree { readonly path: string; readonly files: [string, string, number][] }
+
+const MAX_DRIVE_FILE_LIST_BYTES = 4 * 1024 * 1024
+const byFirst = (a: readonly [string, ...unknown[]], b: readonly [string, ...unknown[]]): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+
+/**
+ * The commands that write a run's files (drive paths, sorted): inline (`writeFile { base64 }`)
+ * while they fit DRIVE_INLINE_WRITE_BYTES, the rest by reference, their blobs pushed to `blobs`.
+ * Files by reference of mode 0o644 within one of `scopes` (drive paths; without scopes, one top
+ * directory) go as one `writeTree` of the deepest directory above them all, so a run that writes a
+ * thousand files stages one command; a lone file, or one of another mode, as `writeFile { casRef }`.
+ */
+export function stageDriveFiles(
+  files: readonly (readonly [string, Uint8Array, number])[], scopes: readonly string[] | undefined, blobs: Uint8Array[],
+): { readonly trees: DriveTree[]; readonly writes: DriveCommand[] } {
+  const writes: DriveCommand[] = []
+  const groups = new Map<string, (readonly [string, Uint8Array, number])[]>()
+  let inline = 0
+  for (const file of files) {
+    const [path, bytes, mode] = file
+    if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {
+      inline += bytes.byteLength
+      writes.push({ command: 'writeFile', arguments: { path, base64: bytesToBase64(bytes), mode } })
+      continue
+    }
+    blobs.push(bytes)
+    if (mode !== 0o644) {
+      writes.push({ command: 'writeFile', arguments: { path, casRef: casRef(computeBlobDagHash(bytes)), mode } })
+      continue
+    }
+    const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
+    const top = path.indexOf('/', 1)
+    const key = scope ?? (top > 0 ? path.slice(0, top) : path)
+    groups.set(key, [...(groups.get(key) ?? []), file])
+  }
+  const trees: DriveTree[] = []
+  for (const group of groups.values()) {
+    let dir = group[0]![0].slice(0, group[0]![0].lastIndexOf('/'))
+    for (const [p] of group) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
+    if (group.length === 1 || dir === '') {
+      for (const [path, bytes, mode] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: casRef(computeBlobDagHash(bytes)), mode } })
+    } else {
+      trees.push({ path: dir, files: group.map(([p, bytes]) => [p.slice(dir.length + 1), casRef(computeBlobDagHash(bytes)), bytes.byteLength]) })
+    }
+  }
+  // Single writes in path order, as the files came.
+  writes.sort((a, b) => (a.arguments.path! < b.arguments.path! ? -1 : a.arguments.path! > b.arguments.path! ? 1 : 0))
+  return { trees, writes }
+}
+
+/** The directories a `writeTree` of `trees` makes: every directory above one of their files. */
+export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
+  const made = new Set<string>()
+  for (const tree of trees) {
+    for (const [rel] of tree.files) {
+      const full = `${tree.path}/${rel}`
+      for (let at = full.lastIndexOf('/'); at > 0; at = full.lastIndexOf('/', at - 1)) {
+        const d = full.slice(0, at)
+        if (made.has(d)) break
+        made.add(d)
+      }
+    }
+  }
+  return made
+}
+
+/**
+ * `writeTree` commands for `trees`, each list stored in `blobs`: a tree of more files than a list
+ * holds (DRIVE_FILE_LIST_MAX_FILES, 4 MiB) goes as several.
+ */
+export function driveTreeCommands(trees: readonly DriveTree[], blobs: Uint8Array[]): DriveCommand[] {
+  const cmds: DriveCommand[] = []
+  for (const tree of trees) {
+    const sorted = [...tree.files].sort(byFirst)
+    // A file's share of the list: its path, escaped at worst, and its ref and size.
+    const cost = (i: number): number => sorted[i]![0].length * 6 + 120
+    for (let start = 0; start < sorted.length;) {
+      let end = start + 1, bytes = cost(start)
+      while (end < sorted.length && end - start < DRIVE_FILE_LIST_MAX_FILES && bytes + cost(end) <= MAX_DRIVE_FILE_LIST_BYTES) bytes += cost(end++)
+      const list = driveFileList(sorted.slice(start, end))
+      blobs.push(list)
+      cmds.push({ command: 'writeTree', arguments: { path: tree.path, tree: casRef(computeBlobDagHash(list)) } })
+      start = end
+    }
+  }
+  return cmds
 }
 
 export interface VfsEntry {

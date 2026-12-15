@@ -145,6 +145,53 @@ it('stages a written file over the inline bound by reference, its blob stored wi
   expect(await cas.get(zeros, 'public')).not.toBeNull()
 })
 
+it('stages many written files as one writeTree of the directory they share, and no mkdir it makes', async () => {
+  const paths = ['/mnt/note/site', '/mnt/note/site/pkg', '/mnt/note/site/pkg/a', '/mnt/note/site/pkg/b', '/mnt/note/site/z']
+  const at = (i: number) => 100 + 40 * i
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    ${paths.map((p, i) => `(data (i32.const ${at(i)}) "${p}")`).join('\n    ')}
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func $file (param $path i32) (param $len i32) (param $fill i32)
+      (memory.fill (i32.const 1024) (local.get $fill) (i32.const 10000))
+      (call $ok (call $open (i32.const 3) (i32.const 0) (local.get $path) (local.get $len) (i32.const 9) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
+      (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const 10000))
+      (call $ok (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+      (call $ok (call $close (i32.load (i32.const 0)))))
+    (func (export "_start")
+      (call $ok (call $mkdir (i32.const 3) (i32.const ${at(0)}) (i32.const ${paths[0]!.length})))
+      (call $ok (call $mkdir (i32.const 3) (i32.const ${at(1)}) (i32.const ${paths[1]!.length})))
+      ${[2, 3, 4].map(i => `(call $file (i32.const ${at(i)}) (i32.const ${paths[i]!.length}) (i32.const ${i}))`).join(' ')}))`)
+  const bytes = wasm.emitBinary()
+  wasm.dispose()
+  const { cas, drive } = await fixture('')
+  const d = await deviceDescriptors(cas, bytes)
+  const file = (fill: number) => new Uint8Array(10_000).fill(fill)
+  const list = driveFileList([['pkg/b', casRef(computeBlobDagHash(file(3))), 10_000], ['z', casRef(computeBlobDagHash(file(4))), 10_000]])
+  const expected = [
+    { command: 'writeTree', arguments: { path: '/note/site', tree: casRef(computeBlobDagHash(list)) } },
+    { command: 'writeFile', arguments: { path: '/note/site/pkg/a', base64: bytesToBase64(file(2)), mode: 0o644 } },
+  ]
+  for (const vfsAllow of [undefined, ['/mnt/note']]) {
+    const out = (await executeWasiProcV3({
+      cas, descriptor: d.resident, context: { drive: drive('A') }, partition: 'public',
+      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...(vfsAllow === undefined ? {} : { vfsAllow }) } },
+    })).output
+    expect(out).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect((out as { commands: unknown }).commands).toEqual(expected)
+  }
+  // A one-shot run stages the same.
+  const once = (await executeWasiProcV3({ cas, descriptor: d.oneShot, inputs: {}, context: { drive: drive('A') }, partition: 'public' })).output
+  expect(once).toMatchObject({ exitCode: 0 })
+  expect((once as { commands: unknown }).commands).toEqual(expected)
+  expect(await cas.get(computeBlobDagHash(list), 'public')).not.toBeNull()
+  expect(await cas.get(computeBlobDagHash(file(4)), 'public')).not.toBeNull()
+})
+
 it.each(['suspended', 'exited'] as const)('rejects disallowed path operations in the %s quantum', async status => {
   const { drive, run } = await fixture(`
     ${check(open(64, 11), 76)}

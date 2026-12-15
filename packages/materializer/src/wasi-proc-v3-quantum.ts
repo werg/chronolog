@@ -11,7 +11,6 @@ import {
   casRef,
   MerklePageFile,
   prefetchMerklePages,
-  computeBlobDagHash,
   openBlobDagSync,
   parseCasRef,
   putBlobDag,
@@ -23,9 +22,9 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  digestStr, DRIVE_FILE_LIST_MAX_FILES, DRIVE_INLINE_WRITE_BYTES, driveFileList, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
+  digestStr, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
   missingInTree, openCommittedVfsFile, PackageMounts,
-  readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
+  readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
@@ -2206,30 +2205,20 @@ function buildQuantumWasiHost(init: {
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
     stagedCommands: (blobs: Uint8Array[]) => {
       const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
-      for (const p of [...quantumDeleted].sort()) cmds.push({ command: 'delete', arguments: { path: p } })
-      for (const p of [...quantumDirs].sort()) cmds.push({ command: 'mkdir', arguments: { path: p } })
       // Each link's files that are still its own (not deleted, linked again or written since).
       const lists = links.map(() => [] as [string, string, number][])
       for (const [p, link] of linked) {
         if (!quantumWritten.has(p)) lists[link.group]!.push([p.slice(links[link.group]!.length + 1), link.ref, link.size])
       }
-      lists.forEach((files, group) => {
-        if (files.length === 0) return
-        const list = driveFileList(files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-        blobs.push(list)
-        cmds.push({ command: 'writeTree', arguments: { path: links[group]!, tree: casRef(computeBlobDagHash(list)) } })
-      })
-      // Written files inline while they fit DRIVE_INLINE_WRITE_BYTES, any other by reference.
-      let inline = 0
-      for (const [p, bytes] of [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-        if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {
-          inline += bytes.byteLength
-          cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(bytes), mode: 0o644 } })
-        } else {
-          blobs.push(bytes)
-          cmds.push({ command: 'writeFile', arguments: { path: p, casRef: casRef(computeBlobDagHash(bytes)), mode: 0o644 } })
-        }
-      }
+      const linkTrees = lists.flatMap((files, group) => files.length > 0 ? [{ path: links[group]!, files }] : [])
+      const scopes = init.vfsAllow?.map(stripMnt).filter((r): r is string => r !== null)
+      const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, 0o644] as const)
+      const { trees, writes } = stageDriveFiles(written, scopes, blobs)
+      for (const p of [...quantumDeleted].sort()) cmds.push({ command: 'delete', arguments: { path: p } })
+      // A writeTree makes the directories above its files: a mkdir of one of them is not staged.
+      const made = driveTreeDirs([...linkTrees, ...trees])
+      for (const p of [...quantumDirs].sort()) if (!made.has(p)) cmds.push({ command: 'mkdir', arguments: { path: p } })
+      cmds.push(...driveTreeCommands([...linkTrees, ...trees], blobs), ...writes)
       return cmds
     },
     stdoutText: () => decodeUtf8(concatBytes(...stdoutChunks)),

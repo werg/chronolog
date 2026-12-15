@@ -1662,5 +1662,21 @@
     "replace": "if (true) {",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "stages a written file over the inline bound by reference, its blob stored with the answer"
+  },
+  {
+    "id": "wasm-drive-writes-one-command-each",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "if (group.length === 1 || dir === '') {",
+    "replace": "if (true) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "stages many written files as one writeTree of the directory they share, and no mkdir it makes"
+  },
+  {
+    "id": "wasm-quantum-mkdir-under-tree",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (!made.has(p)) cmds.push",
+    "replace": "if (true) cmds.push",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "stages many written files as one writeTree of the directory they share, and no mkdir it makes"
   }
 ]
