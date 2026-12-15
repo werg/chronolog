@@ -58,8 +58,19 @@ settled outcome before initiating dependent work.
 
 ## What operators must provision
 
-The Chronolog release workflow publishes packages to npm. That workflow does
-not create an official release log, issue a quorum cut, or subscribe any page.
+The [release workflow](../.github/workflows/release.yml) packages the eleven
+npm distributions and uploads a review manifest. The Tendriller team uses
+separate Chronolog source logs for each product. Each publishes signed staging
+and production views. The read-only approval job checks both views against the
+live staging service, its sealed Tendriller manifest and the exact local npm
+archives. The publisher checks the archive digest before using npm OIDC.
+Only byte-identical versions can be reused after a partial publish.
+
+Follow [release administration](https://github.com/werg/tendriller/blob/main/docs/RELEASE_ADMINISTRATION.md#coordinate-a-release-from-team-home)
+to enroll both logs and review candidates in Team Home. Pin their public IDs
+and RPC URLs in both repositories. Review the verifier checkout SHA separately
+when upgrading release logic. The workflow consumes existing signed views.
+Enrollment, signing and application subscriptions remain separate steps.
 A release log needs an independently distributed genesis ID, a reachable log
 service, maintainers with distinct signing devices, independent builders, and
 staging reviewers. The deployment operator should record the source log ID,

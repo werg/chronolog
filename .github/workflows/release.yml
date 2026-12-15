@@ -146,8 +146,50 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  publish-packages:
+  release-approval:
     needs: [release-plan, portable-evidence]
+    if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      archives: ${{ steps.bind.outputs.archives }}
+    steps:
+      # Review verifier changes independently of the packages being authorized.
+      - uses: actions/checkout@v6
+        with:
+          repository: werg/tendriller
+          ref: a4ebf443e4725d87467c591d6e1279e0f385ca5b
+          persist-credentials: false
+      - uses: ./.github/actions/node-modules
+        with:
+          node-version: 24
+          ignore-scripts: 'true'
+      - uses: actions/download-artifact@v6
+        with:
+          name: release-evidence-linux-x64-gnu-${{ github.sha }}
+          path: evidence
+      - id: bind
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/chronolog-npm.mjs evidence "$GITHUB_SHA" > chronolog.json
+          echo "archives=$(find evidence -type f -name '*.tgz' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: chronolog-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: chronolog.json
+          if-no-files-found: error
+      - name: Verify the staged service and both signed release streams
+        env:
+          TENDRIL_RELEASE_CHANNEL_LOG_ID: ${{ vars.TENDRIL_RELEASE_CHANNEL_LOG_ID }}
+          TENDRIL_RELEASE_CHANNEL_URL: ${{ vars.TENDRIL_RELEASE_CHANNEL_URL }}
+          CHRONOLOG_RELEASE_CHANNEL_LOG_ID: ${{ vars.CHRONOLOG_RELEASE_CHANNEL_LOG_ID }}
+          CHRONOLOG_RELEASE_CHANNEL_URL: ${{ vars.CHRONOLOG_RELEASE_CHANNEL_URL }}
+        run: node scripts/paired-release.mjs npm chronolog.json
+
+  publish-packages:
+    needs: [release-plan, portable-evidence, release-approval]
     if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog'
     outputs:
       peer_session_version: ${{ steps.publish.outputs.peer_session_version }}
@@ -171,9 +213,12 @@ jobs:
           path: evidence
       - name: Publish tested archives using GitHub OIDC
         id: publish
+        env:
+          APPROVED_ARCHIVES: ${{ needs.release-approval.outputs.archives }}
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$(find evidence -type f -name '*.tgz' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)" == "$APPROVED_ARCHIVES" ]] || exit 1
           shopt -s nullglob
           npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
 
@@ -190,10 +235,10 @@ jobs:
             status=$(curl --silent --show-error --retry 3 --output existing.json --write-out '%{http_code}' "$url")
             case "$status" in
               200)
-                # A rerun after a partial publish: npm versions are immutable, and a rebuilt archive
-                # never matches byte for byte (its provenance names this commit), so skip it
-                echo "::warning::Already published: ${name}@${version}; skipping"
-                integrity=$(jq -er '.dist.integrity' existing.json)
+                # A partial publication may resume only with the approved bytes.
+                existing=$(jq -er '.dist.integrity' existing.json)
+                [[ "$existing" == "$integrity" ]] || exit 1
+                echo "Already published and verified: ${name}@${version}"
                 ;;
               404)
                 local flags=()
