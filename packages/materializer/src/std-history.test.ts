@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { advanceStdHistory, checkStdHistory, STD_HISTORY_FORMAT, type StdHistory } from './std-history.js'
-import { STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SUPERSEDED, supersededStandardModule } from './std-modules.js'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { seedStandardModules, STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SUPERSEDED, supersededStandardModule } from './std-modules.js'
 
 const ref = (n: number) => `cas:sha256-${n.toString(16).padStart(64, '0')}`
 const shipped = JSON.parse(readFileSync(new URL('./std/programs/history.json', import.meta.url), 'utf8')) as StdHistory
@@ -43,4 +44,22 @@ describe('standard program history', () => {
     expect(supersededStandardModule('chronolog/proc-tree', STANDARD_MODULE_IMPORTS['chronolog/proc-tree']!), 'the current one is not superseded').toBe(false)
     expect(supersededStandardModule('chronolog/proc-tree', ref(9)), 'an unknown ref is not superseded').toBe(false)
   })
+})
+
+it('seeds the public standard modules under one retention fence, including on repeat', async () => {
+  const store = new MemoryBytesStore()
+  const cas = new ContentAddressedStore({ store })
+  const commit = vi.spyOn(cas.retention, 'tryCommit')
+  for (const n of [1, 2]) {
+    expect(await seedStandardModules(cas)).toEqual(STANDARD_MODULE_IMPORTS)
+    expect(commit).toHaveBeenCalledTimes(n)
+    const reopened = new ContentAddressedStore({ store })
+    for (const [name, ref] of Object.entries(STANDARD_MODULE_IMPORTS)) {
+      const node = await reopened.get(ref.slice('cas:sha256-'.length), 'public')
+      expect(new TextDecoder().decode(node?.bytes)).toBe(STANDARD_MODULE_SOURCES[name])
+    }
+  }
+  commit.mockRejectedValueOnce(new Error('storage interrupted'))
+  await expect(seedStandardModules(cas)).rejects.toThrow('storage interrupted')
+  expect(await seedStandardModules(cas)).toEqual(STANDARD_MODULE_IMPORTS)
 })

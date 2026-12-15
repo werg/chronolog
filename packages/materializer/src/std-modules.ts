@@ -56,12 +56,14 @@ export function isBuiltinOnlyStandardModule(ref: string): boolean {
 
 /** Seed all standard audited ES modules into CAS (public partition) and return their pinned import map entries. */
 export async function seedStandardModules(cas: ContentAddressedStore): Promise<Record<string, string>> {
-  const imports: Record<string, string> = {}
-  for (const [spec, src] of Object.entries(STANDARD_MODULE_SOURCES)) {
-    const hash = await cas.put(utf8(src), [], 'public')
-    imports[spec] = `cas:sha256-${hash}`
-  }
-  return imports
+  // Persist the public leaves together. Even a warm seed must check
+  // the retention revision, but it need only do that once for the set.
+  await cas.putManyVerified(Object.entries(STANDARD_MODULE_SOURCES).map(([name, source]) => ({
+    hash: STANDARD_MODULE_IMPORTS[name]!.slice('cas:sha256-'.length),
+    bytes: utf8(source),
+    partition: 'public',
+  })))
+  return { ...STANDARD_MODULE_IMPORTS }
 }
 
 /** Seed all standard audited modules as capability-attenuated chronolog-pkg/v1 DAG packages in public CAS. */

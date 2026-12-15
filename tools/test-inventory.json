@@ -54,7 +54,7 @@
   "packages/materializer/src/quickjs-stack.test.ts": 6,
   "packages/materializer/src/quickjs-strings.test.ts": 1,
   "packages/materializer/src/reducer-imports.test.ts": 3,
-  "packages/materializer/src/std-history.test.ts": 3,
+  "packages/materializer/src/std-history.test.ts": 4,
   "packages/materializer/src/std/branch-policy.test.ts": 2,
   "packages/materializer/src/std/builders.test.ts": 1,
   "packages/materializer/src/std/keyed-map.test.ts": 4,

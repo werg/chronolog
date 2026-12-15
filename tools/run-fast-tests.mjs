@@ -28,5 +28,5 @@ if (values.list) {
 const results = runVitest(['--no-file-parallelism'])
 const verified = checkReport(results, files)
 checkInventory(verified)
-if (verified.size < 381 || results.numPassedTests < 2633) throw new Error('Full test inventory below baseline')
+if (verified.size < 381 || results.numPassedTests < 2634) throw new Error('Full test inventory below baseline')
 process.stdout.write(`Verified ${results.numPassedTests} assertions across ${verified.size} files without skips\n`)
