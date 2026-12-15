@@ -1376,8 +1376,8 @@ makes it safe.
   359 ms to 25 ms; at 10 ms, from 3.2 s to 164 ms, and the whole tree from 32 s to 1.6 s.
   The reads go out as batches (`ContentAddressedStore.getTransferBodies`) through a store's
   `getMany` where it has one, so a host can serve a batch in a few ranged reads of its packs. Once
-  the answer has taken 16 nodes, a batch is about what its budget has left, plus an eighth
-  (LOG_SERVICE_CONTENT_READ_AHEAD_MAX, 1,024, at most): a 2 MiB answer is two or three batches. Each
+  the answer has taken 16 nodes, a batch is about what its budget has left, plus half as much
+  (LOG_SERVICE_CONTENT_READ_AHEAD_MAX, 1,024, at most): a 2 MiB answer is mostly two batches. Each
   node still has its own outcome. A batch call that fails is read again key by key.
   *Trusted:* nothing; every node is checked as before.
 - **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed

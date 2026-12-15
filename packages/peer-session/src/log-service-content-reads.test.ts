@@ -53,11 +53,11 @@ function batched(inner: MemoryBytesStore) {
   return { ...base, store, calls, state }
 }
 
-/** A shared image over 150 pages of 20 KiB (3 MiB, past one answer's budget), and a page log on a host reading it. */
+/** A shared image over 300 pages of 20 KiB (6 MiB, three answers' budget), and a page log on a host reading it. */
 async function hosted(options: { readonly batches?: true } = {}) {
   const inner = new MemoryBytesStore()
   const image = new ContentAddressedStore({ store: inner })
-  const pages = await Promise.all(Array.from({ length: 150 }, (_, i) => image.put(noise(i + 1, 20 * 1024), [], 'public')))
+  const pages = await Promise.all(Array.from({ length: 300 }, (_, i) => image.put(noise(i + 1, 20 * 1024), [], 'public')))
   // One page that compresses: stored as a frame, sent as it is stored
   const text = await image.put(utf8('compressible '.repeat(2000)), [], 'public')
   const root = await image.put(utf8('image'), [...pages, text].sort(), 'public')
@@ -100,12 +100,13 @@ describe('a content answer from a store a round trip away', () => {
     const expected = await oneByOne(inner, [root], true)
     // The same nodes, in the same order, cut off at the same node, with the bodies as stored
     expect(answer.nodes.map(n => n.hash)).toEqual(expected.nodes)
-    expect(answer.nodes.length).toBeLessThan(152)
+    expect(answer.nodes.length).toBeLessThan(302)
     for (const n of answer.nodes) expect(n.encoded).toEqual(await inner.get(`cas/pub/${n.hash}`))
-    // Each node read once, in parallel windows; past the cut-off at most one window more
+    // Each node read once, in parallel windows
     for (const n of answer.nodes) expect(shared.reads.get(`cas/pub/${n.hash}`)).toBe(1)
     expect([...shared.reads.values()].every(n => n === 1)).toBe(true)
-    expect(shared.reads.size).toBeLessThanOrEqual(answer.nodes.length + LOG_SERVICE_CONTENT_READ_AHEAD)
+    // past the cut-off, at most what the margin of a batch adds: half the nodes of the answer
+    expect(shared.reads.size).toBeLessThanOrEqual(answer.nodes.length * 3 / 2 + LOG_SERVICE_CONTENT_READ_AHEAD)
     expect(shared.most()).toBe(LOG_SERVICE_CONTENT_READ_AHEAD)
   })
 
@@ -149,7 +150,7 @@ describe('a content answer from a store a round trip away', () => {
     for (const n of answer.nodes) expect(keys).toContain(`cas/pub/${n.hash}`)
     expect(answer.nodes.length).toBeGreaterThan(90)
     expect(calls.length).toBeLessThanOrEqual(3)
-    expect(keys.length).toBeLessThanOrEqual(answer.nodes.length + LOG_SERVICE_CONTENT_READ_AHEAD)
+    expect(keys.length).toBeLessThanOrEqual(answer.nodes.length * 3 / 2 + LOG_SERVICE_CONTENT_READ_AHEAD)
     expect(shared.reads.size).toBe(0)
     // A batch call that fails whole: each of its keys is read alone, and the answer is the same
     state.failBatches = true

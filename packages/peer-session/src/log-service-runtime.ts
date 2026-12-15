@@ -3094,14 +3094,15 @@ export class LogService {
       // one call (`getMany`), while the answer is still made one node after another, so it is the
       // same nodes in the same order with the same cut-off. A batch is LOG_SERVICE_CONTENT_READ_AHEAD
       // nodes until the answer has taken that many; then what the budget has left, by the nodes
-      // taken so far, and an eighth more (at most LOG_SERVICE_CONTENT_READ_AHEAD_MAX), so a 2 MiB
-      // answer is two or three batches. A read the answer never reaches (past its budget) is
-      // dropped, its failure too.
+      // taken so far, and half as much again (at most LOG_SERVICE_CONTENT_READ_AHEAD_MAX), so a
+      // 2 MiB answer of nodes of varied sizes is mostly two batches (the margin is what a third
+      // round trip would cost). A read the answer never reaches (past its budget) is dropped, its
+      // failure too.
       const reads = new Map<string, Promise<Got>>()
       const readAhead = (upcoming: readonly string[], from: number) => {
         if (reads.has(upcoming[from]!)) return
         const left = nodes.length < LOG_SERVICE_CONTENT_READ_AHEAD ? LOG_SERVICE_CONTENT_READ_AHEAD
-          : Math.ceil(Math.min((LOG_SERVICE_CONTENT_BATCH_BYTES - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 9 / 8)
+          : Math.ceil(Math.min((LOG_SERVICE_CONTENT_BATCH_BYTES - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 3 / 2)
         const size = Math.min(LOG_SERVICE_CONTENT_READ_AHEAD_MAX, Math.max(LOG_SERVICE_CONTENT_READ_AHEAD, left))
         const batch: string[] = []
         for (let at = from; at < upcoming.length && batch.length < size; at++) {
