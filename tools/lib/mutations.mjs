@@ -4,8 +4,7 @@ import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-<<<<<<< HEAD
-const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 120, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 257 }
+const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 122, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 257 }
 /**
  * The Rust workspaces cases run in: a case's source and its suite (an integration test file) lie in
  * one, whose `package` (when set) holds the test.
@@ -35,11 +34,6 @@ export function selectCases(cases, { group, ids } = {}) {
   if (!chosen.length) throw new Error('Unknown or empty group: ' + group)
   return chosen
 }
-=======
-const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 122, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 257 }
-const rustSource = /^protocols\/(?:src|abi\/src)\/(?:[\w-]+\/)*[\w-]+\.rs$/u
-const rustSuite = /^protocols\/tests\/\w+\.rs$/u
->>>>>>> c91fe563 (A claim checked against another drive fetches that drive's entries along the paths the claimed run read, each node alone, never the drive's closure: validateWasiProcV3Reads faults on a node it lacks as one read alone (MissingContentNodesError), where a plain fault made the fold fetch the drive's root with all it links. A claim still answers a run over another drive whose reads match, without running it. Test in wasi-package-faults (a reader 113 KB -> 56 KB over a drive with a 48 KB file no run reads), 2 mutations)
 
 /** A case whose suite is a Rust integration test file runs through cargo, its test name the filter. */
 export const isCargoCase = c => typeof c.suite === 'string' && c.suite.endsWith('.rs')
