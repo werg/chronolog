@@ -7,6 +7,7 @@ import {
   computeBlobDagHash,
   contentResourceHashes,
   putBlobDag,
+  readBlobDag,
   tryDecodePackageNode,
   deflateRawDeterministic,
   inflateRawBounded,
@@ -30,7 +31,7 @@ import {
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
-import type { ProgramBuilds } from './program-builds.js'
+import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
@@ -426,8 +427,52 @@ async function compileV3Async(mod: CompiledV3Module): Promise<void> {
   try { mod.module ??= await mod.compiling } finally { mod.compiling = undefined }
 }
 
+/**
+ * A run's builds: what `find` answered, asked once per key before the program compiles (the
+ * attempt stops, the answer is loaded, and the run starts again, as for an asynchronous compile),
+ * and the builds it made, stored and handed to `built` when the run ends (`flush`). A taken
+ * build's bytes are what lowering and metering the source give, so the run's outcome, reads and
+ * fuel are the same, warm, cold or restored.
+ */
+class RunBuilds {
+  readonly #answers = new Map<string, Uint8Array | null>()
+  readonly #sources = new Map<string, string>()
+  readonly #made = new Map<string, Uint8Array>()
+  constructor(readonly builds: WasiProgramBuilds, readonly cas: ContentAddressedStore, readonly partition: CasPartition) {}
+
+  /** The build key of `bytes` (content `wasmHash`), and the build `find` gave for it, if any; asks first. */
+  take(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly bytes?: Uint8Array } {
+    let source = this.#sources.get(wasmHash)
+    if (source === undefined) this.#sources.set(wasmHash, source = bytesToHex(sha256Sync(bytes)))
+    const key = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
+    const answer = this.#answers.get(key)
+    if (answer === undefined) {
+      throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key)) }, () => { this.#answers.set(key, null) })
+    }
+    return answer === null ? { key } : { key, bytes: answer }
+  }
+
+  /** A stored build's bytes; none when there is none to take, or it cannot be read here (then it is built). */
+  async #load(key: string): Promise<Uint8Array | null> {
+    const root = await this.builds.find(key)
+    if (root === undefined) return null
+    try { return await readBlobDag(this.cas, root, this.partition) } catch { return null }
+  }
+
+  made(key: string, bytes: Uint8Array): void { this.#made.set(key, bytes) }
+
+  /** Store each build this run made and hand it to `built`. */
+  async flush(): Promise<void> {
+    for (const [key, bytes] of this.#made) {
+      const { hash } = await putBlobDag(this.cas, bytes, this.partition)
+      await this.builds.built(key, casRef(hash))
+    }
+    this.#made.clear()
+  }
+}
+
 function compileV3Module(
-  wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean,
+  wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds,
 ): CompiledV3Module {
   const key = `${wasmHash}:${maxMemoryBytes}:${allowExceptions}`
   const hit = compiledV3Cache.get(key)
@@ -440,17 +485,28 @@ function compileV3Module(
   // and no guest handler can catch a host failure. A dynamic main is always lowered, since its
   // side modules share its in-flight exception.
   const dynamic = isDynamicMain(bytes)
-  const lowered = dynamic ? lowerWasmExceptions(bytes, 'main') : allowExceptions ? lowerWasmExceptions(bytes) : bytes
-  const instrumented = instrumentWasmModule(lowered, {
-    allowWasiImports: true,
-    allowPagesImports: true,
-    allowProcImports: true,
-    memoryMaxBytes: maxMemoryBytes,
-    ...(dynamic ? { linking: 'main' as const } : {}),
-  })
-  // Refused before it is cached, so every run of it is refused alike, whichever engine would compile it.
-  assertWasmCompileBudget(instrumented.bytes)
-  const mod: CompiledV3Module = { bytes: instrumented.bytes, dynamic }
+  const lowering: WasiProcV3Lowering = dynamic ? 'main' : allowExceptions ? 'static' : 'none'
+  // A build kept beyond one run is taken instead of lowering and metering the source again.
+  const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)
+  let program: Uint8Array
+  if (stored?.bytes !== undefined) {
+    perfCount('wasi-proc-v3.build-taken')
+    program = stored.bytes
+  } else {
+    const lowered = lowering === 'main' ? lowerWasmExceptions(bytes, 'main') : lowering === 'static' ? lowerWasmExceptions(bytes) : bytes
+    program = instrumentWasmModule(lowered, {
+      allowWasiImports: true,
+      allowPagesImports: true,
+      allowProcImports: true,
+      memoryMaxBytes: maxMemoryBytes,
+      ...(dynamic ? { linking: 'main' as const } : {}),
+    }).bytes
+  }
+  // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
+  // would compile it, and with a build taken or made.
+  assertWasmCompileBudget(program)
+  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
+  const mod: CompiledV3Module = { bytes: program, dynamic }
   if (compiledV3Cache.size >= MAX_COMPILED_CACHE) {
     const oldest = compiledV3Cache.keys().next().value
     if (oldest !== undefined) compiledV3Cache.delete(oldest)
@@ -1143,6 +1199,11 @@ export interface ExecuteWasiProcV3Options {
   /** Side module builds kept beyond one run, for a continuation's `dlopen` (`ProgramBuilds`). */
   readonly builds?: ProgramBuilds
   /**
+   * One-shot builds kept beyond one run (`WasiProgramBuilds`): a program this device lowered and
+   * metered before is taken instead of doing it again. Without it, builds last only in memory.
+   */
+  readonly programBuilds?: WasiProgramBuilds
+  /**
    * How a quantum of a resident program resumes from its checkpoint's memory (`lazy`, the default,
    * or `eager`): the host's choice, with the same outputs, reads and fuel (docs/LAZY_MEMORY.md).
    */
@@ -1208,6 +1269,8 @@ interface SharedProcState {
   readonly zkVerifier: WasiProcessReceiptVerifier | undefined
   /** Whether the run may load it on its first call (`ZkVerifierPendingError`). */
   readonly zkLoadable: boolean
+  /** One-shot builds kept beyond the run, when the caller keeps them. */
+  readonly builds: RunBuilds | undefined
 }
 
 /** The first `zk_verify` of a run that may load the verifier: load it and run the attempt again. */
@@ -1385,7 +1448,7 @@ function runSingleWasmInstance(
     if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return {
-      mod: compileV3Module(computeBlobDagHash(bytes), bytes, shared.descriptor.maxMemoryBytes, shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1),
+      mod: compileV3Module(computeBlobDagHash(bytes), bytes, shared.descriptor.maxMemoryBytes, shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, shared.builds),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
     }
@@ -2136,12 +2199,23 @@ function runSingleWasmInstance(
   }
 }
 
-export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{
+export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<WasiProcV3RunResult> {
+  const builds = options.programBuilds === undefined ? undefined : new RunBuilds(options.programBuilds, options.cas, options.partition)
+  const result = await runWasiProcV3(options, builds)
+  // The builds a run made are kept once it ends, whatever its outcome: each is what lowering and
+  // metering its source give.
+  await builds?.flush()
+  return result
+}
+
+type WasiProcV3RunResult = {
   readonly output: JsonValue
   readonly reads: WasiProcV3Reads
   /** For a quantum of a resident program: the memory pages it touched (advice, never in the output). */
   readonly workingSet?: QuantumWorkingSet
-}> {
+}
+
+async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined): Promise<WasiProcV3RunResult> {
   const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
   const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
   // Quantum output can depend on whether a drive is mounted even without a committed lookup.
@@ -2170,7 +2244,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     // Its package's limits apply as in a one-shot run.
     const child = (hash: string, bytes: Uint8Array, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
       const memory = wasiProgramMemory(descriptor, limits)
-      const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1)
+      const mod = compileV3Module(hash, bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds)
       return {
         module: v3Module(mod), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
@@ -2246,7 +2320,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       })
       const memory = wasiProgramMemory(descriptor, exec.limits)
       const resolved: ResolvedProgram = {
-        mod: compileV3Module(exec.wasmHash, exec.bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1),
+        mod: compileV3Module(exec.wasmHash, exec.bytes, memory, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1, builds),
         defaults: exec.toolEnv ?? {},
         memory,
         ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
@@ -2294,6 +2368,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           onMissing,
           zkVerifier,
           zkLoadable: options.zkVerifier !== undefined,
+          builds,
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0])

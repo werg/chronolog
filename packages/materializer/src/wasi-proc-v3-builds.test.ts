@@ -1,0 +1,175 @@
+// One-shot builds (`WasiProgramBuilds`): a program a one-shot run lowered and metered is kept as a
+// build, and a later run whose memory cache is cold (a new worker, a reload) takes it instead of
+// doing that work again. What `find` may give is the session's rule (log-side-builds.test.ts): here
+// a store answers it. The outcome, reads and fuel are the same cold, warm and restored, with or
+// without builds; a build that cannot be read is built again; a program over the compile budget is
+// refused alike, and its build is never kept.
+import binaryen from 'binaryen'
+import { readFileSync } from 'node:fs'
+import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
+import { afterEach, describe, expect, it } from 'vitest'
+import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
+import { HOST_READS } from './reducer-host.js'
+import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
+import { instrumentWasmModule } from './wasm-instrumentation.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
+import { WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
+import {
+  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1,
+  WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+} from './wasi-proc-v3.js'
+
+const MEMORY = 4 * 1024 * 1024
+const FUEL = 50_000_000
+
+function wasm(wat: string): Uint8Array {
+  const module = binaryen.parseText(wat)
+  try {
+    expect(module.validate()).toBe(1)
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
+
+/** Counts to 1,000 and prints `ok`. */
+const counter = wasm(`(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "ok\\n")
+  (func (export "_start") (local $i i32)
+    (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 1000))))
+    (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+/** The C++ fixture that throws and catches (lowered as `static`). */
+const cxx = new Uint8Array(readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url)))
+
+/** A store's builds, with what was asked of it. */
+function store(): WasiProgramBuilds & { readonly kept: Map<string, string>; readonly asked: string[]; readonly builtKeys: string[] } {
+  const kept = new Map<string, string>()
+  const asked: string[] = []
+  const builtKeys: string[] = []
+  return {
+    kept, asked, builtKeys,
+    find(key) { asked.push(key); return kept.get(key)?.slice('cas:sha256-'.length) },
+    built(key, programRef) { builtKeys.push(key); kept.set(key, programRef) },
+  }
+}
+
+async function runOf(cas: ContentAddressedStore, program: Uint8Array, { exceptions = false, builds }: { exceptions?: boolean; builds?: WasiProgramBuilds } = {}) {
+  const descriptor: WasiProcV3Descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, program)).hash),
+    maxMemoryBytes: MEMORY, maxFuel: FUEL, ...(exceptions ? { exceptions: WASI_PROC_V3_EXCEPTIONS_V1 } : {}),
+  }
+  return executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { args: ['p'], stdin: '123456' }, ...(builds === undefined ? {} : { programBuilds: builds }) })
+}
+
+const cold = () => { clearCompiledWasiProcV3Modules(); clearPureWasiProcV3Memo() }
+afterEach(cold)
+
+describe('one-shot builds', () => {
+  it('keeps a run\'s build, and a later cold run takes it: the same outcome, reads and fuel, cold, warm and restored', async () => {
+    for (const [program, exceptions, lowering] of [[counter, false, 'none'], [cxx, true, 'static']] as const) {
+      const bytes = new MemoryBytesStore()
+      const builds = store()
+      cold()
+      const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), program, { exceptions })
+      expect(plain.output).toMatchObject({ exitCode: 0 })
+      cold()
+      const first = await runOf(new ContentAddressedStore({ store: bytes }), program, { exceptions, builds })
+      expect(first).toEqual(plain)
+      const key = wasiProcV3BuildKey(bytesToHex(sha256Sync(program)), { maxMemoryBytes: MEMORY, lowering })
+      expect(builds.builtKeys).toEqual([key])
+      // The build is the source lowered and metered, as the run compiles it.
+      const lowered = lowering === 'static' ? lowerWasmExceptions(program) : program
+      const made = instrumentWasmModule(lowered, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+      const reopened = new ContentAddressedStore({ store: bytes })
+      expect(await readBlobDag(reopened, builds.kept.get(key)!.slice('cas:sha256-'.length))).toEqual(made)
+      // Warm: the memory cache answers, and the store is not asked.
+      const asked = builds.asked.length
+      expect(await runOf(reopened, program, { exceptions, builds })).toEqual(plain)
+      expect(builds.asked.length).toBe(asked)
+      // Restored: a cold cache over the reopened store takes the build.
+      cold()
+      resetPerfCounters()
+      expect(await runOf(new ContentAddressedStore({ store: bytes }), program, { exceptions, builds })).toEqual(plain)
+      expect(perfCounters()['wasi-proc-v3.build-taken']).toBe(1)
+      expect(builds.builtKeys).toEqual([key])
+    }
+  })
+
+  it('builds again a build the store names but cannot give, to the same outcome', async () => {
+    const builds = store()
+    const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter)
+    cold()
+    const key = wasiProcV3BuildKey(bytesToHex(sha256Sync(counter)), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    // Another device's build, which this one never received.
+    builds.kept.set(key, `cas:sha256-${'ab'.repeat(32)}`)
+    resetPerfCounters()
+    expect(await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter, { builds })).toEqual(plain)
+    expect(perfCounters()['wasi-proc-v3.build-taken']).toBeUndefined()
+    expect(builds.builtKeys).toEqual([key])
+    expect(builds.kept.get(key)).not.toBe(`cas:sha256-${'ab'.repeat(32)}`)
+    // A build whose root arrived without its chunks: the same.
+    cold()
+    const elsewhere = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { hash } = await putBlobDag(elsewhere, new Uint8Array(3 * 65_536).fill(7))
+    const root = (await elsewhere.get(hash, 'public'))!
+    const partial = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    expect(await partial.put(root.bytes, root.links, 'public')).toBe(hash)
+    builds.kept.set(key, casRef(hash))
+    expect(await runOf(partial, counter, { builds })).toEqual(plain)
+    expect(builds.kept.get(key)).not.toBe(casRef(hash))
+  })
+
+  it('refuses a program over the compile budget alike, cold or with a stored build, and never keeps its build', async () => {
+    // One function (exported as _start) with locals x blocks just over the budget, written by hand.
+    const leb = (n: number): number[] => { const out: number[] = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; out.push(b) } while (n); return out }
+    const section = (id: number, body: number[]) => [id, ...leb(body.length), ...body]
+    const locals = 5000
+    const body = [1, ...leb(locals), 0x7f]
+    for (let i = 0; i < Math.ceil(WASM_COMPILE_BUDGET / locals) + 1; i++) body.push(0x02, 0x40, 0x0b)
+    body.push(0x0b)
+    const heavy = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...section(1, [1, 0x60, 0, 0]), ...section(3, [1, 0]),
+      ...section(5, [1, 0, 1]), ...section(7, [2, 6, ...utf8('_start'), 0, 0, 6, ...utf8('memory'), 2, 0]), ...section(10, [1, ...leb(body.length), ...body])])
+    const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), heavy)
+    expect((plain.output as { rejected?: string }).rejected).toMatch(/^wasi:module_too_complex:/u)
+    cold()
+    const builds = store()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    expect(await runOf(cas, heavy, { builds })).toEqual(plain)
+    expect(builds.builtKeys).toEqual([])
+    // A stored build over the budget (made before the budget changed, say) is refused the same.
+    cold()
+    const key = wasiProcV3BuildKey(bytesToHex(sha256Sync(heavy)), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    const made = instrumentWasmModule(heavy, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+    builds.kept.set(key, casRef((await putBlobDag(cas, made)).hash))
+    expect(await runOf(cas, heavy, { builds })).toEqual(plain)
+    expect(builds.builtKeys).toEqual([])
+  })
+
+  it('pins a build\'s bytes: a change to lowering or metering that changes them needs a new WASI_PROC_V3_BUILDER', () => {
+    const made = instrumentWasmModule(counter, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+    expect(bytesToHex(sha256Sync(made)), 'bump WASI_PROC_V3_BUILDER, then this digest').toBe(PINNED_BUILD)
+  })
+
+  it('asks the session from a reducer worker: find, then built, under the session\'s rules', async () => {
+    const kept = new Map<string, string>()
+    const session: ProgramBuilds = {
+      find: key => kept.get(key)?.slice('cas:sha256-'.length),
+      built: (key, programRef, format) => { expect(format).toBe(WASI_PROC_V3_BUILD_FORMAT); kept.set(key, programRef) },
+      claims: () => [],
+    }
+    const job = { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), programBuilds: wasiProgramBuilds(session) }
+    expect(HOST_READS.programBuild.offered({ job })).toBe(true)
+    expect(HOST_READS.programBuild.offered({ job: { cas: job.cas } })).toBe(false)
+    const reads = new HostReads(async read => ({ value: await HOST_READS.programBuild.serve({ job }, read.payload as never) }))
+    const worker = JOB_READ_PROXIES.programBuild(reads).programBuilds!
+    const key = 'c'.repeat(64)
+    expect(await worker.find(key)).toBeUndefined()
+    await worker.built(key, `cas:sha256-${'d'.repeat(64)}`)
+    expect(kept.get(key)).toBe(`cas:sha256-${'d'.repeat(64)}`)
+    expect(await worker.find(key)).toBe('d'.repeat(64))
+  })
+})
+
+const PINNED_BUILD = 'd6ca87d509a235d735f12d107847962d053bdb79bb0be256439a17e0554248b2'

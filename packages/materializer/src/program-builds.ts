@@ -70,6 +70,46 @@ export function continuationBuildKey(sourceHash: string, options: WasmContinuati
   })
 }
 
+/**
+ * A one-shot program as `executeWasiProcV3` runs it: the source with its exception handling lowered
+ * (`lowering`: none, `static`, or `main` for a dynamic main) and metered (`instrumentWasmModule`).
+ */
+export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v1' as const
+/**
+ * What lowers and meters a one-shot program. A change to either that changes a program's bytes is
+ * another builder: bump it, or a device would take the builds it kept under the old one
+ * (`wasi-proc-v3-builds.test.ts` pins a build's bytes).
+ */
+export const WASI_PROC_V3_BUILDER = 'chronolog-wasi-proc-v3-builder/v1' as const
+export type WasiProcV3Lowering = 'none' | 'static' | 'main'
+
+/** The key of the one-shot build of the source with hash `sourceHash` (hex SHA-256), under the memory cap `maxMemoryBytes`. */
+export function wasiProcV3BuildKey(sourceHash: string, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): string {
+  return buildKey({
+    format: WASI_PROC_V3_BUILD_FORMAT, source: sourceHash,
+    profile: { builder: WASI_PROC_V3_BUILDER, lowering: options.lowering },
+    limits: { maxMemoryBytes: options.maxMemoryBytes },
+  })
+}
+
+/**
+ * One-shot builds kept beyond one run (`WASI_PROC_V3_BUILD_FORMAT`, `wasiProcV3BuildKey`), under
+ * the session's `ProgramBuilds` rules: `find` gives only this device's own build, or, under a
+ * trusting policy, the one enough trusted signers claimed alike (never another peer's otherwise),
+ * and `built` keeps, and may claim, one made here. On a reducer worker both ask the session.
+ */
+export interface WasiProgramBuilds {
+  /** The stored build (its blob root hash) for a build key, when one may be taken. */
+  find(key: string): string | undefined | Promise<string | undefined>
+  /** The run built `key`, stored as `programRef` (`cas:sha256-<root>`). */
+  built(key: string, programRef: string): void | Promise<void>
+}
+
+/** `builds`' one-shot builds (`WasiProgramBuilds`). */
+export function wasiProgramBuilds(builds: ProgramBuilds): WasiProgramBuilds {
+  return { find: key => builds.find(key), built: (key, programRef) => builds.built(key, programRef, WASI_PROC_V3_BUILD_FORMAT) }
+}
+
 /** The key of side module `sideHash`'s build for `main`: its limits and profile. */
 export function sideBuildKey(main: WasmContinuationProgram, sideHash: string): string {
   return continuationBuildKey(sideHash, sideCompileOptions(main))

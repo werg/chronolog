@@ -101,12 +101,25 @@ export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads
 })
 
 /** The job-side proxy of each job host-read kind: the `DerivationJobEnv` field it stands in for. */
-export const JOB_READ_PROXIES: { readonly [K in 'topicQuery']: (reads: HostReads) => Partial<DerivationJobEnv> } = Object.freeze({
+export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild']: (reads: HostReads) => Partial<DerivationJobEnv> } = Object.freeze({
   topicQuery: (reads: HostReads): Partial<DerivationJobEnv> => ({
     queryTopic: async (topic: string, query: JsonValue) => {
       const reply = await reads.load({ kind: 'topicQuery', payload: { topic, query } })
       if ('error' in reply) throw fromWireError(reply.error)
       return reply.value as { readonly value?: JsonValue; readonly error?: string }
+    },
+  }),
+  programBuild: (reads: HostReads): Partial<DerivationJobEnv> => ({
+    programBuilds: {
+      find: async (key: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key } })
+        if ('error' in reply) throw fromWireError(reply.error)
+        return typeof reply.value === 'string' ? reply.value : undefined
+      },
+      built: async (key: string, programRef: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef } })
+        if ('error' in reply) throw fromWireError(reply.error)
+      },
     },
   }),
 })

@@ -20,7 +20,7 @@ import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type Deriv
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
-import type { ProgramBuilds } from './program-builds.js'
+import { wasiProgramBuilds, type ProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
@@ -1290,7 +1290,9 @@ export class DerivationTable implements DeriveHost {
    */
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
     const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
-    const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run) }
+    // One-shot builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
+    const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
+      ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds) }) }
     if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(await this.#forWorker(job), env)
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
@@ -1303,7 +1305,8 @@ export class DerivationTable implements DeriveHost {
 
   /**
    * `job` as a worker takes it: with the verifier itself, not its loader (loaded here first). A
-   * worker keeps no builds: it compiles a side module itself, to the same result.
+   * worker keeps no side module builds: it compiles a side module itself, to the same result. It
+   * asks the session for one-shot builds (`programBuild` host reads).
    */
   async #forWorker(job: DerivationJob): Promise<DerivationJob> {
     return job.kind === 'wasi-proc-v3' && this.#zkVerifier !== undefined ? { ...job, zkVerifier: await this.#zkVerifier() } : job

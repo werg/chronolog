@@ -203,6 +203,10 @@ export type FromWorker =
  *   and the call runs again.
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
+ * - `programBuild`: a WASI derivation job's one-shot builds (`WasiProgramBuilds`): with `key` alone,
+ *   the session's `find(key)`; with `programRef` too, `built(key, programRef)`. The build's bytes
+ *   are among the job's durable writes, stored when it answers; a build whose bytes never arrived
+ *   cannot be read, so it is not taken but built again.
  * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
  *   (`builtins.load`), so its state and load progress show where the application looks.
  * The worker keeps each answer for the rest of the call. Only the final attempt's meter and result
@@ -213,6 +217,7 @@ export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
   readonly localView: { readonly domain: string; readonly view: string; readonly key: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
+  readonly programBuild: { readonly key: string; readonly programRef?: string }
   readonly builtin: { readonly builtin: 'chronolog:machine' }
 }
 export type HostReadKind = keyof HostReadPayloads
@@ -276,6 +281,16 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
     async serve({ job }: HostReadContext, { topic, query }: HostReadPayloads['topicQuery']): Promise<unknown> {
       if (job?.queryTopic === undefined) throw new Error('WASI_LOG_QUERY_UNAVAILABLE')
       return job.queryTopic(topic, query)
+    },
+  },
+  programBuild: {
+    offered: (context: HostReadContext): boolean => context.job?.programBuilds !== undefined,
+    async serve({ job }: HostReadContext, { key, programRef }: HostReadPayloads['programBuild']): Promise<unknown> {
+      const builds = job?.programBuilds
+      if (builds === undefined) return undefined
+      if (programRef === undefined) return (await builds.find(key)) ?? null
+      await builds.built(key, programRef)
+      return null
     },
   },
   builtin: {

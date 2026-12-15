@@ -12,7 +12,7 @@ import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import type { QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { WasiProcessDescriptor } from './wasi-process-derivation.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
-import type { ProgramBuilds } from './program-builds.js'
+import type { ProgramBuilds, WasiProgramBuilds } from './program-builds.js'
 
 /** One derivation run: plain data (it is posted to a reducer worker as it is). */
 export type DerivationJob =
@@ -49,6 +49,8 @@ export interface DerivationJobEnv {
   readonly zkVerifier?: () => Promise<WasiProcessVerifierSource>
   /** On this thread only: side module builds kept beyond one run (`ProgramBuilds`). */
   readonly builds?: ProgramBuilds
+  /** One-shot builds kept beyond one run (`WasiProgramBuilds`; host reads on a reducer worker). */
+  readonly programBuilds?: WasiProgramBuilds
   /** On this thread only: fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
 }
@@ -84,6 +86,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(job.auditMode === undefined ? {} : { auditMode: job.auditMode }),
       ...(job.zkVerifier !== undefined ? { zkVerifier: job.zkVerifier } : env.zkVerifier !== undefined ? { zkVerifier: env.zkVerifier } : {}),
       ...(env.builds === undefined ? {} : { builds: env.builds }),
+      ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
     })
