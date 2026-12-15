@@ -9,6 +9,7 @@ import { assertCanonicalCbor, base64ToBytes, perfCount, bytesToBase64, bytesToHe
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
+  CasMissingNodeError,
   casRef,
   MerklePageFile,
   prefetchMerklePages,
@@ -80,6 +81,7 @@ export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program
 const CONTINUATION_ENTRIES_LIMITS = { maxBytes: 16 * 1024 * 1024, maxNodes: 2_097_152, maxDepth: 4 } as const
 export const MAX_CONTINUATION_ENTRIES = 262_144
 const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 'f32', 'f64'])
+export const WASM_LINKED_HOST_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v2' as const
 export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v1' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
@@ -191,8 +193,12 @@ interface StoredTerminal {
   readonly breaks: readonly number[]
 }
 
+// The host snapshot includes open file contents. Keep the 64 KiB checkpoint
+// envelope and every existing small checkpoint, and page large snapshots as blobs.
+const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 8192, maxDepth: 31 }
+
 interface StoredMerkleCheckpoint {
-  readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
+  readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT | typeof WASM_LINKED_HOST_CHECKPOINT_FORMAT
   readonly commitment: string
   readonly entry: string
   readonly argsBase64: string
@@ -213,6 +219,7 @@ interface StoredMerkleCheckpoint {
   /** The process's `/tmp` (`chronolog-proc-tmp/v1`), when it holds anything. */
   readonly tmpRoot?: string
   readonly wasiState?: StoredWasiHostState
+  readonly wasiStateRoot?: string
 }
 
 /** A child a sliced job started as a process of its own: the process tree runs it. */
@@ -2907,7 +2914,8 @@ async function runQuantum(
     const ckptNode = await cas.get(ckptHash, partition)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
-    if (ckpt.format !== WASM_MERKLE_CHECKPOINT_FORMAT || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
+    const expectedFormat = ckpt.wasiStateRoot === undefined ? WASM_MERKLE_CHECKPOINT_FORMAT : WASM_LINKED_HOST_CHECKPOINT_FORMAT
+    if (ckpt.format !== expectedFormat || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     prevMemoryRoot = ckpt.memoryRoot
@@ -2930,6 +2938,28 @@ async function runQuantum(
     }
     prevFuelUsed = BigInt(ckpt.cumulativeFuelUsed)
     prevWasiState = ckpt.wasiState
+    if (ckpt.wasiStateRoot !== undefined) {
+      const invalid = { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+      if (prevWasiState !== undefined || typeof ckpt.wasiStateRoot !== 'string' || !CAS_REF_RE.test(ckpt.wasiStateRoot)) return invalid
+      const root = parseCasRef(ckpt.wasiStateRoot)
+      if (!ckptNode.links.includes(root)) return invalid
+      let bytes: Uint8Array | null
+      try {
+        bytes = await readBlobDag(cas, root, partition, { canonical: true, maxBytes: HOST_STATE_LIMITS.maxBytes })
+      } catch (error) {
+        if (error instanceof CasMissingNodeError) return missingInTree(root)(error.hash)
+        if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return invalid
+        throw error
+      }
+      if (bytes === null) return missingInTree(root)(root)
+      try {
+        const text = decodeUtf8(bytes)
+        const state = JSON.parse(text) as StoredWasiHostState
+        if (!Array.isArray(state.args) || !Array.isArray(state.inbox) || typeof state.cwd !== 'string' ||
+            canonicalJson(state as unknown as JsonValue, HOST_STATE_LIMITS) !== text) return invalid
+        prevWasiState = state
+      } catch { return invalid }
+    }
     if (ckpt.tmpRoot !== undefined) {
       const restored = typeof ckpt.tmpRoot === 'string' && CAS_REF_RE.test(ckpt.tmpRoot)
         ? await readProcTmp(cas, ckpt.tmpRoot, partition, options.descriptorMaxMemoryBytes) : null
@@ -3199,8 +3229,19 @@ async function runQuantum(
       ...(tmpRoot !== undefined ? { tmpRoot } : {}),
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
-    const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)),
-      [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])], partition)
+    const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
+    let encoded = utf8(canonicalJson(stored as unknown as JsonValue, {
+      maxBytes: HOST_STATE_LIMITS.maxBytes + 65_536, maxNodes: 8192, maxDepth: 32,
+    }))
+    if (encoded.byteLength > 65_536) {
+      if (!stored.wasiState) throw new Error('WASI_CHECKPOINT_HEADER_TOO_LARGE')
+      const { wasiState, ...header } = stored
+      const bytes = utf8(canonicalJson(wasiState as unknown as JsonValue, HOST_STATE_LIMITS))
+      const { hash } = await putBlobDag(cas, bytes, partition)
+      links.push(hash)
+      encoded = utf8(canonicalJson({ ...header, format: WASM_LINKED_HOST_CHECKPOINT_FORMAT, wasiStateRoot: casRef(hash) }))
+    }
+    const ckptHash = await cas.put(encoded, links, partition)
     const blobs: Uint8Array[] = []
     const commands = wasiHost?.stagedCommands(blobs) ?? []
     for (const blob of blobs) await putBlobDag(cas, blob, partition)

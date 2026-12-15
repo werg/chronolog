@@ -119,3 +119,7 @@ These modules are refused:
 - a main without the exports listed above
 
 A one-shot run or a process that never calls `dlopen` is unaffected.
+
+### Large WASI host snapshots
+
+An open drive file can outlive a change to its path. A suspended process keeps the contents it opened. Checkpoint records up to 65,536 bytes keep their existing inline encoding. If the record would exceed that limit, the process stores the canonical JSON of its WASI host state in a linked blob in the same partition. The v2 checkpoint names that blob in `wasiStateRoot` in place of `wasiState`. The reader verifies the link, the canonical blob layout and the canonical JSON, with a 64 MiB limit on this snapshot. Earlier readers need an update before resuming the new large checkpoints.

@@ -99,6 +99,26 @@ it.each(['public', 'private'] as const)('reads committed %s files in a suspended
   expect(second.output).toMatchObject({ status: 'exited', stdout: 'AB', commands: [] })
 })
 
+it('restores a large open file from a linked checkpoint after the drive changes', async () => {
+  const { cas, drive, run } = await fixture(`${check(open(64, 11))} ${wait} ${read.slice(read.indexOf('(i32.store'))}`)
+  const initial = drive('A'.repeat(100_000))
+  const first = await run(initial)
+  expect(first.output).toMatchObject({ status: 'suspended' })
+  const { checkpointRoot } = first.output as { checkpointRoot: string }
+  const node = (await cas.get(checkpointRoot.slice('cas:sha256-'.length), 'public'))!
+  const checkpoint = JSON.parse(decodeUtf8(node.bytes))
+  expect(checkpoint.format).toBe('chronolog-wasm-merkle-checkpoint/v2')
+  expect(node.bytes.length).toBeLessThan(65_536)
+  expect(node.links).toContain(checkpoint.wasiStateRoot.slice('cas:sha256-'.length))
+  expect(await run(initial)).toEqual(first)
+  const resume = { checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] }
+  const changed = drive('B')
+  const second = await run(changed, resume)
+  expect(second.output).toMatchObject({ status: 'exited', stdout: 'A', commands: [] })
+  const bad = await cas.put(utf8(JSON.stringify({ ...checkpoint, wasiStateRoot: 'bad' })), node.links, 'public')
+  expect((await run(changed, { ...resume, checkpointRoot: casRef(bad) })).output).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
+})
+
 it('does not reuse a drive-less pure memo for a mounted quantum with the same derivation hash', async () => {
   const { cas, descriptor, drive } = await fixture(read)
   const run = (context: JsonValue) => executeWasiProcV3({
