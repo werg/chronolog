@@ -70,7 +70,7 @@
   "packages/materializer/src/wasi-proc-v3-quantum.test.ts": 25,
   "packages/materializer/src/wasi-proc-v3-run-io.test.ts": 6,
   "packages/materializer/src/wasi-proc-v3-terminal.test.ts": 3,
-  "packages/materializer/src/wasi-proc-v3-tmp.test.ts": 7,
+  "packages/materializer/src/wasi-proc-v3-tmp.test.ts": 8,
   "packages/materializer/src/wasi-proc-v3.test.ts": 18,
   "packages/materializer/src/wasi-process-derive.test.ts": 35,
   "packages/materializer/src/wasi-process-jet-sources.test.ts": 1,

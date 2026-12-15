@@ -1971,7 +1971,16 @@ function buildQuantumWasiHost(init: {
     },
     // The drive keeps no times a process can set.
     fd_filestat_set_times: () => 58, // ENOTSUP
-    path_filestat_set_times: () => 58,
+    // Build tools touch unpacked directories. Temporary timestamps, like the
+    // one-shot runtime's, are normalized to zero and never read a wall clock.
+    path_filestat_set_times: (dirFd: number, flags: number, ptr: number, len: number, _atime: bigint, _mtime: bigint, times: number) => {
+      const full = resolveRel(dirFd, ptr, len)
+      if (full === null) return 28
+      const path = tmpSub(full)
+      if (path === null) return 58 // The drive and packages still refuse timestamp changes.
+      if ((flags & ~1) || (times & ~15) || (times & 3) === 3 || (times & 12) === 12) return 28
+      return tmpStat(path) === null ? 44 : 0
+    },
     fd_tell: (fd: number, outPtr: number) => {
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return 8

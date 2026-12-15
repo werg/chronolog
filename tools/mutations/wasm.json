@@ -272,6 +272,14 @@
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   },
   {
+    "id": "wasm-tmp-touch-absent",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "return tmpStat(path) === null ? 44 : 0",
+    "replace": "return 0",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "accepts timestamp hints for existing temporary build paths only and keeps their times zero"
+  },
+  {
     "id": "wasm-tmp-manifest-unbounded",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
     "find": "const TMP_MANIFEST_LIMITS = { maxBytes: 1024 * 1024,",

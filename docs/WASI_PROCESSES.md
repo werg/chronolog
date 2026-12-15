@@ -464,6 +464,10 @@ A larger manifest cannot be checkpointed (`wasi:run_failed`). Older readers that
 the event limit cannot resume manifests over 64 KiB or 8,192 nodes. The encoding of
 previously accepted manifests stays identical.
 
+Build tools can touch existing temporary paths with `path_filestat_set_times`.
+Temporary timestamps remain fixed at zero. Missing paths and invalid flags are refused.
+The call does not mutate drive or package metadata.
+
 All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`: a write that would take
 it past that answers `NOSPC` and writes nothing. A process whose environment names no `HOME` gets
 `HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)
