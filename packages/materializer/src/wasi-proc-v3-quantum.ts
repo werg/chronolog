@@ -11,6 +11,7 @@ import {
   casRef,
   MerklePageFile,
   prefetchMerklePages,
+  computeBlobDagHash,
   openBlobDagSync,
   parseCasRef,
   putBlobDag,
@@ -22,7 +23,8 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
+  digestStr, DRIVE_FILE_LIST_MAX_FILES, DRIVE_INLINE_WRITE_BYTES, driveFileList, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
+  missingInTree, openCommittedVfsFile, PackageMounts,
   readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
@@ -858,7 +860,8 @@ function buildQuantumWasiHost(init: {
   readonly waitTimeoutMs: () => number | null
   readonly snapshotState: () => StoredWasiHostState
   readonly flushOpenFiles: () => void
-  readonly stagedCommands: () => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
+  /** The drive writes of this step; `blobs` receives what they name that the answer stores. */
+  readonly stagedCommands: (blobs: Uint8Array[]) => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly stdoutText: () => string
   readonly stdoutDeltaText: () => string
   readonly stderrText: () => string
@@ -900,6 +903,11 @@ function buildQuantumWasiHost(init: {
   const quantumWritten = new Map<string, Uint8Array>()
   const quantumDeleted = new Set<string>()
   const quantumDirs = new Set<string>()
+  // Files this step put on the drive by reference (`/dev/chronolog` `link`), each staged with the
+  // others of its link as one `writeTree`: `links` holds each link's directory, `group` its index.
+  const links: string[] = []
+  const linked = new Map<string, { readonly ref: string; readonly size: number; readonly group: number }>()
+  const linkedDirs = new Set<string>()
   const onMissingCas = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
   const committed = new Map<string, VfsEntry | null>()
   const lookup = (sub: string): VfsEntry | null => {
@@ -916,7 +924,13 @@ function buildQuantumWasiHost(init: {
     if (deleted.has(sub)) return null
     const bytes = overlay.get(sub)
     if (bytes !== undefined) return { kind: 'file', path: sub, size: bytes.byteLength }
+    const link = linked.get(sub)
+    if (link !== undefined) return { kind: 'file', path: sub, size: link.size, ref: link.ref }
     if (overlayDirs.has(sub)) return { kind: 'dir', path: sub }
+    if (linkedDirs.has(sub)) {
+      const entry = lookup(sub)
+      return entry?.kind === 'dir' ? entry : { kind: 'dir', path: sub }
+    }
     return lookup(sub)
   }
   const fileType = (kind: VfsEntry['kind']): number => kind === 'dir' ? 3 : kind === 'symlink' ? 7 : 4
@@ -1811,6 +1825,7 @@ function buildQuantumWasiHost(init: {
       if (entry === null) return 44
       if (entry.kind === 'dir') return 31
       overlay.delete(sub)
+      linked.delete(sub)
       deleted.add(sub)
       quantumWritten.delete(sub)
       const wasPresent = treeRoot === null ? Object.hasOwn(init.state.overlayFiles, sub) : lookup(sub) !== null
@@ -1847,7 +1862,7 @@ function buildQuantumWasiHost(init: {
           for (const name of committedNames) names.add(name)
         }
         const prefix = sub === '/' ? '/' : sub + '/'
-        for (const path of [...overlay.keys(), ...overlayDirs]) {
+        for (const path of [...overlay.keys(), ...overlayDirs, ...linked.keys(), ...linkedDirs]) {
           const name = path.slice(prefix.length)
           if (path.startsWith(prefix) && name && !name.includes('/')) names.add(name)
         }
@@ -1974,8 +1989,49 @@ function buildQuantumWasiHost(init: {
   const STAGE_ERRORS: Readonly<Record<number, string>> = {
     [-1]: 'chronolog:invalid_request', [-2]: 'db:invalid_topic', [-3]: CHRONOLOG_DEVICE_UNAUTHORIZED, [-4]: 'chronolog:too_many_writes',
   }
+  // `link`: every file below a `/pkg` directory, put below a drive directory by reference. The
+  // files are this process's at once; the step stages them as one `writeTree`, so neither their
+  // bytes nor a command per file enter its output.
+  const linkFiles = (request: Readonly<Record<string, JsonValue>>): ChronologDeviceReply => {
+    const { from, to } = request
+    if (typeof from !== 'string' || typeof to !== 'string' || Object.keys(request).some(k => k !== 'from' && k !== 'to')) return { error: STAGE_ERRORS[-1]! }
+    const source = normVfsPath(from) === from ? pkgSub(from) : null
+    const files = source === null || source === '/' ? null : init.packages.filesBelow(source)
+    if (files === null) return { error: 'link:no_source' }
+    // Linked files are read back from the drive in later steps: a run without a drive tree (whose
+    // writes its checkpoint carries) has none to link into.
+    if (treeRoot === null) return { error: 'chronolog:unavailable' }
+    const base = normVfsPath(to) === to && allowed(to) ? stripMnt(to) : null
+    if (base === null || base === '/') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    if (files.length > DRIVE_FILE_LIST_MAX_FILES) return { error: 'link:too_many_files' }
+    // A host call for each file, and the bytes of its path.
+    for (const file of files) chargeCall(utf8(file.path).byteLength)
+    // The directory is one, or is made with those above it that are missing.
+    const missing: string[] = []
+    for (let p: string | null = base; p !== null; p = p === '/' ? null : p.slice(0, p.lastIndexOf('/')) || '/') {
+      const entry = stat(p)
+      if (entry === null) missing.push(p)
+      else if (entry.kind !== 'dir') return { error: 'link:not_a_directory' }
+      else break
+    }
+    for (const p of missing) linkedDirs.add(p)
+    const group = links.push(base) - 1
+    for (const file of files) {
+      const target = `${base}/${file.path}`
+      for (let at = target.indexOf('/', base.length + 1); at > 0; at = target.indexOf('/', at + 1)) linkedDirs.add(target.slice(0, at))
+      overlay.delete(target)
+      quantumWritten.delete(target)
+      deleted.delete(target)
+      flushedPaths.delete(target)
+      const full = mountPath(target)
+      for (const fd of fds.values()) if (fd.path === full) fd.detached = true
+      linked.set(target, { ref: casRef(file.hash), size: file.size, group })
+    }
+    return { value: { files: files.length } }
+  }
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceReply => {
     chargeCall(req.bytes)
+    if (req.call === 'link') return linkFiles(req.request as Readonly<Record<string, JsonValue>>)
     if (req.call === 'http') {
       // The `await_http` request, under an id of the program's or one fixed by the operation that asks.
       const { id, ...rest } = req.request as Record<string, JsonValue>
@@ -2148,12 +2204,31 @@ function buildQuantumWasiHost(init: {
       }
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
-    stagedCommands: () => {
+    stagedCommands: (blobs: Uint8Array[]) => {
       const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
       for (const p of [...quantumDeleted].sort()) cmds.push({ command: 'delete', arguments: { path: p } })
       for (const p of [...quantumDirs].sort()) cmds.push({ command: 'mkdir', arguments: { path: p } })
+      // Each link's files that are still its own (not deleted, linked again or written since).
+      const lists = links.map(() => [] as [string, string, number][])
+      for (const [p, link] of linked) {
+        if (!quantumWritten.has(p)) lists[link.group]!.push([p.slice(links[link.group]!.length + 1), link.ref, link.size])
+      }
+      lists.forEach((files, group) => {
+        if (files.length === 0) return
+        const list = driveFileList(files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+        blobs.push(list)
+        cmds.push({ command: 'writeTree', arguments: { path: links[group]!, tree: casRef(computeBlobDagHash(list)) } })
+      })
+      // Written files inline while they fit DRIVE_INLINE_WRITE_BYTES, any other by reference.
+      let inline = 0
       for (const [p, bytes] of [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-        cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(bytes), mode: 0o644 } })
+        if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {
+          inline += bytes.byteLength
+          cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(bytes), mode: 0o644 } })
+        } else {
+          blobs.push(bytes)
+          cmds.push({ command: 'writeFile', arguments: { path: p, casRef: casRef(computeBlobDagHash(bytes)), mode: 0o644 } })
+        }
       }
       return cmds
     },
@@ -2696,7 +2771,9 @@ async function runQuantum(
     }
     const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)),
       [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : [])], partition)
-    const commands = wasiHost?.stagedCommands() ?? []
+    const blobs: Uint8Array[] = []
+    const commands = wasiHost?.stagedCommands(blobs) ?? []
+    for (const blob of blobs) await putBlobDag(cas, blob, partition)
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',
       ...(commands.length > 0 ? { commands } : {}),
@@ -2729,6 +2806,9 @@ async function runQuantum(
   }
 
   wasiHost?.flushOpenFiles()
+  const blobs: Uint8Array[] = []
+  const commands = wasiHost?.stagedCommands(blobs) ?? []
+  for (const blob of blobs) await putBlobDag(cas, blob, partition)
   const exitCode = useWasi && typeof res.value === 'number' ? res.value : 0
   const output: WasiProcV3QuantumOutput = {
     status: 'exited',
@@ -2745,7 +2825,7 @@ async function runQuantum(
       stdoutDelta: wasiHost.stdoutDeltaText(),
       stderr: wasiHost.stderrText(),
       ...(wasiHost.latestFrame() !== null ? { frame: wasiHost.latestFrame() } : {}),
-      commands: wasiHost.stagedCommands(),
+      commands,
       ...(Object.keys(wasiHost.writes).length > 0 ? { writes: wasiHost.writes } : {}),
       remainingInbox: wasiHost.remainingInbox(),
       ...(wasiHost.ttyMode() !== undefined ? { tty: wasiHost.ttyMode()! } : {}),

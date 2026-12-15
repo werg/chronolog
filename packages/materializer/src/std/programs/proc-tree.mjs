@@ -231,9 +231,10 @@ function rememberStep(proc, tx) {
   proc.stepHistory = [...(proc.stepHistory ?? []).slice(1 - STEP_HISTORY_LIMIT), stepRecord(proc, tx)];
 }
 
+/** A drive write a process may stage: within its scope, `writeTree`'s files all below its path. */
 function canStageDriveCommand(c, allowed) {
   const path = c?.arguments?.path;
-  if (!['writeFile', 'delete', 'mkdir'].includes(c?.command) || typeof path !== 'string' ||
+  if (!['writeFile', 'writeTree', 'delete', 'mkdir'].includes(c?.command) || typeof path !== 'string' ||
       !path.startsWith('/') || path.includes('\0') || path.includes('\\') ||
       path.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.length > 255)) return false;
   const mounted = '/mnt' + path;

@@ -6,6 +6,7 @@ import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { STANDARD_MODULE_SOURCES } from './std-modules.js'
+import { driveFileList } from './wasi-proc-v3-vfs.js'
 
 const LOG = 'a'.repeat(64)
 
@@ -262,6 +263,42 @@ it('protects generated VFS conflict targets and permits authorized administrator
   }
   const unlocked = await vfsHarness({ policy, topics: { ...vfsTopics, wm: { demoLock: false } } })
   expect(await unlocked.run('writeFile', { path: '/demo/p', text: 'yes' })).toMatchObject({ ok: true })
+})
+
+it('writes a tree of files by reference in one command, replacing what stands at its paths', async () => {
+  const h = await vfsHarness({ maxFuel: 2_000_000 })
+  const blob = async (text: string) => casRef((await putBlobDag(h.cas, utf8(text), 'public')).hash)
+  const list = async (files: readonly (readonly [string, string, number])[]) => casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash)
+  const alpha = await blob('alpha'), beta = await blob('beta')
+  expect(await h.run('writeFile', { path: '/venv/pkg/__init__.py', text: 'old' })).toMatchObject({ ok: true })
+  expect(await h.run('mkdir', { path: '/venv/pkg/sub.py/deep' })).toMatchObject({ ok: true })
+  expect(await h.run('writeFile', { path: '/venv/lib', text: 'a file where a directory goes' })).toMatchObject({ ok: true })
+  const before = await h.query<{ ino: number }>('stat', { path: '/venv/pkg/__init__.py' })
+  const tree = await list([['lib/x.py', alpha, 5], ['pkg/__init__.py', beta, 4], ['pkg/sub.py', alpha, 5], ['pkg/\u00e9t\u00e9.py', beta, 4]])
+  expect(await h.run('writeTree', { path: '/venv', tree })).toMatchObject({ ok: true })
+  expect(await h.query('stat', { path: '/venv/pkg/\u00e9t\u00e9.py' })).toMatchObject({ kind: 'file', ref: beta, size: 4 })
+  expect(await h.query('stat', { path: '/venv/pkg/__init__.py' })).toMatchObject({ kind: 'file', ino: before.ino, ref: beta, size: 4, pageRoot: null, version: 2 })
+  expect(await h.query('stat', { path: '/venv/pkg/sub.py' })).toMatchObject({ kind: 'file', ref: alpha, size: 5 })
+  expect(await h.query('stat', { path: '/venv/pkg/sub.py/deep' })).toBeNull()
+  expect(await h.query('stat', { path: '/venv/lib' })).toMatchObject({ kind: 'dir' })
+  expect(await h.query('stat', { path: '/venv/lib/x.py' })).toMatchObject({ kind: 'file', ref: alpha, size: 5 })
+
+  // Nearest refusals: a list out of order, with a file that is another's directory, not ASCII,
+  // or not a list at all; and, under a size policy, a file over it. Nothing is written.
+  const state = h.state()
+  for (const files of [[['b', alpha, 5], ['a', alpha, 5]], [['a', alpha, 5], ['a/b', alpha, 5]], [['../up', alpha, 5]]] as const) {
+    expect(await h.run('writeTree', { path: '/venv', tree: await list(files) }), JSON.stringify(files)).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  }
+  const raw = casRef((await putBlobDag(h.cas, utf8(JSON.stringify({ format: 'chronolog-file-list/v1', files: [['\u00e9', alpha, 5]] })), 'public')).hash)
+  expect(await h.run('writeTree', { path: '/venv', tree: raw })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  expect(await h.run('writeTree', { path: '/venv', tree: alpha })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  expect(h.state()).toEqual(state)
+  const bounded = await vfsHarness({ policy: vfsPolicy, topics: vfsTopics, cas: h.cas })
+  expect(await bounded.run('writeTree', { path: '/v', tree: await list([['a', beta, 4], ['b', alpha, 5]]) })).toMatchObject({ ok: false, code: 'vfs:file_too_large' })
+  expect(await bounded.run('writeTree', { path: '/v', tree: await list([['a', beta, 5]]) })).toMatchObject({ ok: false, code: 'vfs:file_too_large' })
+  expect(await bounded.query('stat', { path: '/v' })).toBeNull()
+  expect(await bounded.run('writeTree', { path: '/system', tree: await list([['a', beta, 4]]) })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
+  expect(await bounded.run('writeTree', { path: '/v', tree: await list([['a', beta, 4]]) })).toMatchObject({ ok: true })
 })
 
 describe('files stored by reference keep their bytes when changed in place', () => {

@@ -15,6 +15,23 @@ export function wasiDriveRoot(context: JsonValue | undefined): string | null {
   return typeof root === 'string' && CAS_REF_RE.test(root) ? parseCasRef(root) : null
 }
 
+/**
+ * Drive files a run writes go into its output inline (`writeFile { base64 }`), in path order,
+ * while each fits in what remains of this many bytes; any other goes by reference
+ * (`writeFile { casRef }`), its blob stored with the answer.
+ */
+export const DRIVE_INLINE_WRITE_BYTES = 16 * 1024
+/** The blob a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
+export const DRIVE_FILE_LIST_FORMAT = 'chronolog-file-list/v1'
+/** The most files one `writeTree` list holds. */
+export const DRIVE_FILE_LIST_MAX_FILES = 65_536
+
+/** A `chronolog-file-list/v1` blob: `files` sorted by path (as JS compares strings), as ASCII JSON. */
+export function driveFileList(files: readonly (readonly [string, string, number])[]): Uint8Array {
+  const json = JSON.stringify({ format: DRIVE_FILE_LIST_FORMAT, files })
+  return utf8(json.replace(/[\u0080-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
+}
+
 export interface VfsEntry {
   readonly kind: 'file' | 'dir' | 'symlink'
   readonly ino?: number
@@ -286,6 +303,27 @@ export class PackageMounts {
     const hash = idx.files.get(rel)
     if (hash === undefined) return null
     return { kind: 'file', ino: this.#inode(sub, 5), reader: openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.root)) }
+  }
+
+  /**
+   * Every file below the directory `sub` (not `/` itself): its path relative to `sub`, its blob
+   * and its size, in path order. Null when `sub` is not a directory.
+   */
+  filesBelow(sub: string): { readonly path: string; readonly hash: string; readonly size: number }[] | null {
+    if (sub === '/') return null
+    const parts = sub.slice(1).split('/')
+    const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
+    // A package's library tree is indexed when a path in it is first asked for.
+    const idx = this.#index(parts[0]!, rel === '/' ? '/lib' : rel)
+    if (idx === null || !idx.dirs.has(rel)) return null
+    const prefix = rel === '/' ? '/' : `${rel}/`
+    const out: { path: string; hash: string; size: number }[] = []
+    for (const [file, hash] of idx.files) {
+      if (!file.startsWith(prefix)) continue
+      const size = openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.root)).byteLength
+      out.push({ path: file.slice(prefix.length), hash, size })
+    }
+    return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   }
 
   /** The sorted entries of the directory `sub`, or null when it is not one. */

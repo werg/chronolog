@@ -1630,5 +1630,37 @@
     "replace": "      false) {\n    throw new Error('WASI_IMAGE_LINKS_INVALID')",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "mounts an image's packages under the descriptor's own, reading the image node alone and no package the run does not use"
+  },
+  {
+    "id": "wasm-link-outside-scope",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "allowed(to) ? stripMnt(to)",
+    "replace": "true ? stripMnt(to)",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "links a package directory onto the drive by reference: readable at once, staged as one writeTree"
+  },
+  {
+    "id": "wasm-link-below-file",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "else if (entry.kind !== 'dir') return { error: 'link:not_a_directory' }",
+    "replace": "else if (false) return { error: 'link:not_a_directory' }",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "links a package directory onto the drive by reference: readable at once, staged as one writeTree"
+  },
+  {
+    "id": "wasm-link-one-shot",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }",
+    "replace": "if (req.call === 'http') return { error: 'chronolog:unavailable' }",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "links a package directory onto the drive by reference: readable at once, staged as one writeTree"
+  },
+  {
+    "id": "wasm-quantum-write-inline-unbounded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "if (inline + bytes.byteLength <= DRIVE_INLINE_WRITE_BYTES) {",
+    "replace": "if (true) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "stages a written file over the inline bound by reference, its blob stored with the answer"
   }
 ]

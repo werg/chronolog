@@ -5,11 +5,11 @@ import { createLog, createLogIdentity, LogApplicationSession, LogService, notary
 import { canonicalJson, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
 import { bytesToBase64, decodeUtf8, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { digestStr } from './wasi-proc-v3-vfs.js'
+import { digestStr, driveFileList } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
@@ -132,6 +132,17 @@ it('flushes at sync during suspension and flushes open dirty descriptors on exit
     deliveries: [{ kind: 'message', data: 'go' }],
   })
   expect(second.output).toMatchObject({ status: 'exited', commands })
+})
+
+it('stages a written file over the inline bound by reference, its blob stored with the answer', async () => {
+  const { cas, drive, run } = await fixture(`${check(open(80, 13, 9))}
+    (i32.store (i32.const 8) (i32.const 1024))
+    (i32.store (i32.const 12) (i32.const 20000))
+    ${check(`(call $write ${fd} (i32.const 8) (i32.const 1) (i32.const 16))`)}`)
+  const zeros = computeBlobDagHash(new Uint8Array(20_000))
+  const result = await run(drive('A'))
+  expect(result.output).toMatchObject({ status: 'exited', commands: [{ command: 'writeFile', arguments: { path: '/note/new', casRef: casRef(zeros), mode: 0o644 } }] })
+  expect(await cas.get(zeros, 'public')).not.toBeNull()
 })
 
 it.each(['suspended', 'exited'] as const)('rejects disallowed path operations in the %s quantum', async status => {
@@ -602,6 +613,124 @@ it('refuses /dev/chronolog calls a program may not make, and charges each reques
     return lo
   }
   expect(await least(sqlRequest) - await least(garbled)).toBe(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1)))
+})
+
+// A `link` request, its answer on stdout, then (with `readBack`) the bytes of a linked file read
+// back, and a wait, so the step ends suspended with what it staged. With `later`, the file is read
+// after the wait, in the next step, from the drive the first step's writes made.
+function linkGuest(request: string, readBack: string | null, later = false): Uint8Array {
+  const bytes = utf8(request)
+  const hex = (b: Uint8Array) => Array.from(b, x => `\\${x.toString(16).padStart(2, '0')}`).join('')
+  const back = readBack === null ? '' : `
+      (call $ok ${openAt(200, utf8(readBack).byteLength, 0, 4)})
+      (i32.store (i32.const 8) (i32.add (i32.const 4096) (local.get $n))) (i32.store (i32.const 12) (i32.const 1024))
+      (call $ok (call $read (i32.load (i32.const 4)) (i32.const 8) (i32.const 1) (i32.const 24)))
+      (local.set $n (i32.add (local.get $n) (i32.load (i32.const 24))))`
+  const wasm = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 100) "dev/chronolog")
+    (data (i32.const 200) "${hex(utf8(readBack ?? ''))}")
+    (data (i32.const 1024) "${hex(bytes)}")
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func (export "_start") (local $n i32)
+      (call $ok ${openAt(100, 13, 0, 0)})
+      (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const ${bytes.byteLength}))
+      (call $ok (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+      (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (i32.const 1024))
+      (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+      (local.set $n (i32.load (i32.const 24)))
+      ${later ? '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))' : ''}${back}
+      (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (local.get $n))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24)))
+      ${later ? '' : '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))'})
+  )`)
+  const out = wasm.emitBinary()
+  wasm.dispose()
+  return out
+}
+
+it('links a package directory onto the drive by reference: readable at once, staged as one writeTree', async () => {
+  const { cas, drive } = await fixture('')
+  const big = new Uint8Array(20_000).map((_, i) => i & 0xff)
+  const tree = await putTreeDag(cas, { 'pkg/a.py': utf8('print(1)'), 'pkg/sub/b.so': big, 'other.txt': utf8('no') }, 'public')
+  const link = (from: string, to: string) => `${JSON.stringify({ call: 'link', request: { from, to } })}\n`
+  const step = async (request: string, readBack: string | null, vfsAllow?: string[]) => {
+    const d = await deviceDescriptors(cas, linkGuest(request, readBack))
+    return (await executeWasiProcV3({
+      cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
+      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...(vfsAllow === undefined ? {} : { vfsAllow }) } },
+    })).output as { status?: string; stdout?: string; commands?: unknown[] }
+  }
+  const files = driveFileList([['a.py', casRef(computeBlobDagHash(utf8('print(1)'))), 8], ['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
+  const list = computeBlobDagHash(files)
+  const linked = await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])
+  expect(linked).toMatchObject({ status: 'suspended', stdout: '{"value":{"files":2}}\nprint(1)',
+    commands: [{ command: 'writeTree', arguments: { path: '/note/site', tree: casRef(list) } }] })
+  // The list the command names is stored with the answer, and a replay stages the same.
+  expect(await cas.get(list, 'public')).not.toBeNull()
+  expect(await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])).toEqual(linked)
+
+  // Nearest refusals stage nothing: a target outside the process's scope, a source that is no
+  // package directory, a target below a file, and a one-shot run, whose output names each write.
+  const refused = async (request: string, error: string, vfsAllow?: string[]) => {
+    expect(await step(request, null, vfsAllow), error).toMatchObject({ status: 'suspended', stdout: `${JSON.stringify({ error })}\n` })
+    expect((await step(request, null, vfsAllow)).commands ?? []).toEqual([])
+  }
+  await refused(link('/pkg/wheels/pkg', '/mnt/elsewhere'), 'chronolog:unauthorized', ['/mnt/note'])
+  await refused(link('/pkg/wheels/other.txt', '/mnt/note/site'), 'link:no_source')
+  await refused(link('/pkg/wheels/missing', '/mnt/note/site'), 'link:no_source')
+  await refused(link('/pkg/wheels/pkg', '/mnt/note/a/site'), 'link:not_a_directory')
+  const once = await deviceDescriptors(cas, deviceGuest(link('/pkg/wheels/pkg', '/mnt/note/site')))
+  expect((await executeWasiProcV3({ cas, descriptor: { ...once.oneShot, packages: { wheels: tree.ref } }, inputs: {}, context: { drive: drive('A') }, partition: 'public' })).output)
+    .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unavailable' })}\n` })
+})
+
+it('applies a link with the step that made it, and the next step reads the files from the drive', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity({ accountId: 'installer' })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+  })
+  const app = await LogApplicationSession.open({
+    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+  })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  const tree = await putTreeDag(app.cas, { 'pkg/a.py': utf8('print(1)'), 'pkg/sub/b.py': utf8('print(2)') }, 'public')
+  const request = `${JSON.stringify({ call: 'link', request: { from: '/pkg/wheels/pkg', to: '/mnt/note/site' } })}\n`
+  const d = await deviceDescriptors(app.cas, linkGuest(request, '/mnt/note/site/sub/b.py', true))
+  const descriptorRef = await putWasiProcV3Descriptor(app.cas, { ...d.resident, packages: { wheels: tree.ref } })
+  const std = await seedStandardModules(app.cas)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({
+    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    config: { derive: { descriptors: [descriptorRef] } },
+  })).ok).toBe(true)
+  await app.sync()
+  const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
+  const submit = async (...updates: TopicUpdate[]) => {
+    const op = await app.submit({ updates })
+    await app.sync()
+    return op.finalized()
+  }
+  expect((await submit(update('vfs', 'writeFile', { path: '/note/a', text: 'A' }))).outcome).toBe('accepted')
+  const spawn = update('procs', 'spawn', {
+    pid: 'installer', spec: {
+      format: 'chronolog-proc-spec/v1', program: { descriptor: descriptorRef, entry: '_start' },
+      halt: { mode: 'quantum', quantumFuel: 50_000, awaitInput: true },
+    },
+  })
+  expect((await submit(spawn, update('vfs', 'applyFrom', { topic: 'procs' }))).outcome).toBe('accepted')
+  const stat = (path: string) => app.query('vfs', { query: 'stat', arguments: { path } })
+  expect(await stat('/note/site/a.py')).toMatchObject({ kind: 'file', size: 8, ref: casRef(computeBlobDagHash(utf8('print(1)'))) })
+  expect(await stat('/note/site/sub')).toMatchObject({ kind: 'dir' })
+  expect((await submit(update('procs', 'deliver', { pid: 'installer', kind: 'message', data: 'go', step: true }))).outcome).toBe('accepted')
+  expect(await app.query('procs', { query: 'get', arguments: { pid: 'installer' } }))
+    .toMatchObject({ status: 'exited', stdout: '{"value":{"files":2}}\nprint(2)' })
 })
 
 it('runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run', async () => {

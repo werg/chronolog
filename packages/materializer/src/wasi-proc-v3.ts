@@ -23,7 +23,7 @@ import {
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
+  digestStr, DRIVE_INLINE_WRITE_BYTES, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
   readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
@@ -75,7 +75,7 @@ export const WASI_PROC_V3_EXCEPTIONS_V1 = 'wasm-eh-v1' as const
  * and recorded by reference (`writeFile { casRef }`), so an output stays small whatever a run
  * writes.
  */
-export const WASI_PROC_V3_INLINE_WRITE_BYTES = 16 * 1024
+export const WASI_PROC_V3_INLINE_WRITE_BYTES = DRIVE_INLINE_WRITE_BYTES
 /**
  * The largest output a run may have (canonical JSON), the bound a derivation answer is stored
  * under. An output over it records stdout, then stderr, as a blob (`stdoutRef`, `stderrRef`)
@@ -1346,8 +1346,9 @@ function runSingleWasmInstance(
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
     chargeHost(req.bytes)
-    // A one-shot run is a function of its inputs: it has no `await_http`, so no HTTP either.
-    if (req.call === 'http') return { error: 'chronolog:unavailable' }
+    // A one-shot run is a function of its inputs: it has no `await_http`, so no HTTP either. Nor
+    // does it link files: its output names each file it writes.
+    if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }
     if (!SQL_TOPIC_RE.test(req.topic) && req.call !== 'log_query') return { error: 'db:invalid_topic' }
     if (req.call === 'sql_exec') {
       if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }

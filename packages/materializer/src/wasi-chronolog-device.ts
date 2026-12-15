@@ -8,14 +8,21 @@ import type { JsonValue } from '@chronolog/protocol'
  * A program opens the device read-write and writes one request, a JSON object that ends at a
  * newline (or as soon as the bytes written form a whole object):
  *
- *   {"call":"sql_query"|"sql_exec"|"log_query"|"http","topic":"db","request":…}
+ *   {"call":"sql_query"|"sql_exec"|"log_query"|"http"|"link","topic":"db","request":…}
  *
  * The host answers a query or write before the write returns. The program then reads the answer,
  * one JSON object and a newline: `{"value":…}` or `{"error":"<code>"}`, and a read past it returns
  * 0 (end of file). An `http` call is the `await_http` wait: a read answers `AGAIN` until the
  * owner's receipt arrives, then reads `{"value":{"status","headers","sha256","length"}}`, a
  * newline and exactly `length` response bytes. The next request goes to the same descriptor; writing it discards any unread answer.
- * Each request costs what the matching import costs: one host call and the request's bytes.
+ * A `link` call (`{"from":"/pkg/<dir>","to":"/mnt/<dir>"}`, no topic) puts every file below a
+ * package directory below a drive directory by reference and answers `{"value":{"files":n}}`: the
+ * files are the process's at once, and its step stages them as one drive `writeTree`, so a
+ * thousand files cost the output one command. Only a resident process links (a one-shot run
+ * answers `chronolog:unavailable`); `link:no_source` when `from` is no package directory,
+ * `link:not_a_directory` when `to` or a directory above it is a file.
+ * Each request costs what the matching import costs: one host call and the request's bytes (a
+ * `link`, a host call and the path's bytes for each file).
  * A call the program may not make answers `{"error":"chronolog:unauthorized"}`.
  */
 export const CHRONOLOG_DEVICE = '/dev/chronolog'
@@ -24,7 +31,7 @@ export const CHRONOLOG_DEVICE_MAX_REQUEST = 64 * 1024
 export const CHRONOLOG_DEVICE_UNAUTHORIZED = 'chronolog:unauthorized'
 export const CHRONOLOG_DEVICE_INVALID = 'chronolog:invalid_request'
 
-export type ChronologDeviceCall = 'sql_query' | 'sql_exec' | 'log_query' | 'http'
+export type ChronologDeviceCall = 'sql_query' | 'sql_exec' | 'log_query' | 'http' | 'link'
 
 export interface ChronologDeviceRequest {
   readonly call: ChronologDeviceCall
@@ -65,7 +72,7 @@ export class PendingProcQueryError extends Error {
   }
 }
 
-const CALLS: readonly string[] = ['sql_query', 'sql_exec', 'log_query', 'http']
+const CALLS: readonly string[] = ['sql_query', 'sql_exec', 'log_query', 'http', 'link']
 const isObject = (v: unknown): v is Record<string, JsonValue> => v !== null && typeof v === 'object' && !Array.isArray(v)
 const isSpace = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d
 
@@ -80,7 +87,7 @@ function parseRequest(line: Uint8Array): ChronologDeviceRequest | { readonly err
   if (!isObject(raw) || Object.keys(raw).some(k => k !== 'call' && k !== 'topic' && k !== 'request')) return { error: CHRONOLOG_DEVICE_INVALID }
   const call = raw.call
   if (typeof call !== 'string' || !CALLS.includes(call)) return { error: 'chronolog:unknown_call' }
-  const topic = raw.topic ?? (call === 'log_query' ? '' : call === 'http' ? 'http' : 'db')
+  const topic = raw.topic ?? (call === 'log_query' ? '' : call === 'http' ? 'http' : call === 'link' ? 'drive' : 'db')
   if (typeof topic !== 'string' || topic.length === 0) return { error: CHRONOLOG_DEVICE_INVALID }
   const request = raw.request ?? null
   if (call !== 'log_query' && !isObject(request)) return { error: CHRONOLOG_DEVICE_INVALID }

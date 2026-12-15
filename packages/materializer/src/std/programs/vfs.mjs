@@ -151,6 +151,48 @@ function planEnsureParents(cur, path, nowMs, author, ops) {
   return true;
 }
 
+/** The format of the file list a `writeTree` names (see `readFileList`). */
+const FILE_LIST_FORMAT = 'chronolog-file-list/v1';
+const MAX_FILE_LIST_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_LIST_FILES = 65536;
+
+/**
+ * The files of the list at `ref`, or null when it is not one: a blob of ASCII JSON
+ * `{ "format": "chronolog-file-list/v1", "files": [[path, ref, size], ...] }`, each path relative
+ * and normalized, in strictly increasing order (UTF-16 code units, as JS compares strings), none
+ * a directory of another, each ref a blob of `size` bytes. At most MAX_FILE_LIST_FILES files and
+ * MAX_FILE_LIST_BYTES bytes.
+ */
+function readFileList(ref) {
+  const bytes = blobSize(ref);
+  if (typeof bytes !== 'number' || bytes > MAX_FILE_LIST_BYTES) return null;
+  const raw = new Uint8Array(blobRead(ref, 0, bytes));
+  let text = '';
+  for (let at = 0; at < raw.length; at += 8192) {
+    const chunk = raw.subarray(at, at + 8192);
+    for (let i = 0; i < chunk.length; i++) if (chunk[i] >= 0x80) return null;
+    text += String.fromCharCode.apply(null, chunk);
+  }
+  let list;
+  try { list = JSON.parse(text); } catch { return null; }
+  if (!list || typeof list !== 'object' || Array.isArray(list) || Object.keys(list).length !== 2 ||
+      list.format !== FILE_LIST_FORMAT || !Array.isArray(list.files) || list.files.length > MAX_FILE_LIST_FILES) return null;
+  let previous = null;
+  const paths = new Set();
+  for (const file of list.files) {
+    if (!Array.isArray(file) || file.length !== 3) return null;
+    const [path, blob, size] = file;
+    if (typeof path !== 'string' || path === '' || normalizePath('/' + path) !== '/' + path) return null;
+    if (previous !== null && !(previous < path)) return null;
+    if (typeof blob !== 'string' || !TREE_ROOT_REF.test(blob) || !Number.isSafeInteger(size) || size < 0) return null;
+    // No file is also a directory of another (which sorts after it).
+    for (let at = path.indexOf('/'); at > 0; at = path.indexOf('/', at + 1)) if (paths.has(path.slice(0, at))) return null;
+    paths.add(path);
+    previous = path;
+  }
+  return list.files;
+}
+
 /** True when `path` has at least one entry below it. */
 function hasChildren(treeRoot, path) {
   return prollyRange(treeRoot, { prefix: path + '/', limit: 1 }).length > 0;
@@ -285,6 +327,77 @@ export const vfsComponent = {
       });
       cur.treeRoot = prollyMutate(cur.treeRoot, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.mkdir', payload: { path, treeRoot: cur.treeRoot } }] };
+    }
+
+    if (action === 'writeTree') {
+      // Many files by reference in one write: each file of the list `tree` names becomes
+      // `path/<its path>`, holding the blob the list names, as a `writeFile { ref, size }` would.
+      // No byte crosses, and no blob is read unless the policy bounds file sizes. The write
+      // replaces whatever stands at its paths: a file where it needs a directory, a directory
+      // (with everything below it) where it puts a file.
+      const path = normalizePath(input.path);
+      if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+      if (typeof input.tree !== 'string' || !TREE_ROOT_REF.test(input.tree)) return { ok: false, code: 'vfs:invalid_ref' };
+      const files = readFileList(input.tree);
+      if (files === null) return { ok: false, code: 'vfs:invalid_tree' };
+      const refusal = denied(path);
+      if (refusal) return refusal;
+      // The directories this write has made or found, by path.
+      const dirs = new Set();
+      const dirAt = (dirPath) => {
+        const missing = [];
+        for (let p = dirPath; p !== null && !dirs.has(p); p = parentPath(p)) {
+          const existing = getEntry(cur.treeRoot, p);
+          if (existing && existing.kind === 'dir') break;
+          missing.push(p);
+        }
+        for (let i = missing.length - 1; i >= 0; i--) {
+          dirs.add(missing[i]);
+          ops.push({ type: 'set', key: missing[i], value: JSON.stringify({
+            kind: 'dir', ino: cur.nextIno++, path: missing[i], mode: 0o755, version: 1,
+            createdBy: tx.author, createdAtMs: nowMs, updatedBy: tx.author, updatedAtMs: nowMs,
+          }) });
+        }
+        dirs.add(dirPath);
+      };
+      dirAt(path);
+      for (const [rel, ref, size] of files) {
+        const target = path + '/' + rel;
+        let existing = getEntry(cur.treeRoot, target);
+        if (existing && existing.kind === 'dir') {
+          const code = pathDenial(policy, target, tx, ctx, 'delete');
+          if (code !== null) return { ok: false, code };
+          for (const item of prollyRange(cur.treeRoot, { prefix: target + '/' })) ops.push({ type: 'delete', key: item.key });
+          existing = null;
+        } else {
+          const fileRefusal = denied(target);
+          if (fileRefusal) return fileRefusal;
+        }
+        if (existing && existing.kind !== 'file') existing = null;
+        if (policy.max !== undefined && (blobSize(ref) !== size || size > policy.max)) return { ok: false, code: 'vfs:file_too_large', detail: target };
+        dirAt(parentPath(target));
+        ops.push({ type: 'set', key: target, value: JSON.stringify({
+          kind: 'file',
+          ino: existing ? existing.ino : cur.nextIno++,
+          path: target,
+          ref,
+          pageRoot: null,
+          pageSize: existing?.pageSize ?? 4096,
+          size,
+          mode: existing?.mode ?? 0o644,
+          concurrency: existing && VALID_CONCURRENCY.has(existing.concurrency) ? existing.concurrency : 'conflict-fork',
+          label: existing?.label ?? null,
+          mediaType: existing?.mediaType ?? 'application/octet-stream',
+          version: (existing ? Number(existing.version) || 0 : 0) + 1,
+          opId: tx.opId,
+          createdBy: existing ? existing.createdBy : tx.author,
+          createdAtMs: existing ? existing.createdAtMs : nowMs,
+          updatedBy: tx.author,
+          updatedAtMs: nowMs,
+        }) });
+      }
+      if (ops.length > 0) cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      return { ok: true, state: cur, events: [{ type: 'vfs.write_tree', payload: { path, tree: input.tree, files: files.length, treeRoot: cur.treeRoot } }] };
     }
 
     if (action === 'writeFile' || action === 'writeRange' || action === 'append' || action === 'truncate') {
@@ -671,6 +784,7 @@ export const vfsComponent = {
         { name: 'writeRange', description: 'Write a sparse byte range (base64, text or bytes) into a Merkle-paged file', input: anyObj },
         { name: 'append', description: 'Atomically append bytes to EOF of a Merkle-paged file', input: anyObj },
         { name: 'truncate', description: 'Truncate or extend a Merkle-paged file', input: anyObj },
+        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the chronolog-file-list/v1 blob `tree` below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
