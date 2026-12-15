@@ -2058,8 +2058,8 @@
   {
     "id": "wasm-oneshot-stored-build-ignored",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    const lowered",
-    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    const lowered",
+    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = mainBuild(",
+    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = mainBuild(",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "keeps a run's build, and a later cold run takes it: the same outcome, reads and fuel, cold, warm and restored"
   },
@@ -2082,8 +2082,8 @@
   {
     "id": "wasm-oneshot-side-build-ignored",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = instrumentWasmModule(lowerWasmExceptions(side.prepared",
-    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = instrumentWasmModule(lowerWasmExceptions(side.prepared",
+    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = sideBuild(",
+    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = sideBuild(",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "keeps the builds of the side modules a dynamic main loads, and takes them with the main's"
   },

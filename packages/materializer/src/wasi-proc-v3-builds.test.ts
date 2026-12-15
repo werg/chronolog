@@ -17,7 +17,7 @@ import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
 import {
-  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1,
+  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1,
   WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 
@@ -85,6 +85,7 @@ describe('one-shot builds', () => {
       const made = instrumentWasmModule(lowered, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
       const reopened = new ContentAddressedStore({ store: bytes })
       expect(await readBlobDag(reopened, builds.kept.get(key)!.slice('cas:sha256-'.length))).toEqual(made)
+      expect(wasiProcV3Build(program, { maxMemoryBytes: MEMORY, lowering })).toEqual(made)
       // Warm: the memory cache answers, and the store is not asked.
       const asked = builds.asked.length
       expect(await runOf(reopened, program, { exceptions, builds })).toEqual(plain)
@@ -119,6 +120,11 @@ describe('one-shot builds', () => {
     const keyOf = (bytes: Uint8Array, lowering: 'main' | 'side') => wasiProcV3BuildKey(bytesToHex(sha256Sync(bytes)), { maxMemoryBytes: MEMORY, lowering })
     const keys = [keyOf(fixture('main.wasm'), 'main'), keyOf(fixture('liba.so'), 'side'), keyOf(fixture('libb.so'), 'side')]
     expect([...builds.builtKeys].sort()).toEqual([...keys].sort())
+    // Each is what wasiProcV3Build makes ahead (as an image pins them)
+    for (const [name, lowering] of [['main.wasm', 'main'], ['liba.so', 'side'], ['libb.so', 'side']] as const) {
+      const ref = builds.kept.get(keyOf(fixture(name), lowering))!
+      expect(await readBlobDag(new ContentAddressedStore({ store: content }), ref.slice('cas:sha256-'.length))).toEqual(wasiProcV3Build(fixture(name), { maxMemoryBytes: MEMORY, lowering }))
+    }
     // Restored: the main and both libraries are taken, none built again.
     resetPerfCounters()
     expect(await run(builds)).toEqual(plain)

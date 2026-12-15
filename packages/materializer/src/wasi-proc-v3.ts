@@ -34,7 +34,7 @@ import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt 
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
   FuelExhaustedError,
@@ -432,7 +432,7 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
     perfCount('wasi-proc-v3.build-taken')
     program = stored.bytes
   } else {
-    program = instrumentWasmModule(lowerWasmExceptions(side.prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes }).bytes
+    program = sideBuild(side.prepared, maxMemoryBytes)
   }
   assertWasmCompileBudget(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
@@ -563,6 +563,30 @@ const descriptorPinsCache = new Map<string, ReadonlyMap<string, string>>()
 /** The builds each package node pins, by its hash (content: the same in every store that holds it). */
 const packagePins = new Map<string, Readonly<Record<string, string>>>()
 
+/**
+ * The one-shot build of `source` (`wasiProcV3BuildKey(sha256(source), options)`): what a run lowers
+ * and meters, exactly; for `side`, `source` is the side module as stored (the `.so`). An image can
+ * make its programs' builds ahead with it and pin them (`tool.builds`).
+ */
+export function wasiProcV3Build(source: Uint8Array, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): Uint8Array {
+  return options.lowering === 'side' ? sideBuild(parseSideModule(source).prepared, options.maxMemoryBytes) : mainBuild(source, options.maxMemoryBytes, options.lowering)
+}
+
+function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
+  return instrumentWasmModule(lowerWasmExceptions(prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes }).bytes
+}
+
+function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<WasiProcV3Lowering, 'side'>): Uint8Array {
+  const lowered = lowering === 'main' ? lowerWasmExceptions(bytes, 'main') : lowering === 'static' ? lowerWasmExceptions(bytes) : bytes
+  return instrumentWasmModule(lowered, {
+    allowWasiImports: true,
+    allowPagesImports: true,
+    allowProcImports: true,
+    memoryMaxBytes: maxMemoryBytes,
+    ...(lowering === 'main' ? { linking: 'main' as const } : {}),
+  }).bytes
+}
+
 function compileV3Module(
   wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds,
 ): CompiledV3Module {
@@ -589,14 +613,7 @@ function compileV3Module(
     perfCount('wasi-proc-v3.build-taken')
     program = stored.bytes
   } else {
-    const lowered = lowering === 'main' ? lowerWasmExceptions(bytes, 'main') : lowering === 'static' ? lowerWasmExceptions(bytes) : bytes
-    program = instrumentWasmModule(lowered, {
-      allowWasiImports: true,
-      allowPagesImports: true,
-      allowProcImports: true,
-      memoryMaxBytes: maxMemoryBytes,
-      ...(dynamic ? { linking: 'main' as const } : {}),
-    }).bytes
+    program = mainBuild(bytes, maxMemoryBytes, lowering)
   }
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
