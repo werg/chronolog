@@ -1,3 +1,4 @@
+import inventory from '../test-inventory.json' with { type: 'json' }
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -58,8 +59,20 @@ export function checkReport(report, expected, cwd = root) {
   return files
 }
 
+// The v3 migration removed the old application suites. Protect every
+// remaining suite individually, including when a replacement has the same size.
+export function checkInventory(files, baseline = inventory) {
+  for (const [file, minimum] of Object.entries(baseline)) {
+    const actual = files.get(file)?.size ?? 0
+    if (!Number.isSafeInteger(minimum) || minimum < 1 || actual < minimum) {
+      throw new Error(`Test inventory below baseline for ${file}: ${actual} passed, expected at least ${minimum}`)
+    }
+  }
+}
+
 export function verificationSummary(report) {
   const files = checkReport(report, verificationFiles())
+  checkInventory(files, Object.fromEntries(Object.entries(inventory).filter(([file]) => file.startsWith(prefix))))
   const take = name => {
     const path = prefix + name + '.test.ts'
     const tests = files.get(path)
@@ -82,7 +95,7 @@ export function verificationSummary(report) {
   const passed = [...files.values()].reduce((n, titles) => n + titles.size, 0)
   // Discovery catches omissions from the runner. Floors also catch accidental
   // deletions from the working tree. Raise these as the suite grows.
-  if (specs.length < 35 || models.size < 162 || runner.size < 17 || certs.size < 9 || files.size < 146 || passed < 532) {
+  if (specs.length < 48 || models.size < 279 || runner.size < 17 || certs.size < 9 || files.size < 114 || passed < 407) {
     throw new Error(`Verification below baseline: ${specs.length} models, ${models.size} model checks, ${runner.size} TLA runner checks, ${certs.size} certificate checks, ${passed} implementation checks in ${files.size} files`)
   }
   return {

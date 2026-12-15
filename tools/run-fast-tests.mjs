@@ -3,7 +3,7 @@ import { readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { checkReport, runVitest } from './lib/verification-report.mjs'
+import { checkInventory, checkReport, runVitest } from './lib/verification-report.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const { values } = parseArgs({ options: { list: { type: 'boolean' } } })
@@ -27,5 +27,6 @@ if (values.list) {
 
 const results = runVitest(['--no-file-parallelism'])
 const verified = checkReport(results, files)
-if (verified.size < 479) throw new Error('Full test inventory below baseline')
+checkInventory(verified)
+if (verified.size < 381 || results.numPassedTests < 2633) throw new Error('Full test inventory below baseline')
 process.stdout.write(`Verified ${results.numPassedTests} assertions across ${verified.size} files without skips\n`)

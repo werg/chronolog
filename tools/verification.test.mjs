@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { changedPaths, requirements } from './verify-changes.mjs'
-import { checkReport } from './lib/verification-report.mjs'
+import { checkInventory, checkReport } from './lib/verification-report.mjs'
 import { isCoverageUpdateTimeout } from './coverage-reporter.mjs'
 
 const source = 'packages/peer-session/src/key-groups.ts'
@@ -93,4 +93,17 @@ test('only the known coverage worker RPC timeout is exempt', () => {
   assert.equal(isCoverageUpdateTimeout(error), true)
   assert.equal(isCoverageUpdateTimeout({ ...error, message: 'rejection' }), false)
   assert.equal(isCoverageUpdateTimeout({ ...error, stack: 'application.ts' }), false)
+})
+
+test('the inventory catches a lost file or assertion even when another suite grows', () => {
+  const baseline = { 'a.test.ts': 2, 'b.test.ts': 1 }
+  const both = new Set(['first', 'second'])
+  const one = new Set(['first'])
+  const files = new Map([['a.test.ts', both], ['b.test.ts', one]])
+  checkInventory(files, baseline)
+  files.set('b.test.ts', both)
+  files.set('a.test.ts', one)
+  assert.throws(() => checkInventory(files, baseline), /a.test.ts.*1.*2/u)
+  files.delete('a.test.ts')
+  assert.throws(() => checkInventory(files, baseline), /a.test.ts.*0.*2/u)
 })
