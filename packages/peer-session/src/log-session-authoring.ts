@@ -556,12 +556,20 @@ export async function publishDeclaredContent(session: LogSessionAuthoringAccess,
       if (!session.hostHolds.has(root)) roots.add(root)
     }
   }
+  const available: string[] = []
   for (const root of roots) {
-    if (!(await cas.ensureLoaded(root, 'public'))) continue
-    try {
-      await session.publishContent([root])
-    } catch {
-      // Not all of it here, or not this device's to put: the service decides on the fact
+    if (await cas.ensureLoaded(root, 'public')) available.push(root)
+  }
+  if (available.length === 0) return
+  try {
+    // One graph walk, host probe and bounded upload stream for the whole submission.
+    await session.publishContent(available)
+  } catch {
+    // An incomplete tree or a refused root must not prevent its siblings reaching the
+    // service. The service still decides whether each fact has all its content.
+    if (available.length === 1) return
+    for (const root of available) {
+      if (!session.hostHolds.has(root)) await session.publishContent([root]).catch(() => undefined)
     }
   }
 }

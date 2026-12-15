@@ -40,3 +40,35 @@ describe('content that waited for the service', () => {
     } finally { await app.close() }
   })
 })
+
+it('publishes the roots a write declares in one request and still sends available siblings of an incomplete tree', async () => {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity()
+  const genesis = await createLog(service, { finality: 'none', creator: identity,
+    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    await app.sync()
+    const put = (text: string, links: string[] = []) => app.cas.put(new TextEncoder().encode(text), links, 'public')
+    const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
+    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+    const batches: string[][] = []
+    const send = service.putContent.bind(service)
+    service.putContent = async request => {
+      const result = await send(request)
+      batches.push([...request.body.roots])
+      return result
+    }
+    const roots = await Promise.all(Array.from({ length: 9 }, (_, i) => put('package ' + i)))
+    const write = await app.submit({ operationId: 'install.all', updates: [{ topic: 'notes', input: 'all' }], content: roots })
+    await app.sync()
+    expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(batches).toEqual([[...roots].sort()])
+    const good = await put('available'), bad = await put('incomplete', ['e'.repeat(64)])
+    const refused = await app.submit({ operationId: 'install.partial', updates: [{ topic: 'notes', input: 'partial' }], content: [good, bad] })
+    await app.sync()
+    expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
+    expect(batches.slice(1)).toEqual([[good]])
+    expect(await app.query('notes', null)).toBe('all')
+  } finally { await app.close() }
+}, 60_000)
