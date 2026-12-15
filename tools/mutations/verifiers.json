@@ -136,6 +136,22 @@
     "test": "rejects historical native authority proof statements in every projection form before they can influence target policy"
   },
   {
+    "id": "verifiers-share-replays-private-or-proved",
+    "source": "packages/peer-session/src/log-observations.ts",
+    "find": "    if (replays && (label !== 'public' || hasProof)) throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-observations.test.ts",
+    "test": "never replays a private domain, even when asked: its export is shared by proof or attestation only, and never published by replay through the outbox"
+  },
+  {
+    "id": "verifiers-prepare-replays-private",
+    "source": "packages/peer-session/src/log-observations.ts",
+    "find": "    if (domainLabel(this.#host.genesis.domains.find(d => d.domain === input.domain)) !== 'public') throw new Error('PAGE_OBSERVATION_REPLAY_REFUSED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-observations.test.ts",
+    "test": "never replays a private domain, even when asked: its export is shared by proof or attestation only, and never published by replay through the outbox"
+  },
+  {
     "id": "verifiers-page-verifier-ref-unchecked",
     "source": "packages/peer-session/src/page-observation.ts",
     "find": "    if (certificate.proof.verifierRef !== entry.ref) throw new Error('PAGE_OBSERVATION_VERIFIER_UNREGISTERED')\n",

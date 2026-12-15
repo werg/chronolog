@@ -3,7 +3,7 @@ import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { attestationMessage, PAGE_REPLAY_CAS_REF, QuickJsSandbox } from '@chronolog/materializer'
 import { signMLDSA65Sync } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, computeCasHash, decodeCasNode, encodeCasNode } from '@chronolog/records'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
@@ -207,7 +207,7 @@ describe('verified observations between page logs', () => {
     await follower.stop()
   }, 180_000)
 
-  it('shares from a private domain by disclosing its inner facts to the recipient only', async () => {
+  it('never shares a private domain\'s export by replay, which would disclose its inner facts, nor publishes one through the outbox', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const source = await page(service, { private: true })
     const target = await page(service)
@@ -217,11 +217,10 @@ describe('verified observations between page logs', () => {
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
     await source.owner.outbox.install('outbox')
     await source.owner.observations.consent('tally', [target.genesis.logId])
-    const packet = await source.owner.observations.share('tally')
-    expect(packet.certificate.result.value).toEqual({ red: 2 })
-    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
-    await target.owner.observations.receive(packet)
-    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { red: 2 } } })
+    // A query projection has only replay evidence: a private domain's is never shared
+    await expect(source.owner.observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
+    await expect(source.owner.observations.share('tally', { evidence: 'replay' })).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
+    await expect(source.owner.observations.share('tally', { evidence: 'proof' })).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
     // The outbox would publish the inner facts as public content: refused
     await expect(source.owner.outbox.send('tally', target.genesis.logId)).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
@@ -311,16 +310,23 @@ describe('page-sequence programs verified by replay (Tier R)', () => {
     await follower.stop()
   }, 180_000)
 
-  it('replays a private domain\'s program only when asked, and never publishes it through the outbox', async () => {
+  it('never replays a private domain, even when asked: its export is shared by proof or attestation only, and never published by replay through the outbox', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const source = await page(service, { private: true })
     const target = await page(service)
     await vote(source.owner, 'yes')
     await vote(source.voter, 'no')
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
+    await source.owner.observations.defineExport({ name: 'raw', domain: 'poll', projection: TALLY })
     await expect(source.owner.observations.share('tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
-    const packet = await source.owner.observations.share('tally', { evidence: 'replay' })
-    expect(await verifyPageObservation(packet)).toMatchObject({ evidence: 'replay', result: { value: { yes: 1, no: 1 } } })
+    // Refused before anything is replayed: not one of the domain's facts is read for it
+    const read = vi.spyOn(source.owner.session, 'heldFacts')
+    for (const share of [() => source.owner.observations.share('tally', { evidence: 'replay' }), () => source.owner.observations.share('tally', { evidence: 'replay', final: true }),
+      () => source.owner.observations.share('raw'), () => source.owner.observations.prepare({ domain: 'poll', projection: TALLY })]) {
+      await expect(share()).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
+    }
+    expect(read).not.toHaveBeenCalled()
+    read.mockRestore()
     await source.owner.outbox.install('outbox')
     await source.owner.observations.consent('tally', [target.genesis.logId])
     await expect(source.owner.outbox.send('tally', target.genesis.logId, { evidence: 'replay' })).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')

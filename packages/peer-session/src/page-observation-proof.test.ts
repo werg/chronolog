@@ -117,6 +117,8 @@ describe('page-fact proofs', () => {
     await expect(owner.observations.attachProof('every-ballot', { bundle, verifierWasm: wasm })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     const attached = await owner.observations.attachProof('secret-tally', { bundle, verifierWasm: wasm })
     expect(attached).toMatchObject({ evidence: 'page-proof', result: { value: expected } })
+    // Proved, over a private domain: shared with its proof, never by replay
+    await expect(owner.observations.share('secret-tally', { evidence: 'replay' })).rejects.toThrow('PAGE_OBSERVATION_REPLAY_REFUSED')
 
     // Delivery needs the outbox and the source's signed consent naming the receiver
     await owner.outbox.install('app')
