@@ -124,7 +124,9 @@ interface LongCall {
 
 const machineCall = (spin: number): LongCall => ({ topic: 'calc', warm: { a: 0, spin: 10 }, long: { a: 7, spin }, expected: { out: { sum: 7 } } })
 const wasiCall = (which: 1 | 2): LongCall => ({
-  topic: 'wasi', warm: { which: 0, intentId: '0'.repeat(64) }, long: { which, intentId: String(which).repeat(64) },
+  // The in-process control must exercise the synchronous spin after async Wasm compilation.
+  // Warm that binary with a separate intent so the measured call executes it again.
+  topic: 'wasi', warm: { which: which === 1 ? 1 : 0, intentId: '0'.repeat(64) }, long: { which, intentId: String(which).repeat(64) },
   expected: { out: { exitCode: 0, stdout: `spun ${WASI_LOOPS[which]}` } },
 })
 
