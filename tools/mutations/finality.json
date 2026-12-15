@@ -390,5 +390,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "a write dated before its topic's binding is refused by every fold alike (TOPIC_UNBOUND_AT_TIME) and stops no finality; an explicit time before the binding is refused at submit"
+  },
+  {
+    "id": "finality-fold-binds-latest-program-not-at-author-time",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    await this.#syncBindings(engine, domain, at, programs)\n    return this.#fold(engine, { facts: [r.fact]",
+    "replace": "    await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER, programs)\n    return this.#fold(engine, { facts: [r.fact]",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a write dated between a rebind's programs runs the program in force at its time, alike in the live and settled folds and on another device"
   }
 ]

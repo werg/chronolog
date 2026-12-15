@@ -441,6 +441,44 @@ describe('final outcomes', () => {
     await app.close()
   }, 90_000)
 
+  it('a write dated between a rebind\'s programs runs the program in force at its time, alike in the live and settled folds and on another device', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const moduleOf = async (tag: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(`export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), '${tag}:' + tx.payload] } }, query(state) { return state ?? [] } }`), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module: await moduleOf('A'), initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    const before = await app.write('notes', 'add', 'before')
+    expect((await before.materialized()).outcome).toBe('accepted')
+    const between = Math.max(Date.now(), app.history().commands[0]!.authorTimeMs!) + 1
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect((await setup.rebindTopic({ topic: 'notes', module: await moduleOf('B') })).ok).toBe(true)
+    await app.sync()
+    const after = await app.write('notes', 'add', 'after')
+    await after.materialized()
+    // Written after the rebind arrived, dated before it: program A, in the live fold now
+    const late = await app.write('notes', 'add', 'between', { authorTimeMs: between })
+    expect((await late.materialized()).outcome).toBe('accepted')
+    const live = await app.query<string[]>('notes', null)
+    expect(live).toEqual(['A:before', 'A:between', 'B:after'])
+    // The settled fold gives the same outcome and state
+    expect((await late.finalized()).outcome).toBe('accepted')
+    expect((await after.finalized()).outcome).toBe('accepted')
+    await app.sync()
+    expect(await app.queryFinal('notes', null)).toMatchObject({ kind: 'final', value: live })
+    // And so does another device folding the log from the start
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect(await other.query<string[]>('notes', null)).toEqual(live)
+    await other.close()
+    await app.close()
+  }, 90_000)
+
   it('a submitted write is not final until the signers\' decision is pulled, and an offline write authored before a closed window is refused as late, then written again', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
