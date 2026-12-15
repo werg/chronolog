@@ -19,6 +19,8 @@ const EXCLUDED = [
   /^proofs\/common\/keccak-qualification\//u,
   /^proofs\/sequence\/page\/fixtures\//u,
   /^proofs\/sequence\/verifier\/tests\//u,
+  // Read only by the page core's unit tests (#[cfg(test)]), never compiled into a guest
+  /^proofs\/sequence\/page\/core\/tests\//u,
   /^proofs\/sequence\/verifier\/src\/image-id\.rs$/u,
   /^proofs\/sequence\/build-inputs\.json$/u,
 ]

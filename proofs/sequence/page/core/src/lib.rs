@@ -1013,8 +1013,11 @@ mod tests {
         let mut w = fixture("auth");
         w.batches[0].facts[0].signature[7] ^= 1;
         assert_eq!(replay(&w).unwrap_err(), "invalid_signature");
+        // A witness with its source's genesis fails the genesis hash first; without one, the facts' target
         let mut w = fixture("auth");
         w.source = "00".repeat(32);
+        assert_eq!(replay(&w).unwrap_err(), if w.genesis.is_empty() { "source_mismatch" } else { "genesis_mismatch" });
+        w.genesis.clear();
         assert_eq!(replay(&w).unwrap_err(), "source_mismatch");
         let mut w = fixture("tally");
         w.label = "default".into();

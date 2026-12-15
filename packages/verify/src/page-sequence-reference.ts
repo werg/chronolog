@@ -17,7 +17,7 @@
  * - facts fold in authored order `(authorTime, factId)`; facts by authors outside `authors` stay in
  *   coverage and make no rows; so do imports by importers outside `importers` (else `authors`), and
  *   a family command applies once: as itself only in its home, which never imports it, elsewhere by
- *   its first import (later imports of it make none);
+ *   its first import; later imports of it make none;
  * - `signed-updates` makes one row per command part (an import's names `imported`: the command's id,
  *   its importer and its own time); `records` folds one topic's `put {key, value}`
  *   and `remove {key}` (a retried `(author, commandId)` applies once, invalid commands do nothing)
