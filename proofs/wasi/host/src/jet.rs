@@ -44,28 +44,23 @@ fn guest_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../guest-jet")
 }
 
-/// The translator pin: a digest over every input of the translation besides the module.
+/// The translator pin: a digest over every input of the translation besides the module: the
+/// tools, their flags, and every file of this workspace the jet guest compiles (its runtime and
+/// lockfile, and the core crate's sources: `chronolog_wasi_proof_core::sources`).
 pub fn translator_pin(tools: &Toolchain) -> Result<(String, serde_json::Value), String> {
-    let guest = guest_dir();
-    let mut files = Vec::new();
-    for rel in ["build.rs", "src/main.rs", "Cargo.toml", "Cargo.lock", "runtime/jet-rt.c"] {
-        files.push((rel.to_string(), sha256_file(&guest.join(rel))?));
-    }
-    let mut headers: Vec<_> = std::fs::read_dir(guest.join("runtime/include")).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    headers.sort();
-    for h in headers {
-        files.push((format!("runtime/include/{h}"), sha256_file(&guest.join("runtime/include").join(&h))?));
-    }
+    let files = chronolog_wasi_proof_core::sources::jet_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))?;
+    let sources = chronolog_wasi_proof_core::sources::jet_sources_digest(&files)?;
     let version = |bin: &Path, arg: &str| -> Result<String, String> {
         let out = Command::new(bin).arg(arg).output().map_err(|e| format!("{}: {e}", bin.display()))?;
         Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
     };
     let doc = serde_json::json!({
-        "format": "chronolog-wasi-jet-translator/v1",
+        "format": "chronolog-wasi-jet-translator/v2",
         "wasm2c": { "version": version(&tools.wasm2c, "--version")?, "sha256": sha256_file(&tools.wasm2c)? },
         "clang": { "version": version(&tools.cc, "--version")?, "sha256": sha256_file(&tools.cc)? },
         "llvmAr": { "sha256": sha256_file(&tools.ar)? },
         "wasm2cFlags": WASM2C_FLAGS,
+        "sources": sources,
         "files": files.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
     });
     let text = serde_json::to_string(&doc).map_err(|e| e.to_string())?;

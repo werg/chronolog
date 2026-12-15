@@ -40,7 +40,8 @@ reference journal and refuse a zkVM journal that differs.
 
 The jet translator pin covers `/usr/bin/wasm2c` (wabt 1.0.36) and `~/llvm/bin/clang` and
 `llvm-ar` (LLVM 19.1.7); override them with `CHRONOLOG_WASI_JET_{WASM2C,CC,AR}`. Any change
-of tool or flags changes the pin and every jet image.
+of tool or flags, or of a file the jet guest compiles (`guest-jet` and the `core` crate's
+sources), changes the pin and every jet image.
 
 `guest-jet/runtime/include/wasm-rt.h` is vendored unchanged from wabt 1.0.36 (Apache-2.0); the
 other headers there are minimal freestanding stand-ins for the C library.

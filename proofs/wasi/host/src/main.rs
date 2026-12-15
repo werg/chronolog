@@ -4,6 +4,7 @@
 //! chronolog-wasi-prover meter <module.wasm> <maxMemoryBytes> <out.wasm>   metered bytes (rewriter parity)
 //! chronolog-wasi-prover ref <module.wasm>                                 blob DAG program reference
 //! chronolog-wasi-prover run <request.json>                                journal from the native reference
+//! chronolog-wasi-prover sources                                          digest of the jet guest's compiled files
 //! chronolog-wasi-prover image                                             reference guest image id   [zkvm]
 //! chronolog-wasi-prover translator                                        jet translator pin         [zkvm]
 //! chronolog-wasi-prover jet-build <module.wasm> <maxMemoryBytes> <dir>    translate + build a jet    [zkvm]
@@ -218,6 +219,12 @@ fn run(args: &[String]) -> Result<(), String> {
             let (inv, module, _) = read_request(&args[1])?;
             let finished = chronolog_wasi_proof_core::reference::run(inv, &module)?;
             println!("{}", finished.output);
+            Ok(())
+        }
+        Some("sources") if args.len() == 1 => {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            let files = chronolog_wasi_proof_core::sources::jet_sources(&root)?;
+            println!("{}", chronolog_wasi_proof_core::sources::jet_sources_digest(&files)?);
             Ok(())
         }
         Some("run") if args.len() == 2 => {

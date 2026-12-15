@@ -116,10 +116,14 @@ and journal code with the reference. A jet runs one module: a run that spawns a 
 refused in a jet and proved by the reference image, as is a run whose root package limits its
 memory below the descriptor's cap (the jet is built for the cap). The image id is bound to the translation:
 - the module's blob DAG root, the metered digest and `maxMemoryBytes` are constants in the binary;
-- the translator pin (`chronolog-wasi-jet-translator/v1`) is a digest over the wasm2c binary and
-  version, the clang and llvm-ar binaries, the wasm2c flags, the vendored headers, the jet
-  runtime, the guest source and its lockfile (`chronolog-wasi-prover translator` prints it; the
-  build pins it as `WASI_PROCESS_JET_TRANSLATOR`);
+- the translator pin (`chronolog-wasi-jet-translator/v2`) is a digest over the wasm2c binary and
+  version, the clang and llvm-ar binaries, the wasm2c flags, and every file of `proofs/wasi`
+  the jet guest compiles: its source, lockfile, jet runtime and vendored headers, and the core
+  crate's sources (`chronolog_wasi_proof_core::sources`). `chronolog-wasi-prover translator`
+  prints it and the build pins it as `WASI_PROCESS_JET_TRANSLATOR`. The build also pins the
+  digest of those files as `WASI_PROCESS_JET_SOURCES` (`chronolog-wasi-prover sources`), and
+  `wasi-process-jet-sources.test.ts` fails when a compiled file changes without the pins being
+  rebuilt, so a jet built from other core code is never trusted under an older pin;
 - the jet build record (`chronolog-wasi-jet-build/v2`) names the modules it runs, the memory
   limit, the translator pin and the image id. Anyone holding the module rebuilds the jet with
   `chronolog-wasi-prover jet-build` and gets the same image id.

@@ -5,6 +5,7 @@
 //! - [`host`]: the provable host imports (`posix/v1` profile) and the process tree.
 //! - [`vfs`]: the file namespace over a witnessed drive.
 //! - [`statement`]: the journal both guests commit and the TypeScript builder recomputes.
+//! - `sources` (native only): the files the jet guest compiles, for the jet translator pin.
 //!
 //! The reference guest interprets metered modules with wasmi; the jet guest runs the same
 //! metered modules translated ahead of time to RV32IM. Both drive the same [`host`] state and call
@@ -12,6 +13,9 @@
 
 #![no_std]
 extern crate alloc;
+// Native builds (the prover, tests) read the jet guest's sources for its translator pin
+#[cfg(not(target_os = "zkvm"))]
+extern crate std;
 
 pub mod cas;
 pub mod host;
@@ -21,6 +25,8 @@ pub mod statement;
 pub mod vfs;
 #[cfg(feature = "reference")]
 pub mod reference;
+#[cfg(not(target_os = "zkvm"))]
+pub mod sources;
 
 use alloc::string::String;
 use alloc::vec::Vec;

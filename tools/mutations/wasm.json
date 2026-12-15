@@ -2358,5 +2358,29 @@
     "replace": "  if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)\n  cacheSet(compiledV3Cache, key, mod)\n",
     "suite": "packages/peer-session/src/log-oneshot-builds.test.ts",
     "test": "a build taken on trust serves no later run in the process that does not trust its signer: that run builds its own"
+  },
+  {
+    "id": "wasm-proof-jet-pin-skips-core",
+    "source": "proofs/wasi/core/src/sources.rs",
+    "find": "    (\"core\", &[\"Cargo.toml\"], &[\"src\"]),\n",
+    "replace": "",
+    "suite": "proofs/wasi/core/tests/jet_sources.rs",
+    "test": "a_change_to_a_compiled_file_changes_the_pin_and_another_file_does_not"
+  },
+  {
+    "id": "wasm-proof-jet-pin-skips-lockfile",
+    "source": "proofs/wasi/core/src/sources.rs",
+    "find": "&[\"build.rs\", \"Cargo.lock\", \"Cargo.toml\"]",
+    "replace": "&[\"build.rs\", \"Cargo.toml\"]",
+    "suite": "proofs/wasi/core/tests/jet_sources.rs",
+    "test": "a_change_to_a_compiled_file_changes_the_pin_and_another_file_does_not"
+  },
+  {
+    "id": "wasm-proof-jet-pin-flat",
+    "source": "proofs/wasi/core/src/sources.rs",
+    "find": "            walk(root, &child, files)?;",
+    "replace": "            let _ = &child;",
+    "suite": "proofs/wasi/core/tests/jet_sources.rs",
+    "test": "the_pin_lists_every_file_the_jet_guest_compiles"
   }
 ]
