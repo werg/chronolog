@@ -1,3 +1,4 @@
+import { signMLDSA65Sync } from '@chronolog/crypto'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -198,3 +199,43 @@ describe('chronolog/source on the page log', () => {
     }
   }, 60_000)
 })
+
+it('protects main against direct writes and merges only the reviewed branch once', async () => {
+  const { host, finality } = anchoringService()
+  const owner = createLogIdentity()
+  const server = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
+  const store = new MemoryBytesStore()
+  const cas = new ContentAddressedStore({ store })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+    modules: { cas, sandbox: new QuickJsSandbox() } })
+  await setup.bootFromHost()
+  const imports = await seedStandardModules(cas)
+  expect((await setup.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    const next = await commit(cas, [], 1700000000, 'First')
+    await setup.publishContent([next.tree])
+    await app.sync()
+    const write = async (input: Record<string, unknown>) => (await app.submit({ updates: [{ topic: 'source', input }] })).finalized()
+    const branch = 'refs/heads/review'
+    expect(await write({ action: 'push', ref: branch, commits: [next.item], newSha: next.sha })).toMatchObject({ outcome: 'accepted' })
+    expect(await write({ action: 'protectMain', mode: 'dual', server: server.publicKeyHex })).toMatchObject({ outcome: 'accepted' })
+    const ref = 'refs/heads/main'
+    for (const action of ['push', 'deleteRef', 'setDefaultBranch']) {
+      expect(await write({ action, ref, newSha: next.sha, force: true, branch: 'review' })).toMatchObject({ rejectionCode: 'source:approval_required' })
+    }
+    const review = await app.query<{ message: string; head: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.publicKeyHex })
+    expect(review.head).toBe(next.sha)
+    expect(await app.query('source', { kind: 'mergeReview', topic: 'other', from: branch, author: owner.publicKeyHex })).toBeNull()
+    expect(await app.query('source', { kind: 'mergeReview', topic: 'source', from: branch, author: server.publicKeyHex })).toBeNull()
+    const issued = Date.now()
+    const merge = { action: 'mergeMain', ref, from: branch, issued, message: review.message }
+    const sign = (message: string) => Buffer.from(signMLDSA65Sync(server.signingSeed, new TextEncoder().encode(message + ':' + issued))).toString('hex')
+    expect(await write({ ...merge, signature: sign(review.message + 'x') })).toMatchObject({ rejectionCode: 'source:invalid_approval' })
+    const approved = { ...merge, signature: sign(review.message) }
+    expect(await write(approved)).toMatchObject({ outcome: 'accepted' })
+    expect(await write(approved)).toMatchObject({ outcome: 'rejected' })
+    expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: next.sha })
+  } finally { await app.close() }
+}, 30000)

@@ -7,6 +7,46 @@ Builds on [Sovereign domains](SOVEREIGN_DOMAINS.md), [One authority model](AUTHO
 [Derivations, claims, challenges and sanctions](DERIVATIONS.md), and
 [Deterministic WASI processes](WASI_PROCESSES.md).
 
+## Protected Git merges in the source topic
+
+A repository is one topic bound to the `sourceRepo` export of
+`chronolog/source`. Bind the same program to other topics to give them
+independent commits, refs and approval policies. The release channel's own
+source repository is the topic named `source`. Keep the private administration
+interface on a separate log from publicly readable release evidence.
+
+An administrator submits `{ action: 'protectMain', mode: 'dual', server }`
+before accepting writes. The server is a distinct ML-DSA-65 public key in
+lowercase hex. Dual control pins the enrolling device as the author. Server
+mode (`mode: 'server'`) allows any otherwise authorized writer to present a
+service approval. Without enrollment the ordinary branch policy applies.
+Enrollment pins the policy for the lifetime of the reducer state. Separately
+seal the topic's `bind` authority to prevent program replacement. A seal is
+permanent. Preserve the keys and test recovery before choosing it.
+
+1. Push a fast-forward candidate to a different branch. Resolve conflicts in
+   Git and push the revised proposal there.
+2. Query `{ kind: 'mergeReview', from: 'refs/heads/review', topic, author }`
+   using the actual repository topic and submitting device key. Review the
+   returned commits and tree. The message commits to the log, topic, policy
+   revision, author, both ref revisions and content. A move away and back
+   invalidates the review even when the commit hash matches.
+3. The service authenticates confirmation of that exact message. It signs
+   the UTF-8 bytes of `message + ':' + issued` with its pinned ML-DSA-65 key.
+   The integer issuance time is in milliseconds. Each replica checks a
+   five-minute interval against the operation's effective time. This bounds
+   logical time. The service separately enforces a real-time challenge timeout.
+4. Submit a single update to the topic with
+   `{ action: 'mergeMain', ref: 'refs/heads/main', from, message, issued, signature }`.
+   The signature is lowercase hex. The reducer reconstructs the message and
+   checks both refs before persisting the fast-forward. Direct pushes,
+   deletion and default branch changes are refused while protected.
+
+Replicas trust the service to verify the second factor. A merge authorizes
+the source change only. Page publication, authority changes, build attestations
+and release promotion have separate policies. An agent should wait for the
+settled outcome before initiating dependent work.
+
 ## What operators must provision
 
 The Chronolog release workflow publishes packages to npm. That workflow does

@@ -1,3 +1,4 @@
+import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
 import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
 import { withDb } from './shared/sqlite-db.mjs';
 
@@ -497,6 +498,39 @@ function cleanMirrorUrl(url) {
   return scheme && scheme[2].includes('@') ? null : url;
 }
 
+const MAIN = 'refs/heads/main';
+const KEY = /^[0-9a-f]{3904}$/;
+const protection = db => JSON.parse(setting(db, 'mainApproval') || 'null');
+
+// A branch is the proposal. Bind both ref revisions (including a move away and
+// back), the content commitment and the repository identity to the confirmation.
+function mergeReview(db, ctx, policy, topic, from, author) {
+  if (!policy || !ctx.logId || topic !== policy.topic || !validRefName(from) || !from.startsWith('refs/heads/') || from === MAIN ||
+      typeof author !== 'string' || !KEY.test(author) || (policy.mode === 'dual' && author !== policy.owner)) return null;
+  const tip = name => one(db, 'SELECT sha, op_id FROM refs WHERE name = ?', [name]);
+  const source = tip(from);
+  const target = tip(MAIN);
+  if (!source || (target && (source[0] === target[0] || !isAncestor(db, target[0], source[0])))) return null;
+  const tree = one(db, 'SELECT tree_hash, tree_ref FROM commits WHERE sha = ?', [source[0]]);
+  if (!tree) return null;
+  const body = { log: ctx.logId, topic, from, source, target, to: MAIN, treeHash: tree[0],
+    content: sha256(tree[1]), author: sha256(author), mode: policy.mode, revision: policy.revision, server: sha256(policy.server) };
+  return { from, head: source[0], base: target?.[0] ?? null, treeHash: tree[0], mode: policy.mode,
+    server: policy.server, body, message: 'chronolog/source/merge/v1:' + sha256(canonicalJson(body)) };
+}
+
+function approvedMerge(db, ctx, tx, policy, input) {
+  const review = mergeReview(db, ctx, policy, tx.updates?.[tx.updateIndex]?.topic, input.from, tx.author);
+  if (!review || input.message !== review.message) return { ok: false, code: 'source:review_changed' };
+  const age = tx.authorTimestampMs - input.issued;
+  if (!Number.isSafeInteger(input.issued) || age < 0 || age > 300000 ||
+      typeof input.signature !== 'string' || !/^[0-9a-f]{6618}$/.test(input.signature) ||
+      !verifyMLDSA65(policy.server, review.message + ':' + input.issued, input.signature)) {
+    return { ok: false, code: 'source:invalid_approval' };
+  }
+  return push(db, ctx, tx, { ref: MAIN, expectedOldSha: review.base, newSha: review.head, cas: true });
+}
+
 export const sourceRepo = {
   reduce(state, tx, ctx) {
     const input = tx.payload;
@@ -527,8 +561,11 @@ export const sourceRepo = {
       }
       return { ok: true, state: next, events };
     }
-    if (!['push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
-    if (action === 'setDefaultBranch') {
+    if (!['protectMain', 'mergeMain', 'push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
+    if (action === 'mergeMain' && (input.ref !== MAIN || tx.updates?.length !== 1 || tx.updates[0].input?.action !== 'mergeMain')) {
+      return { ok: false, code: 'source:invalid_input' };
+    }
+    if (action === 'setDefaultBranch' || action === 'protectMain') {
       if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
     } else if (action === 'setMirror') {
       if (!isPublisherOrAdmin(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
@@ -544,8 +581,21 @@ export const sourceRepo = {
         return { ok: true, state };
       }
       let events;
-      if (action === 'push') {
-        const result = push(db, ctx, tx, input);
+      const policy = protection(db);
+      if (policy && (action === 'setDefaultBranch' || ((action === 'push' || action === 'deleteRef') && input.ref === MAIN))) {
+        return { ok: false, code: 'source:approval_required' };
+      }
+      if (action === 'protectMain') {
+        const topic = tx.updates?.[tx.updateIndex]?.topic;
+        if (policy || !ctx.logId || defaultBranch(db, ctx) !== 'main' || typeof topic !== 'string' || !['dual', 'server'].includes(input.mode) ||
+            typeof input.server !== 'string' || !KEY.test(input.server) || input.server === tx.author) {
+          return { ok: false, code: 'source:invalid_policy' };
+        }
+        const enrolled = { topic, mode: input.mode, server: input.server, owner: tx.author, revision: tx.opId };
+        db.exec('INSERT INTO settings(key, value) VALUES(?, ?)', ['mainApproval', JSON.stringify(enrolled)], { mode: 'admin' });
+        events = [{ topic: 'source.protected', payload: { mode: input.mode } }];
+      } else if (action === 'push' || action === 'mergeMain') {
+        const result = action === 'push' ? push(db, ctx, tx, input) : approvedMerge(db, ctx, tx, policy, input);
         if (!result.ok) return result;
         if (ctx.config?.releaseTopic && result.outcome === 'conflict' && ctx.topic(ctx.config.releaseTopic)?.staged?.opId === tx.opId) return { ok: false, code: 'source:release_conflict' };
         recordRequest(db, tx, result);
@@ -598,6 +648,8 @@ export const sourceRepo = {
       return null;
     }
     return withDb(root, db => {
+      if (kind === 'mainApproval') return protection(db);
+      if (kind === 'mergeReview') return mergeReview(db, ctx, protection(db), q.topic, q.from, q.author);
       if (kind === 'summary') {
         const mirror = setting(db, 'mirror');
         return {

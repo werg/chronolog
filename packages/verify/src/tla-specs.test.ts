@@ -333,6 +333,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a delayed receipt accepted by a fork', '(incarnation = 1 /\\ checkpoint = 1', '(checkpoint = 1', 'NoCrossFork'],
     ['reusing a receipt for a later wait', 'checkpoint = 1 /\\ step = 1)', 'checkpoint = 1)', 'NoStaleWait'],
   ],
+  ProtectedMerge: [
+    ['accepting a changed proposal', 'Current == branch = reviewed', 'Current == TRUE', 'ReviewedOnly'],
+    ['omitting service approval', 'Approved == service', 'Approved == TRUE', 'BothRequired'],
+  ],
   QuorumGovernance: [
     ['counting devices instead of distinct accounts', 'GuardCount(M, E) == Count(M, E)', 'GuardCount(M, E) == Cardinality(Counted(M, E))', 'AppliedOnlyAtThreshold'],
     ['counting endorsers that are no longer eligible', 'GuardCount(M, E) == Count(M, E)', 'GuardCount(M, E) == Cardinality({Key(d) : d \\in E})', 'AppliedOnlyAtThreshold'],

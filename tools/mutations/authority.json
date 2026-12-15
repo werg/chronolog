@@ -1,5 +1,13 @@
 [
   {
+    "id": "authority-source-main-direct-push",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (policy && (action",
+    "replace": "if (false && (action",
+    "suite": "packages/peer-session/src/log-source.test.ts",
+    "test": "protects main against direct writes and merges only the reviewed branch once"
+  },
+  {
     "id": "authority-unbounded-recursion",
     "source": "packages/datalog/src/stratify.ts",
     "find": "      if (arg.kind === 'literal' || (arg.kind === 'var' && atomVars.has(arg.name))) continue",
