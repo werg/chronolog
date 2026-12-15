@@ -1323,7 +1323,9 @@ makes it safe.
 
 - **A public checkpoint carries its working set.** `exportCheckpoint` puts the modules, imports and
   configuration the domain's bindings name at the cut (and every node they link) that the
-  publishing device holds first in the bundle, within the 2 MiB payload allowance; the state's
+  publishing device holds first in the bundle, within the 2 MiB payload allowance; a derivation
+  descriptor the configuration names rides alone, without the program, image or packages it links,
+  which a trusting reader never runs (an executing one fetches them when it runs the step); the state's
   pages fill what is left. Only public content goes in. *Trusted:* nothing new. The nodes are listed in the header, so the claimed state
   root covers them, and `installCheckpoints` stores each with `putManyVerified` (hash checked) after
   checking the claim, the claimer's role and the authority's final prefix. A node that does not

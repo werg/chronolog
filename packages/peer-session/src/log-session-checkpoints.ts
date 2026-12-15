@@ -7,7 +7,7 @@ import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { ModulePrograms } from './log-programs.js'
+import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, decodeCheckpointBundle } from './log-session-checkpoint-format.js'
@@ -71,14 +71,17 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const isPublic = domainLabel(spec) === 'public'
       // A public checkpoint carries its domain's working set too: the modules, imports and
       // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
-      const workingSet = isPublic
-        ? contentResourceHashes([...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain).flatMap(b => [b.module, b.imports, b.config]))
-        : []
+      const bindings = isPublic ? [...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain) : []
+      const workingSet = contentResourceHashes(bindings.flatMap(b => [b.module, b.imports, b.config]))
+      // A derivation descriptor the configuration names rides alone: a reader that takes claims
+      // keys them by it and never needs the program, image or packages it names, and one that runs
+      // the step fetches those with their closure when it runs it
+      const descriptors = new Set(bindings.flatMap(b => bindingDerivations(b) ?? []).map(ref => ref.slice('cas:sha256-'.length)))
       const heads = session.anchorHeads(domain, throughMs)
       // More facts than a checkpoint names may still be listed past its heads: the next cut publishes
       const settled = session.settledTail(domain, throughMs, heads)
       if (settled === null) return null
-      const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet)
+      const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet, descriptors)
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
@@ -99,11 +102,12 @@ const PAYLOAD_BUDGET = 2 * 1024 * 1024
  * publisher puts those roots on the log before the checkpoint (`externalPublicRoots`). It carries
  * its domain's working set instead (`workingSet`: the modules, imports and configuration its
  * bindings name at the cut, with every node they link, public nodes only, within
- * `PAYLOAD_BUDGET`): what any reader needs at once to run the domain, listed in the header so the
+ * `PAYLOAD_BUDGET`; a derivation descriptor in it (`alone`) without what it links: the program a
+ * trusting reader never runs): what any reader needs at once to run the domain, listed in the header so the
  * claimed root covers it, and hash-checked on install. A private checkpoint carries everything its
  * state references, sealed with it: its content is readable only through the bundle.
  */
-async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[]): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
+async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[], alone: ReadonlySet<string>): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
   if (cas === undefined) return { nodes: [], externalPublicRoots: [] }
   const roots = new Set<string>()
@@ -125,7 +129,7 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
       if (encoded === null || encoded.length > PAYLOAD_BUDGET - inlineBytes) continue
       out.push({ hash, encoded, partition: 'public' })
       inlineBytes += encoded.length
-      for (const link of decodeCasNode(encoded).links) working.add(link)
+      if (!alone.has(hash)) for (const link of decodeCasNode(encoded).links) working.add(link)
     }
     out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
     return { nodes: out, externalPublicRoots: [...roots].sort() }
