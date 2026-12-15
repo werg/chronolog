@@ -2382,5 +2382,45 @@
     "replace": "            let _ = &child;",
     "suite": "proofs/wasi/core/tests/jet_sources.rs",
     "test": "the_pin_lists_every_file_the_jet_guest_compiles"
+  },
+  {
+    "id": "wasm-continuation-entries-unlinked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "!linked(parsed.moduleRef) || !linked(parsed.entriesRef)",
+    "replace": "!linked(parsed.moduleRef) || typeof parsed.entriesRef !== 'string'",
+    "suite": "packages/materializer/src/wasm-continuation-store.test.ts",
+    "test": "refuses a manifest whose entries blob is not its table, or that does not link it, and compiles instead"
+  },
+  {
+    "id": "wasm-continuation-entries-noncanonical",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "  if (canonicalJson(parsed as JsonValue, CONTINUATION_ENTRIES_LIMITS) !== text) throw invalid()\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-continuation-store.test.ts",
+    "test": "refuses a manifest whose entries blob is not its table, or that does not link it, and compiles instead"
+  },
+  {
+    "id": "wasm-continuation-entries-extra-keys",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "Array.isArray(e) || Object.keys(e).length !== 3 || typeof e.name",
+    "replace": "Array.isArray(e) || typeof e.name",
+    "suite": "packages/materializer/src/wasm-continuation-store.test.ts",
+    "test": "refuses a manifest whose entries blob is not its table, or that does not link it, and compiles instead"
+  },
+  {
+    "id": "wasm-continuation-entries-untyped",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "!types(e.params) || !types(e.results)",
+    "replace": "!Array.isArray(e.params) || !Array.isArray(e.results)",
+    "suite": "packages/materializer/src/wasm-continuation-store.test.ts",
+    "test": "refuses a manifest whose entries blob is not its table, or that does not link it, and compiles instead"
+  },
+  {
+    "id": "wasm-continuation-entries-unbounded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "parsed.length > MAX_CONTINUATION_ENTRIES)",
+    "replace": "parsed.length > MAX_CONTINUATION_ENTRIES + 1)",
+    "suite": "packages/materializer/src/wasm-continuation-store.test.ts",
+    "test": "reads an entries table only within its bounds"
   }
 ]

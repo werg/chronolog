@@ -71,7 +71,15 @@ import {
  *   deterministic inbox events/signals, and cooperative `await_input` suspension across facts!).
  */
 
-export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program/v1' as const
+export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program/v2' as const
+/**
+ * A program's entries table is its own blob, which the manifest names (`entriesRef`) and links: a
+ * dynamic main exports every function (CPython's has 7,192 entries, 0.66 MB), far past what one
+ * manifest node may hold. Its canonical JSON is read under these bounds, once per program.
+ */
+const CONTINUATION_ENTRIES_LIMITS = { maxBytes: 16 * 1024 * 1024, maxNodes: 2_097_152, maxDepth: 4 } as const
+export const MAX_CONTINUATION_ENTRIES = 262_144
+const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 'f32', 'f64'])
 export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v1' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
@@ -88,7 +96,8 @@ interface StoredContinuationManifest {
   readonly maxMemoryBytes: number
   readonly stackMemoryBytes: number
   readonly globals: readonly ContinuationGlobal[]
-  readonly entries: readonly ContinuationEntry[]
+  /** The entries table's blob (`continuationEntries`), linked from the manifest. */
+  readonly entriesRef: string
   readonly maxStaticFuelDebit: number
   readonly maxFuelDebit: number
   readonly maxCounterBytes: number
@@ -275,7 +284,7 @@ export interface WasiProcV3QuantumOutput {
   readonly usage: UsageVector
 }
 
-/** Store a compiled Asyncify continuation program in CAS (manifest linking the Wasm binary). */
+/** Store a compiled Asyncify continuation program in CAS: a manifest linking the Wasm binary and the entries table. */
 export async function putWasmContinuationProgram(
   cas: ContentAddressedStore,
   program: WasmContinuationProgram,
@@ -283,6 +292,7 @@ export async function putWasmContinuationProgram(
 ): Promise<string> {
   const moduleBlob = await putBlobDag(cas, program.bytes, partition)
   const moduleCasHash = moduleBlob.hash
+  const entriesBlob = await putBlobDag(cas, utf8(canonicalJson(program.entries as unknown as JsonValue, CONTINUATION_ENTRIES_LIMITS)), partition)
   const manifest: StoredContinuationManifest = {
     format: WASM_CONTINUATION_CAS_FORMAT,
     transform: program.format,
@@ -292,13 +302,13 @@ export async function putWasmContinuationProgram(
     maxMemoryBytes: program.maxMemoryBytes,
     stackMemoryBytes: program.stackMemoryBytes,
     globals: program.globals,
-    entries: program.entries,
+    entriesRef: casRef(entriesBlob.hash),
     maxStaticFuelDebit: program.maxStaticFuelDebit,
     maxFuelDebit: program.maxFuelDebit,
     maxCounterBytes: program.maxCounterBytes,
     ...(program.profile !== undefined ? { profile: program.profile } : {}),
   }
-  const hash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [moduleCasHash], partition)
+  const hash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [moduleCasHash, entriesBlob.hash], partition)
   return casRef(hash)
 }
 
@@ -346,11 +356,14 @@ async function readStoredContinuationProgram(
   const manifestHash = parseCasRef(programRef)
   const manifestNode = await cas.get(manifestHash, partition)
   if (manifestNode === null) throw new MissingDependencyError(manifestHash, 'cas')
-  const parsed = continuationManifest(manifestNode.bytes)
+  const parsed = continuationManifest(manifestNode)
   const moduleCasHash = parseCasRef(parsed.moduleRef!)
   const modBytes = await readBlobDag(cas, moduleCasHash, partition)
   if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
-  return continuationProgram(parsed, modBytes)
+  const entriesHash = parseCasRef(parsed.entriesRef!)
+  const entries = await readBlobDag(cas, entriesHash, partition)
+  if (entries === null) throw new MissingDependencyError(entriesHash, 'cas')
+  return continuationProgram(parsed, modBytes, continuationEntries(entries))
 }
 
 /**
@@ -379,15 +392,42 @@ export function assertContinuationProgramAdmitted(programMaxMemoryBytes: number,
   if (programMaxMemoryBytes > descriptorMaxMemoryBytes) throw new Error('WASI_PROC_V3_PROGRAM_MEMORY_EXCEEDS_DESCRIPTOR')
 }
 
-function continuationManifest(bytes: Uint8Array): Partial<StoredContinuationManifest> {
-  const parsed = JSON.parse(decodeUtf8(bytes)) as Partial<StoredContinuationManifest>
-  if (parsed.format !== WASM_CONTINUATION_CAS_FORMAT || typeof parsed.moduleRef !== 'string' || !CAS_REF_RE.test(parsed.moduleRef)) {
+function continuationManifest(node: { readonly bytes: Uint8Array; readonly links: readonly string[] }): Partial<StoredContinuationManifest> {
+  const parsed = JSON.parse(decodeUtf8(node.bytes)) as Partial<StoredContinuationManifest>
+  const linked = (ref: unknown): boolean => typeof ref === 'string' && CAS_REF_RE.test(ref) && node.links.includes(parseCasRef(ref))
+  // Both blobs are linked, so a fetch of the manifest's closure brings them
+  if (parsed.format !== WASM_CONTINUATION_CAS_FORMAT || !linked(parsed.moduleRef) || !linked(parsed.entriesRef)) {
     throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
   }
   return parsed
 }
 
-function continuationProgram(parsed: Partial<StoredContinuationManifest>, modBytes: Uint8Array): WasmContinuationProgram {
+/**
+ * A stored entries table, bounded: at most `MAX_CONTINUATION_ENTRIES` entries of a name and numeric
+ * parameter and result types, in the canonical encoding `putWasmContinuationProgram` writes (so
+ * one table has one ref).
+ */
+export function continuationEntries(bytes: Uint8Array): ContinuationEntry[] {
+  const invalid = () => new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
+  if (bytes.length > CONTINUATION_ENTRIES_LIMITS.maxBytes) throw invalid()
+  const text = decodeUtf8(bytes)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw invalid()
+  }
+  if (!Array.isArray(parsed) || parsed.length > MAX_CONTINUATION_ENTRIES) throw invalid()
+  const types = (value: unknown) => Array.isArray(value) && value.every(t => CONTINUATION_NUMERIC_TYPES.has(t))
+  for (const e of parsed as Partial<ContinuationEntry>[]) {
+    if (e === null || typeof e !== 'object' || Array.isArray(e) || Object.keys(e).length !== 3 || typeof e.name !== 'string' ||
+        !types(e.params) || !types(e.results)) throw invalid()
+  }
+  if (canonicalJson(parsed as JsonValue, CONTINUATION_ENTRIES_LIMITS) !== text) throw invalid()
+  return parsed as ContinuationEntry[]
+}
+
+function continuationProgram(parsed: Partial<StoredContinuationManifest>, modBytes: Uint8Array, entries: readonly ContinuationEntry[]): WasmContinuationProgram {
   return {
     format: parsed.transform!,
     sourceHash: parsed.sourceHash!,
@@ -396,7 +436,7 @@ function continuationProgram(parsed: Partial<StoredContinuationManifest>, modByt
     maxMemoryBytes: parsed.maxMemoryBytes!,
     stackMemoryBytes: parsed.stackMemoryBytes!,
     globals: parsed.globals!,
-    entries: parsed.entries!,
+    entries,
     maxStaticFuelDebit: parsed.maxStaticFuelDebit!,
     maxFuelDebit: parsed.maxFuelDebit!,
     maxCounterBytes: parsed.maxCounterBytes!,
@@ -417,8 +457,9 @@ function continuationProfile(value: unknown): ContinuationProfile {
 function storedSideBuild(cas: ContentAddressedStore, manifestHash: string, partition: CasPartition): WasmContinuationProgram {
   const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
   const node = cas.getSync(manifestHash, partition) ?? missing(manifestHash)
-  const parsed = continuationManifest(node.bytes)
-  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, missing))
+  const parsed = continuationManifest(node)
+  const entries = continuationEntries(readBlobDagSync(cas, parseCasRef(parsed.entriesRef!), partition, missing))
+  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, missing), entries)
 }
 
 /**

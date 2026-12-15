@@ -61,7 +61,8 @@ export interface ProgramBuildClaim {
 }
 
 /** A Wasm continuation program (`compileWasmContinuation`): mains, jobs and side modules alike. */
-export const WASM_CONTINUATION_BUILD_FORMAT = 'chronolog-build/wasm-continuation/v1' as const
+// v2: the program a key names is stored as `chronolog-wasm-continuation-program/v2` (its entries table its own blob)
+export const WASM_CONTINUATION_BUILD_FORMAT = 'chronolog-build/wasm-continuation/v2' as const
 
 /** The key of the continuation program `compileWasmContinuation(source, options)` gives, for the source with hash `sourceHash`. */
 export function continuationBuildKey(sourceHash: string, options: WasmContinuationCompileOptions): string {
