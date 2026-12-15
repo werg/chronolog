@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 122, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 257 }
+const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 122, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, tools: 2, verifiers: 25, wasm: 257 }
 /**
  * The Rust workspaces cases run in: a case's source and its suite (an integration test file) lie in
  * one, whose `package` (when set) holds the test.
@@ -90,9 +90,11 @@ export function inventory(directory = join(root, 'tools/mutations')) {
       const validTarget = proof
         ? /^specs\/lean\/\w+\.lean$/u.test(source) && typeof c.diagnostic === 'string' && c.diagnostic.trim()
         : isCargoCase(c) ? rustWorkspaceOf(suite)?.source.test(source) === true
-        : (/^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) ||
+        : ((/^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) ||
             source === 'packages/materializer/src/std-programs.generated.ts') &&
-          /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)
+          /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)) ||
+          // The repository's own checks (tools/*.mjs) against their vitest suites
+          (/^tools\/[\w-]+\.mjs$/u.test(source) && /^tools\/[\w-]+\.test\.ts$/u.test(suite))
       if (!validTarget || !/^[a-z][a-z0-9-]+$/u.test(id) || !id.startsWith(group + '-') || ids.has(id) ||
           typeof test !== 'string' || !test.trim() || typeof find !== 'string' || typeof replace !== 'string') {
         throw new Error('Invalid or duplicate mutation in ' + name + ': ' + id)

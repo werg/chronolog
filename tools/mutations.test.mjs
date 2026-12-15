@@ -3,6 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { trackedConflictMarkers } from './check-conflict-markers.mjs'
 import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 test('the checked-in inventory contains every group and only unique, applicable edits', () => {
@@ -137,4 +138,8 @@ test('a run takes every case, one group or the named ids, and refuses an unknown
   assert.throws(() => selectCases(cases, { ids: ',' }), /Unknown mutation ids/u)
   assert.throws(() => selectCases(cases, { group: 'lean' }), /Unknown or empty group/u)
   assert.throws(() => selectCases(cases, { group: 'wasm', ids: 'a' }), /not both/u)
+})
+
+test('no tracked text file carries a merge conflict marker', () => {
+  assert.deepEqual(trackedConflictMarkers(join(import.meta.dirname, '..')), [])
 })

@@ -1,0 +1,18 @@
+[
+  {
+    "id": "tools-conflict-separator-anywhere",
+    "source": "tools/check-conflict-markers.mjs",
+    "find": "    if (markdown && line === '=======') return\n",
+    "replace": "    if (line === '=======') return\n",
+    "suite": "tools/check-conflict-markers.test.ts",
+    "test": "refuses a conflict hunk in code and in Markdown, and a bare separator outside Markdown"
+  },
+  {
+    "id": "tools-conflict-closing-marker",
+    "source": "tools/check-conflict-markers.mjs",
+    "find": "const MARKER = /^(?:<<<<<<< |=======$|>>>>>>> )/u",
+    "replace": "const MARKER = /^(?:<<<<<<< |=======$)/u",
+    "suite": "tools/check-conflict-markers.test.ts",
+    "test": "refuses a conflict hunk in code and in Markdown, and a bare separator outside Markdown"
+  }
+]
